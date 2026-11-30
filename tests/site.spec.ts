@@ -342,3 +342,59 @@ test('exercise answers are hidden until the student asks', async ({ page }) => {
   await answer.getByText('Show answer').click();
   await expect(answer.locator('.exercise-answer-text')).toBeVisible();
 });
+
+test('functions-and-graphs plotter shows x → f(x) and moves by keyboard', async ({ page }) => {
+  await page.goto('/math/precalculus/functions-and-graphs/');
+  const w = page.locator('.plotter');
+  await ready(w);
+  await expect(w.getByTestId('formula')).toHaveText('f(x) = 2x + 1');
+  await expect(w.getByTestId('calc')).toContainText('f(1) = 2 × 1 + 1 = 3');
+  await w.getByRole('slider', { name: 'Input x' }).focus();
+  await page.keyboard.press('ArrowRight');                                     // x = 1.5
+  await expect(w.getByTestId('calc')).toContainText('f(1.5) = 2 × 1.5 + 1 = 4');
+  await w.getByRole('button', { name: 'Parabola' }).click();
+  await expect(w.getByTestId('formula')).toHaveText('f(x) = (x − 2)² + 1');
+  await expect(w.locator('.status')).toContainText('Opens upward');
+  await w.getByRole('button', { name: 'Step' }).click();
+  await expect(w.getByTestId('formula')).toContainText('otherwise');
+});
+
+test('functions-and-graphs vertical line test counts crossings', async ({ page }) => {
+  await page.goto('/math/precalculus/functions-and-graphs/');
+  const w = page.locator('.vline');
+  await ready(w);
+  const status = w.getByTestId('vl-status');
+  await expect(status).toContainText('crosses once');
+  await w.getByRole('button', { name: 'Circle' }).click();
+  await expect(status).toContainText('crosses 2 times');
+  await expect(status).toContainText('NOT the graph of a function');
+  await w.getByRole('slider', { name: /Vertical line/ }).focus();
+  for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowRight');         // x = 3.5, outside the circle
+  await expect(status).toContainText('misses the curve');
+});
+
+test('functions-and-graphs composition: order matters and bad domains are flagged', async ({ page }) => {
+  await page.goto('/math/precalculus/functions-and-graphs/');
+  const w = page.locator('.comp');
+  await ready(w);
+  await expect(w.getByTestId('out-fg')).toHaveText('7');                       // f = x + 3, g = 2x, x = 2
+  await expect(w.getByTestId('out-gf')).toHaveText('10');
+  await expect(w.getByTestId('comp-status')).toContainText('Order matters');
+  await w.getByLabel('Choose f').selectOption({ label: '1/x' });
+  await w.getByLabel('Choose g').selectOption({ label: 'x − 1' });
+  await w.getByRole('slider').first().fill('1');                               // f(g(1)) = 1/0
+  await expect(w.getByTestId('row-fg')).toContainText('cannot divide by 0');
+});
+
+test('functions-and-graphs transformations describe what each slider did', async ({ page }) => {
+  await page.goto('/math/precalculus/functions-and-graphs/');
+  const w = page.locator('.transform');
+  await ready(w);
+  await expect(w.getByTestId('tformula')).toHaveText('g(x) = f(x)');
+  await w.getByRole('button', { name: 'Flip upside down' }).click();
+  await expect(w.getByTestId('tformula')).toHaveText('g(x) = −f(x)');
+  await w.getByRole('button', { name: 'Reset' }).click();
+  await w.getByRole('slider').nth(3).fill('2');                                // c = 2
+  await expect(w.getByTestId('tformula')).toHaveText('g(x) = f(x − 2)');
+  await expect(w.locator('.notes')).toContainText('moves right by 2');
+});
