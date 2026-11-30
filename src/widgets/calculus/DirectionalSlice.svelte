@@ -201,8 +201,10 @@
       return { cls: 'bad', text: `The two numbers disagree. Both partial derivatives at (0, 0) are 0, so the formula ${gsym}·${vName} says 0 for every direction, yet the slice has a slope of ${fmt(measured, 3)} here. The formula needs a differentiable f, and this f is not (it is not even continuous at the origin).` };
     }
     if (Math.abs(r) < 0.0025) return { cls: '', text: `${vName} runs along the contour line (at a right angle to ${gsym}): the slope of the slice is 0 at t = 0. The slice may still curve away on either side, so the slope of 0 is a statement about t = 0 only.` };
-    if (r > 0.9995) return { cls: 'good', text: `${vName} points along ${gsym}: this is the steepest uphill direction, and the slope per unit distance is ${fmt(gn, 2)}, the length of ${gsym}.` };
-    if (r < -0.9995) return { cls: 'bad', text: `${vName} points against ${gsym}: this is the steepest downhill direction, and the slope per unit distance is ${fmt(-gn, 2)}.` };
+    if (r > 0.999999) return { cls: 'good', text: `${vName} points along ${gsym}: this is the steepest uphill direction, and the slope per unit distance is ${fmt(gn, 2)}, the length of ${gsym}.` };
+    if (r < -0.999999) return { cls: 'bad', text: `${vName} points against ${gsym}: this is the steepest downhill direction, and the slope per unit distance is ${fmt(-gn, 2)}.` };
+    if (r > 0.9995) return { cls: 'good', text: `${vName} points almost along ${gsym}, about ${fmt((Math.acos(Math.min(1, r)) * 180) / Math.PI, 2)}° away. The slope per unit distance is almost the largest possible, which is ${fmt(gn, 2)}, the length of ${gsym}.` };
+    if (r < -0.9995) return { cls: 'bad', text: `${vName} points almost against ${gsym}, about ${fmt((Math.acos(Math.min(1, -r)) * 180) / Math.PI, 2)}° away. The slope per unit distance is almost the most negative possible, which is ${fmt(-gn, 2)}.` };
     return r > 0
       ? { cls: 'good', text: `The slope is positive: ${nm} rises along this line, less steeply than the best direction (${fmt(gn, 2)} per unit distance).` }
       : { cls: 'bad', text: `The slope is negative: ${nm} falls along this line, less steeply than the best direction (${fmt(gn, 2)} per unit distance).` };
