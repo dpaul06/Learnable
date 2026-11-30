@@ -65,6 +65,23 @@ for (const file of walk(lessonsDir)) {
     problems.push(`${id}: published lesson has no plan. Write lesson-plans/${id}.md first (see lesson-plans/README.md)`);
 }
 
+// Quiz options are shuffled at build time, so explanations must name options by content, never by position.
+const POSITION = new RegExp([
+  // "the third option", "the last one", "first and third options", "the first table"
+  String.raw`\b(first|second|third|fourth|last)\s+(options?|answers?|choices?|one|table|statement)\b`,
+  // a clause that starts with "the second …", "Only the first …", "and the fourth …"
+  String.raw`(^|[.:;,]\s+)(and\s+|only\s+|in\s+)?the\s+(first|second|third|fourth|last)\b(?!\s+(time|step|steps|vector|column|columns|row|rows|projection|layer|entry|axis|axes|part|cell|cells|line|lines|box|two\s+(axes|columns|rows|entries))\b)`,
+  String.raw`\boption\s+[A-D1-4]\b`,
+].join('|'), 'i');
+for (const file of walk(lessonsDir)) {
+  const src = readFileSync(file, 'utf8');
+  const id = src.match(/^id:\s*(\S+)/m)?.[1] ?? file;
+  for (const m of src.matchAll(/explain:\s*(['"`])((?:\\.|(?!\1).)*)\1/gs)) {
+    const hit = m[2].match(POSITION);
+    if (hit) problems.push(`${id}: a quiz explanation refers to an option by position ("${hit[0]}"), but options are shuffled. Name the option by its content.`);
+  }
+}
+
 if (problems.length) {
   console.error(problems.map((p) => `✗ ${p}`).join('\n'));
   console.error(`\n${problems.length} problem(s). See lesson-plans/README.md for the template.`);
