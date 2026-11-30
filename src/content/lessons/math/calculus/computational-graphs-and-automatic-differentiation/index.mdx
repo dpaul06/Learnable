@@ -1,0 +1,524 @@
+---
+id: P1.C10
+title: Computational graphs and automatic differentiation
+description: Draw a calculation as a graph of simple steps, run it forward for the values, then run it backward once to get the slope with respect to every input. Compare reverse mode with forward mode, finite differences and symbolic formulas, and write a tiny autodiff engine in Python.
+minutes: 45
+difficulty: 2
+prerequisites: [P1.C3, P1.C4]
+objectives:
+  - Draw a computational graph for a small expression, compute its forward pass, and write down the local derivative of each node
+  - Run a backward pass by hand, multiplying local derivatives by the gradient arriving from above and adding the contributions when a value is used more than once
+  - Run forward mode on the same graph, and say how many passes each mode needs for $n$ inputs and $m$ outputs
+  - Explain why reverse mode is the right choice for training (one loss, many parameters), what it costs in memory, and when forward mode is better
+  - Compare automatic differentiation with finite differences and with symbolic differentiation, and read a reverse-mode engine of about 30 lines
+summary:
+  - "A **computational graph** has one node per simple operation and one edge per value passed on. The **forward pass** computes the values node by node. For $f(x,y)=(x+y)\\sin x$ at $x=1$, $y=2$: $a=x+y=3$, $s=\\sin x=0.8415$, $f=a\\cdot s=2.5244$."
+  - "Each node knows only its **local derivative**: $1$ for an addition, the other factor for a multiplication, $\\cos x$ for $\\sin x$, $\\mathrm{e}^{x}$ for $\\mathrm{e}^{x}$, $2x$ for $x^2$, $\\sigma(1-\\sigma)$ for the sigmoid. The chain rule combines them: multiply along a path, **add** over the paths."
+  - "**Reverse mode** starts at the output with gradient $1$ and goes backward, multiplying each local derivative by the gradient arriving from above. A value used twice receives two gradients, and they **add** to give $\\frac{\\partial f}{\\partial x}=2.4624$ here (from $1.6209$ and $0.8415$). One backward pass gives the derivative with respect to **every** input."
+  - "**Forward mode** carries a derivative along with each value, for one seeded input at a time. For $n$ inputs and $m$ outputs, forward mode needs $n$ passes and reverse mode needs $m$ passes for all the derivatives. Training has one scalar loss and millions of parameters, so reverse mode wins. Forward mode wins when there are few inputs and many outputs."
+  - "Each pass costs a small constant multiple of one evaluation of the function, however many inputs there are. Central finite differences need two evaluations per input. The price of reverse mode is memory: the forward values must be kept until the backward pass uses them. Checkpointing trades extra computation for less memory."
+  - "Automatic differentiation is **exact up to floating-point rounding**: there is no step size $h$ to tune, unlike a finite difference. It is not symbolic differentiation either: no formula for the derivative is built, so there is no expression swell."
+  - "A library records the graph while the forward pass runs. Each operation stores what its backward rule needs, and `backward()` walks the graph in reverse. Gradients on leaf values **accumulate** across `backward()` calls, which is why training loops reset them (`zero_grad`, P2.7)."
+whyItMatters:
+  summary: "Training a model means finding the slope of one loss with respect to millions of parameters, at every step. Nudging each parameter would cost millions of loss evaluations. Automatic differentiation in reverse mode gets all the slopes for a small constant multiple of the cost of one evaluation, and it is the engine inside every deep-learning library."
+  uses:
+    - text: "Backpropagation is reverse-mode automatic differentiation applied to a neural network: a forward pass stores the values, a backward pass multiplies local derivatives from the loss to the weights."
+      lesson: P4.8
+    - text: "PyTorch's `requires_grad` and `.backward()` build a graph during the forward pass and run a backward pass over it."
+      lesson: P2.6
+    - text: "Building a small autograd engine yourself, a `Value` class with a topological sort and a `backward()`, is the next step after the version of about 30 lines in this lesson."
+      lesson: P4.9
+    - text: "Gradient descent needs the gradient of the loss at every step, so the cost of getting it decides how big a model can be trained."
+      lesson: P1.F3
+reviewed: 2026-11-30
+---
+import GraphStepper from '../../../../../widgets/calculus/GraphStepper.svelte';
+import PassCost from '../../../../../widgets/calculus/PassCost.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+P1.C4 ended with a price tag. To find the slope of a loss with respect to each of $n$ weights by nudging, you evaluate the loss twice per weight: $2n$ evaluations, and a model can have billions of weights. Yet every training step gets all those slopes for roughly the cost of a few evaluations of the loss. How?
+
+The trick is to stop treating the program as one big function and look at how it is built. It is a sequence of tiny steps (add, multiply, take a sine), and each tiny step has a derivative you already know. The chain rule of P1.C3 joins them. This lesson draws that picture, the **computational graph**, and shows the two ways to run the chain rule over it.
+
+## A program drawn as a graph
+
+Take the function $f(x,y)=(x+y)\sin x$. To compute it, a program does three small steps and names the results:
+
+$$
+\begin{aligned}
+a&=x+y,\\
+s&=\sin x,\\
+f&=a\cdot s.
+\end{aligned}
+$$
+
+A **computational graph** draws each value as a **node** and draws an **edge** from a value to every step that uses it. The inputs $x$ and $y$ are nodes with nothing feeding them. Each other node is one simple operation applied to the nodes that feed it. Here the edges are $x\to a$, $y\to a$, $x\to s$, $a\to f$ and $s\to f$.
+
+Notice that $x$ has **two** outgoing edges: it is used in $a$ and again in $s$. This is called a **fan-out**, and it needs care later.
+
+The **forward pass** computes the values in an order where every node comes after the nodes that feed it. At $x=1$, $y=2$:
+
+$$
+\begin{aligned}
+a&=1+2=3,\\
+s&=\sin 1=0.8415,\\
+f&=3\times0.8415=2.5244.
+\end{aligned}
+$$
+
+(Angles are in radians. Every number in this lesson was computed with code.)
+
+Any calculation can be broken up like this, from this small function to a network with billions of operations. A neuron with a loss is also a graph. For a weight $w$, bias $b$, input $x$ and target $t$, the steps are $z=wx+b$, then $e=z-t$, then $L=e\cdot e$. Notice that $e$ is used twice in $e\cdot e$: another fan-out.
+
+## Each node knows one small derivative
+
+Here is the key to the whole lesson. We never differentiate the whole function. Each node only needs its **local derivative**: how its output changes when one of its inputs is nudged, with everything else held fixed. That is a partial derivative (P1.C4) of a very simple operation, and you know them all:
+
+- **Add**, $a=x+y$: $\frac{\partial a}{\partial x}=1$ and $\frac{\partial a}{\partial y}=1$.
+- **Multiply**, $f=a\cdot s$: $\frac{\partial f}{\partial a}=s$ and $\frac{\partial f}{\partial s}=a$ (each input's slope is the *other* input).
+- **Sine**, $s=\sin x$: $\frac{\partial s}{\partial x}=\cos x$.
+- **Exponential**, $v=\mathrm{e}^{u}$: $\frac{\partial v}{\partial u}=\mathrm{e}^{u}$.
+- **Square**, $q=u^2$: $\frac{\partial q}{\partial u}=2u$.
+- **Sigmoid**, $p=\sigma(z)$: $\frac{\partial p}{\partial z}=p(1-p)$.
+- **Divide, logarithm, power** and the rest of the table of P1.C2 work the same way: one small rule each.
+
+A local derivative is read at the **forward values**: the rule for multiply needs $a$ and $s$, and the rule for sine needs $x$. This is why the forward pass comes first, and why the values must be kept.
+
+You have already met a chain of such nodes. In P1.C3 the sigmoid at $z=2$ was cut into four steps with local rates $-1$, $0.1353$, $1$ and $-0.7758$, and multiplying them gave $\sigma'(2)=0.1050$. That graph is a straight line: every node has one input and one output. Our $f$ is more interesting because its graph has branches that join, and $x$ fans out.
+
+## Reverse mode: one backward pass
+
+We want $\frac{\partial f}{\partial x}$ and $\frac{\partial f}{\partial y}$. **Reverse mode** answers both with one sweep, starting at the output and moving toward the inputs. At each node it keeps one number: the **gradient at the node**, written $\frac{\partial f}{\partial v}$, meaning how much the final output $f$ changes per unit change of the node $v$. The rule for a step is the chain rule of P1.C3:
+
+$$
+\begin{aligned}
+&\text{gradient sent to an input}\\
+&=\bigl(\text{gradient arriving at the node}\bigr)\\
+&\quad\times\bigl(\text{local derivative of that edge}\bigr).
+\end{aligned}
+$$
+
+For $f=(x+y)\sin x$ at $x=1$, $y=2$:
+
+1. **Seed.** $\frac{\partial f}{\partial f}=1$.
+2. **Through the multiply** $f=a\cdot s$. The gradient at $a$ is $1\times s=0.8415$. The gradient at $s$ is $1\times a=3$.
+3. **Through the sine** $s=\sin x$. Along this path, $x$ receives $3\times\cos 1=3\times0.5403=1.6209$.
+4. **Through the add** $a=x+y$. Along this path, $x$ receives $0.8415\times1=0.8415$, and $y$ receives $0.8415\times1=0.8415$.
+
+Step 4 raised a question. The value $x$ received **two** gradients, $1.6209$ from the path through $s$ and $0.8415$ from the path through $a$. What is the gradient at $x$? A nudge to $x$ moves $f$ along both paths, and the two effects add. So the gradients **add**:
+
+$$
+\begin{aligned}
+\frac{\partial f}{\partial x}&=1.6209+0.8415=2.4624,\\
+\frac{\partial f}{\partial y}&=0.8415.
+\end{aligned}
+$$
+
+This is the rule you met in the two-paths box of P1.C3: **multiply along each path, add over the paths**. Compare with the formula from the product rule: $\frac{\partial f}{\partial x}=\sin x+(x+y)\cos x=0.8415+3\times0.5403=2.4624$. The same two terms appear, one from each path. And $\frac{\partial f}{\partial y}=\sin x=0.8415$.
+
+<KeyIdea>
+A backward pass touches each edge once, and one pass leaves the derivative of the output with respect to every node, including every input. A value that is used more than once receives one gradient per use, and the gradients add.
+</KeyIdea>
+
+<Figure caption="Computational graph of f(x, y) = (x + y) sin x. Blue numbers are values computed going forward, one node per press of Step forward. After the forward pass, Step backward fills in orange gradients from the output, using the orange local derivative written on each edge. The input x is used twice, so its gradient is a sum. A switch moves to forward mode, which carries a derivative along with each value for one chosen input. The check at the end compares the result with central differences, which use no rules.">
+  <GraphStepper client:visible />
+</Figure>
+
+Things to try with the **graph** widget:
+
+1. Press **Step forward** four times, and watch the blue values fill in: $x$ and $y$, then $a=3$, $s=0.8415$ and $f=2.5244$. The orange numbers on the edges are the local derivatives; each appears when the node it points to has been computed.
+2. Press **Step backward** five times. At the third step $x$ has a gradient of $1.6209$ marked with “…”, because it is not finished. At the fourth step the second path arrives and the two add up to $2.4624$. The last step gives $\frac{\partial f}{\partial y}=0.8415$. The check line then compares both results with central differences.
+3. Move the sliders. The steps stay where they are and every number updates. Set $x$ to 0. Then $s=0$, and the gradient at $a$ is $0$, so the path through $a$ sends nothing: $\frac{\partial f}{\partial y}=0$, and $\frac{\partial f}{\partial x}=y$ comes from the path through $s$ alone.
+4. Press **Reset**, then switch to **forward mode** (steps already taken carry over between modes) and press **Step forward** to the end with the seed $x$. Then change the seed to $y$ and compare. This is the subject of the next section.
+
+## Forward mode: carry the derivative along
+
+There is another way to run the chain rule. Instead of going from the output back, go forward and carry a derivative along with every value. Choose **one input to nudge**, called the **seed**, and give it the derivative 1. Every other input gets 0. Then each node works out the derivative of its own value with respect to the seed, from the derivatives of its inputs.
+
+Seed $x$ in our graph (at $x=1$, $y=2$):
+
+- $x$ has derivative $1$, and $y$ has $0$.
+- $a=x+y$: derivative $1+0=1$.
+- $s=\sin x$: derivative $\cos x\times1=0.5403$.
+- $f=a\cdot s$: by the product rule, $(\text{derivative of }a)\cdot s+a\cdot(\text{derivative of }s)=1\times0.8415+3\times0.5403=2.4624$.
+
+The answer is $\frac{\partial f}{\partial x}=2.4624$, the same number. But this one pass gave only the derivative with respect to **the seeded input**. For $\frac{\partial f}{\partial y}$ you seed $y$ and run the whole pass again, and you get $0.8415$.
+
+So the two modes differ in what one pass buys you:
+
+- **Forward mode:** one pass gives the derivative of **every node** with respect to **one input**. All derivatives of $f$ need one pass per input.
+- **Reverse mode:** one pass gives the derivative of **one output** with respect to **every node**. All derivatives of $f$ need one pass per output.
+
+With 2 inputs and 1 output, reverse mode needs 1 pass to forward mode's 2. A reverse pass is a forward sweep plus a backward sweep, so for so few inputs it is a close call. The advantage becomes clear when $n$ is much larger than $m$.
+
+<GoDeeper title="Dual numbers: forward mode as a new kind of number">
+
+Forward mode can be written as arithmetic on pairs. A **dual number** is a pair (value, derivative), written $a+b\varepsilon$, where $\varepsilon$ is a symbol with $\varepsilon^2=0$. Multiplying out gives the product rule for free:
+
+$$
+(a+b\varepsilon)(c+d\varepsilon)=ac+(ad+bc)\varepsilon.
+$$
+
+Sums add both parts, and $\sin(a+b\varepsilon)=\sin a+(\cos a)\,b\,\varepsilon$. Evaluating any function at $x+\varepsilon$ returns $f(x)+f'(x)\varepsilon$, so the derivative comes out as the second part. In Python:
+
+```python
+import math
+
+class Dual:
+    def __init__(self, val, dot):
+        self.val, self.dot = val, dot
+    def __add__(self, o):
+        return Dual(self.val + o.val, self.dot + o.dot)
+    def __mul__(self, o):
+        return Dual(self.val * o.val, self.dot * o.val + self.val * o.dot)
+
+def sin(d):
+    return Dual(math.sin(d.val), math.cos(d.val) * d.dot)
+
+x, y = Dual(1.0, 1.0), Dual(2.0, 0.0)      # seed x
+f = (x + y) * sin(x)
+print(f.val, f.dot)                          # 2.5244 and 2.4624
+```
+
+Changing the seed to `Dual(1.0, 0.0)` and `Dual(2.0, 1.0)` gives $0.8415$ for $\frac{\partial f}{\partial y}$. As a one-line check, $t=3+\varepsilon$ gives $t\cdot t=9+6\varepsilon$, the slope $2t=6$.
+
+</GoDeeper>
+
+## Why reverse wins for machine learning
+
+Suppose a function has $n$ inputs and $m$ outputs. All $n\times m$ derivatives form the Jacobian (P1.C7). The two modes get it like this:
+
+- **Forward mode:** $n$ passes, one per input.
+- **Reverse mode:** $m$ passes, one per output.
+- **Central finite differences:** $2n$ evaluations, two per input (P1.C4).
+
+A training loss is **one number** (so $m=1$) that depends on **millions or billions of parameters** (so $n$ is huge). Reverse mode needs one backward pass. Forward mode would need $n$ passes, one per parameter, which is no better in spirit than nudging each weight. This is the reason backpropagation is reverse mode, and why it is the standard method.
+
+<Figure caption="Passes needed for every derivative of a function with n inputs and m outputs: n for forward mode, m for reverse mode, and 2n evaluations for central finite differences. The sliders go from 1 to ten million. The bars use a log scale. The status line says which mode needs fewer passes.">
+  <PassCost client:visible />
+</Figure>
+
+Things to try with the **passes** widget:
+
+1. **A network loss** ($n=1{,}000{,}000$ weights, $m=1$ loss): reverse mode needs 1 pass, forward mode a million, and finite differences two million evaluations.
+2. **Few inputs, many outputs** ($n=3$, $m=1000$): now **forward** mode wins, with 3 passes against 1000. Think of a simulation with three settings that produces a thousand measurements.
+3. **A square case** ($n=m=1000$): a tie in the number of passes.
+
+### What one pass costs
+
+Counting passes is only half the story: we also need the price of one pass. For reverse mode, a standard result of the automatic-differentiation literature is that the **whole gradient** (the forward evaluation plus the backward sweep) costs a **small constant multiple** of one evaluation of the function, and the multiple does **not** depend on the number of inputs. Lecture notes often quote a factor of about 5 as an upper estimate for the whole gradient, counted in arithmetic operations. For the large matrix multiplications that dominate a network, the backward sweep alone is often described as roughly twice the arithmetic of the forward pass. These are rules of thumb, not exact figures: they change with the operations used. The cell below counts the operations of a small graph to show that the ratio does not grow with $n$.
+
+So one gradient costs a few times the loss evaluation, while checking it by nudging costs $2n$ evaluations. That is what P1.C4 promised, and why nudging is kept for gradient checking (P4.8) on small models.
+
+### What reverse mode costs: memory
+
+Reverse mode is not free. The backward pass needs the forward values (the multiply rule needs $a$ and $s$), so they must be **kept in memory** from the moment they are computed until the backward pass uses them. For a deep network the stored values can take more memory than the weights themselves. Forward mode does not need to keep the whole history of values for a later sweep: it uses each value as it goes.
+
+<GoDeeper title="Checkpointing: trading computation for memory">
+
+A way to cut the memory of reverse mode is to **not** store every value. Store only a few chosen values (checkpoints), and when the backward pass needs a missing one, recompute it from the nearest checkpoint. You pay with extra forward computation and save memory. In the scheme of Chen and colleagues (2016) for a network of $n$ layers, the memory grows like $\sqrt{n}$ and the price is about one extra forward pass. The major libraries offer this as an option (for example, PyTorch has `torch.utils.checkpoint`). It is a trade, not a free lunch.
+
+</GoDeeper>
+
+<GoDeeper title="The matrix view: why the order of multiplication matters">
+
+For vector-valued nodes, the local derivative of each node is a matrix, its Jacobian (P1.C7), and the chain rule multiplies the matrices. For three steps, the derivative of the output with respect to the input is $\mathbf{J}=\mathbf{J}_3\mathbf{J}_2\mathbf{J}_1$, and matrix multiplication can be grouped in different orders with the same answer but a different cost.
+
+- **Forward mode** multiplies from the right: it pushes a vector through, $\mathbf{J}\mathbf{v}$ (a Jacobian-vector product). One pass gives one column of $\mathbf{J}$.
+- **Reverse mode** multiplies from the left: it pulls a row vector back, $\mathbf{v}^\top\mathbf{J}$ (a vector-Jacobian product). One pass gives one row of $\mathbf{J}$.
+
+A made-up size shows the difference: let $\mathbf{J}_1$ be $1000\times1000$, $\mathbf{J}_2$ be $1000\times1000$ and $\mathbf{J}_3$ be $1\times1000$ (one output). Grouping the products from the right (a matrix times a matrix first) costs about $1000\cdot1000\cdot1000+1000\cdot1000=1.001\times10^{9}$ multiply-adds, about $10^9$. Grouping from the left (a row vector times a matrix each time) costs $1\cdot1000\cdot1000+1\cdot1000\cdot1000=2\times10^{6}$, roughly 500 times less. Libraries do not normally write out the full Jacobians: they compute these products directly (though they can build a full Jacobian on request). P1.C11 gives the matrix rules for $\mathbf{W}\mathbf{x}$ and friends.
+
+</GoDeeper>
+
+## Three ways to get a derivative
+
+There are three ways to get the derivative of a function that a computer evaluates. Only one of them is used inside deep-learning libraries.
+
+- **Finite differences** nudge the inputs and measure: $\frac{f(x+h)-f(x-h)}{2h}$ (P1.C1). They need no knowledge of how $f$ is built, but they are approximate, they need a good $h$, and they cost $2n$ evaluations for $n$ inputs.
+- **Symbolic differentiation** takes the formula of $f$ and writes a formula for the derivative, as in a computer algebra system. It is exact, but the formula can grow much larger than the program, a problem called **expression swell**.
+- **Automatic differentiation** runs the program on numbers and applies the exact local rule of every operation, with the chain rule. It gives the derivative **at a point**, with no step size and no formula for the derivative.
+
+### Finite differences have two kinds of error
+
+At $x=1$, $y=2$ the exact value is $\frac{\partial f}{\partial x}=2.46238$. A central difference with $h=10^{-2}$ is off by about $7\times10^{-5}$, with $h=10^{-5}$ by about $5\times10^{-11}$, and with $h=10^{-8}$ by about $8\times10^{-10}$. Shrinking $h$ further makes it **worse**: at $h=10^{-12}$ the error is about $10^{-4}$. Small $h$ means subtracting two almost equal numbers, and rounding then dominates (P1.C1). Automatic differentiation has no such trade: its error is the rounding of the few operations it performs, around $10^{-16}$ here. It is therefore called **exact up to floating-point rounding**.
+
+### Expression swell
+
+Take a short program that repeats one step: $v\leftarrow4v(1-v)$, starting from $v=x$. Each step has 3 operations, so $k$ steps have $3k$. Now write the derivative of the result with respect to $x$ by the product rule, without naming any intermediate value or simplifying. For $k=6$ steps the program has 18 operations, but the written-out derivative has over a thousand arithmetic operators. The program reuses each value, and the formula repeats the same sub-expressions again and again. A computer algebra system can simplify and share sub-expressions, but in general this growth is a real cost. Automatic differentiation avoids it by never writing the formula: it only passes numbers.
+
+## How a library does it
+
+A library like PyTorch or JAX does what the graph widget does, in code:
+
+1. **Record while running.** As the forward pass runs, every operation creates its result and remembers its inputs and what its backward rule needs (the forward values, such as $a$ and $s$ for a multiply). That record is the graph, sometimes called a **tape**.
+2. **Walk it backward.** `backward()` puts a gradient of 1 at the output, visits the nodes in reverse order, and sends each node's gradient, times its local derivative, to its inputs. Gradients that arrive at the same node are **added**.
+3. **Keep the answer on the leaves.** The gradients of the parameters are stored in `.grad`.
+
+In PyTorch the graph is built **dynamically**: it is created anew during each forward pass, so ordinary Python `if` statements and loops work, and the derivative is that of the path actually taken. By default the graph's saved values are freed after `backward()`. JAX takes another route: it traces a function and transforms it, and it offers both modes (`jax.jvp` for forward mode, `jax.grad` and `jax.vjp` for reverse mode).
+
+Two consequences are worth knowing:
+
+- **Gradients accumulate.** A backward pass **adds** to `.grad`; it does not overwrite it. This follows from the add rule at a fan-out. So a training loop must reset the gradients before each step (`optimizer.zero_grad()`, P2.7), or the old ones pile up. P2.6 shows this in a real library, and the engine below reproduces it.
+- **Only differentiable steps pass gradients.** At a kink such as ReLU at 0, the library picks one value by convention (PyTorch gives 0 there). Rounding and comparisons have slope 0 wherever they are defined, so nothing flows back through them.
+
+Real nodes hold whole tensors rather than single numbers, so a node's local derivative is a matrix. The method is the same: P1.C11 gives the rules, and P4.10 builds a network with them.
+
+## Autodiff in three depths
+
+<Depth>
+<Tab name="Intuition">
+
+Break the program into tiny steps. Each step knows how a nudge to its inputs changes its output. Going backward from the output, ask of each value: “If I nudge you by one unit, how much does the output move?” The answer for a value is the sum, over the steps that use it, of the step's local rate times the answer for that step. One sweep from the end answers the question for every value at once. That sweep is why training is affordable.
+
+</Tab>
+<Tab name="Math">
+
+Let the nodes be $v_1,\dots,v_N$ in forward order, with $v_N=f$ the output and each $v_j=\phi_j(\text{its parents})$. Define the **adjoint** (the gradient at the node) $\bar v_j=\frac{\partial f}{\partial v_j}$. Reverse mode computes $\bar v_N=1$ and, going down,
+
+$$
+\bar v_i=\sum_{j:\ v_i\text{ is a parent of }v_j}\bar v_j\,\frac{\partial v_j}{\partial v_i}.
+$$
+
+The sum over the children $j$ is the fan-out rule. Each edge is used once, so the backward pass does work proportional to the forward pass, which is the reason for the constant factor. Forward mode propagates $\dot v_j=\frac{\partial v_j}{\partial x_k}=\sum_i\frac{\partial v_j}{\partial v_i}\dot v_i$ for a seeded input $x_k$. For $\mathbf{f}:\mathbb{R}^n\to\mathbb{R}^m$ with Jacobian $\mathbf{J}$, forward mode computes $\mathbf{J}\mathbf{v}$ and reverse mode computes $\mathbf{u}^\top\mathbf{J}$ per pass.
+
+</Tab>
+<Tab name="Code">
+
+```python
+import torch
+
+x = torch.tensor(1.0, requires_grad=True)
+y = torch.tensor(2.0, requires_grad=True)
+f = (x + y) * torch.sin(x)     # the graph is recorded as this runs
+f.backward()                   # one backward pass
+print(x.grad, y.grad)          # about 2.4624 and 0.8415
+```
+
+This needs PyTorch, so it runs in Colab or on your machine, not in the browser here. Calling `backward()` on a new graph adds to `x.grad` again unless you reset it (`x.grad.zero_()`, or `optimizer.zero_grad()` in a training loop).
+
+</Tab>
+</Depth>
+
+## Try it: an autodiff engine in about 30 lines
+
+PyTorch is not available in the browser, so here is the idea in plain Python. A `Value` holds a number, remembers its parents and the local derivative along each edge, and `backward()` visits the nodes in reverse topological order (parents before children, reversed). The cell then checks it against the hand computation and a central difference, shows a fan-out ($t\cdot t$ has slope $2t$), runs the one-neuron squared error of P4.8, shows gradients accumulating, and counts the work for a larger graph. P4.9 builds a fuller engine in the same style.
+
+<CodeRunner client:visible title="Try it: a reverse-mode autodiff engine" code={`
+import math
+
+class Value:
+    """A number that remembers how it was computed."""
+    def __init__(self, data, parents=(), local=()):
+        self.data = data        # the forward value
+        self.grad = 0.0         # d(output)/d(this value), filled in by backward()
+        self.parents = parents  # the Values this one was computed from
+        self.local = local      # the local derivative along each of those edges
+
+    def __add__(self, other):
+        other = other if isinstance(other, Value) else Value(other)
+        return Value(self.data + other.data, (self, other), (1.0, 1.0))
+
+    def __mul__(self, other):
+        other = other if isinstance(other, Value) else Value(other)
+        return Value(self.data * other.data, (self, other), (other.data, self.data))
+
+    def sin(self):
+        return Value(math.sin(self.data), (self,), (math.cos(self.data),))
+
+    __radd__ = __add__
+    __rmul__ = __mul__
+    def __neg__(self): return self * -1.0
+    def __sub__(self, other): return self + (-other)
+
+    def backward(self):
+        order, seen = [], set()
+        def visit(v):                      # topological order: parents before children
+            if v not in seen:
+                seen.add(v)
+                for p in v.parents:
+                    visit(p)
+                order.append(v)
+        visit(self)
+        self.grad = 1.0                    # the seed: d(output)/d(output) = 1
+        for v in reversed(order):          # children before parents
+            for p, local in zip(v.parents, v.local):
+                p.grad += local * v.grad   # add, because a value may be used more than once
+
+# 1. f(x, y) = (x + y) * sin(x) at x = 1, y = 2
+x, y = Value(1.0), Value(2.0)
+f = (x + y) * x.sin()
+f.backward()
+print("f =", round(f.data, 4))
+print("engine:  df/dx =", round(x.grad, 6), " df/dy =", round(y.grad, 6))
+print("by hand: df/dx =", round(math.sin(1) + 3 * math.cos(1), 6), " df/dy =", round(math.sin(1), 6))
+
+def F(a, b): return (a + b) * math.sin(a)
+h = 1e-5
+print("central: df/dx =", round((F(1 + h, 2) - F(1 - h, 2)) / (2 * h), 6),
+      " df/dy =", round((F(1, 2 + h) - F(1, 2 - h)) / (2 * h), 6))
+
+# 2. A value used twice: t * t has slope 2t
+t = Value(3.0)
+(t * t).backward()
+print("t * t at t = 3: slope =", t.grad)
+
+# 3. One neuron with a squared error (the numbers of P4.8)
+w, b = Value(1.5), Value(-1.0)
+e = w * 2.0 + b - 3.0
+L = e * e
+L.backward()
+print("loss =", L.data, " dL/dw =", w.grad, " dL/db =", b.grad)
+
+# 4. Gradients accumulate: a second backward() adds to the first, unless you reset
+u = Value(2.0)
+(u * u).backward()
+(u * 3.0).backward()
+print("u.grad after two backward calls =", u.grad, "(4 + 3)")
+u.grad = 0.0                               # this is what zero_grad does
+(u * 3.0).backward()
+print("after resetting:", u.grad)
+
+# 5. The cost does not grow with the number of inputs: loss = sum of w_i * x_i
+def size(out):
+    seen, stack, ops, edges = set(), [out], 0, 0
+    while stack:
+        v = stack.pop()
+        if v in seen:
+            continue
+        seen.add(v)
+        if v.parents:
+            ops += 1
+            edges += len(v.parents)
+        stack.extend(v.parents)
+    return ops, edges
+
+for n in (10, 100):
+    ws = [Value(0.01 * i) for i in range(n)]
+    total = Value(0.0)
+    for i, wi in enumerate(ws):
+        total = total + wi * float(i % 7)
+    total.backward()
+    ops, edges = size(total)
+    print(f"n = {n}: forward operations = {ops}, backward updates = {edges}; finite differences: "
+          f"{2 * n} evaluations of {ops} operations each = {2 * n * ops} operations")
+`} />
+
+Things to notice in the output: the engine, the hand formula and the central difference agree on $2.462378$ and $0.841471$. The slope of $t\cdot t$ is $6$ because $t$ receives two gradients of $3$. The neuron gives $-4$ and $-2$, the numbers of P4.8. The accumulating $u$ holds $7=4+3$ until it is reset. For $n=10$ and $n=100$ the number of backward updates is twice the number of forward operations, whatever $n$ is, while the finite-difference cost in operations grows like $n^2$ ($400$ and $40{,}000$).
+
+**Challenge:** change `+=` to `=` in `backward` and rerun. Which results change, and why?
+
+The second cell compares finite differences at many step sizes with the exact value from a hand-written backward pass. Predict where the error is smallest before you run it.
+
+<CodeRunner client:visible title="Try it: the error of a finite difference against the backward pass" code={`
+import math
+
+def F(x, y):
+    return (x + y) * math.sin(x)
+
+x, y = 1.0, 2.0
+
+# The backward pass by hand, with the numbers of the graph
+a, s = x + y, math.sin(x)
+a_bar = s                                  # df/da = s
+s_bar = a                                  # df/ds = a
+x_bar = s_bar * math.cos(x) + a_bar        # two paths into x, added
+print("backward pass: df/dx =", x_bar)
+print("closed formula:        ", math.sin(x) + (x + y) * math.cos(x))
+print()
+
+print("  h       one-sided error   central error")
+for k in range(1, 15):
+    h = 10.0 ** -k
+    one = (F(x + h, y) - F(x, y)) / h
+    cen = (F(x + h, y) - F(x - h, y)) / (2 * h)
+    print(f"  1e-{k:02d}      {abs(one - x_bar):.1e}          {abs(cen - x_bar):.1e}")
+`} />
+
+The central error falls until $h$ is near $10^{-5}$ (about $5\times10^{-11}$), then rises again as rounding takes over. The last digits can differ a little between computers.
+
+## Common mistakes
+
+<Misconception>
+“Automatic differentiation is a finite difference done by the computer.” A finite difference nudges the input by a small $h$ and measures, so it is approximate and needs a step size. Automatic differentiation applies the exact local rule of each operation to the numbers, so there is no $h$, and the only error is rounding.
+</Misconception>
+
+<Misconception>
+“Automatic differentiation builds a formula for the derivative, like a computer algebra system.” It never writes one. It passes numbers through the graph, and the result is the derivative at that one point. That is why it avoids expression swell, and also why you must run it again at a new point.
+</Misconception>
+
+<Misconception>
+“A value used twice gets the gradient of the last use” (or of the larger one). Every use contributes, and the contributions **add**. For $t\cdot t$ at $t=3$, each use sends $3$, and the sum $6$ is the slope of $t^2$. Overwriting instead of adding gives $3$, which is wrong.
+</Misconception>
+
+<Misconception>
+“The local derivative of a node is the derivative of the whole function.” It is the derivative of one step with respect to its own inputs, such as $\cos x$ for a sine. The derivative of the output with respect to the node is the **gradient at the node**, and it is the local derivatives multiplied along every path from the node to the output, and added.
+</Misconception>
+
+<Misconception>
+“Reverse mode is always better than forward mode.” It is better when there are fewer outputs than inputs, as in training. With few inputs and many outputs forward mode needs fewer passes, and it does not have to store the forward values.
+</Misconception>
+
+<Misconception>
+“Automatic differentiation makes a gradient bug impossible, so gradient checking is not needed.” The method is exact, but a hand-written backward rule for a new operation can still be wrong. A central-difference check on a small input is the standard test (P4.8). Autodiff also does not stop gradients from vanishing or exploding (P4.16): it computes the product correctly, whatever its size.
+</Misconception>
+
+<Quiz questions={[
+  {
+    q: 'For $f(x,y)=(x+y)\\sin x$ at $x=1$, $y=2$, what is $\\frac{\\partial f}{\\partial x}$?',
+    options: ['$2.4624$', '$1.6209$', '$0.8415$', '$3$'],
+    answer: 0,
+    explain: 'The value $x$ is used twice, so its gradient is the sum over its two paths: through the sine $3\\cos 1=1.6209$ and through the sum $\\sin 1\\times1=0.8415$, giving $2.4624$. The value $1.6209$ keeps only the path through the sine. The value $0.8415$ keeps only the path through the sum (it is $\\frac{\\partial f}{\\partial y}$). The value $3$ is the value of $a=x+y$, not a derivative.',
+  },
+  {
+    q: 'A model has 1,000,000 parameters and a single scalar loss. What is the cheapest way to get the derivative of the loss with respect to every parameter, in number of passes?',
+    options: [
+      'Reverse mode: one backward pass after the forward pass',
+      'Forward mode: one pass, because it carries all the derivatives at once',
+      'Central finite differences: one evaluation',
+      'Reverse mode: one pass for each parameter',
+    ],
+    answer: 0,
+    explain: 'Reverse mode needs one pass per output, and there is one output. Forward mode carries the derivative with respect to one seeded input, so it needs one pass per parameter, a million. Central finite differences need two evaluations per parameter. Reverse mode does not need a pass per parameter: that is its whole advantage.',
+  },
+  {
+    q: 'A node feeds two later steps. The gradient arriving from the first is $0.8$ and from the second $1.5$. What gradient does the node hold?',
+    options: ['$2.3$', '$1.2$', '$1.5$', '$1.15$'],
+    answer: 0,
+    explain: 'Effects through different paths add, so the gradients add: $0.8+1.5=2.3$. The value $1.2$ multiplies them, which is how gradients combine **along** one path, not across paths. The value $1.5$ keeps only the larger one. The value $1.15$ averages them.',
+  },
+  {
+    q: 'You compute a loss, call `backward()`, then run a fresh forward pass for a second loss and call `backward()` again, without resetting any gradient. What does the gradient stored on a parameter hold?',
+    options: [
+      'The sum of the gradient from the first loss and the gradient from the second',
+      'Only the gradient from the second loss, which replaced the first',
+      'Only the gradient from the first loss, which is never overwritten',
+      'The average of the two gradients',
+    ],
+    answer: 0,
+    explain: 'A backward pass adds to the stored gradient of a parameter, following the same rule as a fan-out. That is why training loops reset the gradients before each step. The stored value is neither replaced nor averaged.',
+  },
+  {
+    q: 'How does automatic differentiation differ from finite differences and from symbolic differentiation?',
+    options: [
+      'It applies the exact local rule of each operation to numbers during the run, so there is no step size and no derivative formula is built',
+      'It is a finite difference with a very small step, computed in high precision',
+      'It first builds a formula for the derivative and then simplifies it',
+      'It works only for functions without loops or if statements',
+    ],
+    answer: 0,
+    explain: 'Autodiff passes numbers through the operations with their exact local rules, so it has no $h$ and writes no formula. It is not a small-step finite difference (those are approximate and need $h$), and it does not build a formula (that is symbolic differentiation). It differentiates the path that the program actually took, so loops and branches are fine.',
+  },
+]} />
+
+## Exercises
+
+1. Draw the graph of $g(x,y)=xy+\sin x$ and run a backward pass at $x=0$, $y=3$. What are $\frac{\partial g}{\partial x}$ and $\frac{\partial g}{\partial y}$? <Answer>The nodes are $p=xy=0$, $s=\sin x=0$ and $g=p+s=0$. The gradient at $g$ is 1, and both $p$ and $s$ receive $1\times1=1$ (add rule). Then $x$ receives $1\times y=3$ through $p$ and $1\times\cos0=1$ through $s$, and these add: $4$. And $y$ receives $1\times x=0$. So $\frac{\partial g}{\partial x}=4$ and $\frac{\partial g}{\partial y}=0$, which match $y+\cos x$ and $x$.</Answer>
+2. Use a graph with two steps, $u=x\cdot x$ and $f=u\cdot x$, to find $\frac{d}{dx}x^3$ at $x=2$. Where is the fan-out? <Answer>Forward: $u=4$, $f=8$. Backward: the gradient at $u$ is $1\times x=2$, and the last multiply sends $1\times u=4$ to $x$. The first multiply sends $2\times x=4$ to $x$ along each of its two inputs, $8$ in all. The total at $x$ is $4+8=12=3x^2$. The fan-out is at $x$, which is used three times.</Answer>
+3. A function has 3 inputs and 2 outputs. How many passes does each mode need for all six derivatives? What about 2 inputs and 5 outputs? <Answer>3 inputs and 2 outputs: forward mode 3 passes, reverse mode 2 passes. 2 inputs and 5 outputs: forward mode 2, reverse mode 5. Reverse mode wins when there are fewer outputs than inputs, forward mode when there are fewer inputs than outputs.</Answer>
+4. A neuron is $p=\sigma(wx+b)$ with $x=2$, $w=0.5$, $b=-1$. Find $\frac{\partial p}{\partial w}$, $\frac{\partial p}{\partial b}$ and $\frac{\partial p}{\partial x}$ with a backward pass through $z=wx+b$ and $p=\sigma(z)$. <Answer>Forward: $z=0$, $p=0.5$. The local derivative of the sigmoid is $p(1-p)=0.25$, so the gradient at $z$ is $0.25$. The add rule passes $0.25$ to $b$. The multiply rule sends $0.25\times x=0.5$ to $w$ and $0.25\times w=0.125$ to $x$. So $\frac{\partial p}{\partial w}=0.5$, $\frac{\partial p}{\partial b}=0.25$ and $\frac{\partial p}{\partial x}=0.125$.</Answer>
+5. In the `Value` engine, `backward` used `p.grad += ...`. What would `t * t` at $t=3$ give with `=` instead? <Answer>The multiply node has the same parent twice, and each edge sends $3\times1=3$. With `=`, the second assignment overwrites the first, so `t.grad` is $3$ instead of the correct $6$. The `+=` is the fan-out rule.</Answer>
+6. A function has one input and 1000 outputs. Which mode would you use, and roughly how many passes? <Answer>Forward mode: one pass, seeded at the single input, gives the derivative of every output. Reverse mode would need 1000 backward passes, one per output.</Answer>
+7. Evaluate $f=x\cdot x$ with the dual number $x=3+\varepsilon$ and read off the derivative. <Answer>$(3+\varepsilon)(3+\varepsilon)=9+6\varepsilon+\varepsilon^2=9+6\varepsilon$, since $\varepsilon^2=0$. The value is $9$ and the derivative is $6=2x$.</Answer>
+
+**Next:** P1.C11 gives the rules for nodes that hold whole vectors and matrices, such as $\mathbf{W}\mathbf{x}$, and P4.8 uses the backward pass on a full network. P4.9 builds a larger autograd engine from scratch, and P2.6 shows the same ideas in PyTorch.
