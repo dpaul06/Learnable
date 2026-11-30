@@ -4181,6 +4181,7 @@ test('P1.C2 rule cards: domains give a message, not NaN, and the vertical tangen
 });
 
 test('P1.C2 rule cards: every rule, pair of functions and x gives numbers or a message (no NaN), and every valid rule agrees with the check', async ({ page }) => {
+  test.slow(); // sweeps every rule, pair and x; needs more than the default time on slow machines and CI
   const errors = watchErrors(page);
   await page.goto(DR);
   const w = page.locator('.rc-widget');
