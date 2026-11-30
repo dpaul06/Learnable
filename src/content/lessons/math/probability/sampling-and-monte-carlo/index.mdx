@@ -1,0 +1,466 @@
+---
+id: P1.D9
+title: Sampling and Monte Carlo
+description: Estimate a probability, an average or an integral by drawing random samples. Throw darts at a square to estimate π, see why the error shrinks like 1/√n in any dimension, and learn how computers turn uniform random numbers into draws from other distributions, by table lookup, the inverse CDF, Box–Muller and rejection.
+minutes: 40
+difficulty: 2
+prerequisites: [P1.D1, P1.D2, P1.D3, P1.D4, P1.D8]
+objectives:
+  - "Estimate a probability as the fraction of random samples that hit an event, and an expectation $\\mathbb{E}[f(X)]$ as the average of $f$ over samples, and give the standard error $\\sqrt{p(1-p)/n}$ or $\\sigma_f/\\sqrt n$, also estimated from the samples themselves"
+  - "Use Monte Carlo integration, $\\int_a^b g(x)\\,dx\\approx(b-a)\\cdot\\text{mean of }g\\text{ at uniform points}$, and say why the $1/\\sqrt n$ error does not depend on the dimension, where a grid costs $m^d$ evaluations, and when a grid is still the better tool"
+  - "Turn uniform random numbers into draws from other distributions: table lookup with a cumulative sum (discrete, as in a language model), the inverse CDF (exponential), Box–Muller (Gaussian) and rejection sampling, with its acceptance rate"
+  - "Name the main pitfalls (rare events, correlated samples, heavy tails, a wasteful proposal in high dimension, unrecorded seeds) and compute how bad a rare-event estimate is"
+summary:
+  - "**Monte Carlo** means estimating a quantity by averaging random samples. A probability is a fraction of hits, and an expectation is $\\mathbb{E}[f(X)]\\approx\\frac1n\\sum_i f(x_i)$ for independent draws $x_i$. The estimate is **unbiased**: its average over many repeats is the true value."
+  - "The **standard error** is $\\sigma_f/\\sqrt n$, or $\\sqrt{p(1-p)/n}$ for a probability, from the law of large numbers and the CLT (P1.D8). Ten times more precision costs a hundred times more samples. With independent samples and a finite variance, this rate does not depend on the dimension."
+  - "Darts at a square: the share of darts inside the quarter circle is $\\pi/4$, so $4\\cdot\\text{hits}/n$ estimates $\\pi$, with standard deviation $1.642/\\sqrt n$. About $10^7$ darts give $\\pm0.001$ at $95\\%$, so this is a way to learn Monte Carlo, not to compute $\\pi$."
+  - "**Integration:** $\\int_a^b g(x)\\,dx\\approx(b-a)\\cdot\\text{mean of }g(u_i)$ for uniform points $u_i$. A grid with $m$ points per axis needs $m^d$ evaluations, so random points win in high dimension. In one to three dimensions a grid is usually more accurate for a smooth function."
+  - "Computers make **pseudo-random** numbers from a **seed**: the same seed gives the same sequence. Everything starts from Uniform$[0,1)$. A discrete draw is a table lookup in the cumulative sum. A continuous draw can use the inverse CDF, for example $x=-\\ln(1-u)/\\lambda$. A Gaussian can come from Box–Muller or a library. **Rejection sampling** keeps the points under a curve and has acceptance rate area divided by box area."
+  - "Pitfalls: a rare event with probability $p$ has relative error $\\sqrt{(1-p)/(np)}$, so $p=10^{-6}$ needs about $10^8$ samples for $10\\%$. Correlated samples count for fewer than $n$. Rejection in high dimension accepts almost nothing. Record the seed, and report the standard error with every estimate."
+whyItMatters:
+  summary: "Many quantities in ML are expectations or integrals with no formula, such as an expected loss, so they are estimated by averaging random samples, and generative models and language models produce their output by sampling."
+  uses:
+    - text: "The loss on a random mini-batch of $B$ examples is a Monte Carlo estimate of the loss over all the data, with error shrinking like $1/\\sqrt B$."
+      lesson: P1.F4
+    - text: "A language model writes text by drawing the next token from its softmax probabilities, with a table lookup in the cumulative sum. Temperature and top-$k$ reshape those probabilities before the draw."
+      lesson: P10.A5
+    - text: "Dropout draws a random mask of units to switch off at every step, and data augmentation draws a random crop or flip for every image."
+      lesson: P4.17
+    - text: "Test-set accuracy is an average over a random sample of test examples, so it carries the standard error $\\sqrt{p(1-p)/n}$ of this lesson."
+      lesson: P3.A9
+    - text: "Reinforcement learning estimates the value of a state, an expected return, by averaging the returns of sampled episodes."
+      lesson: P9.3
+    - text: "A variational autoencoder draws a random latent code as $\\mu+\\sigma z$ with $z$ standard Gaussian, the recipe of this lesson, and diffusion models start from random noise."
+      lesson: P8.3
+reviewed: 2026-12-01
+---
+import DartsPiSquare from '../../../../../widgets/probability/DartsPiSquare.svelte';
+import InverseCdfSampler from '../../../../../widgets/probability/InverseCdfSampler.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+Throw darts at random onto a square board that has a quarter circle drawn in it. Count the darts that land inside the quarter circle. The share of darts inside is close to $\pi/4$, so four times that share is close to $\pi$: a number from geometry, found by throwing random darts. How good is the answer after $100$ darts, and after a million? And what does that have to do with training a neural network, or with a language model choosing its next word?
+
+This is **Monte Carlo**: estimating a quantity by averaging random samples. Earlier lessons promised it. P1.D1 said that repeating a random experiment and counting is a way to estimate a probability. P1.D2 and P1.D3 said that other random draws are built from uniform ones. P1.C9 said that random points are how high-dimensional integrals are estimated. P1.D8 proved that averages settle and gave the error $\sigma/\sqrt n$. Here we use all of it.
+
+## Why sample at all?
+
+Three kinds of quantity come up again and again:
+
+- a **probability** of a complicated event, such as “a model answers wrongly on a random input”;
+- an **expectation** $\mathbb{E}[f(X)]=\int f(x)\,p(x)\,dx$, such as the expected loss of a model over the whole distribution of inputs;
+- an **integral** or a volume, such as the area of a strange shape.
+
+For most real problems none of these can be computed exactly. The sum has too many terms, the integral has no antiderivative (P1.C9), or the distribution of $X$ is only known as “a program that produces one draw”. But one draw is often cheap. **Sampling** means producing such draws, and Monte Carlo means averaging them. Every quantity above turns out to be an average in disguise.
+
+## Estimating a probability: darts and π
+
+Throw a dart so that its position $(x,y)$ has both coordinates uniform on $[0,1)$, independent of each other (P1.D3). The darts then land evenly over the unit square, which has area $1$. The quarter circle $x^2+y^2\lt1$ has area $\pi r^2/4=\pi/4\approx0.7854$. For a uniform dart the probability of a region is its area, so
+
+$$
+p=\mathbb{P}(\text{hit})=\frac{\pi}{4},\qquad\text{so}\qquad \pi=4p.
+$$
+
+We do not know $p$, but we can estimate it by throwing $n$ darts and counting the **hits** (darts inside the quarter circle). The estimate is $\hat p=\text{hits}/n$, and the estimate of $\pi$ is $4\,\hat p$. With $10$ darts and $7$ hits, the estimate is $4\times0.7=2.8$. Try it:
+
+<Figure caption="Darts at a square. Each dart lands at a uniform random point of the unit square. A dart inside the quarter circle is a hit (a blue dot); one outside is a miss (a pink cross). The chart shows the running estimate 4 × hits / n against the number of darts n on a log axis, with a shaded band that is π ± 1.96 standard deviations of the estimate. Throw 1, 10, 100, 1000 or 10,000 darts at a time. New seed starts a different run, and Restart with the same seed replays the same darts. Zoom in on π to see the late part of the run.">
+<DartsPiSquare client:visible />
+</Figure>
+
+Things to try. Throw darts one at a time and note that the estimate can only be $0$ or $4$ after the first dart. Throw $100$, then $1000$, then $10{,}000$, and watch the line leave the wide early swings and creep toward $\pi$. Press **New seed** and run again: the path is different, but it ends in the same place. Press **Restart with the same seed** and the same darts come back, so the same path.
+
+### How big is the error?
+
+Each dart is a hit with probability $p$ and a miss otherwise, so the number of hits is binomial (P1.D3) and $\hat p$ is an average of $n$ zeros and ones. P1.D8 gave its spread: the standard deviation of $\hat p$ is $\sqrt{p(1-p)/n}$. The estimate of $\pi$ is $4\hat p$, so its standard deviation is four times that:
+
+$$
+\mathrm{sd}(4\hat p)=4\sqrt{\frac{p(1-p)}{n}}=\frac{1.642}{\sqrt n}.
+$$
+
+The last step puts in $p=\pi/4$.
+
+| darts $n$ | $\mathrm{sd}(\hat p)$ | sd of the estimate of $\pi$ | band $\pm1.96\,\mathrm{sd}$ |
+|---|---|---|---|
+| $10$ | $0.130$ | $0.519$ | $\pm1.018$ |
+| $100$ | $0.0410$ | $0.164$ | $\pm0.322$ |
+| $1000$ | $0.0130$ | $0.0519$ | $\pm0.102$ |
+| $10^4$ | $0.00411$ | $0.0164$ | $\pm0.0322$ |
+| $10^6$ | $0.000411$ | $0.00164$ | $\pm0.00322$ |
+
+By the central limit theorem (P1.D8) the estimate is roughly Gaussian for large $n$, so for large $n$ it lands inside the band in about $95\%$ of runs. That is the shaded band in the widget. Two lessons sit in the table. First, **ten times more precision costs a hundred times more darts**: from $n=100$ to $n=10^4$, a hundred times the darts, the standard deviation falls from $0.164$ to $0.0164$, only ten times. Second, throwing darts is a poor way to compute $\pi$. To be within $\pm0.001$ with $95\%$ confidence you need $n=(1.96\times1.642/0.001)^2\approx10^7$ darts.
+
+One honest detail. The band above uses the true $p=\pi/4$, which a real experiment does not know. In practice you plug in the data: $\hat p=\text{hits}/n$ gives the **standard error from the data**, $4\sqrt{\hat p(1-\hat p)/n}$, shown in the last readout of the widget. It is close to the formula for any $n$ that is not tiny.
+
+## Estimating an expectation
+
+Now the general rule. Let $X$ be a random variable with density (or PMF) $p$, and $f$ any function. To estimate $\mathbb{E}[f(X)]$, draw $x_1,\dots,x_n$ independently from $p$ and average:
+
+$$
+\mathbb{E}[f(X)]\approx\hat\mu_n=\frac1n\sum_{i=1}^n f(x_i).
+$$
+
+A probability is the special case $f=$ an indicator: $\mathbb{P}(X\in A)=\mathbb{E}[\mathbf 1_A(X)]$, and the average of the indicator is the fraction of hits. That is the darts. The estimate has three properties, all from P1.D4 and P1.D8:
+
+- It is **unbiased**: $\mathbb{E}[\hat\mu_n]=\frac1n\sum\mathbb{E}[f(X)]=\mathbb{E}[f(X)]$, so its average over many repeats is the true value.
+- It is **consistent**: by the law of large numbers it settles on $\mathbb{E}[f(X)]$ as $n$ grows.
+- Its **standard error** is $\sigma_f/\sqrt n$, where $\sigma_f$ is the standard deviation of $f(X)$ (finite, and the draws independent). The CLT says $\hat\mu_n$ is roughly Gaussian, so $\hat\mu_n\pm1.96\,\sigma_f/\sqrt n$ is a rough $95\%$ interval.
+
+We do not know $\sigma_f$ either, but the samples give it: compute $s$, the sample standard deviation of the numbers $f(x_i)$ (with $n-1$ in the denominator), and report $s/\sqrt n$. **An estimate without its standard error is half an answer.**
+
+Small example with a known answer. Let $X$ be uniform on $[0,1]$ and $f(x)=x^2$. Then $\mathbb{E}[f(X)]=\int_0^1x^2dx=\frac13$, and $\sigma_f=\sqrt{\frac15-\frac19}=\sqrt{4/45}=0.298$. With $n=100$ samples the standard error is $0.298/10=0.030$, so the estimate is typically within a few hundredths of $0.333$. With $n=10^4$ it is $0.0030$.
+
+## Monte Carlo integration
+
+An integral is an expectation. If $U$ is uniform on $[a,b]$, its density is $\frac1{b-a}$, so
+
+$$
+\mathbb{E}[g(U)]=\int_a^b g(x)\,\frac1{b-a}\,dx,
+$$
+
+so that
+
+$$
+\int_a^b g(x)\,dx=(b-a)\,\mathbb{E}[g(U)],
+$$
+
+and replacing the expectation by an average over uniform points $u_1,\dots,u_n$ gives
+
+$$
+\int_a^b g(x)\,dx\approx\frac{b-a}{n}\sum_{i=1}^n g(u_i).
+$$
+
+In words: the integral is the length of the interval times the **average height** of the function, and we measure the average height at random points. P1.C9 added up thin strips at evenly spaced points (a Riemann sum). Monte Carlo evaluates the function at random points instead. A region of area $A$ inside a box of area $V$ works the same way, with $g$ the indicator of the region: $A\approx V\cdot\text{hits}/n$. That is the darts again, with $V=1$.
+
+Example with an exact answer: $\int_0^\pi\sin x\,dx=2$ (P1.C9). Here $g(U)=\sin U$ has $\mathbb{E}[\sin^2U]=\frac12$ and mean $2/\pi$, so $\sigma_g=\sqrt{\frac12-\frac4{\pi^2}}=0.308$, and the estimate $\pi\cdot\overline{\sin u_i}$ has standard error $\pi\times0.308/\sqrt n=0.967/\sqrt n$. At $n=1000$ that is $0.031$. The code cell below does it: one seeded run gives $1.989\pm0.030$. The error was $0.011$, about a third of the standard error, which is ordinary.
+
+Notice what the cell also shows. In one dimension the midpoint rule with the same $1000$ function values gives $2.0000008$, which is off by less than $10^{-6}$. For a smooth function of one variable, evenly spaced points are far better than random ones. Monte Carlo earns its place only when there are many variables.
+
+## The error rate does not depend on the dimension
+
+A grid with $m$ points per axis has $m^d$ points in $d$ dimensions. With $m=10$ that is $100$ evaluations for $d=2$, $10^{10}$ for $d=10$, and $10^{20}$ for $d=20$, which is out of reach. Monte Carlo spends exactly $n$ evaluations, whatever $d$ is, and its standard error is still $\sigma_f/\sqrt n$. The dimension enters only through $\sigma_f$.
+
+Take $f(\mathbf x)=x_1^2+\dots+x_d^2$ for $\mathbf x$ uniform in the cube $[0,1]^d$. Its mean is $d/3$ and $\sigma_f=\sqrt{4d/45}$ (the $d$ terms are independent, each with variance $\frac4{45}$). With $n=10^4$ samples:
+
+| dimension $d$ | exact mean $d/3$ | $\sigma_f$ | standard error (relative) |
+|---|---|---|---|
+| $1$ | $0.333$ | $0.298$ | $0.0030$ ($0.89\%$) |
+| $10$ | $3.333$ | $0.943$ | $0.0094$ ($0.28\%$) |
+| $100$ | $33.33$ | $2.981$ | $0.030$ ($0.089\%$) |
+
+A grid with $10$ points per axis would need $10$, $10^{10}$ and $10^{100}$ evaluations for these three rows. Ten thousand random points give a good estimate in a hundred dimensions, where the grid is hopeless.
+
+<KeyIdea>
+The Monte Carlo error is $\sigma_f/\sqrt n$ whatever the dimension. A grid pays $m^d$ evaluations, so the cost explodes with $d$. This is why sampling is how high-dimensional averages are estimated in ML.
+</KeyIdea>
+
+Be honest about three limits. (1) $\sigma_f$ can itself grow with the dimension for a badly behaved $f$, and then Monte Carlo is no cure. (2) In one to three dimensions a grid beats random points for smooth functions: the midpoint rule's error with $N=m^d$ points shrinks like $N^{-2/d}$, which is faster than $N^{-1/2}$ when $d\lt4$ and slower when $d\gt4$. (3) Monte Carlo needs a way to draw from the distribution $p$, which is the next topic.
+
+## Where random numbers come from
+
+A computer is deterministic, so it cannot throw dice. A **pseudo-random number generator** (PRNG) is a formula that, from a starting number called the **seed**, produces a long sequence that behaves like independent random numbers. Start from the same seed and you get the same sequence. NumPy’s `default_rng(0)` gives $0.637, 0.270, 0.041,\dots$ every time. Start from a new seed and you get a different one.
+
+The basic output is a number **uniform on $[0,1)$**: every stretch of the same length is equally likely, with density $1$ (P1.D3). Everything else is built from it, and the browser simulators in P1.D1 and in this lesson use a small seeded generator.
+
+Why this matters. A seed makes a run **reproducible**: record it and anyone can replay your experiment, which is why the widget above shows its seed. It does not make the numbers less random in a statistical sense. Two warnings: do not choose the seed that gives the answer you like, and the same seed is only guaranteed to reproduce the same numbers with the same library version. P1.G3 covers generators, seeding and why GPU runs can differ.
+
+## Sampling from other distributions
+
+We now have uniform numbers. Four tools turn them into draws from other distributions.
+
+### Discrete: table lookup in the cumulative sum
+
+Suppose a variable takes the values $0,1,2$ with probabilities $0.5,0.3,0.2$. Lay the probabilities end to end on $[0,1)$: the stretch $[0,0.5)$ belongs to value $0$, $[0.5,0.8)$ to value $1$, and $[0.8,1)$ to value $2$. The cumulative sums $0.5,0.8,1.0$ are the right ends of the stretches. Draw $u$ uniform on $[0,1)$ and return the first value whose cumulative sum is above $u$. For $u=0.62$ the answer is value $1$. Each value is returned with probability equal to the length of its stretch, which is its probability.
+
+A language model does exactly this. For logits $(2,1,0)$ the softmax (P3.A8) gives probabilities $(0.665,0.245,0.090)$ and cumulative sums $(0.665,0.910,1)$. A draw $u=0.7$ returns the second token. Always taking the largest probability (greedy decoding) would always return the first, while sampling returns the first about $66.5\%$ of the time. **Temperature** $T$ divides the logits before the softmax: for $T=0.5$ the probabilities become $(0.867,0.117,0.016)$, sharper, and for $T=2$ they become $(0.506,0.307,0.186)$, flatter. Top-$k$ keeps only the $k$ largest probabilities and renormalizes. In all cases the draw is the same table lookup (P10.A5).
+
+### Continuous: the inverse CDF
+
+P1.D2 showed that if $F$ is a strictly increasing continuous CDF and $U$ is uniform on $[0,1)$, then $X=F^{-1}(U)$ has CDF $F$. The proof is one line: $\mathbb{P}(X\le x)=\mathbb{P}(U\le F(x))=F(x)$. For the exponential with rate $\lambda$, $F(x)=1-e^{-\lambda x}$. Solving $u=F(x)$ gives
+
+$$
+x=F^{-1}(u)=-\frac{\ln(1-u)}{\lambda}.
+$$
+
+For $\lambda=2$ and $u=0.5$ this is $\ln2/2=0.347$, the median; for $u=0.9$ it is $1.151$. Because $1-U$ is uniform too, $-\ln(U)/\lambda$ works as well. Move $u$ in the widget and read $x$ off the curve. Then draw many: equal steps of $u$ land on the curve at $x$ values that crowd together where the CDF is steep, which is where the density is high.
+
+<Figure caption="Inverse-CDF sampling for the exponential distribution. The blue curve is the CDF F(x). The pink dot is the chosen uniform number u on the vertical axis; the dashed line goes across to the curve and down to the blue square, the number x = −ln(1 − u)/λ. Draw 10 or 1000 random u values: the histogram of the resulting x values follows the density λe^(−λx) (pink curve). Changing the rate λ clears the drawn numbers.">
+<InverseCdfSampler client:visible />
+</Figure>
+
+### Gaussian: Box–Muller, or the library
+
+The Gaussian CDF has no formula and so no formula for $F^{-1}$ (P1.D2). In practice call the library (`rng.normal(mu, sigma)`). One classical recipe is **Box–Muller**: take two independent uniform numbers $u_1\in(0,1]$ and $u_2\in[0,1)$, and set
+
+$$
+z_1=\sqrt{-2\ln u_1}\,\cos(2\pi u_2),
+$$
+
+$$
+z_2=\sqrt{-2\ln u_1}\,\sin(2\pi u_2).
+$$
+
+Then $z_1$ and $z_2$ are independent standard Gaussians. For $u_1=0.3$ and $u_2=0.25$ they are $0$ and $1.552$. To get $N(\mu,\sigma^2)$, use $x=\mu+\sigma z$, which is the recipe a variational autoencoder uses for its latent code (P8.3).
+
+### Rejection sampling
+
+Sometimes you can evaluate the density $p(x)$ but cannot invert its CDF. **Rejection sampling** needs only a ceiling $c$ with $p(x)\le c$ on an interval. Throw a dart at the rectangle: $x$ uniform on the interval and $y$ uniform on $[0,c]$. **Keep $x$ if the dart is under the curve** ($y\le p(x)$), otherwise throw it away and try again. The kept $x$ values have density $p$: at each $x$, the dart lands under the curve with a chance proportional to $p(x)$. The **acceptance rate** is the area under the curve divided by the area of the rectangle, $1/(c\times\text{width})$ for a density.
+
+Example: the density $p(x)=6x(1-x)$ on $[0,1]$ has its largest value $1.5$ at $x=\frac12$, so use $c=1.5$. The acceptance rate is $\frac1{1.5}=\frac23$, so on average $1.5$ proposals per kept sample. The kept samples have mean $0.5$ and $\mathbb{P}(X\le0.25)=0.156$, as the third code cell checks.
+
+**The darts are rejection sampling.** Draw points uniformly in the square and keep those inside the quarter circle: the kept ones are uniform on the quarter circle, and the acceptance rate is $\pi/4=0.785$. In $d$ dimensions the same idea, a ball inside the cube around it, has acceptance rate $V_d/2^d$, where $V_d$ is the volume of the unit ball: $0.785$ at $d=2$, $0.524$ at $d=3$, $0.164$ at $d=5$, $0.0025$ at $d=10$, and $2.5\times10^{-8}$ at $d=20$. A poor ceiling or a high dimension makes rejection hopeless.
+
+<GoDeeper title="When you cannot sample from the distribution directly: importance sampling and MCMC">
+
+**Importance sampling** draws from an easier distribution $q$ and corrects with weights: $\mathbb{E}_p[f(X)]=\mathbb{E}_q\!\left[f(X)\,\frac{p(X)}{q(X)}\right]$, valid when $q$ is positive wherever $f\,p$ is not zero. The average of $f(x_i)\,p(x_i)/q(x_i)$ over draws $x_i\sim q$ is an unbiased estimate. It shines for rare events. Take the standard Gaussian chance $\mathbb{P}(Z\gt4)=3.17\times10^{-5}$. Plain sampling with $10^6$ draws sees about $32$ hits, a relative error of $0.18$. Sampling instead from $N(4,1)$, where the event is common, with weights $e^{8-4x}$, gives a relative standard error of $0.021$ with only $10^4$ draws; plain sampling with $10^4$ draws would expect only $0.3$ hits. A poor $q$ can make the variance infinite, so $q$ needs tails at least as heavy as $p$ where it counts.
+
+**Markov chain Monte Carlo (MCMC)** is for the case where $p$ is known only up to a constant (as in Bayesian posteriors). It builds a chain of dependent samples whose long-run distribution is $p$. Because consecutive samples are correlated, they count for fewer than $n$ independent ones (see the pitfalls below).
+
+</GoDeeper>
+
+## With or without replacement, and shuffling
+
+Drawing **with replacement** makes the draws independent, so every formula above applies. Drawing **without replacement** from a finite population of $N$ items makes them slightly dependent: after you draw one, it cannot appear again. The variance of the sample mean becomes $\frac{\sigma^2}{n}\cdot\frac{N-n}{N-1}$, where $\sigma^2$ is the population variance. It is smaller, so the with-replacement formula is a little pessimistic: the factor is $0.505$ for $n=50$ of $N=100$, and $0.901$ for $n=100$ of $N=1000$. When $n$ is tiny compared with $N$, the difference vanishes.
+
+To **shuffle** is to put the items in a uniformly random order (a random permutation). Shuffling the training set and cutting it into mini-batches draws batches without replacement within an epoch (P1.F4). The factor above shows that the $\sigma/\sqrt B$ formula is then a good, slightly pessimistic, approximation while $B$ is small compared with the data set.
+
+<GoDeeper title="The bootstrap: resampling your own data">
+
+You have one data set of $N$ examples and want to know how much an estimate (an average, an accuracy) would vary on a fresh data set, which you cannot collect. The **bootstrap** draws $N$ examples **with replacement** from your data, recomputes the estimate, and repeats many times. The spread of the recomputed values stands in for the real sampling spread. One fact: each resample leaves out about $1/e=36.8\%$ of the examples, because the chance that a given example is never drawn in $N$ tries is $(1-1/N)^N$, which is $0.366$ for $N=100$ and tends to $e^{-1}$. Bagging (P3.B4) trains each model of an ensemble on one bootstrap sample.
+
+</GoDeeper>
+
+## When Monte Carlo goes wrong
+
+**Rare events.** To estimate a probability $p$ from $n$ samples, the standard error is $\sqrt{p(1-p)/n}$, which is small in absolute terms for small $p$. What matters is the **relative error**, the standard error divided by $p$:
+
+$$
+\frac{\sqrt{p(1-p)/n}}{p}=\sqrt{\frac{1-p}{np}}\approx\frac1{\sqrt{np}}.
+$$
+
+It depends on the expected number of hits, $np$. With $p=10^{-3}$ and $n=10^4$ you expect $10$ hits and the relative error is $0.32$. With $p=10^{-6}$ and $n=10^6$ you expect one hit, the relative error is about $1$, and the chance of **no hit at all** is $(1-10^{-6})^{10^6}\approx e^{-1}=0.37$. To get $10\%$ at $p=10^{-6}$ you need about $10^8$ samples. A nasty trap: with zero hits the estimate is $\hat p=0$ and the formula $\sqrt{\hat p(1-\hat p)/n}$ also says $0$, a confident but wrong answer. Rare failures of a very reliable model are hard to measure for this reason.
+
+**Correlated samples.** The error $\sigma_f/\sqrt n$ assumes independent draws. If each sample resembles the previous one, as in MCMC or in a simulation that reuses its state, the samples carry less information than $n$. Reusing one seed for several “independent” runs gives identical, not independent, runs.
+
+<GoDeeper title="Correlated samples and the effective sample size">
+
+Suppose the samples form a sequence in which neighbouring values have correlation $\rho$ and the correlation fades geometrically (an AR(1) process). For a long run the variance of the average is about $\frac{\sigma^2}{n}\cdot\frac{1+\rho}{1-\rho}$, so the run is worth only $n_\text{eff}=n\,\frac{1-\rho}{1+\rho}$ independent samples. For $\rho=0.9$ the factor is $\frac{0.1}{1.9}=0.0526$: $1000$ correlated samples are worth about $53$ independent ones, and the true standard error is $\sqrt{19}=4.4$ times the naive $\sigma/\sqrt n$. A simulation of this chain (4000 repeats of 1000 steps) measured an average with standard deviation $0.137$, against $0.0316$ from the naive formula and $0.138$ from the one above.
+
+</GoDeeper>
+
+**Heavy tails.** The standard error needs a finite variance. For a population like the Cauchy (P1.D8) the standard error is not defined and the average never settles.
+
+**Slow progress.** The $1/\sqrt n$ rate is slow: a thousand times fewer errors costs a million times more samples. Methods that reduce $\sigma_f$ itself (variance reduction) exist, but this lesson does not cover them.
+
+## Where this shows up in machine learning
+
+The expected loss over a data distribution is $\mathbb{E}[L]=\int L(x)p(x)\,dx$. Sampling and averaging appear in many places:
+
+- **Mini-batches.** A mini-batch of $B$ examples drawn from the data gives $\frac1B\sum L(x_i)$, a Monte Carlo estimate with standard error $\sigma_L/\sqrt B$, which is why batch size trades noise for cost (P1.D8, P1.F4).
+- **Test sets.** A test set is another sample: its accuracy has standard error $\sqrt{p(1-p)/n}$ (P3.A9).
+- **Randomness inside training.** Dropout draws a fresh random mask at every step (P4.17), data augmentation draws a random transformation of each image (P4.18), random initialization draws weights from a uniform or Gaussian distribution (P4.12), and random hyperparameter search draws settings from ranges (P4.23).
+- **Generation.** A language model samples its next token (P10.A5), and a variational autoencoder samples its latent code (P8.3).
+- **Reinforcement learning.** An agent can estimate the value of a state by averaging returns from sampled episodes (P9.3).
+
+Each case is a draw from a distribution, or an average over such draws, and the rules above say how much to trust it.
+
+<Depth>
+<Tab name="Intuition">
+
+Monte Carlo is a poll. To learn what a huge population thinks you do not ask everyone; you ask a random sample and report the share, with a margin of error that depends on the sample size, not on how large the population is. A function averaged over a huge space is answered the same way: sample it at random points and average. The analogy breaks in two places: a poll can fail by bias in how people are picked, while a program draws from the distribution it is given; and a pollster cannot ask the same person a thousand times, while a program can call the function as often as it likes.
+
+</Tab>
+<Tab name="Math">
+
+**Estimator.** For i.i.d. $x_i\sim p$, $\hat\mu_n=\frac1n\sum f(x_i)$ has $\mathbb{E}[\hat\mu_n]=\mathbb{E}[f(X)]$ and $\mathrm{Var}(\hat\mu_n)=\sigma_f^2/n$, so the standard error is $\sigma_f/\sqrt n$. The sample variance $s^2=\frac1{n-1}\sum(f(x_i)-\hat\mu_n)^2$ is an unbiased estimate of $\sigma_f^2$.
+
+**Probability.** With $f=\mathbf 1_A$, $\sigma_f^2=p(1-p)$, so the standard error is $\sqrt{p(1-p)/n}$ and the relative error is $\sqrt{(1-p)/(np)}$. For the darts, $p=\pi/4$ and $\mathrm{sd}(4\hat p)=4\sqrt{p(1-p)/n}=1.642/\sqrt n$.
+
+**Integral.** $\int_a^bg=(b-a)\,\mathbb{E}[g(U)]$ for $U\sim\mathrm{Uniform}(a,b)$. The estimate $(b-a)\bar g$ has standard error $(b-a)\,\sigma_g/\sqrt n$.
+
+**Inverse CDF.** $\mathbb{P}(F^{-1}(U)\le x)=\mathbb{P}(U\le F(x))=F(x)$. For the exponential, $u=1-e^{-\lambda x}\Rightarrow x=-\ln(1-u)/\lambda$.
+
+**Rejection.** With a proposal $x\sim\mathrm{Uniform}$ on an interval of width $w$ and $y\sim\mathrm{Uniform}(0,c)$, a point is accepted with probability $p(x)/c$ given $x$. Overall acceptance is $\int p/(cw)=1/(cw)$, and the accepted $x$ have density $\propto p(x)$, which is $p$ itself.
+
+**Box–Muller.** $R^2=-2\ln u_1$ is exponential with rate $\frac12$ and the angle $2\pi u_2$ is uniform and independent. A pair of independent standard Gaussians has exactly this radius and angle distribution, because its joint density $\frac1{2\pi}e^{-(z_1^2+z_2^2)/2}$ depends only on the radius.
+
+</Tab>
+<Tab name="Code">
+
+Categorical sampling and the exponential inverse CDF in NumPy. `np.searchsorted(cum, u, side="right")` returns the index of the first cumulative value above $u$.
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+cum = np.cumsum([0.5, 0.3, 0.2])
+u = rng.random(100_000)
+print(np.bincount(np.searchsorted(cum, u, side="right")) / len(u))   # near 0.5, 0.3, 0.2
+
+x = -np.log(1 - rng.random(100_000)) / 2.0                            # exponential, rate 2
+print(x.mean())                                                       # near 1/2
+print(rng.choice(3, size=5, p=[0.5, 0.3, 0.2]))                       # the library does the lookup for you
+```
+
+</Tab>
+</Depth>
+
+## Try it: Monte Carlo in code
+
+The first cell throws darts with a fixed seed for $n=10$ up to $10^6$ and prints the estimate, the error and the band. It then repeats the $1000$-dart experiment $2000$ times and checks the share of runs inside the band and the spread of the estimates against the formula. The second cell estimates $\int_0^\pi\sin x\,dx$ and compares it with the midpoint rule, then runs the dimension example. The third cell tests the sampling tools: the cumulative-sum lookup, the exponential, Box–Muller, rejection and a rare event.
+
+<CodeRunner client:visible title="Try it: estimating π with darts" code={`import numpy as np
+
+rng = np.random.default_rng(0)             # the seed 0 makes the run repeatable
+p = np.pi / 4                               # the true share of darts inside the quarter circle
+print("      n     hits  estimate    error  1.96 sd (band)  inside?")
+for n in [10, 100, 1000, 10_000, 1_000_000]:
+    xy = rng.random((n, 2))                 # n darts, both coordinates uniform on [0, 1)
+    hits = np.sum(xy[:, 0] ** 2 + xy[:, 1] ** 2 < 1)
+    est = 4 * hits / n
+    band = 1.96 * 4 * np.sqrt(p * (1 - p) / n)
+    print(f"{n:8d} {hits:8d}  {est:8.4f}  {est - np.pi:+8.4f}  {band:14.4f}  {abs(est - np.pi) <= band}")
+
+# How often does a 1000-dart run land inside the band? Repeat the whole experiment 2000 times.
+runs = 4 * (rng.random((2000, 1000)) ** 2 + rng.random((2000, 1000)) ** 2 < 1).mean(axis=1)
+band = 1.96 * 4 * np.sqrt(p * (1 - p) / 1000)
+print("share of 2000 runs inside the band:", np.mean(np.abs(runs - np.pi) <= band))
+print("spread of the 2000 estimates:", runs.std().round(4), " formula:", round(4 * np.sqrt(p * (1 - p) / 1000), 4))`} />
+
+With seed $0$ the cell prints $7$ hits for $10$ darts (estimate $2.8$), $822$ hits for $1000$ darts (estimate $3.288$, error $+0.146$, outside the band, which happens in about one run in twenty) and $785{,}259$ hits for $10^6$ darts (estimate $3.1410$, error $-0.0006$). The share of $2000$ repeated runs inside the band is $0.9575$, near $0.95$, and the spread of the estimates is $0.0512$ against the formula $0.0519$.
+
+<CodeRunner client:visible title="Try it: Monte Carlo integration and the dimension" code={`import numpy as np
+
+rng = np.random.default_rng(1)
+
+# 1) Integral of sin(x) from 0 to pi: the exact answer is 2.
+a, b, n = 0.0, np.pi, 1000
+u = rng.uniform(a, b, n)                    # uniform points on [a, b]
+g = np.sin(u)
+est = (b - a) * g.mean()                    # (b - a) times the average of g
+se = (b - a) * g.std(ddof=1) / np.sqrt(n)   # standard error, estimated from the samples
+print(f"sin integral: {est:.4f} +- {se:.4f}   exact 2   (theory sd of the estimate {np.pi * np.sqrt(0.5 - 4 / np.pi**2) / np.sqrt(n):.4f})")
+
+# Midpoint rule with the same number of function values, for comparison (P1.C9)
+mid = (np.arange(n) + 0.5) * (b - a) / n
+print(f"midpoint rule with {n} points: {np.sum(np.sin(mid)) * (b - a) / n:.7f}")
+
+# 2) f(x) = x_1^2 + ... + x_d^2 on the cube [0, 1]^d: the exact mean is d/3, and sigma_f = sqrt(4 d / 45).
+print("  d  exact d/3   estimate   standard error   relative   cells in a 10-per-axis grid")
+for d in [1, 10, 100]:
+    x = rng.random((10_000, d))
+    f = (x**2).sum(axis=1)
+    print(f"{d:3d}  {d / 3:9.4f}  {f.mean():9.4f}  {f.std(ddof=1) / 100:14.4f}  {f.std(ddof=1) / 100 / (d / 3):8.2%}   10^{d}")`} />
+
+The first line gives $1.9893\pm0.0303$ against the exact $2$ (the theoretical standard deviation is $0.0306$). In the second part the standard errors $0.0030$, $0.0095$ and $0.0298$ match $\sigma_f/100$ from the table above, even in $100$ dimensions. **Challenge:** change $n$ to $100{,}000$ and check that the standard error drops by a factor of $10$.
+
+<CodeRunner client:visible title="Try it: the sampling toolbox" code={`import numpy as np
+
+rng = np.random.default_rng(3)
+N = 100_000
+
+# 1) Discrete: table lookup with a cumulative sum. A softmax over logits (2, 1, 0) gives the probabilities.
+logits = np.array([2.0, 1.0, 0.0])
+probs = np.exp(logits) / np.exp(logits).sum()
+cum = np.cumsum(probs)
+print("probabilities", probs.round(3), " cumulative", cum.round(3))
+u = rng.random(N)
+choice = np.searchsorted(cum, u, side="right")      # index of the first cumulative value above u
+print("share of each choice", (np.bincount(choice) / N).round(3))
+
+# 2) Continuous: the inverse CDF of the exponential with rate 2
+lam = 2.0
+x = -np.log(1 - rng.random(N)) / lam
+print("exponential: mean", x.mean().round(3), "(exact 0.5)   share <= 0.5:", np.mean(x <= 0.5).round(3), "(exact", round(1 - np.exp(-1), 3), ")")
+
+# 3) Gaussian by Box-Muller from two uniform numbers
+u1, u2 = 1 - rng.random(N), rng.random(N)           # 1 - U lies in (0, 1], so the logarithm is finite
+r = np.sqrt(-2 * np.log(u1))
+z1, z2 = r * np.cos(2 * np.pi * u2), r * np.sin(2 * np.pi * u2)
+print("Box-Muller: mean", z1.mean().round(3), "sd", z1.std().round(3), "share <= 1.96:", np.mean(z1 <= 1.96).round(3), "(exact 0.975)",
+      " correlation of z1, z2:", np.corrcoef(z1, z2)[0, 1].round(3))
+
+# 4) Rejection sampling for the density 6x(1 - x) on [0, 1], whose largest value is 1.5
+xp, yp = rng.random(N), 1.5 * rng.random(N)         # a uniform point in the rectangle [0, 1] x [0, 1.5]
+keep = yp <= 6 * xp * (1 - xp)                      # keep it when it lies under the curve
+s = xp[keep]
+print("rejection: accepted", keep.mean().round(3), "(exact 0.667)   mean", s.mean().round(3), "(exact 0.5)   share <= 0.25:", np.mean(s <= 0.25).round(3), "(exact 0.156)")
+
+# 5) Rare events: p = 0.001, n = 10_000 draws, repeated 2000 times
+p, n = 1e-3, 10_000
+hits = rng.binomial(n, p, size=2000)
+print("rare event: expected hits", n * p, " relative error of the estimates", (hits.std() / hits.mean()).round(3), " formula", round(np.sqrt((1 - p) / (n * p)), 3))
+print("chance of no hit at p = 1e-6, n = 1e6:", round((1 - 1e-6) ** 1_000_000, 3))`} />
+
+Each printed estimate sits close to its exact value: the cumulative-sum lookup returns $0.665, 0.245, 0.090$ of the time, the exponential has mean $0.5$ and $0.631$ of its mass below $0.5$ (exact $0.632$), Box–Muller gives standard deviation $1.002$ and uncorrelated pairs, rejection accepts $0.667$ of the points, and the rare event shows a measured relative error of $0.323$ against the formula $0.316$. The last line is the $0.368$ chance of seeing no hit at all.
+
+## Common mistakes
+
+<Misconception>
+“Ten times more samples gives ten times more accuracy.” The standard error is $\sigma_f/\sqrt n$, so ten times more samples gives only about $3.2$ times less error. Ten times more accuracy costs a hundred times more samples, which is why the darts need $10^7$ throws for three decimals.
+</Misconception>
+
+<Misconception>
+“Monte Carlo beats a grid everywhere.” It wins when there are many variables, because its error does not depend on the dimension. In one to three dimensions, a smooth function is integrated much more accurately by evenly spaced points: the midpoint rule with $1000$ points was within $10^{-6}$ in the cell above, while Monte Carlo had an error near $0.03$.
+</Misconception>
+
+<Misconception>
+“A computer’s random numbers are truly random, so fixing a seed is a trick.” They are pseudo-random: produced by a formula from a seed. Fixing the seed does not make the numbers less random in a statistical sense. It makes the run repeatable, which is what you want in an experiment, as long as you do not pick the seed for the answer it gives.
+</Misconception>
+
+<Misconception>
+“A small standard error means the estimate is right.” The standard error describes only the randomness of the sampling. It cannot reveal a bug, samples drawn from the wrong distribution, correlated samples that count for fewer than $n$, or a rare event that never showed up: with zero hits the estimated standard error is $0$.
+</Misconception>
+
+<Quiz questions={[
+  {
+    q: 'You want the average of a function over a cube in $d=20$ dimensions. A grid with $10$ points per axis, or $10{,}000$ independent random points? Which statement is correct?',
+    options: [
+      'The grid needs $10^{20}$ evaluations, while the random points have standard error $\\sigma_f/\\sqrt{10{,}000}$, with the dimension entering only through $\\sigma_f$',
+      'Both need $10^{20}$ evaluations to reach the same accuracy',
+      'The random points have an error that grows like $\\sqrt{d}$ for every function',
+      'The random points are never accurate in more than three dimensions',
+    ],
+    answer: 0,
+    explain: 'A grid has $m^d=10^{20}$ cells. The Monte Carlo error depends on the number of samples and on $\\sigma_f$, and the dimension affects it only through $\\sigma_f$. The claim that both need $10^{20}$ evaluations ignores that Monte Carlo spends only $n$ evaluations. The error of the random points does not grow like $\\sqrt d$ for every function: it depends on the function through $\\sigma_f$. Random points work in high dimension, which is where they are used.',
+  },
+  {
+    q: 'A Monte Carlo estimate has a standard error of $0.04$ with $n=1000$ samples. About how many samples give a standard error of $0.004$?',
+    options: ['$100{,}000$', '$10{,}000$', '$1{,}000{,}000$', '$4000$'],
+    answer: 0,
+    explain: 'The standard error is proportional to $1/\\sqrt n$. Dividing it by $10$ needs $\\sqrt n$ to be $10$ times bigger, so $n$ must be $100$ times bigger: $100{,}000$. The value $10{,}000$ treats the error as proportional to $1/n$. The value $1{,}000{,}000$ is $1000$ times more, which would divide the error by about $31.6$. The value $4000$ is a guess based on $0.04/0.004$ and ignores the square root.',
+  },
+  {
+    q: 'To sample from the exponential distribution with rate $\\lambda=2$ using the inverse CDF, you draw $u=0.9$. Which value of $x$ do you return?',
+    options: ['$1.151$', '$0.0527$', '$2.303$', '$0.45$'],
+    answer: 0,
+    explain: 'Solve $u=1-e^{-\\lambda x}$ for $x$: $x=-\\ln(1-u)/\\lambda=-\\ln(0.1)/2=1.151$. The value $0.0527$ is $-\\ln(0.9)/2$, which uses $u$ where $1-u$ belongs; it is the answer for $u=0.1$. The value $2.303$ is $-\\ln(0.1)$ without dividing by the rate. The value $0.45$ is $0.9/2$, which has no basis in the formula.',
+  },
+  {
+    q: 'You use rejection sampling for the density $p(x)=6x(1-x)$ on $[0,1]$, with $x$ uniform on $[0,1]$ and a ceiling $c=1.5$. What fraction of the proposed points is accepted?',
+    options: ['$\\frac23$', '$\\frac12$', '$\\frac14$', '$\\frac32$'],
+    answer: 0,
+    explain: 'The area under the density is $1$ and the rectangle has area $1\\times1.5=1.5$, so the acceptance rate is $1/1.5=\\frac23$. The value $\\frac12$ would need a ceiling of $2$. The value $\\frac14$ would need a ceiling of $4$. The value $\\frac32$ is the reciprocal, the expected number of proposals per accepted sample, and a fraction cannot exceed $1$.',
+  },
+  {
+    q: 'A rare event has probability $p=10^{-6}$. You draw $10^6$ independent samples and count the hits. About how likely is it that you see no hit at all?',
+    options: ['$0.37$', '$10^{-6}$', '$0.5$', '$10^{-12}$'],
+    answer: 0,
+    explain: 'Each sample misses with probability $1-10^{-6}$, so none of $10^6$ hits with probability $(1-10^{-6})^{10^6}\\approx e^{-1}=0.37$. The value $10^{-6}$ is the chance of a hit in one sample. The value $0.5$ has no basis in the numbers. The value $10^{-12}$ is the chance that two particular samples are both hits.',
+  },
+]} />
+
+## Exercises
+
+1. A run of $1000$ darts gives $800$ hits. Give the estimate of $\pi$, its error, and the standard error computed from the data. <Answer>The estimate is $4\times0.8=3.2$, which is $0.058$ above $\pi$. The data give $\hat p=0.8$ and standard error $4\sqrt{0.8\times0.2/1000}=0.0506$, so the error is about $1.15$ standard errors, an ordinary size.</Answer>
+2. How many darts make the estimate of $\pi$ lie within $\pm0.01$ with about $95\%$ probability? <Answer>$n=(1.96\times1.642/0.01)^2\approx103{,}600$. For $\pm0.001$ it is a hundred times more, about $10^7$.</Answer>
+3. Use the four uniform points $0.2,0.7,1.5,1.9$ on $[0,2]$ to estimate $\int_0^2x^2dx$, and compare with the exact value. <Answer>The values of $g$ are $0.04,0.49,2.25,3.61$, with mean $1.5975$. Times the length $2$: $3.195$. The exact value is $8/3=2.667$. Four points give a rough answer, with a large error.</Answer>
+4. A variable takes values $0,1,2$ with probabilities $0.2,0.5,0.3$. Which value does each draw return: $u=0.1$, $u=0.65$, $u=0.95$? <Answer>The cumulative sums are $0.2,0.7,1$. So $u=0.1$ returns $0$, $u=0.65$ returns $1$, and $u=0.95$ returns $2$.</Answer>
+5. Sample from the exponential with rate $\lambda=0.5$ using $u=0.75$. What is the mean of this distribution? <Answer>$x=-\ln(0.25)/0.5=2.77$. The mean is $1/\lambda=2$.</Answer>
+6. The density $p(x)=2x$ on $[0,1]$ is sampled by rejection with a uniform proposal. What ceiling and acceptance rate result? Is there a cheaper way? <Answer>The largest value is $2$ at $x=1$, so $c=2$ and the acceptance rate is $\frac12$: two proposals per kept sample on average. The inverse CDF is cheaper: $F(x)=x^2$, so $x=\sqrt u$ needs one uniform number per sample and rejects nothing.</Answer>
+7. You estimate a probability $p=0.001$ and want a relative error of $10\%$. How many samples? <Answer>$\sqrt{(1-p)/(np)}=0.1$ gives $n=(1-p)/(0.01\,p)=0.999/(10^{-5})\approx99{,}900$, about $10^5$ samples, which means about $100$ expected hits.</Answer>
+8. Out of $100$ samples, no hit occurs. What does the standard error from the data say, and why is it misleading? <Answer>With $\hat p=0$ it says $0$. But a true $p=0.03$ gives no hit in $100$ samples with probability $0.97^{100}\approx0.048$, about one time in twenty. Zero hits only says that $p$ is probably below a few percent, not that it is zero.</Answer>
+9. A sample of $n=50$ is drawn without replacement from a population of $N=200$. By what factor is the variance of the mean smaller than the with-replacement value, and the standard deviation? <Answer>The factor is $\frac{N-n}{N-1}=\frac{150}{199}=0.754$ for the variance, and its square root $0.868$ for the standard deviation.</Answer>
+10. Apply Box–Muller with $u_1=0.5$ and $u_2=0$, then turn $z_1$ into a draw from $N(10,2^2)$. <Answer>$z_1=\sqrt{-2\ln0.5}\cos0=\sqrt{1.386}=1.177$ and $z_2=\sqrt{1.386}\sin0=0$. The draw is $\mu+\sigma z_1=10+2\times1.177=12.35$.</Answer>
+11. You report a Monte Carlo result of $0.52$ from a run with seed $7$, and your colleague gets $0.49$ with seed $8$. Is something wrong? What should you do? <Answer>Not necessarily: different seeds give different estimates, scattered by about the standard error. Compare the difference with the standard errors. Record the seeds, and report the estimate with its standard error, or the mean and spread over several seeds.</Answer>
+12. Why does a heavy-tailed function make the standard error unreliable even when $n$ is large? <Answer>The formula $\sigma_f/\sqrt n$ needs a finite variance. With very heavy tails the sample standard deviation $s$ is dominated by a few huge draws, can keep growing with $n$, and the average itself may not settle (the Cauchy case of P1.D8).</Answer>
+
+**Next:** P1.D10 asks the reverse question: given data, which parameters make them most probable (maximum likelihood). P1.G3 explains pseudo-random generators and seeds in depth, P1.F4 uses random mini-batches as Monte Carlo estimates of the gradient, and P10.A5 shows temperature and top-$k$ sampling of the next token.
