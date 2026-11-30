@@ -73,6 +73,24 @@ for (const l of lessons()) {
     expect(problems.errors, 'math that KaTeX could not parse').toEqual([]);
     expect(problems.fullSizeScripts, 'subscripts/superscripts shown at full size (KaTeX CSS/JS version mismatch?)').toEqual([]);
   });
+
+  test(`${l.id}: quotation marks face the right way (no ” opening a quote, no “ closing one)`, async ({ page }) => {
+    await page.goto(l.url, { waitUntil: 'networkidle' });
+    const bad = await page.evaluate(() => {
+      const root = document.querySelector('main')!.cloneNode(true) as HTMLElement;
+      root.querySelectorAll('pre, code, script, style, textarea, svg').forEach((el) => el.remove());
+      // Rendered math counts as a word ("M"), so a quote next to a formula is judged correctly.
+      root.querySelectorAll('.katex').forEach((el) => el.replaceWith('M'));
+      const blocks = [...root.querySelectorAll('p, li, td, th, h1, h2, h3, h4, summary, figcaption, blockquote')];
+      const found: string[] = [];
+      for (const b of blocks) {
+        const t = (b.textContent ?? '').replace(/\s+/g, ' ');
+        for (const m of t.matchAll(/(?:^|[\s(\[])”\S.{0,30}|.{0,30}\S“(?=$|[\s.,;:!?)\]])/g)) found.push(m[0]);
+      }
+      return [...new Set(found)].slice(0, 10);
+    });
+    expect(bad).toEqual([]);
+  });
 }
 
 for (const l of lessons().filter((l) => l.id.startsWith('P1.'))) {
@@ -663,4 +681,182 @@ test('P1.B1 NumPy cell shows the shape of a vector', async ({ page }) => {
   await runner.getByRole('button', { name: /Run/ }).click();
   await expect(runner.locator('.runner-out')).toContainText('shape: (2,)', { timeout: 90_000 });
   await expect(runner.locator('.runner-out')).toContainText('IndexError');
+});
+
+// ---------- P1.B2 Vector operations ----------
+
+const VO = '/math/linear-algebra/vector-operations/';
+
+test('P1.B2 vector sum widget: tip-to-tail sum, scaling, subtraction and the average', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(VO);
+  const w = page.locator('.vs-widget');
+  await ready(w);
+  // a = (3, 1), b = (1, 2), c = d = 1
+  await expect(w.getByTestId('vs-result')).toContainText('a + b = (4, 3)');
+  await expect(w.getByTestId('vs-entry1')).toContainText('1×3 + 1×1 = 4');
+  await expect(w.getByTestId('vs-entry2')).toContainText('1×1 + 1×2 = 3');
+  await w.getByTestId('vs-diff').click();
+  await expect(w.getByTestId('vs-result')).toContainText('a − b = (2, −1)');
+  await expect(w.getByTestId('vs-status')).toContainText('from the tip of b to the tip of a');
+  await w.getByTestId('vs-avg').click();
+  await expect(w.getByTestId('vs-result')).toContainText('0.5a + 0.5b = (2, 1.5)');
+  await expect(w.getByTestId('vs-status')).toContainText('average');
+  // sliders: 2a − b = (5, 0)
+  await w.getByRole('slider').nth(0).fill('2');
+  await w.getByRole('slider').nth(1).fill('-1');
+  await expect(w.getByTestId('vs-result')).toContainText('2a − b = (5, 0)');
+  // dragging with the keyboard moves a; the sum follows: a → (3.5, 1)
+  await w.getByTestId('vs-sum').click();
+  await w.getByTestId('vs-handle-a').focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(w.getByTestId('vs-result')).toContainText('a + b = (4.5, 3)');
+  // checkboxes draw the extra arrows without errors
+  await w.getByTestId('vs-par').check();
+  await w.getByTestId('vs-btoa').check();
+  await expect(w.getByTestId('vs-label-3')).toHaveText('a − b');
+  expect(errors).toEqual([]);
+});
+
+test('P1.B2 vector sum widget: a and b on one line keep the result on that line', async ({ page }) => {
+  await page.goto(VO);
+  const w = page.locator('.vs-widget');
+  await ready(w);
+  // make b parallel to a = (3, 1): b → (1.5, 0.5) needs several key presses, so go to (−3, −1) by keys instead
+  await w.getByTestId('vs-handle-b').focus();
+  for (let i = 0; i < 8; i++) await page.keyboard.press('ArrowLeft'); // 1 → −3
+  for (let i = 0; i < 6; i++) await page.keyboard.press('ArrowDown'); // 2 → −1
+  await expect(w.getByTestId('vs-status')).toContainText('lie on one line');
+});
+
+test('P1.B2 vector sum widget: labels stay inside the plot and off the axis numbers, at many positions', async ({ page }) => {
+  await page.goto(VO);
+  const w = page.locator('.vs-widget');
+  await ready(w);
+  await w.getByTestId('vs-btoa').check();
+  const check = async (what: string) => {
+    const bad = await w.evaluate((el) => {
+      const svg = el.querySelector('svg')!.getBoundingClientRect();
+      const nums = [...el.querySelectorAll('.axes text')].map((t) => t.getBoundingClientRect());
+      const labels = [...el.querySelectorAll('text.lbl')].map((t) => ({ t: t.textContent, r: t.getBoundingClientRect() }));
+      const out: string[] = [];
+      labels.forEach(({ t, r }, i) => {
+        if (r.left < svg.left - 0.5 || r.right > svg.right + 0.5 || r.top < svg.top - 0.5 || r.bottom > svg.bottom + 0.5) out.push(`${t} outside the plot`);
+        for (const n of nums) {
+          if (r.left < n.right && r.right > n.left && r.top < n.bottom && r.bottom > n.top) out.push(`${t} overlaps an axis number`);
+        }
+        labels.slice(i + 1).forEach((o) => {
+          if (r.left < o.r.right && r.right > o.r.left && r.top < o.r.bottom && r.bottom > o.r.top) out.push(`${t} overlaps ${o.t}`);
+        });
+      });
+      return out;
+    });
+    expect(bad, what).toEqual([]);
+  };
+  const sliders = w.getByRole('slider');
+  // sweep: move the tips with the keyboard to the corners and edges, with a few slider settings
+  for (const [c, d] of [['1', '1'], ['2', '-2'], ['-1.5', '0.5'], ['0', '2']]) {
+    await sliders.nth(0).fill(c);
+    await sliders.nth(1).fill(d);
+    for (const [who, ha, va] of [['a', 'ArrowRight', 'ArrowUp'], ['b', 'ArrowLeft', 'ArrowDown'], ['a', 'ArrowLeft', 'ArrowDown'], ['b', 'ArrowRight', 'ArrowUp'], ['a', 'ArrowRight', 'ArrowDown']]) {
+      await w.getByTestId(`vs-handle-${who}`).focus();
+      for (let i = 0; i < 4; i++) await page.keyboard.press(ha);
+      for (let i = 0; i < 3; i++) await page.keyboard.press(va);
+      await check(`c=${c} d=${d} after moving ${who} ${ha}/${va}`);
+    }
+    await w.getByRole('button', { name: 'Reset' }).click();
+    await check(`c=${c} d=${d} reset`);
+  }
+});
+
+test('P1.B2 reach-the-target game: the first target is hit by c = 2, d = 1', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(VO);
+  const w = page.locator('.reach-widget');
+  await ready(w);
+  await expect(w.getByTestId('rt-status')).toContainText('Not there yet');
+  await expect(w.getByTestId('rt-miss')).toContainText('(3, 4)');
+  await w.getByRole('slider').nth(0).fill('2');
+  await w.getByRole('slider').nth(1).fill('1');
+  await expect(w.getByTestId('rt-e1')).toContainText('= 3');
+  await expect(w.getByTestId('rt-e2')).toContainText('= 4');
+  await expect(w.getByTestId('rt-status')).toContainText('Hit!');
+  // every target can be solved with "Show a solution"
+  for (let i = 0; i < 5; i++) {
+    await w.getByTestId('rt-reveal').click();
+    await expect(w.getByTestId('rt-status')).toContainText('Hit!');
+    await w.getByTestId('rt-next').click();
+    await expect(w.getByTestId('rt-status')).toContainText('Not there yet');
+  }
+  expect(errors).toEqual([]);
+});
+
+test('P1.B2 reach-the-target game: labels stay inside the plot for every target', async ({ page }) => {
+  await page.goto(VO);
+  const w = page.locator('.reach-widget');
+  await ready(w);
+  for (let i = 0; i < 5; i++) {
+    for (const [c, d] of [['0', '0'], ['2.5', '2.5'], ['-2.5', '-2.5'], ['2.5', '-2.5']]) {
+      await w.getByRole('slider').nth(0).fill(c);
+      await w.getByRole('slider').nth(1).fill(d);
+      const bad = await w.evaluate((el) => {
+        const svg = el.querySelector('svg')!.getBoundingClientRect();
+        const nums = [...el.querySelectorAll('.axes text')].map((t) => t.getBoundingClientRect());
+        return [...el.querySelectorAll('text.lbl')].flatMap((t) => {
+          const r = t.getBoundingClientRect();
+          const out: string[] = [];
+          if (r.left < svg.left - 0.5 || r.right > svg.right + 0.5 || r.top < svg.top - 0.5 || r.bottom > svg.bottom + 0.5) out.push(`${t.textContent} outside`);
+          if (nums.some((n) => r.left < n.right && r.right > n.left && r.top < n.bottom && r.bottom > n.top)) out.push(`${t.textContent} on an axis number`);
+          return out;
+        });
+      });
+      expect(bad, `target ${i}, c=${c}, d=${d}`).toEqual([]);
+    }
+    await w.getByTestId('rt-next').click();
+  }
+});
+
+test('P1.B2 interpolation widget: t = 0.25, 0.5, and beyond the ends', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(VO);
+  const w = page.locator('.lerp-widget');
+  await ready(w);
+  // a = (−3, −1), b = (3, 2), t = 0.25 → (−1.5, −0.25)
+  await expect(w.getByTestId('lp-result')).toContainText('p = (−1.5, −0.25)');
+  await w.getByTestId('lp-half').click();
+  await expect(w.getByTestId('lp-result')).toContainText('p = (0, 0.5)');
+  await expect(w.getByTestId('lp-status')).toContainText('average');
+  await w.getByRole('slider').fill('1.5');
+  await expect(w.getByTestId('lp-result')).toContainText('p = (6, 3.5)');
+  await expect(w.getByTestId('lp-status')).toContainText('past b');
+  await w.getByRole('slider').fill('-0.5');
+  await expect(w.getByTestId('lp-result')).toContainText('p = (−6, −2.5)');
+  // labels stay inside the plot and off the axis numbers
+  for (const t of ['-0.5', '0', '0.25', '0.5', '1', '1.5']) {
+    await w.getByRole('slider').fill(t);
+    const bad = await w.evaluate((el) => {
+      const svg = el.querySelector('svg')!.getBoundingClientRect();
+      const nums = [...el.querySelectorAll('.axes text')].map((n) => n.getBoundingClientRect());
+      return [...el.querySelectorAll('text.lbl')].flatMap((l) => {
+        const r = l.getBoundingClientRect();
+        const out: string[] = [];
+        if (r.left < svg.left - 0.5 || r.right > svg.right + 0.5 || r.top < svg.top - 0.5 || r.bottom > svg.bottom + 0.5) out.push(`${l.textContent} outside`);
+        if (nums.some((n) => r.left < n.right && r.right > n.left && r.top < n.bottom && r.bottom > n.top)) out.push(`${l.textContent} on an axis number`);
+        return out;
+      });
+    });
+    expect(bad, `t=${t}`).toEqual([]);
+  }
+  expect(errors).toEqual([]);
+});
+
+test('P1.B2 NumPy cell shows entry-by-entry addition and the list pitfall', async ({ page }) => {
+  test.skip(!process.env.NETWORK_TESTS, 'Downloads ~9 MB from a CDN; set NETWORK_TESTS=1 to run.');
+  await page.goto(VO);
+  const runner = page.locator('.runner').first();
+  await ready(runner);
+  await runner.getByRole('button', { name: /Run/ }).click();
+  await expect(runner.locator('.runner-out')).toContainText('a + b      = [4. 3.]', { timeout: 90_000 });
+  await expect(runner.locator('.runner-out')).toContainText('could not be broadcast together');
+  await expect(runner.locator('.runner-out')).toContainText('list + list = [1, 2, 3, 4]');
 });

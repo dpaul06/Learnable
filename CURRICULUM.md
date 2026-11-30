@@ -48,10 +48,10 @@ Principle: every math lesson **starts** with a **"Why this matters for machine l
 | P1.B1 | Scalars, vectors and spaces | Vectors as arrows, as lists, as points; dimension | 🎛️ Drag a 2D/3D arrow and watch its coordinates update |
 | P1.B2 | Vector operations | Addition, scaling, linear combinations | 🎛️ Tip-to-tail addition, scaled with sliders |
 | P1.B3 | Dot product and cosine similarity | Projection, angle, similarity | 🎛️ Two arrows, live dot product and angle, projection shadow |
-| P1.B4 | Norms and distances | L1, L2, L∞, unit balls, Euclidean vs. Manhattan | 🎞️ Unit "circles" morphing from L1 to L∞ |
+| P1.B4 | Norms and distances | L1, L2, L∞, unit balls, Euclidean vs. Manhattan, triangle inequality | 🎞️ Unit "circles" morphing from L1 to L∞ |
 | P1.B5 | Matrices as data and as transformations | Rows as samples, matrices as functions that warp space | 🎛️ 2D grid that warps as you edit the 4 matrix entries |
 | P1.B6 | Matrix multiplication | Row×column, composition of transformations, shapes `(m×n)(n×p)` | 🎞️ Row sliding across column; 🎛️ shape checker |
-| P1.B7 | Span, independence, basis and rank | Redundant directions, dimension of the output | 🎛️ Two vectors whose span collapses to a line when they align |
+| P1.B7 | Span, independence, basis and rank | Redundant directions, dimension of the output; the formal vector-space definition and subspaces | 🎛️ Two vectors whose span collapses to a line when they align |
 | P1.B8 | The determinant | Area/volume scaling, sign = orientation flip, det = 0 means squashing | 🎛️ Unit square's area changing as the grid warps |
 | P1.B9 | Inverse and linear systems | Undoing a transformation, solving Ax = b, when no inverse exists | 🎞️ Transform then inverse-transform the grid |
 | P1.B10 | Transpose, symmetric and orthogonal matrices | Rotations and reflections preserve length | 🎛️ Rotation matrix with angle slider |
