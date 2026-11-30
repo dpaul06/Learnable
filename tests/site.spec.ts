@@ -3805,3 +3805,241 @@ test('P1.B15 lesson: the NumPy cell reproduces the worked numbers', async ({ pag
   await expect(cell.locator('.runner-out')).toContainText('scores: [[1, 1, 0], [3, 4, 1], [2, 3, 1]]');
   await expect(cell.locator('.runner-out')).toContainText('Q per head: (2, 2, 3, 4)');
 });
+
+// ---------- P1.C1 Rates of change and the derivative ----------
+const RC = '/math/calculus/rates-of-change-and-the-derivative/';
+
+test('P1.C1 zoom widget: secant, derivative and difference for x², h on both sides', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(RC);
+  const w = page.locator('.zt-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  await expect(w.getByTestId('zt-fn')).toHaveText('f(x) = x²');
+  await expect(w.getByTestId('zt-secant')).toContainText('= 3');
+  await expect(w.getByTestId('zt-deriv')).toContainText('= 2');
+  await expect(w.getByTestId('zt-diff')).toContainText('= 1');
+  await expect(w.getByTestId('zt-status')).toHaveAttribute('data-state', 'curved');
+  await s.nth(2).fill('4'); // h = 0.1
+  await expect(w.getByTestId('zt-secant')).toContainText('= 2.1');
+  await expect(w.getByTestId('zt-diff')).toContainText('= 0.1');
+  await w.getByTestId('zt-left').click();
+  await expect(w.getByTestId('zt-secant')).toContainText('= 1.9');
+  await w.getByTestId('zt-right').click();
+  await s.nth(2).fill('10'); // h = 1e-6
+  await expect(w.getByTestId('zt-secant')).toContainText('= 2.000001');
+  // the secant and the tangent are long, visible lines at the default view
+  await s.nth(2).fill('1');
+  for (const id of ['zt-tangent', 'zt-secant-line']) {
+    const bb = await w.getByTestId(id).boundingBox();
+    expect(Math.hypot(bb!.width, bb!.height), id).toBeGreaterThan(120);
+  }
+  expect(errors).toEqual([]);
+});
+
+test('P1.C1 zoom widget: smooth curves straighten when zoomed, corners do not', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(RC);
+  const w = page.locator('.zt-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const st = w.getByTestId('zt-status');
+  await expect(st).toHaveAttribute('data-state', 'curved');
+  await s.nth(1).fill('4');
+  await expect(st).toHaveAttribute('data-state', 'straight');
+  await expect(w.getByTestId('zt-view')).toContainText('zoom ×10000');
+  await s.nth(1).fill('6');
+  await expect(st).toHaveAttribute('data-state', 'straight');
+  // |x| at 0: the corner stays at every zoom, no derivative, one-sided slopes shown
+  await w.getByTestId('zt-p-abs').click();
+  for (const z of ['0', '3', '6']) {
+    await s.nth(1).fill(z);
+    await expect(st).toHaveAttribute('data-state', 'nodiff');
+    await expect(w.getByTestId('zt-deriv')).toContainText('does not exist');
+    await expect(w.getByTestId('zt-diff')).toContainText('not defined');
+    await expect(w.getByTestId('zt-tangent')).toHaveCount(0);
+    await expect(w.getByTestId('zt-half-left')).toHaveCount(1);
+    await expect(w.getByTestId('zt-half-right')).toHaveCount(1);
+  }
+  // away from the corner |x| straightens once the corner is out of the view
+  await s.nth(0).fill('0.05');
+  await s.nth(1).fill('0');
+  await expect(st).toHaveAttribute('data-state', 'curved');
+  await expect(st).toContainText('corner at x = 0 is inside this view');
+  await s.nth(1).fill('4');
+  await expect(st).toHaveAttribute('data-state', 'straight');
+  await expect(w.getByTestId('zt-deriv')).toContainText('= 1');
+  expect(errors).toEqual([]);
+});
+
+test('P1.C1 zoom widget: non-differentiable presets at 0 (corner, ReLU, jump, vertical tangent)', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(RC);
+  const w = page.locator('.zt-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const sec = w.getByTestId('zt-secant');
+  const st = w.getByTestId('zt-status');
+  await w.getByTestId('zt-p-abs').click();
+  await expect(sec).toContainText('= 1');
+  await w.getByTestId('zt-left').click();
+  await expect(sec).toContainText('= −1');
+  await w.getByTestId('zt-p-relu').click();
+  await w.getByTestId('zt-left').click();
+  await expect(sec).toContainText('= 0');
+  await expect(w.getByTestId('zt-deriv')).toContainText('slope from the right 1, from the left 0');
+  await w.getByTestId('zt-right').click();
+  await expect(sec).toContainText('= 1');
+  await w.getByTestId('zt-p-step').click();
+  await expect(st).toContainText('jumps');
+  await expect(sec).toContainText('= 0');
+  await w.getByTestId('zt-left').click();
+  await s.nth(2).fill('10'); // h = -1e-6: the secant slope is 1/|h|
+  await expect(sec).toContainText('= 1×10⁶');
+  await w.getByTestId('zt-p-cbrt').click();
+  await s.nth(2).fill('10');
+  await expect(st).toContainText('vertical');
+  await expect(sec).toContainText('= 10000');
+  await expect(w.getByTestId('zt-deriv')).toContainText('does not exist');
+  // the same functions away from 0 do have derivatives
+  await w.getByTestId('zt-p-step').click();
+  await s.nth(0).fill('1');
+  await expect(w.getByTestId('zt-deriv')).toContainText('= 0');
+  await w.getByTestId('zt-p-relu').click();
+  await s.nth(0).fill('-1');
+  await expect(w.getByTestId('zt-deriv')).toContainText('= 0');
+  await s.nth(0).fill('1');
+  await expect(w.getByTestId('zt-deriv')).toContainText('= 1');
+  expect(errors).toEqual([]);
+});
+
+test('P1.C1 zoom widget: e^x slope equals its value, sigmoid slopes match the lesson', async ({ page }) => {
+  await page.goto(RC);
+  const w = page.locator('.zt-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  await w.getByTestId('zt-p-exp').click();
+  await expect(w.getByTestId('zt-deriv')).toContainText('= 2.71828');
+  await expect(w.getByTestId('zt-point')).toContainText('f(a) = 2.71828');
+  await w.getByTestId('zt-p-sig').click();
+  await expect(w.getByTestId('zt-deriv')).toContainText('= 0.1049935');
+  await s.nth(2).fill('6'); // h = 0.01
+  await expect(w.getByTestId('zt-secant')).toContainText('= 0.104594');
+  await s.nth(0).fill('6');
+  await expect(w.getByTestId('zt-deriv')).toContainText('= 0.0024665');
+  await w.getByTestId('zt-p-sin').click();
+  await expect(w.getByTestId('zt-deriv')).toContainText('= 0.540302');
+});
+
+test('P1.C1 zoom widget: labels stay inside the plot and apart at extreme settings, no NaN, page not wider', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(RC);
+  const w = page.locator('.zt-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const check = async (what: string) => {
+    expect(await badLabels(w), what).toEqual([]);
+    expect(await w.evaluate((el) => /NaN|undefined/.test(el.textContent ?? '')), `${what}: NaN`).toBe(false);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth), `${what}: width`).toBeLessThanOrEqual(0);
+  };
+  for (const k of ['sq', 'sin', 'exp', 'sig', 'abs', 'relu', 'cbrt', 'step']) {
+    await w.getByTestId(`zt-p-${k}`).click();
+    for (const z of ['0', '2.25', '6']) {
+      await s.nth(1).fill(z);
+      for (const h of ['0', '1', '9', '10']) {
+        await s.nth(2).fill(h);
+        for (const side of ['zt-right', 'zt-left']) {
+          await w.getByTestId(side).click();
+          await check(`${k} zoom ${z} h ${h} ${side}`);
+        }
+      }
+    }
+    for (const a of ['-3', '0.05', '3']) {
+      await s.nth(0).fill(a);
+      await s.nth(1).fill('1');
+      await check(`${k} a ${a}`);
+    }
+  }
+  expect(errors).toEqual([]);
+});
+
+test('P1.C1 finite-difference explorer: x³ at 1 matches the lesson table', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(RC);
+  const w = page.locator('.fd-widget');
+  await ready(w);
+  const k = w.getByRole('slider');
+  await expect(w.getByTestId('fd-true')).toContainText('= 3');
+  // default k = 2
+  await expect(w.getByTestId('fd-fw')).toContainText('= 3.0301');
+  await expect(w.getByTestId('fd-ef')).toContainText('3.01×10⁻²');
+  await expect(w.getByTestId('fd-ce')).toContainText('= 3.0001');
+  await expect(w.getByTestId('fd-ec')).toContainText('1×10⁻⁴');
+  await expect(w).toHaveAttribute('data-fw', 'trunc');
+  await expect(w).toHaveAttribute('data-ce', 'trunc');
+  for (const [kk, ef, ec] of [['1', '3.1×10⁻¹', '1×10⁻²'], ['3', '3×10⁻³', '1×10⁻⁶'], ['5', '3×10⁻⁵', '9.74×10⁻¹¹'], ['8', '3.97×10⁻⁹', '7.13×10⁻⁹'], ['10', '2.48×10⁻⁷', '2.48×10⁻⁷'], ['12', '2.67×10⁻⁴', '1×10⁻⁴'], ['14', '2.4×10⁻³', '2.4×10⁻³'], ['16', '3', '1.33×10⁰']]) {
+    await k.fill(kk);
+    await expect(w.getByTestId('fd-ef'), `k=${kk}`).toContainText(`= ${ef}`);
+    await expect(w.getByTestId('fd-ec'), `k=${kk}`).toContainText(`= ${ec}`);
+  }
+  // k = 16: x + h is x; the forward estimate is 0
+  await expect(w.getByTestId('fd-fw')).toContainText('= 0');
+  await expect(w).toHaveAttribute('data-fw', 'lost');
+  await expect(w.getByTestId('fd-status-fw')).toContainText('same number as x');
+  // the U shape: round-off dominates for small h
+  await k.fill('12');
+  await expect(w).toHaveAttribute('data-fw', 'round');
+  await expect(w).toHaveAttribute('data-ce', 'round');
+  await expect(w.getByTestId('fd-status-ce')).toContainText('round-off');
+  // the smallest errors on the plot
+  await expect(w.getByTestId('fd-best')).toContainText('forward 3.97×10⁻⁹ at h = 1×10⁻⁸');
+  await expect(w.getByTestId('fd-best')).toContainText('central 4.98×10⁻¹²');
+  expect(errors).toEqual([]);
+});
+
+test('P1.C1 finite-difference explorer: every function at extreme h, dots inside the plot, no NaN', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(RC);
+  const w = page.locator('.fd-widget');
+  await ready(w);
+  const k = w.getByRole('slider');
+  const exact: Record<string, string> = { cube: '= 3', exp: '= 2.718281828', sin: '= 0.5403023059', sig: '= 0.25' };
+  for (const f of ['cube', 'exp', 'sin', 'sig']) {
+    await w.getByTestId(`fd-f-${f}`).click();
+    await expect(w.getByTestId('fd-true')).toContainText(exact[f]);
+    for (const kk of ['1', '5.5', '8', '16']) {
+      await k.fill(kk);
+      expect(await w.evaluate((el) => /NaN|undefined/.test(el.textContent ?? '')), `${f} ${kk}`).toBe(false);
+      const inside = await w.evaluate((el) => {
+        const svg = el.querySelector('svg')!.getBoundingClientRect();
+        return ['[data-testid=fd-dot-fw]', '[data-testid=fd-dot-ce]'].every((q) => {
+          const r = el.querySelector(q)!.getBoundingClientRect();
+          return r.left >= svg.left - 1 && r.right <= svg.right + 1 && r.top >= svg.top - 1 && r.bottom <= svg.bottom + 1;
+        });
+      });
+      expect(inside, `${f} ${kk}`).toBe(true);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+    }
+  }
+  // sigmoid at 1 (f'' ≠ 0): forward error ≈ 4.5e-5 and central ≈ 5.9e-9 at h = 1e-3, so the two lines are visibly apart
+  await w.getByTestId('fd-f-sig').click();
+  await k.fill('3');
+  await expect(w.getByTestId('fd-ef')).toContainText('= 4.5');
+  await expect(w.getByTestId('fd-ec')).toContainText('= 5.9');
+  expect(errors).toEqual([]);
+});
+
+test('P1.C1 lesson: the NumPy-free cells print the secant slopes and the error table', async ({ page }) => {
+  test.skip(!process.env.NETWORK_TESTS, 'Downloads the Python runtime from a CDN; set NETWORK_TESTS=1 to run.');
+  await page.goto(RC);
+  const a = page.locator('.runner').filter({ hasText: 'secant slopes close in' });
+  await ready(a);
+  await a.getByRole('button', { name: /Run/ }).click();
+  await expect(a.locator('.runner-out')).toContainText('h = 1e-06   slope = 2.000001', { timeout: 90_000 });
+  await expect(a.locator('.runner-out')).toContainText('closed-form slope = 0.104994');
+  const b = page.locator('.runner').filter({ hasText: 'forward and central differences' });
+  await ready(b);
+  await b.getByRole('button', { name: /Run/ }).click();
+  await expect(b.locator('.runner-out')).toContainText('1e-16', { timeout: 90_000 });
+  await expect(b.locator('.runner-out')).toContainText('central difference:   0.5');
+});
