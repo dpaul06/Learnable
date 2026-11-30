@@ -59,6 +59,8 @@ for (const l of lessons()) {
       root.querySelectorAll('pre, code, .katex, script, style, textarea, svg').forEach((el) => el.remove());
       const text = root.textContent ?? '';
       const raw = [...text.matchAll(/\$[^$\s][^$]{0,80}?\$/g)].map((m) => m[0]);
+      // LaTeX-style subscripts typed as plain text, like A_23 or x_{i}.
+      raw.push(...[...text.matchAll(/\b[A-Za-z]_\{?[A-Za-z0-9]+\}?/g)].map((m) => m[0]));
       const errors = [...document.querySelectorAll('.katex-error')].map((el) => el.textContent ?? '');
       // Subscripts and superscripts must be smaller than the formula around them. They are not
       // when the KaTeX stylesheet and the KaTeX that rendered the HTML are different versions.
@@ -1048,4 +1050,147 @@ test('P1.B4 NumPy cells print the norms, the distances and the 2-D ord=1 pitfall
   await second.getByRole('button', { name: /Run/ }).click();
   await expect(second.locator('.runner-out')).toContainText('nearest row: 1', { timeout: 90_000 });
   await expect(second.locator('.runner-out')).toContainText('norm(M, ord=1)    : 6.0');
+});
+
+// ---------- P1.B5 Matrices as data and as transformations ----------
+
+const MT = '/math/linear-algebra/matrices-as-data-and-as-transformations/';
+
+test('P1.B5 data-matrix widget: rows are examples, columns are features, and the transpose swaps them', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(MT);
+  const w = page.locator('.dm-widget');
+  await ready(w);
+  await expect(w.getByTestId('dm-shape')).toContainText('X.shape = (5, 3)');
+  await expect(w.getByTestId('dm-code')).toContainText('X[0] → (120, 3, 15)');
+  await w.getByTestId('dm-feature-0').click();
+  await expect(w.getByTestId('dm-code')).toContainText('X[:, 0] → (120, 85, 150, 60, 95)');
+  await expect(w.getByTestId('dm-meaning')).toContainText('mean is 102');
+  await w.getByTestId('dm-example-1').click();
+  await expect(w.getByTestId('dm-code')).toContainText('X[1] → (85, 2, 40)');
+  // the highlighted cells are exactly one row (3 cells)
+  await expect(w.locator('td.hl')).toHaveCount(3);
+  await w.getByTestId('dm-flip').check();
+  await expect(w.getByTestId('dm-shape')).toContainText('X.T.shape = (3, 5)');
+  await expect(w.getByTestId('dm-code')).toContainText('X.T[:, 1] → (85, 2, 40)');
+  await expect(w.locator('td.hl')).toHaveCount(3);
+  await w.getByTestId('dm-feature-1').click();
+  await expect(w.getByTestId('dm-code')).toContainText('X.T[1] → (3, 2, 4, 1, 3)');
+  await expect(w.locator('td.hl')).toHaveCount(5);
+  expect(errors).toEqual([]);
+});
+
+test('P1.B5 matrix-warp widget: presets, the two ways of computing Ax, and the columns', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(MT);
+  const w = page.locator('.mw-widget');
+  await ready(w);
+  // identity, x = (2, 1)
+  await expect(w.getByTestId('mw-result')).toContainText('Ax = (2, 1)');
+  await expect(w.getByTestId('mw-status')).toContainText('Identity');
+  // at the default the plot is at its closest zoom (half-width 2.5): no axis number beyond 2.5
+  const maxTick = await w.locator('svg').first().evaluate((svg) => Math.max(...[...svg.querySelectorAll('.axes text')].map((t) => Math.abs(parseFloat((t.textContent ?? '0').replace('−', '-'))) || 0)));
+  expect(maxTick).toBeLessThanOrEqual(2.5);
+  await expect(w.getByTestId('mw-grid').locator('line')).toHaveCount(66);
+  const fIdentity = await w.getByTestId('mw-f').getAttribute('points');
+  // the lesson's example: A = (1 2; 3 4), x = (2, 3) gives (8, 18) by rows and by columns
+  const s = w.getByRole('slider');
+  await s.nth(0).fill('1'); await s.nth(1).fill('2'); await s.nth(2).fill('3'); await s.nth(3).fill('4');
+  await w.getByTestId('mw-handle-x').focus();
+  for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowUp'); // y: 1 → 3
+  await expect(w.getByTestId('mw-row1')).toContainText('1×2 + 2×3 = 8');
+  await expect(w.getByTestId('mw-row2')).toContainText('3×2 + 4×3 = 18');
+  await expect(w.getByTestId('mw-combo')).toContainText('2×(1, 3) + 3×(2, 4) = (8, 18)');
+  await expect(w.getByTestId('mw-result')).toContainText('Ax = (8, 18)');
+  await expect(w.getByTestId('mw-det')).toContainText('= 2');
+  // the handles for the two columns sit at (1, 3) and (2, 4)
+  await expect(w.getByTestId('mw-handle-c1')).toHaveAttribute('aria-label', /\(1, 3\)/);
+  await expect(w.getByTestId('mw-handle-c2')).toHaveAttribute('aria-label', /\(2, 4\)/);
+  // presets and their status text
+  await w.getByTestId('mw-shear').click();
+  await expect(w.getByTestId('mw-status')).toContainText('Shear');
+  await expect(w.getByTestId('mw-result')).toContainText('Ax = (5, 3)'); // (1 1; 0 1)(2, 3)
+  await w.getByTestId('mw-rotate').click();
+  await expect(w.getByTestId('mw-status')).toContainText('Rotation by 30°');
+  await w.getByTestId('mw-scale').click();
+  await expect(w.getByTestId('mw-status')).toContainText('Scaling');
+  await w.getByTestId('mw-reflect').click();
+  await expect(w.getByTestId('mw-status')).toContainText('Reflection');
+  expect(await w.getByTestId('mw-f').getAttribute('points')).not.toEqual(fIdentity);
+  // projection squashes the plane: det = 0, and x = (2, 3) lands at (2.5, 2.5)
+  await w.getByTestId('mw-project').click();
+  await expect(w.getByTestId('mw-status')).toContainText('Squashed');
+  await expect(w.getByTestId('mw-det')).toContainText('= 0');
+  await expect(w.getByTestId('mw-result')).toContainText('Ax = (2.5, 2.5)');
+  // dragging a column with the keyboard edits the matrix: back to identity, then column 1 → (2, 0)
+  await w.getByTestId('mw-identity').click();
+  await w.getByTestId('mw-handle-c1').focus();
+  for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowRight');
+  await expect(w.getByTestId('mw-status')).toContainText('Scaling');
+  await expect(w.getByTestId('mw-matrix')).toContainText('2');
+  // a negative-diagonal flip: A11 = A22 = -1 is a half turn
+  await s.nth(0).fill('-1'); await s.nth(3).fill('-1');
+  await expect(w.getByTestId('mw-status')).toContainText('Rotation by 180°');
+  // a = d = -2: a half turn with scaling, not a mirror image
+  await s.nth(0).fill('-2'); await s.nth(3).fill('-2');
+  await expect(w.getByTestId('mw-status')).toContainText('half turn');
+  await expect(w.getByTestId('mw-status')).not.toContainText('flip');
+  await expect(w.getByTestId('mw-status')).toContainText('not mirrored');
+  // a = d = 0.1: a small but invertible matrix is not "squashed"
+  await s.nth(0).fill('0.1'); await s.nth(3).fill('0.1');
+  await expect(w.getByTestId('mw-status')).not.toContainText(/squashed|det = 0/i);
+  await expect(w.getByTestId('mw-status')).toContainText('Scaling');
+  // the Rotate 30° preset says rotation, and the Project preset still says det = 0
+  await w.getByTestId('mw-rotate').click();
+  await expect(w.getByTestId('mw-status')).toContainText('Rotation');
+  await w.getByTestId('mw-project').click();
+  await expect(w.getByTestId('mw-status')).toContainText('det = 0');
+  // the optional tip-to-tail picture draws without errors
+  await w.getByTestId('mw-showcombo').check();
+  expect(errors).toEqual([]);
+});
+
+test('P1.B5 matrix-warp widget: labels stay inside the plot and off the axis numbers, at extreme settings', async ({ page }) => {
+  await page.goto(MT);
+  const w = page.locator('.mw-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const sets: [string, string, string, string][] = [['4', '4', '4', '4'], ['-4', '0', '0', '4'], ['0', '0', '0', '0'], ['0.05', '0', '0', '0.05'], ['4', '-4', '-4', '-4'], ['1', '2', '3', '4']];
+  for (const [a, b, c, d] of sets) {
+    await s.nth(0).fill(a); await s.nth(1).fill(b); await s.nth(2).fill(c); await s.nth(3).fill(d);
+    for (const [key, n] of [['ArrowRight', 8], ['ArrowUp', 8], ['ArrowLeft', 16], ['ArrowDown', 16], ['ArrowRight', 8]] as const) {
+      await w.getByTestId('mw-handle-x').focus();
+      for (let i = 0; i < n; i++) await page.keyboard.press(key);
+      expect(await badLabels(w), `A=(${a},${b};${c},${d}) x moved ${key}`).toEqual([]);
+    }
+  }
+  for (const k of ['mw-project', 'mw-rotate', 'mw-shear', 'mw-scale', 'mw-reflect', 'mw-identity']) {
+    await w.getByTestId(k).click();
+    expect(await badLabels(w), k).toEqual([]);
+  }
+  // the column handles at the corners of their range
+  for (const who of ['c1', 'c2']) {
+    await w.getByTestId(`mw-handle-${who}`).focus();
+    for (const key of ['ArrowRight', 'ArrowUp', 'ArrowLeft', 'ArrowDown']) {
+      for (let i = 0; i < 14; i++) await page.keyboard.press(key);
+      expect(await badLabels(w), `${who} ${key}`).toEqual([]);
+    }
+  }
+});
+
+test('P1.B5 NumPy cells print the data-matrix lines, the Ax lines, the * versus @ trap and the shape error', async ({ page }) => {
+  test.skip(!process.env.NETWORK_TESTS, 'Downloads ~9 MB from a CDN; set NETWORK_TESTS=1 to run.');
+  await page.goto(MT);
+  const runners = page.locator('.runner');
+  const first = runners.nth(0);
+  await ready(first);
+  await first.getByRole('button', { name: /Run/ }).click();
+  await expect(first.locator('.runner-out')).toContainText('X.shape        : (5, 3)', { timeout: 90_000 });
+  await expect(first.locator('.runner-out')).toContainText('X[1] (house 2) : [85  2 40]');
+  const second = runners.nth(1);
+  await ready(second);
+  await second.getByRole('button', { name: /Run/ }).click();
+  await expect(second.locator('.runner-out')).toContainText('A @ x             : [ 8 18]', { timeout: 90_000 });
+  await expect(second.locator('.runner-out')).toContainText('[[ 7 10]');
+  await expect(second.locator('.runner-out')).toContainText('ValueError: matmul: Input operand 1 has a mismatch in its core dimension 0');
 });

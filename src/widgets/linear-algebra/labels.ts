@@ -31,7 +31,8 @@ export function tickRects(s: Scales, x: [number, number], y: [number, number]): 
   return out;
 }
 
-export function placeLabels(items: LabelIn[], s: Scales, avoid: Rect[]): LabelOut[] {
+/** `soft` areas are avoided when some free spot exists, and ignored otherwise. */
+export function placeLabels(items: LabelIn[], s: Scales, avoid: Rect[], soft: Rect[] = []): LabelOut[] {
   const placed: LabelOut[] = [];
   const inset = 4;
   const inside = (r: Rect) => r.l >= s.box.left + inset && r.r <= s.box.right - inset && r.t >= s.box.top + inset && r.b <= s.box.bottom - inset;
@@ -47,10 +48,13 @@ export function placeLabels(items: LabelIn[], s: Scales, avoid: Rect[]): LabelOu
     };
     const offsets = [0, 40, -40, 80, -80, 120, -120, 160, 180].map((d) => (d * Math.PI) / 180);
     let pick: LabelOut | undefined;
-    for (const dist of [14, 24, 36]) {
-      for (const o of offsets) {
-        const c = make(it.ang + o, dist);
-        if (inside(c.rect) && !avoid.some((r) => hit(c.rect, r, 2)) && !placed.some((p) => hit(c.rect, p.rect, 2))) { pick = c; break; }
+    for (const useSoft of soft.length ? [true, false] : [false]) {
+      for (const dist of [14, 24, 36]) {
+        for (const o of offsets) {
+          const c = make(it.ang + o, dist);
+          if (inside(c.rect) && !avoid.some((r) => hit(c.rect, r, 2)) && !(useSoft && soft.some((r) => hit(c.rect, r, 2))) && !placed.some((p) => hit(c.rect, p.rect, 2))) { pick = c; break; }
+        }
+        if (pick) break;
       }
       if (pick) break;
     }
