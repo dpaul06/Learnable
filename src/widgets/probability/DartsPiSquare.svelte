@@ -85,6 +85,13 @@
   });
   const last = $derived(series.length ? series[series.length - 1] : null);
 
+  // The status is read out only when the darts stop arriving, not at every Auto step.
+  let announce = $state('');
+  $effect(() => {
+    const text = summary;
+    if (!autoOn) announce = text;
+  });
+
   function throwDarts(k: number) {
     if (darts.throw(k) > 0) n = darts.n;
     if (n >= MAX_DARTS) stopAuto();
@@ -145,7 +152,9 @@
   </div>
   {#if lite}<p class="widget-hint">Auto-throwing is off in Lite Mode and with reduced motion. Use the buttons.</p>{/if}
 
-  <div class="status" aria-live="polite" data-testid="status">{summary}{#if full}{' '}The limit of {MAX_DARTS.toLocaleString('en-US')} darts is reached. Press New seed or Restart to start again.{/if}</div>
+  <div class="status" data-testid="status">{summary}{#if full}{' '}The limit of {MAX_DARTS.toLocaleString('en-US')} darts is reached. Press New seed or Restart to start again.{/if}</div>
+
+  <div class="sr-only" aria-live="polite">{announce}</div>
 
   <p class="chart-title">The square</p>
   <div class="chart" bind:clientWidth={wArena}>
@@ -221,6 +230,7 @@
 <style>
   .chips { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin: 0.5rem 0.25rem 0; }
   .chips button[aria-pressed='true'] { background: var(--accent); border-color: var(--accent); color: var(--bg); }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .seed { font-size: 0.85rem; color: var(--text-muted); font-family: var(--font-mono); }
   .chart-title { margin: 1rem 0.25rem 0.1rem; font-weight: 600; font-size: 0.9rem; }
   .chart { width: 100%; }
