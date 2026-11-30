@@ -62,7 +62,7 @@
       </button>
     {/snippet}
 
-    {@render part(1, '<b>☰</b> &nbsp; LearnML &nbsp; · &nbsp; Curriculum &nbsp; My progress &nbsp; 🔍 &nbsp; ⚙')}
+    {@render part(1, '<b>☰</b> &nbsp; Learnable &nbsp; · &nbsp; Curriculum &nbsp; My progress &nbsp; 🔍 &nbsp; ⚙')}
     {@render part(2, '<span class="small">Part name › module name</span><br><b class="h">Lesson title</b><br><span class="small">P#.# · 15 min · ●○○ Beginner · Reviewed (date)</span>')}
     {@render part(3, '<b>? Why this matters</b><br><span class="small">One sentence, then real uses with lesson IDs</span>')}
     {@render part(4, '<b>Before this:</b> <span class="link">An earlier lesson</span>')}

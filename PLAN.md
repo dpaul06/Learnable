@@ -530,7 +530,7 @@ Require contributors to agree that their contributions are released under these 
 
 ## 19. Decisions to Make Before Starting
 
-1. **Site name and domain**
+1. **Site name and domain**: name decided, **Learnable** (2026-11-30); domain still to choose
 2. **Svelte or React** for widgets (pick the one you're more comfortable with)
 3. **Language(s)**: English first, and which translation(s) matter most to your audience
 4. **Solo or team**: whether to recruit co-authors or reviewers early

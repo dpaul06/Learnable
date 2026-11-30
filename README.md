@@ -1,4 +1,7 @@
-# LearnMachineLearning
+# Learnable
+
+*Machine learning and deep learning, explained visually, from basic math to LLMs.* (Repository: `LearnMachineLearning`.)
+
 
 A free, visual, mobile-friendly website that teaches machine learning and deep learning, from basic math to advanced LLM concepts, through interactive widgets, animations, diagrams, short videos and clear text.
 
