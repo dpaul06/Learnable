@@ -91,6 +91,21 @@ for (const l of lessons()) {
     expect(width, 'page scrolls sideways: something is too wide').toBeLessThanOrEqual(viewport);
   });
 
+  test(`${l.id}: no display equation is cut off (each fits its box without scrolling)`, async ({ page }) => {
+    await page.goto(l.url, { waitUntil: 'networkidle' });
+    await page.evaluate(() => {
+      document.querySelectorAll('details').forEach((d) => d.setAttribute('open', ''));
+      document.querySelectorAll<HTMLElement>('.tab-panel').forEach((p) => { p.hidden = false; });
+    });
+    // A display equation that is too wide does not widen the page: it scrolls inside its own box,
+    // so on a phone its right end is hidden. Split long equations with aligned or a list instead.
+    const clipped = await page.evaluate(() =>
+      [...document.querySelectorAll<HTMLElement>('main .katex-display')]
+        .filter((e) => e.offsetParent !== null && e.scrollWidth > e.clientWidth + 1)
+        .map((e) => `${e.scrollWidth - e.clientWidth}px too wide: ${(e.querySelector('annotation')?.textContent ?? '').replace(/\s+/g, ' ').slice(0, 90)}`));
+    expect(clipped).toEqual([]);
+  });
+
   test(`${l.id}: inline math stays on one line with the punctuation touching it`, async ({ page }) => {
     await page.goto(l.url, { waitUntil: 'networkidle' });
     // Measure the real layout: a "." or ")" right after a formula must sit on the same line as
