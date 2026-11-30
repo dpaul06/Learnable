@@ -213,6 +213,8 @@ test('P1.D8 sample means: every population and size shows the right predictions,
       else if (ps >= 0.4) await expect(st).toContainText('still lean to the right');
       else if (ps >= 0.15) await expect(st).toContainText('slight lean');
       else if (n <= 2) await expect(st).toContainText('only roughly a bell');
+      else if (name === 'Two humps' && n <= 10) await expect(st).toContainText('still lumpy');
+      else if (pop.skew === 0 && name === 'Fair coin' && n < 10) await expect(st).toContainText('bars are coarse');
       else await expect(st).toContainText('The Gaussian fits well');
     }
   }
@@ -347,4 +349,25 @@ test('P1.D8 Python cells run in the browser', async ({ page }) => {
   const o1 = runners.nth(1).locator('.runner-out');
   await expect(o1).toContainText('100   0.1  0.0352  0.0455   0.2500', { timeout: 90_000 });
   await expect(o1).toContainText('n =   30: above 0.0340, below 0.0140');
+});
+
+test('P1.D8 sample means: the 0.95 prediction is qualified when the means take few values, and two humps stay lumpy until larger n', async ({ page }) => {
+  const { w } = await openMeans(page);
+  const size = (n: string) => w.getByRole('group', { name: /Sample size/ }).getByRole('button', { name: n, exact: true }).click();
+  await w.getByRole('button', { name: 'Uniform', exact: true }).click();
+  await size('2');
+  await expect(w.getByTestId('pred')).toContainText('poor guide');
+  await size('30');
+  await expect(w.getByTestId('pred')).toContainText('Gaussian predicts about 0.95');
+  await w.getByRole('button', { name: 'Fair coin', exact: true }).click();
+  await size('5');
+  await expect(w.getByTestId('pred')).toContainText('poor guide');
+  await w.getByRole('button', { name: 'Two humps', exact: true }).click();
+  for (const n of ['5', '10']) {
+    await size(n);
+    await expect(w.getByTestId('status')).toContainText('still lumpy');
+    await expect(w.getByTestId('status')).not.toContainText('Gaussian fits well');
+  }
+  await size('30');
+  await expect(w.getByTestId('status')).toContainText('The Gaussian fits well');
 });

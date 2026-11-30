@@ -25,6 +25,8 @@
   const predSkew = $derived(pop.skew === null ? NaN : pop.skew / Math.sqrt(n));
   const win = $derived.by<[number, number]>(() => (cauchy || !zoom ? pop.fixed : [mu - 4 * se, mu + 4 * se]));
   const B = $derived(bars(means, n, pop.lattice, win[0], win[1]));
+  // the 0.95 prediction is a poor guide when the means take very few values
+  const coarse = $derived(n <= 2 || (pop.lattice && n < 10));
   const within = $derived.by(() => {
     if (cauchy) return NaN;
     let k = 0;
@@ -58,6 +60,8 @@
     if (predSkew >= 0.4) return ` They still lean to the right (predicted skewness ${fmt(predSkew, 2)}), so the Gaussian is only a rough fit. Try a larger n.`;
     if (predSkew >= 0.15) return ` A slight lean to the right remains (predicted skewness ${fmt(predSkew, 2)}).`;
     if (n <= 2) return ' With so few values in each mean the shape is only roughly a bell.';
+    if (pop.key === 'bimodal' && n <= 10) return ' The humps are averaged only partly: the histogram is still lumpy, with several small peaks, so the Gaussian is a rough fit.';
+    if (pop.lattice && n < 10) return ' The means take only a few values, so the bars are coarse, and the Gaussian is a rough guide.';
     return ' The Gaussian fits well.';
   });
   const status = $derived.by(() => {
@@ -151,7 +155,7 @@
       <span>sd of the means = <b data-testid="sd">{fmt(stats.sd, 3)}</b></span>
       <span>σ/√n = <b data-testid="se">{fmt(se, 3)}</b></span>
       <span>share within μ ± 1.96σ/√n = <b data-testid="within">{fmt(within, 3)}</b></span>
-      <span>Gaussian predicts about <b>0.95</b></span>
+      <span data-testid="pred">{#if coarse}Gaussian says 0.95, a poor guide here (few values){:else}Gaussian predicts about <b>0.95</b>{/if}</span>
       <span>skewness of the means = <b data-testid="skew">{fmt(stats.skew, 2)}</b></span>
       <span>predicted skewness γ/√n = <b data-testid="pskew">{fmt(predSkew, 2)}</b></span>
     {/if}
