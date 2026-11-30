@@ -22,9 +22,9 @@
   const bar = (v: number) => 2 + (98 * Math.log10(v)) / Math.log10(SIZES[SIZES.length - 1]);
 
   const status = $derived.by(() => {
-    if (p.winner === 'reverse') return { state: 'reverse', cls: 'good', text: `Reverse mode wins: ${fmt(m)} pass${m === 1 ? '' : 'es'} against ${fmt(n)}. There are fewer outputs than inputs, which is the usual situation when training a model.` };
-    if (p.winner === 'forward') return { state: 'forward', cls: 'good', text: `Forward mode wins: ${fmt(n)} pass${n === 1 ? '' : 'es'} against ${fmt(m)}. There are fewer inputs than outputs.` };
-    return { state: 'tie', cls: '', text: `A tie in the number of passes (${fmt(n)} each). Other costs then decide: for one input and one output, forward mode needs no stored values, while reverse mode has to keep the forward values.` };
+    if (p.winner === 'reverse') return { state: 'reverse', cls: 'good', text: `Reverse mode needs fewer passes: ${fmt(m)} against ${fmt(n)}. There are fewer outputs than inputs, which is the usual situation when training a model. A reverse pass is a forward sweep plus a backward sweep, so for small n it is a close call; the advantage is clear when n is much larger than m.` };
+    if (p.winner === 'forward') return { state: 'forward', cls: 'good', text: `Forward mode needs fewer passes: ${fmt(n)} against ${fmt(m)}. There are fewer inputs than outputs. For small m it is a close call; the advantage is clear when m is much larger than n.` };
+    return { state: 'tie', cls: '', text: `A tie in the number of passes (${fmt(n)} each). Other costs then decide: for one input and one output, forward mode does not need to keep the history of values for a later sweep, while reverse mode has to keep the forward values.` };
   });
 </script>
 
@@ -74,4 +74,5 @@
   .pc-fill.fin { background: var(--c-neutral); }
   .pc-row b { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
   :global(html[data-lite='true']) .pc-fill { transition: none; }
+  @media (prefers-reduced-motion: reduce) { .pc-fill { transition: none; } }
 </style>
