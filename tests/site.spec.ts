@@ -2174,3 +2174,308 @@ test('P1.B9 NumPy cells print the inverse, solve, singular error and conditionin
   await expect(second.locator('.runner-out')).toContainText('cond of Bn                : 2000', { timeout: 90_000 });
   await expect(second.locator('.runner-out')).toContainText('[-997.0, 1000.0]');
 });
+
+// ---------- P1.B10 Transpose, symmetric and orthogonal matrices ----------
+
+const ORTH = '/math/linear-algebra/transpose-symmetric-and-orthogonal-matrices/';
+
+test('P1.B10 transpose-flip widget: shapes, mirror entries, symmetric and skew statuses, AᵀA', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(ORTH);
+  const w = page.locator('.tf-widget');
+  await ready(w);
+  const a = w.getByTestId('tf-a').getByRole('button');
+  const at = w.getByTestId('tf-at').getByRole('button');
+  // start: the 2x3 matrix of the lesson
+  await expect(a).toHaveCount(6);
+  await expect(at).toHaveCount(6);
+  await expect(w).toContainText('A is 2 × 3');
+  await expect(w).toContainText('Aᵀ is 3 × 2');
+  await expect(w.getByTestId('tf-status')).toContainText('Shape 2 × 3 becomes 3 × 2');
+  await expect(w.getByTestId('tf-status')).toContainText('Not symmetric');
+  // tap the entry 3 (row 1, column 3): it sits at row 3, column 1 of the transpose
+  await a.nth(2).click();
+  await expect(w.getByTestId('tf-sel')).toContainText('entry (row 1, column 3) of A is 3');
+  await expect(w.getByTestId('tf-sel')).toContainText('row 3, column 1');
+  await expect(at.nth(0)).toHaveText('1');
+  await expect(at.nth(4)).toHaveText('3'); // transpose row 3, column 1 is cell index 4 in a 3x2 grid ... see below
+  await expect(at.nth(4)).toHaveAttribute('aria-pressed', 'true');
+  // tapping in the transpose selects the same entry
+  await at.nth(1).click();
+  await expect(w.getByTestId('tf-sel')).toContainText('entry (row 2, column 1) of A is 4');
+  // plus and minus change the entry
+  await w.getByTestId('tf-plus').click();
+  await expect(w.getByTestId('tf-sel')).toContainText('of A is 5');
+  await w.getByTestId('tf-minus').click();
+  await w.getByTestId('tf-minus').click();
+  await expect(w.getByTestId('tf-sel')).toContainText('of A is 3');
+  // column vector
+  await w.getByTestId('tf-col').click();
+  await expect(w).toContainText('A is 3 × 1');
+  await expect(w).toContainText('Aᵀ is 1 × 3');
+  await expect(w.getByTestId('tf-status')).toContainText('column vector becomes a row vector');
+  // 3x3: not symmetric, names a pair
+  await w.getByTestId('tf-square').click();
+  await expect(w.getByTestId('tf-status')).toContainText('Not symmetric: for example A₁₂ = 2 but A₂₁ = 4');
+  // symmetric preset, then break it and repair it
+  await w.getByTestId('tf-sym').click();
+  await expect(w.getByTestId('tf-status')).toContainText('Symmetric: Aᵀ = A');
+  await expect(w.getByTestId('tf-status')).toHaveClass(/good/);
+  await a.nth(1).click(); // entry (1,2) = -1
+  await w.getByTestId('tf-plus').click();
+  await expect(w.getByTestId('tf-status')).toContainText('Not symmetric: for example A₁₂ = 0 but A₂₁ = −1');
+  await w.getByTestId('tf-minus').click();
+  await expect(w.getByTestId('tf-status')).toContainText('Symmetric');
+  // changing the mirror entry alone also breaks it, and the entry limit is respected
+  for (let i = 0; i < 12; i++) await w.getByTestId('tf-plus').click();
+  await expect(w.getByTestId('tf-sel')).toContainText('of A is 9');
+  // AᵀA
+  await w.getByTestId('tf-wide').click();
+  await w.getByTestId('tf-gram').check();
+  await expect(w.getByTestId('tf-g').locator('.cell')).toHaveCount(9);
+  await expect(w.getByTestId('tf-gram-line')).toContainText('Entry (1, 2) = 22 and entry (2, 1) = 22');
+  await expect(w.getByTestId('tf-g')).toContainText('45');
+  await w.getByTestId('tf-col').click();
+  await expect(w.getByTestId('tf-gram-line')).toContainText('1 × 1');
+  expect(errors).toEqual([]);
+});
+
+test('P1.B10 transpose-flip widget: a 3x3 matrix made symmetric by hand, and a skew-symmetric one', async ({ page }) => {
+  await page.goto(ORTH);
+  const w = page.locator('.tf-widget');
+  await ready(w);
+  const a = w.getByTestId('tf-a').getByRole('button');
+  const edit = async (cell: number, delta: number) => {
+    await a.nth(cell).click();
+    for (let i = 0; i < Math.abs(delta); i++) await w.getByTestId(delta < 0 ? 'tf-minus' : 'tf-plus').click();
+  };
+  // 1..9: A21 4 -> 2, A31 7 -> 3, A32 8 -> 6 makes it symmetric
+  await w.getByTestId('tf-square').click();
+  await edit(3, -2);
+  await edit(6, -4);
+  await expect(w.getByTestId('tf-status')).toContainText('Not symmetric');
+  await edit(7, -2);
+  await expect(w.getByTestId('tf-status')).toContainText('Symmetric: Aᵀ = A');
+  // skew-symmetric: [[0,1,2],[-1,0,3],[-2,-3,0]] (the entries are limited to -9..9)
+  await w.getByTestId('tf-square').click();
+  const deltas = [-1, -1, -1, -5, -5, -3, -9, -11, -9];
+  for (const [i, d] of deltas.entries()) await edit(i, d);
+  await expect(w.getByTestId('tf-status')).toContainText('Skew-symmetric: Aᵀ = −A');
+  // the zero matrix is reported as symmetric
+  for (const [i, v] of [0, 1, 2, -1, 0, 3, -2, -3, 0].entries()) {
+    if (v !== 0) await edit(i, -v);
+  }
+  await expect(w.getByTestId('tf-status')).toContainText('Symmetric: Aᵀ = A');
+});
+
+test('P1.B10 orthogonal-warp widget: rotation keeps lengths, angle and dot product; Q, Qᵀ, QᵀQ and det', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(ORTH);
+  const w = page.locator('.ow-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  // start: rotation by 30 degrees, u = (3, 1), v = (1, 2)
+  await expect(w.getByTestId('ow-matrix')).toContainText(/0\.866\s*−0\.5\s*0\.5\s*0\.866/);
+  await expect(w.getByTestId('ow-transpose')).toContainText(/0\.866\s*0\.5\s*−0\.5\s*0\.866/);
+  await expect(w.getByTestId('ow-product')).toContainText(/1\s*0\s*0\s*1/);
+  await expect(w.getByTestId('ow-isI')).toContainText('QᵀQ equals I');
+  await expect(w.getByTestId('ow-isI')).toContainText('det Q = 1');
+  await expect(w.getByTestId('ow-lengths')).toContainText('‖u‖ = 3.162 → ‖Qu‖ = 3.162');
+  await expect(w.getByTestId('ow-lengths')).toContainText('‖v‖ = 2.236 → ‖Qv‖ = 2.236');
+  await expect(w.getByTestId('ow-angle')).toContainText('45° before → 45° after');
+  await expect(w.getByTestId('ow-dots')).toContainText('u·v = 5 → Qu·Qv = 5');
+  await expect(w.getByTestId('ow-status')).toContainText('Rotation by 30° (det = 1)');
+  await expect(w.getByTestId('ow-status')).toHaveClass(/good/);
+  // the same three numbers at many angles, with and without the mirror
+  for (const refl of [false, true]) {
+    if (refl) await w.getByTestId('ow-reflect').check();
+    for (const ang of ['0', '1', '45', '90', '137', '180', '271', '359', '360']) {
+      await s.nth(0).fill(ang);
+      await expect(w.getByTestId('ow-lengths')).toContainText('‖u‖ = 3.162 → ‖Qu‖ = 3.162');
+      await expect(w.getByTestId('ow-angle')).toContainText('45° before → 45° after');
+      await expect(w.getByTestId('ow-dots')).toContainText('u·v = 5 → Qu·Qv = 5');
+      await expect(w.getByTestId('ow-isI')).toContainText('QᵀQ equals I');
+      await expect(w.getByTestId('ow-isI')).toContainText(refl ? 'det Q = −1' : 'det Q = 1');
+    }
+  }
+  expect(errors).toEqual([]);
+});
+
+test('P1.B10 orthogonal-warp widget: statuses at 0, 90, 180 and 360 degrees and for the reflection', async ({ page }) => {
+  await page.goto(ORTH);
+  const w = page.locator('.ow-widget');
+  await ready(w);
+  const st = w.getByTestId('ow-status');
+  await w.getByTestId('ow-p0').click();
+  await expect(st).toContainText('Q = I (det = 1)');
+  await expect(w.getByTestId('ow-matrix')).toContainText(/1\s*0\s*0\s*1/);
+  await w.getByTestId('ow-p360').click();
+  await expect(st).toContainText('A turn of 360° leaves everything where it is: Q = I');
+  await expect(w.getByTestId('ow-matrix')).toContainText(/1\s*0\s*0\s*1/);
+  await expect(w.getByTestId('ow-matrix')).not.toContainText('−');
+  await w.getByTestId('ow-p180').click();
+  await expect(st).toContainText('Q = −I');
+  await expect(w.getByTestId('ow-matrix')).toContainText(/−1\s*0\s*0\s*−1/);
+  await expect(w.getByTestId('ow-isI')).toContainText('det Q = 1');
+  await w.getByTestId('ow-p90').click();
+  await expect(w.getByTestId('ow-matrix')).toContainText(/0\s*−1\s*1\s*0/);
+  await expect(w.getByTestId('ow-transpose')).toContainText(/0\s*1\s*−1\s*0/);
+  // reflection: mirror line at half the angle, det -1, symmetric matrix, same readouts
+  await w.getByTestId('ow-reflect').check();
+  await expect(st).toContainText('Reflection in the line at 45° (half of 90°)');
+  await expect(st).toContainText('det = −1');
+  await expect(w.getByTestId('ow-matrix')).toContainText(/0\s*1\s*1\s*0/);
+  await expect(w.getByTestId('ow-isI')).toContainText('det Q = −1');
+  await w.getByTestId('ow-p0').click();
+  await expect(st).toContainText('Reflection in the line at 0° (half of 0°)');
+  await expect(w.getByTestId('ow-matrix')).toContainText(/1\s*0\s*0\s*−1/);
+  // the mirror reverses the F: its drawing changes between the rotation and the reflection of the same angle
+  const f0 = await w.getByTestId('ow-f').getAttribute('points');
+  await w.getByTestId('ow-reflect').uncheck();
+  expect(await w.getByTestId('ow-f').getAttribute('points')).not.toEqual(f0);
+});
+
+test('P1.B10 orthogonal-warp widget: any-matrix mode, the name trap and almost-orthogonal matrices', async ({ page }) => {
+  await page.goto(ORTH);
+  const w = page.locator('.ow-widget');
+  await ready(w);
+  const st = w.getByTestId('ow-status');
+  await w.getByTestId('ow-mode-general').click();
+  // starting matrix is not orthogonal: lengths change, QᵀQ differs from I
+  await expect(w.getByTestId('ow-isI')).toContainText('is not I');
+  await expect(st).toContainText('Not orthogonal');
+  await expect(st).toHaveClass(/warn/);
+  await expect(w.getByTestId('ow-lengths')).not.toContainText('‖u‖ = 3.162 → ‖Au‖ = 3.162');
+  // stretch
+  await w.getByTestId('ow-g-stretch').click();
+  await expect(st).toContainText('Not orthogonal');
+  await expect(w.getByTestId('ow-lengths')).toContainText('‖u‖ = 3.162 → ‖Au‖ = 6.021');
+  await expect(w.getByTestId('ow-product')).toContainText(/4\s*0\s*0\s*0\.25/);
+  // perpendicular columns of length sqrt 2: not orthogonal
+  await w.getByTestId('ow-g-perp').click();
+  await expect(st).toContainText('Not orthogonal, although the columns are perpendicular');
+  await expect(st).toContainText('length 1.414, not 1');
+  await expect(w.getByTestId('ow-product')).toContainText(/2\s*0\s*0\s*2/);
+  await expect(w.getByTestId('ow-angle')).toContainText('45° before → 45° after'); // angles kept
+  await expect(w.getByTestId('ow-lengths')).toContainText('‖Au‖ = 4.472');
+  // rotation with rounded entries: almost orthogonal
+  await w.getByTestId('ow-g-rounded').click();
+  await expect(st).toContainText('Almost orthogonal, but not exactly');
+  await expect(st).toContainText('1.003');
+  await expect(w.getByTestId('ow-isI')).toContainText('is not I');
+  // shear changes the angle
+  await w.getByTestId('ow-g-shear').click();
+  await expect(w.getByTestId('ow-angle')).not.toContainText('45° before → 45° after');
+  // an exactly orthogonal matrix entered by hand: the 90 degree rotation
+  const s = w.getByRole('slider');
+  for (const [i, v] of ['0', '-1', '1', '0'].entries()) await s.nth(i).fill(v);
+  await expect(st).toContainText('Orthogonal: AᵀA = I');
+  await expect(st).toContainText('+1: a rotation');
+  await expect(st).toHaveClass(/good/);
+  // a reflection entered by hand
+  for (const [i, v] of ['1', '0', '0', '-1'].entries()) await s.nth(i).fill(v);
+  await expect(st).toContainText('−1: a reflection');
+  // zero matrix and a squash
+  for (let i = 0; i < 4; i++) await s.nth(i).fill('0');
+  await expect(st).toContainText('sends every vector to (0, 0)');
+  await expect(w.getByTestId('ow-angle')).toContainText('undefined');
+  await expect(st).toHaveClass(/bad/);
+  for (const [i, v] of ['1', '2', '0.5', '1'].entries()) await s.nth(i).fill(v);
+  await expect(st).toContainText('squashes the whole plane onto a line');
+  // copy Q: the same rotation, now editable, is orthogonal only up to the 2 decimals of the sliders
+  await w.getByTestId('ow-mode-orth').click();
+  await w.getByTestId('ow-p30').click();
+  await w.getByTestId('ow-copy').click();
+  await expect(w.getByTestId('ow-mode-general')).toHaveAttribute('aria-pressed', 'true');
+  await expect(st).toContainText('Almost orthogonal');
+  // the same copy at 90 degrees is exact
+  await w.getByTestId('ow-mode-orth').click();
+  await w.getByTestId('ow-p90').click();
+  await w.getByTestId('ow-copy').click();
+  await expect(st).toContainText('Orthogonal: AᵀA = I');
+});
+
+test('P1.B10 orthogonal-warp widget: vectors move by keyboard and the readouts follow', async ({ page }) => {
+  await page.goto(ORTH);
+  const w = page.locator('.ow-widget');
+  await ready(w);
+  const hu = w.getByTestId('ow-handle-u');
+  await hu.focus();
+  await page.keyboard.press('ArrowLeft'); // snap grid 0.25: (3, 1) -> (2.75, 1)
+  await expect(w.getByTestId('ow-lengths')).toContainText('‖u‖ = 2.926');
+  await expect(w.getByTestId('ow-lengths')).toContainText('‖Qu‖ = 2.926');
+  // move u onto the origin: lengths 0 and the angle is undefined, never NaN
+  for (let i = 0; i < 11; i++) await page.keyboard.press('ArrowLeft');
+  for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowDown');
+  await expect(w.getByTestId('ow-lengths')).toContainText('‖u‖ = 0 → ‖Qu‖ = 0');
+  await expect(w.getByTestId('ow-angle')).toContainText('undefined');
+  expect(await w.innerText()).not.toContain('NaN');
+});
+
+test('P1.B10 orthogonal-warp widget: labels stay inside the plot at extreme settings', async ({ page }) => {
+  await page.goto(ORTH);
+  const w = page.locator('.ow-widget');
+  await ready(w);
+  const bad = async () => w.evaluate((el) => {
+    const out: string[] = [];
+    for (const svg of el.querySelectorAll('svg')) {
+      const sr = svg.getBoundingClientRect();
+      const nums = [...svg.querySelectorAll('.axes text')].map((t) => t.getBoundingClientRect());
+      const labels = [...svg.querySelectorAll('text.lbl')].map((t) => ({ t: t.textContent, r: t.getBoundingClientRect() }));
+      labels.forEach(({ t, r }, i) => {
+        if (r.left < sr.left - 0.5 || r.right > sr.right + 0.5 || r.top < sr.top - 0.5 || r.bottom > sr.bottom + 0.5) out.push(`${t} outside`);
+        for (const n of nums) if (r.left < n.right && r.right > n.left && r.top < n.bottom && r.bottom > n.top) out.push(`${t} on axis number`);
+        labels.slice(i + 1).forEach((o) => { if (r.left < o.r.right && r.right > o.r.left && r.top < o.r.bottom && r.bottom > o.r.top) out.push(`${t} overlaps ${o.t}`); });
+      });
+    }
+    return out;
+  });
+  const s = w.getByRole('slider');
+  for (const refl of [false, true]) {
+    if (refl) await w.getByTestId('ow-reflect').check();
+    for (const ang of ['0', '30', '90', '135', '180', '225', '270', '360']) {
+      await s.nth(0).fill(ang);
+      expect(await bad(), `${refl ? 'reflect ' : ''}${ang}`).toEqual([]);
+    }
+  }
+  // push both vectors into corners, then try big general matrices
+  const hu = w.getByTestId('ow-handle-u');
+  const hv = w.getByTestId('ow-handle-v');
+  await hu.focus();
+  for (let i = 0; i < 24; i++) await page.keyboard.press('ArrowLeft');
+  for (let i = 0; i < 16; i++) await page.keyboard.press('ArrowDown');
+  await hv.focus();
+  for (let i = 0; i < 16; i++) await page.keyboard.press('ArrowRight');
+  for (let i = 0; i < 16; i++) await page.keyboard.press('ArrowUp');
+  expect(await bad(), 'corners').toEqual([]);
+  await w.getByTestId('ow-mode-general').click();
+  for (const v of [['2', '2', '2', '2'], ['-2', '2', '2', '2'], ['2', '-2', '-2', '-2'], ['0', '0', '0', '0'], ['1', '2', '0.5', '1'], ['2', '0', '0', '0.01'], ['0', '-1', '1', '0']]) {
+    for (let i = 0; i < 4; i++) await s.nth(i).fill(v[i]);
+    expect(await bad(), v.join(',')).toEqual([]);
+  }
+  for (const k of ['ow-g-stretch', 'ow-g-shear', 'ow-g-perp', 'ow-g-rounded']) {
+    await w.getByTestId(k).click();
+    expect(await bad(), k).toEqual([]);
+  }
+});
+
+test('P1.B10 NumPy cells print the transpose, symmetric, orthogonal and QR lines', async ({ page }) => {
+  test.skip(!process.env.NETWORK_TESTS, 'Downloads ~9 MB from a CDN; set NETWORK_TESTS=1 to run.');
+  await page.goto(ORTH);
+  const runners = page.locator('.runner');
+  const first = runners.nth(0);
+  await ready(first);
+  await first.getByRole('button', { name: /Run/ }).click();
+  await expect(first.locator('.runner-out')).toContainText('(AB)^T == B^T A^T : True', { timeout: 90_000 });
+  await expect(first.locator('.runner-out')).toContainText('symmetric?   : True');
+  await expect(first.locator('.runner-out')).toContainText('(Ax).g       : -2   x.(A^T g) : -2');
+  await expect(first.locator('.runner-out')).toContainText('v.T.shape    : (3,)');
+  const second = runners.nth(1);
+  await ready(second);
+  await second.getByRole('button', { name: /Run/ }).click();
+  await expect(second.locator('.runner-out')).toContainText('Q^T Q = I     : True', { timeout: 90_000 });
+  await expect(second.locator('.runner-out')).toContainText('inv(Q) = Q.T  : True');
+  await expect(second.locator('.runner-out')).toContainText('lengths       : 3.162 -> 3.162');
+  await expect(second.locator('.runner-out')).toContainText('T T^T = I     : False');
+  await expect(second.locator('.runner-out')).toContainText('QR: Q^T Q = I : True');
+});

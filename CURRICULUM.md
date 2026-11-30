@@ -205,7 +205,7 @@ This is the heart of the site. Lessons P4.7–P4.9 (backprop, then building an a
 | P4.9 | Build an autograd engine from scratch | A `Value` class, topological sort, backward() | 💻 ~100 lines of Python, run in browser |
 | P4.10 | Build an MLP from scratch (NumPy) | Train on MNIST digits without a framework | 💻 Colab; 🎛️ draw a digit, see the prediction |
 | P4.11 | Universal approximation | Building any function from ReLU bumps | 🎛️ Add neurons; approximation improves |
-| P4.12 | Weight initialization | Symmetry breaking, Xavier/Glorot, He/Kaiming | 🎛️ Activation histograms per layer for each init |
+| P4.12 | Weight initialization | Symmetry breaking, Xavier/Glorot, He/Kaiming, orthogonal initialization | 🎛️ Activation histograms per layer for each init |
 | P4.13 | Optimizers | SGD, momentum, Nesterov, AdaGrad, RMSProp, Adam, AdamW | 🎛️ Optimizer race on a loss surface |
 | P4.14 | Learning-rate schedules | Step decay, warmup, cosine, one-cycle, LR range test | 🎛️ Schedule designer + loss curve |
 | P4.15 | Batch size and training dynamics | Noise, generalization, gradient accumulation | 🎛️ Batch-size slider on loss curves |
