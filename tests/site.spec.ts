@@ -860,3 +860,192 @@ test('P1.B2 NumPy cell shows entry-by-entry addition and the list pitfall', asyn
   await expect(runner.locator('.runner-out')).toContainText('could not be broadcast together');
   await expect(runner.locator('.runner-out')).toContainText('list + list = [1, 2, 3, 4]');
 });
+
+// ---------------------------------------------------------------------------------------------
+// P1.B4 Norms and distances
+const ND = '/math/linear-algebra/norms-and-distances/';
+
+/** Names of labels (text.lbl) that leave the plot, sit on an axis number, or overlap each other. */
+async function badLabels(w: Locator) {
+  return w.evaluate((el) => {
+    const svg = el.querySelector('svg')!.getBoundingClientRect();
+    const nums = [...el.querySelectorAll('.axes text')].map((t) => t.getBoundingClientRect());
+    const labels = [...el.querySelectorAll('text.lbl')].map((t) => ({ t: t.textContent, r: t.getBoundingClientRect() }));
+    const out: string[] = [];
+    labels.forEach(({ t, r }, i) => {
+      if (r.left < svg.left - 0.5 || r.right > svg.right + 0.5 || r.top < svg.top - 0.5 || r.bottom > svg.bottom + 0.5) out.push(`${t} outside the plot`);
+      for (const n of nums) if (r.left < n.right && r.right > n.left && r.top < n.bottom && r.bottom > n.top) out.push(`${t} overlaps an axis number`);
+      labels.slice(i + 1).forEach((o) => {
+        if (r.left < o.r.right && r.right > o.r.left && r.top < o.r.bottom && r.bottom > o.r.top) out.push(`${t} overlaps ${o.t}`);
+      });
+    });
+    return out;
+  });
+}
+
+test('P1.B4 unit-ball widget: norms of v, p slider stops, inside/on/outside, p below 1', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(ND);
+  const w = page.locator('.nb-widget');
+  await ready(w);
+  // v = (0.75, 0.5): L1 1.25, L2 0.901, L∞ 0.75; the slider starts at p = 2
+  await expect(w.getByTestId('nb-n1')).toContainText('= 1.25');
+  await expect(w.getByTestId('nb-n2')).toContainText('= 0.901');
+  await expect(w.getByTestId('nb-ninf')).toContainText('= 0.75');
+  await expect(w.getByTestId('nb-np')).toContainText('p = 2: norm of v = 0.901');
+  await expect(w.getByTestId('nb-status')).toContainText('inside the unit ball');
+  await w.getByTestId('nb-l1').click();
+  await expect(w.getByTestId('nb-np')).toContainText('p = 1: norm of v = 1.25');
+  await expect(w.getByTestId('nb-status')).toContainText('outside the unit ball');
+  // the L1 ball is a diamond: 4 corners
+  await expect(w.getByTestId('nb-ball')).toHaveAttribute('points', /^(\S+ ){3}\S+$/);
+  // move the tip to (0.5, 0.5) with the keyboard: exactly on the L1 ball
+  await w.getByTestId('nb-handle').focus();
+  await page.keyboard.press('ArrowLeft');
+  await expect(w.getByTestId('nb-n1')).toContainText('= 1');
+  await expect(w.getByTestId('nb-status')).toContainText('exactly 1');
+  await w.getByTestId('nb-l2').click();
+  await expect(w.getByTestId('nb-status')).toContainText('inside the unit ball');
+  await w.getByTestId('nb-linf').click();
+  await expect(w.getByTestId('nb-np')).toContainText('p = ∞: norm of v = 0.5');
+  await expect(w.getByRole('slider')).toHaveValue('100');
+  // the L∞ ball is a square: 4 corners
+  await expect(w.getByTestId('nb-ball')).toHaveAttribute('points', /^(\S+ ){3}\S+$/);
+  // p below 1 only after ticking the box; then a warning about not being a norm
+  await expect(w.getByRole('slider')).toHaveAttribute('min', '0');
+  await w.getByTestId('nb-low').check();
+  await expect(w.getByRole('slider')).toHaveAttribute('min', '-100');
+  await w.getByRole('slider').fill('-100');
+  await expect(w.getByTestId('nb-np')).toContainText('p = 0.5');
+  await expect(w.getByTestId('nb-status')).toContainText('not a true norm');
+  await w.getByTestId('nb-low').uncheck();
+  await expect(w.getByRole('slider')).toHaveValue('0');
+  expect(errors).toEqual([]);
+});
+
+test('P1.B4 unit-ball widget: label stays inside the plot at extreme positions and for every p', async ({ page }) => {
+  await page.goto(ND);
+  const w = page.locator('.nb-widget');
+  await ready(w);
+  await w.getByTestId('nb-handle').focus();
+  for (const [key, n] of [['ArrowRight', 8], ['ArrowUp', 8], ['ArrowLeft', 16], ['ArrowDown', 16], ['ArrowRight', 16]] as const) {
+    for (let i = 0; i < n; i++) await page.keyboard.press(key);
+    for (const s of ['0', '50', '100']) {
+      await w.getByRole('slider').fill(s);
+      expect(await badLabels(w), `${key} p-slider ${s}`).toEqual([]);
+    }
+  }
+});
+
+test('P1.B4 triangle-inequality widget: detour vs direct path for each norm and preset', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(ND);
+  const w = page.locator('.ti-widget');
+  await ready(w);
+  // a = (3, 0), b = (0, 4): detour 7, direct 5
+  await expect(w.getByTestId('ti-na')).toContainText('= 3');
+  await expect(w.getByTestId('ti-nb')).toContainText('= 4');
+  await expect(w.getByTestId('ti-detour')).toContainText('= 7');
+  await expect(w.getByTestId('ti-direct')).toContainText('= 5');
+  await expect(w.getByTestId('ti-status')).toContainText('shorter by 2');
+  // L1: equal (7 = 7), vectors not parallel
+  await w.getByTestId('ti-l1').click();
+  await expect(w.getByTestId('ti-direct')).toContainText('= 7');
+  await expect(w.getByTestId('ti-status')).toContainText('Equal here');
+  // L∞: direct 4
+  await w.getByTestId('ti-linf').click();
+  await expect(w.getByTestId('ti-direct')).toContainText('= 4');
+  await w.getByTestId('ti-l2').click();
+  // same direction: equality
+  await w.getByTestId('ti-same').click();
+  await expect(w.getByTestId('ti-status')).toContainText('Equal: a and b point the same way');
+  // opposite: direct path much shorter (4.743 − 1.581 = 3.162)
+  await w.getByTestId('ti-opp').click();
+  await expect(w.getByTestId('ti-direct')).toContainText('= 1.581');
+  await expect(w.getByTestId('ti-status')).toContainText('shorter by 3.162');
+  // keyboard: moving the tip of a changes the readout
+  await w.getByTestId('ti-handle-a').focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(w.getByTestId('ti-na')).toContainText('‖a‖ = 3.64');
+  expect(errors).toEqual([]);
+});
+
+test('P1.B4 triangle-inequality widget: labels stay inside the plot at extreme positions', async ({ page }) => {
+  await page.goto(ND);
+  const w = page.locator('.ti-widget');
+  await ready(w);
+  const corners: [string, string][] = [['ArrowRight', 'ArrowUp'], ['ArrowLeft', 'ArrowUp'], ['ArrowLeft', 'ArrowDown'], ['ArrowRight', 'ArrowDown']];
+  for (const [h1, h2] of corners) {
+    for (const which of ['a', 'b']) {
+      await w.getByTestId(`ti-handle-${which}`).focus();
+      for (let i = 0; i < 9; i++) await page.keyboard.press(h1);
+      for (let i = 0; i < 9; i++) await page.keyboard.press(h2);
+    }
+    for (const n of ['l1', 'l2', 'linf']) {
+      await w.getByTestId(`ti-${n}`).click();
+      expect(await badLabels(w), `${h1} ${h2} ${n}`).toEqual([]);
+    }
+  }
+});
+
+test('P1.B4 nearest-point widget: the three norms pick different points, and ties are all marked', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(ND);
+  const w = page.locator('.np-widget');
+  await ready(w);
+  // q = (0, 0): nearest is A by L1, C by L2 and B by L∞
+  await expect(w.getByTestId('np-near-l1')).toHaveText('A');
+  await expect(w.getByTestId('np-near-l2')).toHaveText('C');
+  await expect(w.getByTestId('np-near-linf')).toHaveText('B');
+  await expect(w.getByTestId('np-status')).toContainText('disagree');
+  await expect(w.getByTestId('np-row-l2')).toContainText('3.16');
+  await expect(w.getByTestId('np-row-linf')).toContainText('2.5');
+  // the ball around q that touches the nearest point has the right number of corners (L1 diamond)
+  await w.getByTestId('np-show-l1').click();
+  await expect(w.getByTestId('np-ball')).toHaveAttribute('points', /^(\S+ ){3}\S+$/);
+  await w.getByTestId('np-show-l2').click();
+  // move q to (3, 3) by keyboard: all three agree on A
+  await w.getByTestId('np-handle').focus();
+  for (let i = 0; i < 6; i++) await page.keyboard.press('ArrowRight');
+  for (let i = 0; i < 6; i++) await page.keyboard.press('ArrowUp');
+  await expect(w.getByTestId('np-near-l1')).toHaveText('A');
+  await expect(w.getByTestId('np-near-l2')).toHaveText('A');
+  await expect(w.getByTestId('np-near-linf')).toHaveText('A');
+  await expect(w.getByTestId('np-status')).toContainText('All three norms agree');
+  // q = (1, −1): L∞ prefers D while L1 and L2 prefer A
+  for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowLeft');
+  for (let i = 0; i < 8; i++) await page.keyboard.press('ArrowDown');
+  await expect(w.getByTestId('np-near-l1')).toHaveText('A');
+  await expect(w.getByTestId('np-near-l2')).toHaveText('A');
+  await expect(w.getByTestId('np-near-linf')).toHaveText('D');
+  expect(errors).toEqual([]);
+});
+
+test('P1.B4 nearest-point widget: labels stay inside the plot, even in the corners', async ({ page }) => {
+  await page.goto(ND);
+  const w = page.locator('.np-widget');
+  await ready(w);
+  await w.getByTestId('np-handle').focus();
+  for (const [key, n] of [['ArrowRight', 9], ['ArrowUp', 9], ['ArrowLeft', 18], ['ArrowDown', 18], ['ArrowRight', 18], ['ArrowUp', 18], ['ArrowLeft', 9]] as const) {
+    for (let i = 0; i < n; i++) {
+      await page.keyboard.press(key);
+      if (i % 3 === 0) expect(await badLabels(w), `${key} ${i}`).toEqual([]);
+    }
+  }
+});
+
+test('P1.B4 NumPy cells print the norms, the distances and the 2-D ord=1 pitfall', async ({ page }) => {
+  test.skip(!process.env.NETWORK_TESTS, 'Downloads ~9 MB from a CDN; set NETWORK_TESTS=1 to run.');
+  await page.goto(ND);
+  const runners = page.locator('.runner');
+  const first = runners.nth(0);
+  await ready(first);
+  await first.getByRole('button', { name: /Run/ }).click();
+  await expect(first.locator('.runner-out')).toContainText('L2   : 5.0', { timeout: 90_000 });
+  await expect(first.locator('.runner-out')).toContainText('triangle: 5.0 <= 7.0');
+  const second = runners.nth(1);
+  await ready(second);
+  await second.getByRole('button', { name: /Run/ }).click();
+  await expect(second.locator('.runner-out')).toContainText('nearest row: 1', { timeout: 90_000 });
+  await expect(second.locator('.runner-out')).toContainText('norm(M, ord=1)    : 6.0');
+});
