@@ -60,10 +60,18 @@ for (const l of lessons()) {
       const text = root.textContent ?? '';
       const raw = [...text.matchAll(/\$[^$\s][^$]{0,80}?\$/g)].map((m) => m[0]);
       const errors = [...document.querySelectorAll('.katex-error')].map((el) => el.textContent ?? '');
-      return { raw, errors };
+      // Subscripts and superscripts must be smaller than the formula around them. They are not
+      // when the KaTeX stylesheet and the KaTeX that rendered the HTML are different versions.
+      const size = (el: Element) => parseFloat(getComputedStyle(el).fontSize);
+      const fullSizeScripts = [...document.querySelectorAll('main .katex .msupsub .mtight')]
+        .filter((el) => size(el) > 0.9 * size(el.closest('.katex')!))
+        .map((el) => el.closest('.katex')!.querySelector('annotation')?.textContent ?? el.textContent ?? '')
+        .slice(0, 5);
+      return { raw, errors, fullSizeScripts };
     });
     expect(problems.raw, 'math that was not rendered (raw $…$ text)').toEqual([]);
     expect(problems.errors, 'math that KaTeX could not parse').toEqual([]);
+    expect(problems.fullSizeScripts, 'subscripts/superscripts shown at full size (KaTeX CSS/JS version mismatch?)').toEqual([]);
   });
 }
 
@@ -577,4 +585,82 @@ test('sigmoid-and-tanh shift widget finds the 0.5 crossing', async ({ page }) =>
   await w.getByRole('slider').nth(1).fill('-3');
   await expect(w.getByTestId('sh-formula')).toContainText('σ(2·z − 3)');
   await expect(w.getByTestId('sh-note')).toContainText('3 / 2 = 1.5');
+});
+
+test('P1.B1 vector widget: keyboard, swap, zero vector and copies', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto('/math/linear-algebra/scalars-vectors-and-spaces/');
+  const w = page.locator('.vec-widget');
+  await ready(w);
+  await expect(w.getByTestId('vv-list')).toContainText('(3, 1)');
+  const tip = w.getByTestId('vv-handle');
+  await tip.focus();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowUp');
+  await expect(w.getByTestId('vv-list')).toContainText('(3.5, 1.5)');
+  await expect(w.getByTestId('vv-arrow')).toContainText('3.5 right, 1.5 up');
+  await expect(w.getByTestId('vv-point')).toContainText('x = 3.5, y = 1.5');
+  await w.getByTestId('vv-swap').click();
+  await expect(w.getByTestId('vv-list')).toContainText('(1.5, 3.5)');
+  await w.getByTestId('vv-zero').click();
+  await expect(w.getByTestId('vv-status')).toContainText('The zero vector');
+  await w.getByRole('button', { name: '(3, 1)', exact: true }).click();
+  await expect(w.getByTestId('vv-copies-note')).toHaveCount(0);
+  await w.getByTestId('vv-copies').check();
+  await expect(w.getByTestId('vv-copies-note')).toContainText('same vector');
+  expect(errors).toEqual([]);
+});
+
+test('P1.B1 vector widget: component labels stay inside the plot, even at the edges', async ({ page }) => {
+  await page.goto('/math/linear-algebra/scalars-vectors-and-spaces/');
+  const w = page.locator('.vec-widget');
+  await ready(w);
+  const tip = w.getByTestId('vv-handle');
+  await tip.focus();
+  // Visit the four far corners (the tip is clamped at ±4.5) and check every label each time.
+  for (const [h, v] of [['ArrowRight', 'ArrowDown'], ['ArrowLeft', 'ArrowDown'], ['ArrowLeft', 'ArrowUp'], ['ArrowRight', 'ArrowUp']]) {
+    for (let i = 0; i < 20; i++) await page.keyboard.press(h);
+    for (let i = 0; i < 20; i++) await page.keyboard.press(v);
+    const out = await w.evaluate((el) => {
+      const svg = el.querySelector('svg')!.getBoundingClientRect();
+      return [...el.querySelectorAll('text.comp')]
+        .map((t) => ({ t: t.textContent, r: t.getBoundingClientRect() }))
+        .filter(({ r }) => r.left < svg.left - 0.5 || r.right > svg.right + 0.5 || r.top < svg.top - 0.5 || r.bottom > svg.bottom + 0.5)
+        .map(({ t }) => t);
+    });
+    expect(out, `labels outside the plot after ${h}+${v}`).toEqual([]);
+  }
+});
+
+test('P1.B1 3-D vector widget updates the list and dimension', async ({ page }) => {
+  await page.goto('/math/linear-algebra/scalars-vectors-and-spaces/');
+  const w = page.locator('.vec3-widget');
+  await ready(w);
+  await expect(w.getByTestId('v3-list')).toContainText('(3, 2, 2.5)');
+  await w.getByRole('slider').nth(0).fill('-1');
+  await w.getByRole('slider').nth(2).fill('4');
+  await expect(w.getByTestId('v3-list')).toContainText('(−1, 2, 4)');
+  await expect(w.getByTestId('v3-dim')).toContainText('ℝ³');
+});
+
+test('P1.B1 pixel widget turns an image into a vector row by row', async ({ page }) => {
+  await page.goto('/math/linear-algebra/scalars-vectors-and-spaces/');
+  const w = page.locator('.pix-widget');
+  await ready(w);
+  await expect(w.getByTestId('pix-list')).toContainText('(0, 1, 0, 1, 1, 1, 0, 1, 0)');
+  await w.getByTestId('pix-cell').nth(0).click();
+  await expect(w.getByTestId('pix-list')).toContainText('(0.5, 1, 0, 1, 1, 1, 0, 1, 0)');
+  await w.getByRole('button', { name: 'Diagonal' }).click();
+  await expect(w.getByTestId('pix-list')).toContainText('(1, 0, 0, 0, 1, 0, 0, 0, 1)');
+  await expect(w.getByTestId('pix-dim')).toContainText('ℝ⁹');
+});
+
+test('P1.B1 NumPy cell shows the shape of a vector', async ({ page }) => {
+  test.skip(!process.env.NETWORK_TESTS, 'Downloads ~9 MB from a CDN; set NETWORK_TESTS=1 to run.');
+  await page.goto('/math/linear-algebra/scalars-vectors-and-spaces/');
+  const runner = page.locator('.runner').first();
+  await ready(runner);
+  await runner.getByRole('button', { name: /Run/ }).click();
+  await expect(runner.locator('.runner-out')).toContainText('shape: (2,)', { timeout: 90_000 });
+  await expect(runner.locator('.runner-out')).toContainText('IndexError');
 });
