@@ -1,4 +1,6 @@
 import katex from 'katex';
+// @ts-expect-error plain JS module
+import { LONG, shownLengthOfHtml } from './rehypeMathNoBreak.mjs';
 
 const escape = (s: string) =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -23,7 +25,8 @@ export function inlineMarkup(text: string): string {
       const close = next.match(/^[.,;:!?)\]”’]+/)?.[0] ?? '';
       if (open) out[out.length - 1] = prev.slice(0, -open.length);
       if (close) parts[i + 1] = next.slice(close.length);
-      out.push(open || close ? `<span class="math-nowrap">${escape(open)}${math}${escape(close)}</span>` : math);
+      const cls = shownLengthOfHtml(math) > LONG ? 'math-nowrap math-long' : 'math-nowrap';
+      out.push(open || close ? `<span class="${cls}">${escape(open)}${math}${escape(close)}</span>` : math);
       continue;
     }
     if (/^`[^`]+`$/.test(part)) {
