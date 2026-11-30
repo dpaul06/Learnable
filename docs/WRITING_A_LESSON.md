@@ -63,7 +63,7 @@ Follow the template in PLAN.md §3. Components available in every lesson without
 | `<KeyIdea>` | The one sentence to remember |
 | `<GoDeeper title="…">` | Derivations and proofs, closed by default |
 | `<ShowsUp>` | Forward links (non-math lessons) |
-| `<Quiz questions={[…]} />` | 3–5 questions; each needs `q`, `options`, `answer` (index) and `explain` (say *why*) |
+| `<Quiz questions={[…]} />` | 3–5 questions; each needs `q`, `options`, `answer` (index, as written) and `explain` (say *why*). Options are shuffled at build time so the right answer isn't always in the same place; add `fixedOrder: true` to a question whose option order matters (e.g. "all of the above"). Never refer to options by letter. |
 | `<AnimLoop src poster description sizeMB />` | A rendered animation loop (see §5) |
 
 Widgets and the Python runner are imported at the top of the MDX file and need `client:visible`:

@@ -225,3 +225,27 @@ test('P0.2 train versus new data: wiggly curve has zero training loss and a wors
   await expect(t.getByTestId('train-loss')).toHaveText('0');
   await expect(t.getByTestId('new-loss')).toHaveText('8.57');
 });
+
+test('P0.3 kinds tabs switch by keyboard and the which-kind game gives feedback', async ({ page }) => {
+  await page.goto('/start/kinds-of-learning/');
+  const k = page.locator('.kinds-widget');
+  await ready(k);
+  await expect(k.locator('.kname')).toContainText('Supervised learning');
+  await k.getByRole('tab', { name: 'Supervised', exact: true }).focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(k.locator('.kname')).toContainText('Unsupervised learning');
+  await k.getByRole('tab', { name: 'Reinforcement', exact: true }).click();
+  await expect(k.locator('.panel')).toContainText('A policy');
+
+  const g = page.locator('.which-widget');
+  await ready(g);
+  await expect(g.getByTestId('count')).toContainText('1 of 8');
+  await g.getByRole('button', { name: 'Reinforcement', exact: true }).click();
+  await expect(g.getByTestId('status')).toContainText('Not Reinforcement');
+  await g.getByRole('button', { name: 'Supervised', exact: true }).click();
+  await expect(g.getByTestId('status')).toContainText('Correct');
+  await expect(g.getByTestId('score')).toContainText('Solved 1 of 8 (0 on the first try)');
+  await g.getByTestId('next').click();
+  await g.getByRole('button', { name: 'Supervised', exact: true }).click();
+  await expect(g.getByTestId('score')).toContainText('Solved 2 of 8 (1 on the first try)');
+});
