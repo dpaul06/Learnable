@@ -76,6 +76,18 @@ for (const l of lessons()) {
     expect(problems.fullSizeScripts, 'subscripts/superscripts shown at full size (KaTeX CSS/JS version mismatch?)').toEqual([]);
   });
 
+  test(`${l.id}: no phrase is accidentally repeated back to back`, async ({ page }) => {
+    await page.goto(l.url, { waitUntil: 'networkidle' });
+    const repeats = await page.evaluate(() => {
+      const root = document.querySelector('main')!.cloneNode(true) as HTMLElement;
+      root.querySelectorAll('pre, code, script, style, textarea, svg, .katex').forEach((el) => el.remove());
+      const text = (root.textContent ?? '').replace(/\s+/g, ' ');
+      // Three or more words, then the same words again ("So the product costs So the product costs").
+      return [...text.matchAll(/\b((?:[A-Za-z’']+ ){2,}[A-Za-z’']+) \1\b/g)].map((m) => m[0]).slice(0, 5);
+    });
+    expect(repeats).toEqual([]);
+  });
+
   test(`${l.id}: quotation marks face the right way (no ” opening a quote, no “ closing one)`, async ({ page }) => {
     await page.goto(l.url, { waitUntil: 'networkidle' });
     const bad = await page.evaluate(() => {
@@ -1193,4 +1205,213 @@ test('P1.B5 NumPy cells print the data-matrix lines, the Ax lines, the * versus 
   await expect(second.locator('.runner-out')).toContainText('A @ x             : [ 8 18]', { timeout: 90_000 });
   await expect(second.locator('.runner-out')).toContainText('[[ 7 10]');
   await expect(second.locator('.runner-out')).toContainText('ValueError: matmul: Input operand 1 has a mismatch in its core dimension 0');
+});
+
+// ---------- P1.B6 Matrix multiplication ----------
+
+const MM = '/math/linear-algebra/matrix-multiplication/';
+
+test('P1.B6 row-times-column widget: entries, the multiply-add text, stepping and the four examples', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(MM);
+  const w = page.locator('.ms-widget');
+  await ready(w);
+  // default: entry (1,1) of the 2x3 by 3x2 example, all terms shown
+  await expect(w.getByTestId('ms-calc')).toContainText('1×7 + 2×9 + 3×11 = 7 + 18 + 33 = 58');
+  // the highlighted row of A and column of B have n = 3 cells each
+  expect(await w.locator('.cell.a.hi').count()).toBe(3);
+  expect(await w.locator('.cell.b.hi').count()).toBe(3);
+  // click entry (2,1)
+  await w.getByTestId('ms-c-1-0').click();
+  await expect(w.getByTestId('ms-calc')).toContainText('4×7 + 5×9 + 6×11 = 28 + 45 + 66 = 139');
+  await expect(w.getByTestId('ms-head')).toContainText('row 2 of A');
+  await expect(w.getByTestId('ms-head')).toContainText('column 1 of B');
+  // step one product: one term at a time, with a running total
+  await w.getByTestId('ms-next').click(); // entry (2,2)
+  await expect(w.getByTestId('ms-calc')).toContainText('= 32 + 50 + 72 = 154');
+  for (let i = 0; i < 2; i++) await w.getByTestId('ms-step').click(); // wraps to (1,1), 1 term then 2 terms
+  await expect(w.getByTestId('ms-calc')).toContainText('1×7 + 2×9 + … = 7 + 18 + … (so far 25)');
+  await expect(w.locator('.cell.a.now')).toHaveCount(1);
+  await expect(w.locator('.cell.b.now')).toHaveCount(1);
+  // previous entry wraps around from (1,1) to the last entry (2,2)
+  await w.getByTestId('ms-prev').click();
+  await expect(w.getByTestId('ms-calc')).toContainText('= 154');
+  // 3x2 times 2x3: nine entries, two terms each; (3,3) = 5*2+6*3 = 28
+  await w.getByTestId('ms-ex-32x23').click();
+  expect(await w.locator('.cell.c').count()).toBe(9);
+  await w.getByTestId('ms-c-2-2').click();
+  await expect(w.getByTestId('ms-calc')).toContainText('5×2 + 6×3 = 10 + 18 = 28');
+  expect(await w.locator('.cell.a.hi').count()).toBe(2);
+  // matrix times a vector: one column in the product
+  await w.getByTestId('ms-ex-32x21').click();
+  expect(await w.locator('.cell.c').count()).toBe(3);
+  await w.getByTestId('ms-c-2-0').click();
+  await expect(w.getByTestId('ms-calc')).toContainText('5×2 + 6×3 = 10 + 18 = 28');
+  await expect(w.getByTestId('ms-status')).toContainText('row 3 of A');
+  // 2x2 with a zero in B
+  await w.getByTestId('ms-ex-22x22').click();
+  await w.getByTestId('ms-c-0-1').click();
+  await expect(w.getByTestId('ms-calc')).toContainText('1×0 + 2×3 = 0 + 6 = 6');
+  // play runs through every entry and stops on its own (unless the device asks for less motion)
+  const play = w.getByTestId('ms-play');
+  if (await play.count()) {
+    await play.click();
+    await expect(play).toHaveText('Play all entries', { timeout: 15_000 });
+    await expect(w.getByTestId('ms-calc')).toContainText('= 12'); // last entry (2,2): 3×0 + 4×3 = 12
+  }
+  expect(errors).toEqual([]);
+});
+
+test('P1.B6 row-times-column widget: no autoplay and no overflow at 360 px', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto(MM);
+  const w = page.locator('.ms-widget');
+  await ready(w);
+  const before = await w.getByTestId('ms-calc').textContent();
+  await page.waitForTimeout(1500);
+  expect(await w.getByTestId('ms-calc').textContent()).toBe(before);
+  for (const k of ['23x32', '32x23', '22x22', '32x21']) {
+    await w.getByTestId(`ms-ex-${k}`).click();
+    const over = await w.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return [...el.querySelectorAll('.cell, .legend, .calc, .btn')].filter((c) => { const b = c.getBoundingClientRect(); return b.left < r.left - 0.5 || b.right > r.right + 0.5; }).length;
+    });
+    expect(over, k).toBe(0);
+  }
+});
+
+test('P1.B6 shape checker: inner dimensions, result shape, special cases and the other order', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(MM);
+  const w = page.locator('.sc-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  // default 2x3 times 3x2
+  await expect(w.getByTestId('sc-status')).toContainText('AB is defined');
+  await expect(w.getByTestId('sc-status')).toContainText('2×2');
+  await expect(w.getByTestId('sc-status')).toContainText('12 multiply-adds');
+  await expect(w.getByTestId('sc-status')).toContainText('The other order BA is also defined');
+  await expect(w.getByTestId('sc-status')).toContainText('its shape is 3×3');
+  await expect(w.getByTestId('sc-lbl-result')).toHaveText('2×2');
+  // the same shapes are not enough: 2x3 times 2x3
+  await w.getByTestId('sc-bad').click();
+  await expect(w.getByTestId('sc-status')).toContainText('AB is not defined');
+  await expect(w.getByTestId('sc-status')).toContainText('A has 3 columns but B has 2 rows');
+  await expect(w.getByTestId('sc-lbl-result')).toHaveText('?');
+  // 2x3 times 3x4: AB defined, BA not
+  await s.nth(2).fill('3'); await s.nth(3).fill('4');
+  await expect(w.getByTestId('sc-status')).toContainText('2×4');
+  await expect(w.getByTestId('sc-status')).toContainText('24 multiply-adds');
+  await expect(w.getByTestId('sc-status')).toContainText('The other order BA is not defined');
+  // matrix times vector and the dot product
+  await w.getByTestId('sc-vec').click();
+  await expect(w.getByTestId('sc-status')).toContainText('matrix times a vector');
+  await w.getByTestId('sc-dot').click();
+  await expect(w.getByTestId('sc-status')).toContainText('dot product');
+  await expect(w.getByTestId('sc-status')).toContainText('4 multiply-adds');
+  await expect(w.getByTestId('sc-status')).toContainText('4×4');
+  // single numbers
+  for (let i = 0; i < 4; i++) await s.nth(i).fill('1');
+  await expect(w.getByTestId('sc-status')).toContainText('single numbers do commute');
+  // the other order, via the checkbox: 2x3 and 3x2 shown as BA is 3x3
+  await w.getByTestId('sc-good').click();
+  await w.getByTestId('sc-swap').check();
+  await expect(w.getByTestId('sc-lbl-result')).toHaveText('3×3');
+  await expect(w.getByTestId('sc-status')).toContainText('BA is defined');
+  // 2x2 times 2x2 in either order: same shape, values usually differ
+  for (const i of [0, 1, 2, 3]) await s.nth(i).fill('2');
+  await expect(w.getByTestId('sc-status')).toContainText('same shape');
+  // exhaustive: the status always matches the rule
+  for (const [m, n, n2, p] of [[1, 2, 3, 4], [4, 4, 4, 4], [8, 1, 1, 8], [3, 2, 2, 3], [5, 5, 4, 5], [8, 8, 8, 8]]) {
+    await s.nth(0).fill(String(m)); await s.nth(1).fill(String(n)); await s.nth(2).fill(String(n2)); await s.nth(3).fill(String(p));
+    for (const swap of [false, true]) {
+      if (swap) await w.getByTestId('sc-swap').check(); else await w.getByTestId('sc-swap').uncheck();
+      const [lr, lc, rr, rc] = swap ? [n2, p, m, n] : [m, n, n2, p];
+      const txt = (await w.getByTestId('sc-status').textContent())!;
+      expect(txt.includes(' is defined:'), `${m},${n},${n2},${p} swap=${swap}`).toBe(lc === rr);
+      if (lc === rr) expect(txt).toContain(`${lr}×${rc}`);
+    }
+  }
+  expect(errors).toEqual([]);
+});
+
+test('P1.B6 shape checker: labels stay inside the picture and apart, at every extreme size', async ({ page }) => {
+  for (const width of [360, 1000]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(MM);
+    const w = page.locator('.sc-widget');
+    await ready(w);
+    const s = w.getByRole('slider');
+    for (const m of ['1', '8']) for (const n of ['1', '8']) for (const n2 of ['1', '8']) for (const p of ['1', '8']) {
+      await s.nth(0).fill(m); await s.nth(1).fill(n); await s.nth(2).fill(n2); await s.nth(3).fill(p);
+      for (const swap of [false, true]) {
+        if (swap) await w.getByTestId('sc-swap').check(); else await w.getByTestId('sc-swap').uncheck();
+        expect(await badLabels(w), `${width}px ${m},${n},${n2},${p} swap=${swap}`).toEqual([]);
+        // the drawing stays within the widget's width
+        const wide = await w.evaluate((el) => el.querySelector('svg')!.scrollWidth > el.querySelector('svg')!.getBoundingClientRect().width + 1);
+        expect(wide).toBe(false);
+      }
+    }
+  }
+});
+
+test('P1.B6 composition widget: AB is first B then A; order matters except for commuting pairs', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(MM);
+  const w = page.locator('.cm-widget');
+  await ready(w);
+  // defaults: B = rotate 90 (first), A = shear (second). AB = SR = (1, -1; 1, 0), BA = RS = (0, -1; 1, 1)
+  const num = async (id: string) => (await w.getByTestId(id).locator('.brk span').allTextContents()).join(' ');
+  expect(await num('cm-m-AB')).toBe('1 −1 1 0');
+  expect(await num('cm-m-BA')).toBe('0 −1 1 1');
+  await expect(w.getByTestId('cm-status')).toContainText('the order matters');
+  // two rotations commute
+  await w.getByTestId('cm-a').selectOption('rot90');
+  await w.getByTestId('cm-b').selectOption('rot30');
+  await expect(w.getByTestId('cm-status')).toContainText('Both are rotations');
+  // identity
+  await w.getByTestId('cm-b').selectOption('identity');
+  await expect(w.getByTestId('cm-status')).toContainText('identity');
+  // double commutes with a shear
+  await w.getByTestId('cm-a').selectOption('shear');
+  await w.getByTestId('cm-b').selectOption('double');
+  await expect(w.getByTestId('cm-status')).toContainText('same number');
+  // two different diagonal maps
+  await w.getByTestId('cm-a').selectOption('scale');
+  await w.getByTestId('cm-b').selectOption('reflect');
+  await expect(w.getByTestId('cm-status')).toContainText('diagonal');
+  // shear and projection do not commute; swapping A and B swaps AB and BA
+  await w.getByTestId('cm-a').selectOption('shear');
+  await w.getByTestId('cm-b').selectOption('project');
+  await expect(w.getByTestId('cm-status')).toContainText('the order matters');
+  const ab = await num('cm-m-AB'); const ba = await num('cm-m-BA');
+  await w.getByTestId('cm-swap').click();
+  expect(await num('cm-m-AB')).toBe(ba);
+  expect(await num('cm-m-BA')).toBe(ab);
+  // the halfway step
+  await expect(w.getByTestId('cm-half-b')).toHaveCount(0);
+  await w.getByTestId('cm-half').check();
+  await expect(w.getByTestId('cm-half-b')).toHaveCount(1);
+  await expect(w.getByTestId('cm-half-a')).toHaveCount(1);
+  expect(errors).toEqual([]);
+});
+
+test('P1.B6 composition widget: the status is right for every pair and labels stay inside the plot', async ({ page }) => {
+  await page.goto(MM);
+  const w = page.locator('.cm-widget');
+  await ready(w);
+  const keys = ['identity', 'rot90', 'rot30', 'shear', 'scale', 'double', 'reflect', 'project'];
+  const M: Record<string, number[]> = { identity: [1, 0, 0, 1], rot90: [0, -1, 1, 0], rot30: [Math.cos(Math.PI / 6), -0.5, 0.5, Math.cos(Math.PI / 6)], shear: [1, 1, 0, 1], scale: [2, 0, 0, 0.5], double: [2, 0, 0, 2], reflect: [-1, 0, 0, 1], project: [1, 0, 0, 0] };
+  const mul = (P: number[], Q: number[]) => [P[0] * Q[0] + P[1] * Q[2], P[0] * Q[1] + P[1] * Q[3], P[2] * Q[0] + P[3] * Q[2], P[2] * Q[1] + P[3] * Q[3]];
+  await w.getByTestId('cm-half').check();
+  for (const a of keys) for (const b of keys) {
+    await w.getByTestId('cm-a').selectOption(a);
+    await w.getByTestId('cm-b').selectOption(b);
+    const AB = mul(M[a], M[b]); const BA = mul(M[b], M[a]);
+    const same = AB.every((v, i) => Math.abs(v - BA[i]) < 1e-9);
+    const txt = (await w.getByTestId('cm-status').textContent())!;
+    expect(txt.includes('the order matters'), `${a} after ${b}: ${txt}`).toBe(!same);
+    expect(txt.includes('sit exactly on top'), `${a} after ${b}: ${txt}`).toBe(same);
+    expect(await badLabels(w), `${a} after ${b}`).toEqual([]);
+  }
 });
