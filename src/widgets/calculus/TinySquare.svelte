@@ -152,7 +152,7 @@
     </div>
 
     <div class="panel" bind:clientWidth={RW}>
-      <p class="ptitle">Output near <span class="c-value">f(p)</span>, {zoom >= 1.05 ? `magnified ${fmt(zoom, 2)}×` : `drawn at ${fmt(zoom, 2)}× the size`}</p>
+      <p class="ptitle">Output near <span class="c-value">f(p)</span>, scaled by 1/h</p>
       <Plot x={view.x} y={view.y} aspect={aspectR} pad={PAD} axesAtZero grid={false} xLabel={`Δ${M.outNames[0]}/h`} yLabel={`Δ${M.outNames[1]}/h`}
         label={`The output plane around f(p), magnified. The blue shape is the true image of the square. The orange parallelogram has sides equal to the columns of J: (${fmt(col1.x, 3)}, ${fmt(col1.y, 3)}) and (${fmt(col2.x, 3)}, ${fmt(col2.y, 3)}). The largest gap between them is ${g(ms.gap)}.`}>
         {#snippet children(s)}
@@ -215,7 +215,7 @@
     </div>
     <div class="full c-grad" data-testid="ts-det">det J = {n(J[0])}×{n(J[3])} − {n(J[1])}×{n(J[2])} = <b>{g(ms.det)}</b></div>
     <div class="full" data-testid="ts-area">area of the true image ÷ area of the square (h²) = <b>{g(ms.areaRatio)}</b>; |det J| = <b>{g(Math.abs(ms.det))}</b></div>
-    <div class="full" data-testid="ts-gap">largest gap between the blue image and the orange parallelogram = <b>{g(ms.gap)}</b>; gap ÷ h² = <b>{g(ms.gapOverH2)}</b></div>
+    <div class="full" data-testid="ts-gap">largest gap (largest distance between a point of the blue image and the Jacobian's prediction for the same point) = <b>{g(ms.gap)}</b>; gap ÷ h² = <b>{g(ms.gapOverH2)}</b></div>
   </div>
   <p class={`status ${statusCls}`} data-testid="ts-status" data-state={state} aria-live="polite">{status}</p>
 
