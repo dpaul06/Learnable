@@ -85,15 +85,29 @@ for (const l of lessons()) {
 
   test(`${l.id}: inline math stays on one line with the punctuation touching it`, async ({ page }) => {
     await page.goto(l.url, { waitUntil: 'networkidle' });
-    const loose = await page.evaluate(() =>
-      [...document.querySelectorAll('main .katex')]
-        .filter((k) => !k.closest('.katex-display') && !k.parentElement!.closest('.katex'))
-        .filter((k) => !k.parentElement!.classList.contains('math-nowrap'))
-        .filter((k) => /^[.,;:!?)\]”’]/.test(k.nextSibling?.textContent ?? ''))
-        .map((k) => (k.querySelector('annotation')?.textContent ?? '') + (k.nextSibling?.textContent ?? '').slice(0, 3))
-        .slice(0, 5),
-    );
-    expect(loose, 'formula followed by punctuation that can wrap onto its own line').toEqual([]);
+    // Measure the real layout: a "." or ")" right after a formula must sit on the same line as
+    // the end of the formula, never alone at the start of the next line.
+    const loose = await page.evaluate(() => {
+      const bad: string[] = [];
+      for (const k of document.querySelectorAll('main .katex')) {
+        if (k.closest('.katex-display') || k.parentElement!.closest('.katex')) continue;
+        if ((k as HTMLElement).offsetParent === null) continue; // hidden (closed tab or details)
+        let next: Node | null = k.nextSibling;
+        while (next && next.nodeType === Node.TEXT_NODE && next.textContent === '') next = next.nextSibling;
+        if (!next && k.parentElement!.classList.contains('math-nowrap')) next = null;
+        if (!next || next.nodeType !== Node.TEXT_NODE || !/^[.,;:!?)\]”’]/.test(next.textContent!)) continue;
+        const r = document.createRange();
+        r.setStart(next, 0);
+        r.setEnd(next, 1);
+        const p = r.getBoundingClientRect();
+        const bases = k.querySelectorAll('.katex-html > .katex-base');
+        const last = (bases[bases.length - 1] ?? k).getBoundingClientRect();
+        // Same line: the punctuation starts at (or just after) the formula's right edge, not back at the left margin.
+        if (p.left < last.right - 2 || p.top > last.bottom) bad.push((k.querySelector('annotation')?.textContent ?? '') + next.textContent!.slice(0, 2));
+      }
+      return bad.slice(0, 5);
+    });
+    expect(loose, 'punctuation pushed onto the next line, away from its formula').toEqual([]);
   });
 
   test(`${l.id}: no phrase is accidentally repeated back to back`, async ({ page }) => {
@@ -1688,4 +1702,239 @@ test('P1.B7 NumPy cells print the rank, coordinate and tolerance lines', async (
   await expect(second.locator('.runner-out')).toContainText('X @ w2  : [5 6 7 7 8]');
   await expect(second.locator('.runner-out')).toContainText('rank with 1e-9 noise   : 3');
   await expect(second.locator('.runner-out')).toContainText('rank with tol = 1e-6   : 2');
+});
+
+// ---------- P1.B8 The determinant ----------
+
+const DT = '/math/linear-algebra/the-determinant/';
+
+test('P1.B8 determinant-warp widget: det, area, sign colour, status and the arc for the presets', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(DT);
+  const w = page.locator('.dw-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const set = async (a: string, b: string, c: string, d: string) => {
+    await s.nth(0).fill(a); await s.nth(1).fill(b); await s.nth(2).fill(c); await s.nth(3).fill(d);
+  };
+  // the lesson matrix: columns (2, 1) and (-1, 2), det 5, green, counterclockwise
+  await expect(w.getByTestId('dw-det')).toContainText('2×2 − (−1)×1 = 5');
+  await expect(w.getByTestId('dw-area')).toContainText('|det| = 5');
+  await expect(w.getByTestId('dw-status')).toContainText('Areas are multiplied by 5');
+  await expect(w.getByTestId('dw-para')).toHaveClass(/pos/);
+  await expect(w.getByTestId('dw-turn')).toHaveAttribute('data-turn', 'counterclockwise');
+  // swapping the columns flips the sign, keeps the area, turns the shape red and the arc clockwise
+  const fBefore = await w.getByTestId('dw-f').getAttribute('points');
+  await w.getByTestId('dw-swap').click();
+  await expect(w.getByTestId('dw-det')).toContainText('= −5');
+  await expect(w.getByTestId('dw-area')).toContainText('|det| = 5');
+  await expect(w.getByTestId('dw-status')).toContainText('Flipped (det = −5)');
+  await expect(w.getByTestId('dw-para')).toHaveClass(/neg/);
+  await expect(w.getByTestId('dw-turn')).toHaveAttribute('data-turn', 'clockwise');
+  expect(await w.getByTestId('dw-f').getAttribute('points')).not.toEqual(fBefore);
+  // presets
+  await w.getByTestId('dw-rotate').click();
+  await expect(w.getByTestId('dw-status')).toContainText('Areas stay the same (det = 1)');
+  await expect(w.getByTestId('dw-det')).toContainText('= 1');
+  await w.getByTestId('dw-shear').click();
+  await expect(w.getByTestId('dw-status')).toContainText('Areas stay the same (det = 1)');
+  await w.getByTestId('dw-scale').click();
+  await expect(w.getByTestId('dw-status')).toContainText('Areas are multiplied by 3 (they grow)');
+  await w.getByTestId('dw-reflect').click();
+  await expect(w.getByTestId('dw-status')).toContainText('Flipped (det = −1): areas stay the same');
+  await expect(w.getByTestId('dw-para')).toHaveClass(/neg/);
+  await w.getByTestId('dw-squash').click();
+  await expect(w.getByTestId('dw-det')).toContainText('= 0');
+  await expect(w.getByTestId('dw-status')).toContainText('Squashed (det = 0): the two columns lie on one line');
+  await expect(w.getByTestId('dw-para')).toHaveClass(/zero/);
+  await expect(w.getByTestId('dw-turn')).toHaveCount(0);
+  // the lesson's "try": A11 = 1.01 is almost, but not exactly, squashed (det 0.04)
+  await s.nth(0).fill('1.01');
+  await expect(w.getByTestId('dw-det')).toContainText('= 0.04');
+  await expect(w.getByTestId('dw-status')).toContainText('Nearly squashed');
+  await expect(w.getByTestId('dw-status')).toContainText('not 0');
+  await expect(w.getByTestId('dw-status')).not.toContainText('Squashed (det = 0)');
+  expect(errors).toEqual([]);
+});
+
+test('P1.B8 determinant-warp widget: status at the edge cases (exact zero, tiny, negative, zero columns, small but invertible)', async ({ page }) => {
+  await page.goto(DT);
+  const w = page.locator('.dw-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const set = async (a: string, b: string, c: string, d: string) => {
+    await s.nth(0).fill(a); await s.nth(1).fill(b); await s.nth(2).fill(c); await s.nth(3).fill(d);
+  };
+  const st = w.getByTestId('dw-status');
+  // both columns zero
+  await set('0', '0', '0', '0');
+  await expect(st).toContainText('both columns are (0, 0)');
+  await expect(w.getByTestId('dw-det')).toContainText('= 0');
+  // one column zero
+  await set('0', '1', '0', '1');
+  await expect(st).toContainText('one column is (0, 0)');
+  await set('2', '0', '1', '0');
+  await expect(st).toContainText('one column is (0, 0)');
+  // exactly singular, with entries that are not exact in floating point: 0.3*0.2 - 0.1*0.6
+  await set('0.3', '0.1', '0.6', '0.2');
+  await expect(st).toContainText('Squashed (det = 0)');
+  await expect(w.getByTestId('dw-det')).toContainText('= 0');
+  // tiny but not zero: det = 1*1 - 0.99*1.01 = 0.0001
+  await set('1', '0.99', '1.01', '1');
+  await expect(w.getByTestId('dw-det')).toContainText('= 0.0001');
+  await expect(st).toContainText('Nearly squashed');
+  await expect(st).not.toContainText('Squashed (det = 0)');
+  // nearly parallel columns whose determinant is not small: det = 4*3.8 - 4*4 = -0.8
+  await set('4', '4', '4', '3.8');
+  await expect(w.getByTestId('dw-det')).toContainText('= −0.8');
+  await expect(st).toContainText('Nearly squashed');
+  await expect(st).toContainText('area is 0.8');
+  // a small but perfectly invertible matrix is not "squashed", and not "nearly squashed"
+  await set('0.1', '0', '0', '0.1');
+  await expect(st).toContainText('Areas are multiplied by 0.01 (they shrink)');
+  await expect(st).not.toContainText(/squashed/i);
+  // opposite columns: still on one line
+  await set('1', '-1', '1', '-1');
+  await expect(st).toContainText('Squashed (det = 0)');
+  // negative, not small
+  await set('0', '1', '1', '0');
+  await expect(st).toContainText('Flipped (det = −1)');
+  await set('1', '0', '0', '-2');
+  await expect(st).toContainText('Flipped (det = −2)');
+  await expect(st).toContainText('multiplied by 2');
+});
+
+test('P1.B8 determinant-warp widget: keyboard drag of a column, and the grid of small squares', async ({ page }) => {
+  await page.goto(DT);
+  const w = page.locator('.dw-widget');
+  await ready(w);
+  // column 1 from (2, 1) to (3, 1): det = 3*2 - (-1)*1 = 7
+  await w.getByTestId('dw-handle-c1').focus();
+  for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowRight');
+  await expect(w.getByTestId('dw-handle-c1')).toHaveAttribute('aria-label', /\(3, 1\)/);
+  await expect(w.getByTestId('dw-det')).toContainText('= 7');
+  await w.getByTestId('dw-lesson').click();
+  await expect(w.getByTestId('dw-det')).toContainText('= 5');
+  // the grid of small squares: 64 of them, each with the same area factor
+  await expect(w.getByTestId('dw-cells')).toHaveCount(0);
+  await w.getByTestId('dw-showgrid').check();
+  await expect(w.getByTestId('dw-cells').locator('polygon')).toHaveCount(64);
+  await expect(w.getByTestId('dw-small')).toContainText('0.25 × |det| = 1.25');
+  await expect(w.getByTestId('dw-cells')).toHaveClass(/pos/);
+  await w.getByTestId('dw-swap').click();
+  await expect(w.getByTestId('dw-cells')).toHaveClass(/neg/);
+  await w.getByTestId('dw-squash').click();
+  await expect(w.getByTestId('dw-cells')).toHaveClass(/zero/);
+  await expect(w.getByTestId('dw-small')).toContainText('= 0 after');
+});
+
+test('P1.B8 determinant-warp widget: labels stay inside the plot and off the axis numbers, at extreme settings', async ({ page }) => {
+  await page.goto(DT);
+  const w = page.locator('.dw-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const sets: [string, string, string, string][] = [['4', '4', '4', '4'], ['-4', '0', '0', '4'], ['0', '0', '0', '0'], ['0.05', '0', '0', '0.05'], ['4', '-4', '-4', '-4'], ['1', '2', '3', '4'], ['4', '4', '-4', '4'], ['2', '-1', '1', '2']];
+  for (const [a, b, c, d] of sets) {
+    await s.nth(0).fill(a); await s.nth(1).fill(b); await s.nth(2).fill(c); await s.nth(3).fill(d);
+    expect(await badLabels(w), `A=(${a},${b};${c},${d})`).toEqual([]);
+    await w.getByTestId('dw-showgrid').check();
+    expect(await badLabels(w), `grid A=(${a},${b};${c},${d})`).toEqual([]);
+    await w.getByTestId('dw-showgrid').uncheck();
+  }
+  for (const k of ['dw-squash', 'dw-rotate', 'dw-shear', 'dw-scale', 'dw-reflect', 'dw-identity', 'dw-swap', 'dw-lesson']) {
+    await w.getByTestId(k).click();
+    expect(await badLabels(w), k).toEqual([]);
+  }
+  for (const who of ['c1', 'c2']) {
+    await w.getByTestId(`dw-handle-${who}`).focus();
+    for (const key of ['ArrowRight', 'ArrowUp', 'ArrowLeft', 'ArrowDown']) {
+      for (let i = 0; i < 18; i++) await page.keyboard.press(key);
+      expect(await badLabels(w), `${who} ${key}`).toEqual([]);
+    }
+  }
+});
+
+test('P1.B8 determinant-product widget: areas multiply, flips combine, squashing wins', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(DT);
+  const w = page.locator('.dp-widget');
+  await ready(w);
+  // defaults: A has det 5, B has det 6, AB = (3 -3; 4 6) has det 30
+  await expect(w.getByTestId('dp-detB')).toContainText('det B = 6');
+  await expect(w.getByTestId('dp-detA')).toContainText('det A = 5');
+  await expect(w.getByTestId('dp-product')).toContainText('5 × 6 = 30');
+  await expect(w.getByTestId('dp-detAB')).toContainText('= 30');
+  await expect(w.getByTestId('dp-m-AB')).toContainText('3');
+  await expect(w.getByTestId('dp-status')).toContainText('5 × 6 = 30');
+  await expect(w.getByTestId('dp-status')).toContainText('Neither map flips the plane');
+  // swapping A and B changes the matrix AB but not its determinant
+  const abBefore = await w.getByTestId('dp-m-AB').textContent();
+  await w.getByTestId('dp-swap').click();
+  expect(await w.getByTestId('dp-m-AB').textContent()).not.toEqual(abBefore);
+  await expect(w.getByTestId('dp-detAB')).toContainText('= 30');
+  // two flips cancel
+  await w.getByTestId('dp-a').selectOption('reflect');
+  await w.getByTestId('dp-b').selectOption('reflect');
+  await expect(w.getByTestId('dp-status')).toContainText('two flips cancel');
+  await expect(w.getByTestId('dp-detAB')).toContainText('= 1');
+  await expect(w.getByTestId('dp-product')).toContainText('−1 × −1 = 1');
+  // exactly one flip
+  await w.getByTestId('dp-b').selectOption('lessonB');
+  await expect(w.getByTestId('dp-status')).toContainText('Exactly one map flips the plane');
+  await expect(w.getByTestId('dp-detAB')).toContainText('= −6');
+  // a squash in either place gives det 0
+  await w.getByTestId('dp-a').selectOption('project');
+  await expect(w.getByTestId('dp-status')).toContainText('A squashes whatever B produced onto a line');
+  await expect(w.getByTestId('dp-detAB')).toContainText('= 0');
+  await w.getByTestId('dp-a').selectOption('lessonA');
+  await w.getByTestId('dp-b').selectOption('project');
+  await expect(w.getByTestId('dp-status')).toContainText('B squashes the plane flat');
+  await w.getByTestId('dp-a').selectOption('project');
+  await expect(w.getByTestId('dp-status')).toContainText('Both maps squash the plane');
+  // a rotation and a shear keep areas
+  await w.getByTestId('dp-a').selectOption('rot30');
+  await w.getByTestId('dp-b').selectOption('shear');
+  await expect(w.getByTestId('dp-detAB')).toContainText('= 1');
+  expect(errors).toEqual([]);
+});
+
+test('P1.B8 determinant-product widget: the product always equals the determinant of AB, and labels stay inside the plot', async ({ page }) => {
+  await page.goto(DT);
+  const w = page.locator('.dp-widget');
+  await ready(w);
+  const keys = await w.getByTestId('dp-a').locator('option').evaluateAll((os) => os.map((o) => (o as HTMLOptionElement).value));
+  for (const ka of keys) {
+    for (const kb of keys) {
+      await w.getByTestId('dp-a').selectOption(ka);
+      await w.getByTestId('dp-b').selectOption(kb);
+      const prod = (await w.getByTestId('dp-product').textContent())!.split('=').pop()!.trim();
+      const direct = (await w.getByTestId('dp-detAB').textContent())!.match(/= (\S+?):/)![1];
+      expect(direct, `${ka} then ${kb}`).toEqual(prod);
+      expect(await badLabels(w), `${ka} ${kb}`).toEqual([]);
+    }
+  }
+});
+
+test('P1.B8 NumPy cells print the rule checks, the singular matrix and the slogdet lines', async ({ page }) => {
+  test.skip(!process.env.NETWORK_TESTS, 'Downloads ~9 MB from a CDN; set NETWORK_TESTS=1 to run.');
+  await page.goto(DT);
+  const runners = page.locator('.runner');
+  const first = runners.nth(0);
+  await ready(first);
+  await first.getByRole('button', { name: /Run/ }).click();
+  await expect(first.locator('.runner-out')).toContainText('det A, det B   : 5.0 6.0', { timeout: 90_000 });
+  await expect(first.locator('.runner-out')).toContainText('det(A @ B)     : 30.0   det A * det B = 30.0');
+  await expect(first.locator('.runner-out')).toContainText('det(inv(A))    : 0.2   1 / det A = 0.2');
+  await expect(first.locator('.runner-out')).toContainText('det(A + B)     : 22.0   det A + det B = 11.0');
+  await expect(first.locator('.runner-out')).toContainText('swap two rows  : -4.0');
+  await expect(first.locator('.runner-out')).toContainText('scale row 1 x3 : 12.0');
+  await expect(first.locator('.runner-out')).toContainText('row 3 + 5*row 1: 4.0');
+  await expect(first.locator('.runner-out')).toContainText('a . (b x c)    : -1   det C = -1.0');
+  const second = runners.nth(1);
+  await ready(second);
+  await second.getByRole('button', { name: /Run/ }).click();
+  await expect(second.locator('.runner-out')).toContainText('rank of S              : 2', { timeout: 90_000 });
+  await expect(second.locator('.runner-out')).toContainText('abs(det S) < 1e-9      : True');
+  await expect(second.locator('.runner-out')).toContainText('slogdet                : 1.0 -2302.585');
+  await expect(second.locator('.runner-out')).toContainText('cond X, cond Y         : 1.0e+10 1.0e+00');
 });
