@@ -43,7 +43,7 @@
     <Slider label="Weight w" bind:value={w} min={0} max={4} step={0.1} digits={1} oninput={(v) => (w = +v.toFixed(2))} />
     <Slider label="Bias b" bind:value={b} min={-2} max={2} step={0.1} digits={1} oninput={(v) => (b = +v.toFixed(2))} />
   </div>
-  <div class="widget-row" aria-label="Which parameter to nudge">
+  <div class="widget-row" role="group" aria-label="Which parameter to nudge">
     <button type="button" class="btn btn-small" aria-pressed={which === 'w'} data-testid="nw-w" onclick={() => (which = 'w')}>Nudge w (b stays fixed)</button>
     <button type="button" class="btn btn-small" aria-pressed={which === 'b'} data-testid="nw-b" onclick={() => (which = 'b')}>Nudge b (w stays fixed)</button>
     <button type="button" class="btn btn-small" aria-pressed={sign === 1} data-testid="nw-up" onclick={() => (sign = 1)}>up (+)</button>
@@ -61,11 +61,11 @@
   </div>
 
   <div class="readouts" data-testid="nw-readouts">
-    <div data-testid="nw-loss">loss now: L({fmt(w)}, {fmt(b)}) = <b>{f(L0)}</b></div>
-    <div data-testid="nw-loss-new">loss after the nudge: L({fmt(w1, 4)}, {fmt(b1, 4)}) = <b>{f(L1)}</b></div>
+    <div data-testid="nw-loss">loss now: ℒ({fmt(w)}, {fmt(b)}) = <b>{f(L0)}</b></div>
+    <div data-testid="nw-loss-new">loss after the nudge: ℒ({fmt(w1, 4)}, {fmt(b1, 4)}) = <b>{f(L1)}</b></div>
     <div data-testid="nw-change">change in loss = {f(L1 - L0, 5)}</div>
-    <div class="c-grad" data-testid="nw-estimate">estimate of ∂L/∂{which}: change ÷ nudge = <b>{f(est, 4)}</b></div>
-    <div class="c-grad" data-testid="nw-exact">exact (from the formulas): ∂L/∂w = <b>{f(exactW)}</b> and ∂L/∂b = <b>{f(exactB)}</b></div>
+    <div class="c-grad" data-testid="nw-estimate">estimate of ∂ℒ/∂{which}: change ÷ nudge = <b>{f(est, 4)}</b></div>
+    <div class="c-grad" data-testid="nw-exact">exact (from the formulas): ∂ℒ/∂w = <b>{f(exactW)}</b> and ∂ℒ/∂b = <b>{f(exactB)}</b></div>
   </div>
   <p class="status" data-testid="nw-status" aria-live="polite">{verdict}</p>
   <p class="widget-hint">Both parameters start at the P0.2 values, w = 1 and b = 0, where the loss is 6. Nudge w up by 0.01: the loss falls to about 5.9005 and the estimate is about −9.95. Shrink the nudge and the estimate closes in on the exact slope, −10. Nudge b instead and you get −4. The list of both exact slopes is what gradient descent uses (P1.F3).</p>

@@ -52,23 +52,25 @@ test('P1.C4 slice widget: the loss surface gives the P0.2 slopes -10 and -4, and
   const w = page.locator('.ss-widget');
   await ready(w);
   await w.getByTestId('ss-p-loss').click();
-  await expect(w.getByTestId('ss-point')).toContainText('w = 1, b = 0, L = 6');
+  await expect(w.getByTestId('ss-point')).toContainText('w = 1, b = 0, ℒ = 6');
   await expect(w.getByTestId('ss-status')).toContainText('slope at w = 1, b = 0 is −10');
   await expect(w.getByTestId('ss-status')).toContainText('falls as w increases');
   const check = await w.getByTestId('ss-check').locator('b').textContent();
-  expect(num(check)).toBeCloseTo(-9.9953, 3);
+  expect(num(check)).toBeCloseTo(-10, 6);
   await w.getByTestId('ss-along-y').click();
   await expect(w.getByTestId('ss-status')).toContainText('slope at w = 1, b = 0 is −4');
   const check2 = await w.getByTestId('ss-check').locator('b').textContent();
-  expect(num(check2)).toBeCloseTo(-3.999, 3);
+  expect(num(check2)).toBeCloseTo(-4, 6);
   // the bottom of the loss: both slopes are 0 at (2.5, -1)
   const s = w.getByRole('slider');
   await s.nth(0).fill('2.5');
   await s.nth(1).fill('-1');
   await expect(w.getByTestId('ss-partial-x')).toContainText('= 0');
   await expect(w.getByTestId('ss-partial-y')).toContainText('= 0');
-  await expect(w.getByTestId('ss-point')).toContainText('L = 0.5');
+  await expect(w.getByTestId('ss-point')).toContainText('ℒ = 0.5');
   await expect(w.getByTestId('ss-status')).toContainText('flat here');
+  // the central-difference check shows 0 at the minimum (a forward difference would show a small non-zero number)
+  expect(num(await w.getByTestId('ss-check').locator('b').textContent())).toBeCloseTo(0, 6);
 });
 
 test('P1.C4 slice widget: status is right for positive, negative and zero slope on the saddle', async ({ page }) => {
@@ -127,8 +129,8 @@ test('P1.C4 nudge widget: -10 and -4 at the P0.2 start, estimates close in, sign
   const w = page.locator('.nw-widget');
   await ready(w);
   await expect(w.getByTestId('nw-loss')).toContainText('= 6');
-  await expect(w.getByTestId('nw-exact')).toContainText('∂L/∂w = −10');
-  await expect(w.getByTestId('nw-exact')).toContainText('∂L/∂b = −4');
+  await expect(w.getByTestId('nw-exact')).toContainText('∂ℒ/∂w = −10');
+  await expect(w.getByTestId('nw-exact')).toContainText('∂ℒ/∂b = −4');
   // nudge w up by 0.01 (the default): loss 5.9005 and an estimate of -9.9533
   await expect(w.getByTestId('nw-loss-new')).toContainText('= 5.9005');
   const e1 = num(await w.getByTestId('nw-estimate').locator('b').textContent());
@@ -159,12 +161,12 @@ test('P1.C4 nudge widget: the bottom of the loss has partials 0 and the status s
   await s.nth(0).fill('2.5');
   await s.nth(1).fill('-1');
   await expect(w.getByTestId('nw-loss')).toContainText('= 0.5');
-  await expect(w.getByTestId('nw-exact')).toContainText('∂L/∂w = 0');
-  await expect(w.getByTestId('nw-exact')).toContainText('∂L/∂b = 0');
+  await expect(w.getByTestId('nw-exact')).toContainText('∂ℒ/∂w = 0');
+  await expect(w.getByTestId('nw-exact')).toContainText('∂ℒ/∂b = 0');
   await expect(w.getByTestId('nw-status')).toContainText('its partial derivative is 0 here');
   // (2, 1): both partials positive
   await s.nth(0).fill('2');
   await s.nth(1).fill('1');
-  await expect(w.getByTestId('nw-exact')).toContainText('∂L/∂w = 3.3333');
-  await expect(w.getByTestId('nw-exact')).toContainText('∂L/∂b = 2');
+  await expect(w.getByTestId('nw-exact')).toContainText('∂ℒ/∂w = 3.3333');
+  await expect(w.getByTestId('nw-exact')).toContainText('∂ℒ/∂b = 2');
 });

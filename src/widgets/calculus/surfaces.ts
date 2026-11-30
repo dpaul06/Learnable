@@ -43,7 +43,7 @@ export const SURFACES: Surface[] = [
     xr: [-2, 2], yr: [-2, 2], zr: [-3, 3], x0: 0.5, y0: 0.5,
   },
   {
-    key: 'loss', name: 'loss L(w, b)', label: 'L(w, b) = mean squared error of ŷ = w·x + b', vx: 'w', vy: 'b', vz: 'L',
+    key: 'loss', name: 'loss ℒ(w, b)', label: 'ℒ(w, b) = mean squared error of ŷ = w·x + b', vx: 'w', vy: 'b', vz: 'ℒ',
     f: lossP02, fx: lossW, fy: lossB, fxText: '(28w + 12b − 58)/3', fyText: '(12w + 6b − 24)/3',
     xr: [0, 4], yr: [-2, 2], zr: [0, 42], x0: 1, y0: 0,
   },

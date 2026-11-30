@@ -127,9 +127,10 @@
   const yTicks = $derived(niceTicks(zr[0], zr[1], 4));
 
   // ---- numbers ----
-  const h = 0.001;
-  const fNew = $derived(along === 'x' ? S.f(x0 + h, y0) : S.f(x0, y0 + h));
-  const nudged = $derived((fNew - fx0) / h);
+  const h = 0.0001;
+  const fUp = $derived(along === 'x' ? S.f(x0 + h, y0) : S.f(x0, y0 + h));
+  const fDown = $derived(along === 'x' ? S.f(x0 - h, y0) : S.f(x0, y0 - h));
+  const nudged = $derived((fUp - fDown) / (2 * h)); // central difference
   const num = (v: number) => fmt(Math.abs(v) < 1e-9 ? 0 : v, 4);
   const status = $derived.by(() => {
     const where = `${S.vx} = ${fmt(x0)}, ${S.vy} = ${fmt(y0)}`;
@@ -152,14 +153,14 @@
 <div class="widget ss-widget" data-preset={key} data-along={along}>
   <p class="widget-title">Slice a surface: the partial derivative is the slope of the slice</p>
 
-  <div class="widget-row" aria-label="Surface">
+  <div class="widget-row" role="group" aria-label="Surface">
     {#each SURFACES as s (s.key)}
       <button type="button" class="btn btn-small" aria-pressed={key === s.key} data-testid={`ss-p-${s.key}`} onclick={() => choose(s.key)}>{s.name}</button>
     {/each}
   </div>
   <p class="fn" data-testid="ss-fn">{S.label}</p>
 
-  <div class="widget-row" aria-label="Which input moves">
+  <div class="widget-row" role="group" aria-label="Which input moves">
     <button type="button" class="btn btn-small" aria-pressed={along === 'x'} data-testid="ss-along-x" onclick={() => (along = 'x')}>Slice along {S.vx} ({S.vy} held fixed)</button>
     <button type="button" class="btn btn-small" aria-pressed={along === 'y'} data-testid="ss-along-y" onclick={() => (along = 'y')}>Slice along {S.vy} ({S.vx} held fixed)</button>
   </div>
@@ -220,10 +221,10 @@
     <div data-testid="ss-point">the point: {S.vx} = {fmt(x0)}, {S.vy} = {fmt(y0)}, {S.vz} = {num(fx0)}</div>
     <div class="c-grad" class:on={along === 'x'} data-testid="ss-partial-x">∂{S.vz}/∂{S.vx} = {S.fxText} = <b>{num(px)}</b>{along === 'x' ? '  (the slope shown)' : ''}</div>
     <div class="c-grad" class:on={along === 'y'} data-testid="ss-partial-y">∂{S.vz}/∂{S.vy} = {S.fyText} = <b>{num(py)}</b>{along === 'y' ? '  (the slope shown)' : ''}</div>
-    <div data-testid="ss-check">nudge check: raise {vary} by {h} (holding {held}) and the height changes from {num(fx0)} to {num(fNew)}, so change ÷ {h} = <b>{num(nudged)}</b></div>
+    <div data-testid="ss-check">check (nudge both ways): with {held} held, the height is {num(fDown)} at {vary} − {h} and {num(fUp)} at {vary} + {h}, so (up − down) ÷ {2 * h} = <b>{num(nudged)}</b></div>
   </div>
   <p class="status" data-testid="ss-status" aria-live="polite">{status}</p>
-  <p class="widget-hint">The 3-D picture shows the surface (blue shading gets stronger with height), the vertical plane that holds the other input fixed (thin dashed outline), the dark curve where that plane cuts the surface, and the point (blue dot). The 2-D graph shows the same slice as an ordinary curve. The orange line is its tangent, so its slope is the partial derivative. The graph is stretched to fit, so read the slope from the number, not from the angle.</p>
+  <p class="widget-hint">The 3-D picture shows the surface (blue shading gets stronger with height), the vertical plane that holds the other input fixed (thin dashed outline), the dark curve where that plane cuts the surface, and the point (blue dot). The 2-D graph shows the same slice as an ordinary curve. The orange line is its tangent, so its slope is the partial derivative. Neither picture is to scale: the 2-D graph is stretched to fit, and in the 3-D picture each axis is rescaled, so the drawn tangent's angle in 3-D is not the slope. Read the slope from the 2-D graph and the number.</p>
 </div>
 
 <style>
