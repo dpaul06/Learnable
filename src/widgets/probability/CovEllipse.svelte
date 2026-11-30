@@ -92,10 +92,10 @@
     const l1 = clamp(r * r, SMIN * SMIN, SMAX * SMAX);
     setFromEigen(l1, Math.min(E.l2, l1), t);
   }
-  function moveMinor(px: number, py: number) {
+  function moveMinor(px: number, py: number, snapToZero = true) {
     let r = Math.abs(px * E.u2.x + py * E.u2.y);
     r = Math.min(r, Math.sqrt(E.l1));
-    if (r < 0.04) r = 0; // snap to the degenerate case
+    if (snapToZero && r < 0.04) r = 0; // snap to the degenerate case
     setFromEigen(E.l1, r * r, E.th);
   }
   const tip1 = $derived({ x: Math.sqrt(E.l1) * E.u1.x, y: Math.sqrt(E.l1) * E.u1.y });
@@ -164,7 +164,7 @@
     if (kind === 'singular')
       t = `ρ = ${rho > 0 ? '1' : '−1'}: Σ is singular (det Σ = 0). Every point lies on one line, so the ellipse has collapsed to a segment (λ₂ = 0). The Gaussian density formula is undefined here, because it needs Σ⁻¹ and divides by √(det Σ); such a distribution has no density in the plane.`;
     else if (kind === 'near')
-      t = `ρ = ${fmt(rho)}: nearly a line. The minor axis is tiny (√λ₂ = ${fmt(Math.sqrt(E.l2), 3)}), det Σ = ${fmt(det, 4)} is close to 0, and Σ⁻¹ has huge entries.`;
+      t = `ρ = ${fmt(rho)}: nearly a line. The minor axis is tiny (√λ₂ = ${fmt(Math.sqrt(E.l2), 3)}), det Σ = ${fmt(det, 4)} is close to 0, and Σ⁻¹ has large entries, growing without bound as |ρ| → 1.`;
     else if (kind === 'round')
       t = `Equal spread and ρ = 0: the ellipses are circles. Every direction is an eigenvector with the same eigenvalue, so the green axes drawn along x and y are just one choice.`;
     else if (kind === 'aligned')
@@ -259,7 +259,7 @@
         </g>
         <g class="handle" tabindex="0" role="slider" data-testid="ce-handle-minor" aria-label={`Short axis tip of the 1σ ellipse at ${pair(tip2)}. Drag it, or use the arrow keys, to make the ellipse thinner or fatter.`}
           aria-valuemin="0" aria-valuemax="2" aria-valuenow={+Math.sqrt(E.l2).toFixed(2)} aria-valuetext={`short axis half-length ${fmt(Math.sqrt(E.l2), 2)}`}
-          onkeydown={(e) => keys(e, tip2, moveMinor)} {@attach draggable(() => s, moveMinor)}>
+          onkeydown={(e) => keys(e, tip2, (x, y) => moveMinor(x, y, false))} {@attach draggable(() => s, moveMinor)}>
           <circle class="hit" cx={H2.x} cy={H2.y} r="22" />
           <circle class="ring" cx={H2.x} cy={H2.y} r={handleR} />
         </g>
@@ -336,7 +336,7 @@
     {/if}
   </div>
   <p class="status" data-testid="ce-status" data-state={kind} aria-live="polite">{status}</p>
-  <p class="widget-hint">Dots: {N} points with mean (0, 0). Solid ring: the 1σ ellipse; dashed ring: the 2σ ellipse. <span class="c-good">Green</span> lines: the eigenvector axes of Σ (dashed green: the short one). Drag the two open circles (or focus one and use the arrow keys; hold Shift for finer steps), or use the sliders. <span class="c-second">Pink</span>: the line E[y | x] and the slice. Points outside the frame still count in the sample Σ.</p>
+  <p class="widget-hint">Dots: {N} points drawn from a distribution with mean (0, 0). Solid ring: the 1σ ellipse; dashed ring: the 2σ ellipse. <span class="c-good">Green</span> lines: the eigenvector axes of Σ (dashed green: the short one). Drag the two open circles (or focus one and use the arrow keys; hold Shift for finer steps), or use the sliders. <span class="c-second">Pink</span>: the line E[y | x] and the slice. Points outside the frame still count in the sample Σ.</p>
 </div>
 
 <style>

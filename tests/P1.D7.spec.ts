@@ -336,3 +336,14 @@ test('P1.D7 Python cells run in the browser', async ({ page }) => {
   await expect(o1).toContainText('Mahalanobis 1.414');
   await expect(o1).toContainText('E[y | x=2] = 1.0  Var(y | x) = 1.5');
 });
+
+test('P1.D7 widget: the short-axis handle can leave rho = 1 from the keyboard', async ({ page }) => {
+  const { w, errors } = await open(page);
+  await preset(w, 'ρ = 1');
+  await expect(w.getByTestId('ce-status')).toHaveAttribute('data-state', 'singular');
+  await w.getByTestId('ce-handle-minor').focus();
+  await page.keyboard.press('Shift+ArrowLeft');
+  await expect(w.getByTestId('ce-status')).not.toHaveAttribute('data-state', 'singular');
+  expect(eig(await sigma(w)).l2).toBeGreaterThan(0); // (the geometry check is skipped: 6-decimal ellipse points are too coarse this close to singular)
+  expect(errors).toEqual([]);
+});
