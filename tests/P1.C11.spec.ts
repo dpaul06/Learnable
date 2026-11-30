@@ -197,6 +197,8 @@ test('P1.C11 shape checker: the stories told in the lesson', async ({ page }) =>
   await t('sc-sym').check();
   expect(await state()).toBe('bug-harmless');
   await expect(t('sc-status')).toContainText('Harmless here');
+  await expect(t('sc-status')).toContainText('A is symmetric');
+  await expect(t('sc-status')).toContainText('Untick');
   await t('sc-sym').uncheck();
   expect(await state()).toBe('bug-numbers');
   // 5. batch bias: right shape only because N = m

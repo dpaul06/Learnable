@@ -49,7 +49,7 @@ const rand = (g: () => number, r: number, c: number): Mat => M(r, c, Array.from(
 
 export type SizeSpec = { key: SizeKey; label: string; min: number; max: number };
 export type Var = { name: string; mat: Mat; wrt?: boolean; role: string };
-export type Bug = { formula: string; result: Mat | null; shapeText: string; reason: string };
+export type Bug = { harmless?: string; formula: string; result: Mat | null; shapeText: string; reason: string };
 export type Model = {
   lossText: string;
   vars: Var[];
@@ -158,7 +158,7 @@ function batchModel(sz: Record<SizeKey, number>, seed: number, o: Opts, which: '
   const rowSum = col(Array.from({ length: N }, (_, i) => G.d.slice(i * m, i * m + m).reduce((s, v) => s + v, 0)));
   return {
     lossText, vars, wrt: b, wrtName: 'b', f: (bb) => sumAll(had(G, Y(X, W, bb))),
-    formula: '∂L/∂b = sum of the rows of G', shapeText: `${N} rows of ${m} numbers, added up → ${m}×1`, grad: colSum,
+    formula: '∂L/∂b = add up the N rows of G (the column sums)', shapeText: `${N} rows of ${m} numbers, added up → ${m}×1`, grad: colSum,
     bug: { formula: 'sum along the other axis', result: rowSum, shapeText: `${m} numbers in each of ${N} rows, added within each row → ${N}×1`, reason: '' },
   };
 }
@@ -234,7 +234,7 @@ export const EXPRS: Expr[] = [
       return {
         lossText: 'L = xᵀAx', vars: [{ name: 'A', mat: A, role: o.sym ? 'constants, symmetric' : 'constants, not symmetric in general' }, { name: 'x', mat: x, wrt: true, role: 'input' }], wrt: x, wrtName: 'x',
         f, formula: '∂L/∂x = (A + Aᵀ) x', shapeText: chain([sumAAT, x]).text, grad: must(mul(sumAAT, x)),
-        bug: { formula: '2A x (right only if A is symmetric)', result: scale(must(mul(A, x)), 2), shapeText: chain([A, x]).text, reason: '' },
+        bug: { harmless: o.sym ? 'Here A is symmetric, so 2Ax equals (A + Aᵀ)x. Untick “Make A symmetric” and the mistake shows.' : sz.n === 1 ? 'With n = 1, A is a single number, so it is symmetric. Make n larger and the mistake shows.' : undefined, formula: '2A x (right only if A is symmetric)', result: scale(must(mul(A, x)), 2), shapeText: chain([A, x]).text, reason: '' },
       };
     },
   },
@@ -340,7 +340,7 @@ export function evaluate(model: Model, bugOn: boolean): Verdict {
   }
   const err = maxDiff(b.result, numeric);
   if (err < 1e-4) {
-    return { ...base, state: 'bug-harmless', shown: b.result, maxErr: err, text: `Harmless here: with these sizes and numbers the mistaken formula gives the same result as the right one (largest difference ${sci(err)}). Change a size or press New numbers, and the mistake shows.` };
+    return { ...base, state: 'bug-harmless', shown: b.result, maxErr: err, text: `Harmless here: with these sizes and numbers the mistaken formula gives the same result as the right one (largest difference ${sci(err)}). ${b.harmless ?? 'Make a size larger, or press New random numbers, and the mistake shows.'}` };
   }
   return { ...base, state: 'bug-numbers', shown: b.result, maxErr: err, text: `The shape ${shape(b.result)} fits, so a shape check passes, but the numbers are wrong: the largest difference from the central difference is ${sci(err)}. Only the numeric check catches this one.` };
 }
