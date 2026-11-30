@@ -241,7 +241,7 @@
   .explain-text { margin: 0; font-family: var(--font-mono); font-size: 0.875rem; line-height: 1.6; }
   .inputs { margin-top: 0.75rem; }
   .inputs summary { cursor: pointer; font-weight: 600; min-height: 40px; padding: 0.4rem 0; }
-  .input-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr)); gap: 0.6rem; }
+  .input-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(8.5rem, 100%), 1fr)); gap: 0.6rem; }
   .input-grid label { display: grid; gap: 0.2rem; font-size: 0.85rem; font-weight: 600; }
-  .input-grid input { min-height: 40px; padding: 0.3rem 0.5rem; font: inherit; font-family: var(--font-mono); color: var(--text); background: var(--bg); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); }
+  .input-grid input { width: 100%; min-width: 0; box-sizing: border-box; min-height: 40px; padding: 0.3rem 0.5rem; font: inherit; font-family: var(--font-mono); color: var(--text); background: var(--bg); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); }
 </style>

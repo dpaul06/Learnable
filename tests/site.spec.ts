@@ -79,6 +79,11 @@ for (const l of lessons()) {
 
   test(`${l.id}: the page is never wider than the screen`, async ({ page }) => {
     await page.goto(l.url, { waitUntil: 'networkidle' });
+    // Reveal everything a reader can open: Go-deeper boxes, exercise answers and every depth tab.
+    await page.evaluate(() => {
+      document.querySelectorAll('details').forEach((d) => d.setAttribute('open', ''));
+      document.querySelectorAll<HTMLElement>('.tab-panel').forEach((p) => { p.hidden = false; });
+    });
     const width = await page.evaluate(() => document.documentElement.scrollWidth);
     const viewport = page.viewportSize()!.width;
     expect(width, 'page scrolls sideways: something is too wide').toBeLessThanOrEqual(viewport);
@@ -4347,4 +4352,21 @@ test('P1.C2 lesson: the NumPy-free cells print the rule checks and the mistakes'
   await b.getByRole('button', { name: /Run/ }).click();
   await expect(b.locator('.runner-out')).toContainText('mistake f\'g\':           120.5132', { timeout: 90_000 });
   await expect(b.locator('.runner-out')).toContainText('finite difference 2.0');
+});
+
+test('home page: "Try a lesson" shows a few featured lessons and expands to all of them', async ({ page }) => {
+  await page.goto('/');
+  const sec = page.locator('section', { hasText: 'Try a lesson' });
+  const visible = sec.locator('.card:visible');
+  const featured = await visible.count();
+  expect(featured).toBeGreaterThan(0);
+  expect(featured).toBeLessThanOrEqual(6);
+  const toggle = sec.getByText(/^Show all \d+ ready lessons$/);
+  const total = Number((await toggle.textContent())!.match(/\d+/)![0]);
+  await toggle.click();
+  await expect(sec.locator('.card:visible')).toHaveCount(total);
+  // every card is a real link to a lesson that exists
+  for (const href of await sec.locator('.card').evaluateAll((as) => as.map((a) => a.getAttribute('href')!))) {
+    expect((await page.request.get(href)).status(), href).toBe(200);
+  }
 });
