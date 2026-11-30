@@ -4003,7 +4003,7 @@ test('P1.C1 finite-difference explorer: every function at extreme h, dots inside
   const w = page.locator('.fd-widget');
   await ready(w);
   const k = w.getByRole('slider');
-  const exact: Record<string, string> = { cube: '= 3', exp: '= 2.718281828', sin: '= 0.5403023059', sig: '= 0.25' };
+  const exact: Record<string, string> = { cube: '= 3', exp: '= 2.718281828', sin: '= 0.5403023059', sig: '= 0.1966' };
   for (const f of ['cube', 'exp', 'sin', 'sig']) {
     await w.getByTestId(`fd-f-${f}`).click();
     await expect(w.getByTestId('fd-true')).toContainText(exact[f]);
@@ -4025,7 +4025,7 @@ test('P1.C1 finite-difference explorer: every function at extreme h, dots inside
   await w.getByTestId('fd-f-sig').click();
   await k.fill('3');
   await expect(w.getByTestId('fd-ef')).toContainText('= 4.5');
-  await expect(w.getByTestId('fd-ec')).toContainText('= 5.9');
+  await expect(w.getByTestId('fd-ec')).toContainText('= 5.89');
   expect(errors).toEqual([]);
 });
 
