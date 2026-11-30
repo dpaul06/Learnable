@@ -301,3 +301,18 @@ test('P1.D3 display equations fit their box, with every Go-deeper box, tab and a
   const wide = await page.evaluate(() => [...document.querySelectorAll('.katex-display')].filter((e) => e.scrollWidth > e.clientWidth + 1).map((e) => (e.textContent ?? '').slice(0, 40)));
   expect(wide).toEqual([]);
 });
+
+test('P1.D3 gallery: a tiny positive probability is never shown as 0', async ({ page }) => {
+  const w = await open(page);
+  await pick(w, 'Gaussian');
+  await setSlider(w, 'Lower end', -4);
+  await setSlider(w, 'Upper end', -4);
+  await expect(w.getByTestId('pcdf')).toHaveText('< 0.0001');
+  await setSlider(w, 'Lower end', -1);
+  await setSlider(w, 'Upper end', 0);
+  await expect(w.getByTestId('pcdf')).toHaveText('0.5');
+  await pick(w, 'Poisson');
+  await setSlider(w, 'λ (average count per interval)', 0.5);
+  await setSlider(w, 'Value k to read', 3);
+  await expect(w.getByTestId('pk')).not.toHaveText('0');
+});

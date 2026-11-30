@@ -73,6 +73,8 @@
   const mean = $derived(D.kind === 'categorical' ? NaN : (D as Discrete | Continuous).mean);
   const variance = $derived(D.kind === 'categorical' ? NaN : (D as Discrete | Continuous).variance);
   const catP = $derived(D.kind === 'categorical' ? D.ps : []);
+  /** A probability for display: never shows a positive probability as 0. */
+  const fp = (p: number) => (p > 0 && p < 0.00005 ? '< 0.0001' : fmt(p, 4));
   const clsClamped = $derived(Math.min(cls, K - 1));
 
   // overlays (binomial: Poisson or Gaussian approximation; Poisson: binomial with p = lambda / n)
@@ -108,7 +110,7 @@
       'uniform-d': 'Every whole number from a to b is equally likely.',
       'uniform-c': 'Every real number between a and b is equally likely, so the density is flat with height 1/(b − a).',
       gaussian: 'The bell curve with centre μ and standard deviation σ. The slider “z” counts standard deviations from the centre.',
-      poisson: 'The number of events in a fixed interval when events are rare, independent and arrive at an average rate λ per interval.',
+      poisson: 'The number of events in a fixed interval when events are independent and arrive at a steady average rate of λ per interval (rare within any tiny slice of time).',
     }[key],
   );
   const peakTxt = $derived(cont ? fmt(cont.peak, 3) : '');
@@ -159,13 +161,13 @@
       if (overlay === 'none') return '';
       if (overlay === 'gauss' && bn * bnp * (1 - bnp) === 0) return 'The Gaussian overlay needs a variance above 0.';
       if (overlay === 'gauss')
-        return `The curve is an approximation: the Gaussian density at k is close to P(X = k), with the largest gap ${fmt(overlayGap, 4)} here. It is usually good when n·p and n·(1 − p) are both large.`;
-      return `The dots are an approximation: Poisson(n·p) is close to the binomial when n is large and p is small. The largest gap at any k is ${fmt(overlayGap, 4)} here.`;
+        return `The curve is an approximation: the Gaussian density at k is close to P(X = k), with the largest gap over the bars shown ${fmt(overlayGap, 4)} here. It is usually good when n·p and n·(1 − p) are both large.`;
+      return `The dots are an approximation: Poisson(n·p) is close to the binomial when n is large and p is small. The largest gap over the bars shown is ${fmt(overlayGap, 4)} here.`;
     }
     if (key === 'poisson' && overlay === 'binom') {
       if (lam === 0) return 'With λ = 0 there is nothing to compare.';
       if (nOver < lam) return `n must be at least λ so that p = λ/n is at most 1. Raise n to ${Math.ceil(lam)} or more.`;
-      return `Dots: Binomial(n = ${nOver}, p = λ/n). The largest gap to the Poisson bars is ${fmt(overlayGap, 4)}. It shrinks as n grows.`;
+      return `Dots: Binomial(n = ${nOver}, p = λ/n). The largest gap to the Poisson bars shown is ${fmt(overlayGap, 4)}. It shrinks as n grows.`;
     }
     return '';
   });
@@ -399,7 +401,7 @@
 
   <div class="readouts two" data-testid="readouts">
     {#if D.kind === 'categorical'}
-      <span class="full">class {clsClamped + 1} has probability <b data-testid="pk">{fmt(D.ps[clsClamped], 4)}</b></span>
+      <span class="full">class {clsClamped + 1} has probability <b data-testid="pk">{fp(D.ps[clsClamped])}</b></span>
       <span class="full">one-hot vector of class {clsClamped + 1}: <b data-testid="onehot">({Array.from({ length: K }, (_, i) => (i === clsClamped ? 1 : 0)).join(', ')})</b></span>
       <span class="full">all {K} probabilities add to <b data-testid="total">{fmt(D.sum, 4)}</b></span>
       <span class="full">mean and variance: <b data-testid="mean">not defined for class names</b></span>
@@ -408,12 +410,12 @@
       <span>variance = <b data-testid="var">{fmt(variance, 4)}</b></span>
       <span>standard deviation = <b data-testid="sd">{fmt(sd, 4)}</b></span>
       {#if discrete}
-        <span>P(X = {k}) = <b data-testid="pk">{fmt(pk, 4)}</b></span>
-        <span>P(X ≤ {k}) = <b data-testid="pcdf">{fmt(pcum, 4)}</b></span>
+        <span>P(X = {k}) = <b data-testid="pk">{fp(pk)}</b></span>
+        <span>P(X ≤ {k}) = <b data-testid="pcdf">{fp(pcum)}</b></span>
         <span>total of all bars = <b data-testid="total">{fmt(discrete.ps.reduce((s, v) => s + v, 0) + discrete.hidden, 4)}</b></span>
       {:else if cont}
-        <span class="full">{lowerUpper()} = <b data-testid="pint">{fmt(pint, 4)}</b></span>
-        <span>P(X ≤ {fmt(iHi, 2)}) = <b data-testid="pcdf">{fmt(pcdf, 4)}</b></span>
+        <span class="full">{lowerUpper()} = <b data-testid="pint">{fp(pint)}</b></span>
+        <span>P(X ≤ {fmt(iHi, 2)}) = <b data-testid="pcdf">{fp(pcdf)}</b></span>
         <span>highest density = <b data-testid="peak">{fmt(cont.peak, 4)}</b></span>
       {/if}
     {/if}
