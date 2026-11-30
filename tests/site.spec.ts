@@ -76,6 +76,26 @@ for (const l of lessons()) {
     expect(problems.fullSizeScripts, 'subscripts/superscripts shown at full size (KaTeX CSS/JS version mismatch?)').toEqual([]);
   });
 
+  test(`${l.id}: the page is never wider than the screen`, async ({ page }) => {
+    await page.goto(l.url, { waitUntil: 'networkidle' });
+    const width = await page.evaluate(() => document.documentElement.scrollWidth);
+    const viewport = page.viewportSize()!.width;
+    expect(width, 'page scrolls sideways: something is too wide').toBeLessThanOrEqual(viewport);
+  });
+
+  test(`${l.id}: inline math stays on one line with the punctuation touching it`, async ({ page }) => {
+    await page.goto(l.url, { waitUntil: 'networkidle' });
+    const loose = await page.evaluate(() =>
+      [...document.querySelectorAll('main .katex')]
+        .filter((k) => !k.closest('.katex-display') && !k.parentElement!.closest('.katex'))
+        .filter((k) => !k.parentElement!.classList.contains('math-nowrap'))
+        .filter((k) => /^[.,;:!?)\]”’]/.test(k.nextSibling?.textContent ?? ''))
+        .map((k) => (k.querySelector('annotation')?.textContent ?? '') + (k.nextSibling?.textContent ?? '').slice(0, 3))
+        .slice(0, 5),
+    );
+    expect(loose, 'formula followed by punctuation that can wrap onto its own line').toEqual([]);
+  });
+
   test(`${l.id}: no phrase is accidentally repeated back to back`, async ({ page }) => {
     await page.goto(l.url, { waitUntil: 'networkidle' });
     const repeats = await page.evaluate(() => {
@@ -1414,4 +1434,258 @@ test('P1.B6 composition widget: the status is right for every pair and labels st
     expect(txt.includes('sit exactly on top'), `${a} after ${b}: ${txt}`).toBe(same);
     expect(await badLabels(w), `${a} after ${b}`).toEqual([]);
   }
+});
+
+// ---------- P1.B7 Span, independence, basis and rank ----------
+
+const SP = '/math/linear-algebra/span-independence-basis-and-rank/';
+
+test('P1.B7 span explorer: presets name each case with its reason and say how t is reached', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(SP);
+  const w = page.locator('.sp-widget');
+  await ready(w);
+  const st = w.getByTestId('sp-status');
+  const rc = w.getByTestId('sp-reach');
+  const s = w.getByRole('slider');
+  // default: a = (2, 1), b = (-1, 2), t = (3, 4)
+  await expect(st).toContainText('Independent: neither vector is a multiple of the other');
+  await expect(rc).toContainText('c₁ = 2 and c₂ = 1');
+  await expect(w.getByTestId('sp-test')).toContainText('= 5');
+  await expect(w.getByTestId('sp-plane')).toHaveCount(1);
+  await expect(w.getByTestId('sp-line')).toHaveCount(0);
+  // parallel: b = 2a; t = (3, 4) is off the line
+  await w.getByTestId('sp-parallel').click();
+  await expect(st).toContainText('Dependent: b = 2 × a (they point in the same direction)');
+  await expect(st).toContainText('2×a − 1×b = 0');
+  await expect(rc).toContainText('off the line');
+  await expect(w.getByTestId('sp-plane')).toHaveCount(0);
+  await expect(w.getByTestId('sp-line')).toHaveCount(1);
+  await expect(w.getByTestId('sp-test')).toContainText('= 0');
+  // move t onto the line (4, 2)
+  await s.nth(4).fill('4'); await s.nth(5).fill('2');
+  await expect(rc).toContainText('is on the line');
+  await expect(rc).toContainText('infinitely many ways');
+  // opposite
+  await w.getByTestId('sp-opposite').click();
+  await expect(st).toContainText('b = −1 × a (they point in opposite directions, but still along one line)');
+  // nearly parallel: independent, but the weights are huge
+  await s.nth(4).fill('3'); await s.nth(5).fill('4');
+  await w.getByTestId('sp-nearly').click();
+  await expect(st).toContainText('Independent, but only just');
+  await expect(st).toHaveClass(/warn/);
+  await expect(rc).toContainText('c₁ = −23.5 and c₂ = 25');
+  await expect(rc).toContainText('huge');
+  await expect(w.getByTestId('sp-plane')).toHaveCount(1);
+  // one zero vector (b), then the other (a)
+  await w.getByTestId('sp-onezero').click();
+  await expect(st).toContainText('b is the zero vector');
+  await expect(st).toContainText('0×a + 1×b = 0');
+  await expect(w.getByTestId('sp-line')).toHaveCount(1);
+  await s.nth(0).fill('0'); await s.nth(1).fill('0'); await s.nth(2).fill('-1'); await s.nth(3).fill('2');
+  await expect(st).toContainText('a is the zero vector');
+  await expect(w.getByTestId('sp-line')).toHaveCount(1);
+  // both zero: only the origin
+  await w.getByTestId('sp-bothzero').click();
+  await expect(st).toContainText('Both vectors are the zero vector');
+  await expect(st).toContainText('just the origin');
+  await expect(rc).toContainText('cannot be reached');
+  await expect(w.getByTestId('sp-line')).toHaveCount(0);
+  await expect(w.getByTestId('sp-plane')).toHaveCount(0);
+  await s.nth(4).fill('0'); await s.nth(5).fill('0');
+  await expect(rc).toContainText('t is the origin');
+  // keyboard: from the parallel preset, nudging the tip of b off the line makes the pair independent
+  await w.getByTestId('sp-parallel').click();
+  await s.nth(4).fill('3'); await s.nth(5).fill('4');
+  await w.getByTestId('sp-handle-b').focus();
+  await page.keyboard.press('ArrowDown');
+  await expect(st).toContainText('Independent, but only just');
+  await page.keyboard.press('ArrowUp');
+  await expect(st).toContainText('Dependent: b = 2 × a');
+  expect(errors).toEqual([]);
+});
+
+test('P1.B7 span explorer: the status and the reach line are right for every combination of entries', async ({ page }) => {
+  test.setTimeout(300_000);
+  await page.goto(SP);
+  const w = page.locator('.sp-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const vals = [-2, 0, 0.5, 1, 2];
+  for (const t of [[3, 4], [0, 0]]) {
+    await s.nth(4).fill(String(t[0])); await s.nth(5).fill(String(t[1]));
+    for (const a0 of vals) for (const a1 of vals) {
+      await s.nth(0).fill(String(a0)); await s.nth(1).fill(String(a1));
+      for (const b0 of vals) {
+        await s.nth(2).fill(String(b0));
+        for (const b1 of vals) {
+          await s.nth(3).fill(String(b1));
+          const na = Math.hypot(a0, a1), nb = Math.hypot(b0, b1);
+          const cross = a0 * b1 - a1 * b0;
+          let want: string, wantReach: string;
+          if (na === 0 && nb === 0) { want = 'Both vectors are the zero vector'; wantReach = t[0] === 0 && t[1] === 0 ? 't is the origin' : 'cannot be reached'; }
+          else {
+            if (na === 0) want = 'a is the zero vector'; else if (nb === 0) want = 'b is the zero vector';
+            else if (cross === 0) want = 'Dependent: b = '; else if (Math.abs(cross) / (na * nb) < 0.1) want = 'Independent, but only just'; else want = 'Independent: neither';
+            if (cross !== 0 && na > 0 && nb > 0) wantReach = 'is reached with c₁ =';
+            else {
+              const [ux, uy] = na === 0 ? [b0, b1] : [a0, a1];
+              wantReach = Math.abs(ux * t[1] - uy * t[0]) === 0 ? 'is on the line' : 'is off the line';
+            }
+          }
+          const txt = await w.getByTestId('sp-status').textContent();
+          const rtx = await w.getByTestId('sp-reach').textContent();
+          expect(txt, `a=(${a0},${a1}) b=(${b0},${b1})`).toContain(want!);
+          expect(rtx, `a=(${a0},${a1}) b=(${b0},${b1}) t=${t}`).toContain(wantReach!);
+        }
+      }
+    }
+  }
+});
+
+test('P1.B7 span explorer: the weights printed reach t, and labels stay inside the plot at extreme settings', async ({ page }) => {
+  await page.goto(SP);
+  const w = page.locator('.sp-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const sets: string[][] = [['4', '4', '-4', '-4', '4', '4'], ['-4', '0', '0', '4', '-4', '-4'], ['0', '0', '0', '0', '4', '-4'], ['0.05', '0', '0', '0.05', '-4', '4'], ['4', '4', '4', '3.8', '-4', '4'], ['1', '2', '3', '4', '0', '0'], ['-4', '4', '4', '-4', '2', '2']];
+  for (const v of sets) {
+    for (let i = 0; i < 6; i++) await s.nth(i).fill(v[i]);
+    expect(await badLabels(w), v.join(',')).toEqual([]);
+    // long lines (the grid, the span line, the weight path) must not widen the page
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth), `page width at ${v.join(',')}`).toBeLessThanOrEqual(0);
+    for (const who of ['a', 'b', 't']) {
+      await w.getByTestId(`sp-handle-${who}`).focus();
+      for (const key of ['ArrowRight', 'ArrowUp', 'ArrowLeft', 'ArrowDown']) {
+        for (let i = 0; i < 18; i++) await page.keyboard.press(key);
+        expect(await badLabels(w), `${v.join(',')} ${who} ${key}`).toEqual([]);
+      }
+    }
+  }
+  // the printed weights really reach t: c1*a + c2*b = t
+  for (const v of [['2', '1', '-1', '2', '3', '4'], ['1', '0.5', '-0.5', '1.5', '-2', '3'], ['3', '1', '1', '3', '4', '-4']]) {
+    for (let i = 0; i < 6; i++) await s.nth(i).fill(v[i]);
+    const txt = (await w.getByTestId('sp-reach').textContent())!.replace(/−/g, '-');
+    const m = txt.match(/c₁ = (\S+) and c₂ = (\S+):/)!;
+    const [c1, c2] = [parseFloat(m[1]), parseFloat(m[2])];
+    const [a0, a1, b0, b1, t0, t1] = v.map(Number);
+    expect(c1 * a0 + c2 * b0).toBeCloseTo(t0, 2);
+    expect(c1 * a1 + c2 * b1).toBeCloseTo(t1, 2);
+  }
+  // dragging a tip with the pointer changes the vector
+  const box = (await w.getByTestId('sp-handle-t').boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2 - 30, box.y + box.height / 2 - 30); // t is at the corner (4, -4), so move inward
+  await page.mouse.up();
+  const after = (await w.getByTestId('sp-handle-t').boundingBox())!;
+  expect(Math.abs(after.x - box.x) + Math.abs(after.y - box.y)).toBeGreaterThan(5);
+});
+
+test('P1.B7 three-vector widget: the rank, the status and the flat box are right for every c, in both setups', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(SP);
+  const w = page.locator('.s3-widget');
+  await ready(w);
+  const s = w.getByRole('slider'); // c1, c2, c3, view
+  const st = w.getByTestId('s3-status');
+  // default: independent a, b and c = (1, 1, 1)
+  await expect(w.getByTestId('s3-rank')).toContainText('= 3');
+  await expect(w.getByTestId('s3-volume')).toContainText('= 1 ');
+  await expect(st).toContainText('Independent: c sticks out');
+  await expect(w.getByTestId('s3-plane')).toHaveCount(0);
+  // c = a + b: dependent, the span is a plane
+  await s.nth(2).fill('2');
+  await expect(w.getByTestId('s3-rank')).toContainText('= 2');
+  await expect(w.getByTestId('s3-volume')).toContainText('= 0 ');
+  await expect(st).toContainText('c = 1×a + 1×b');
+  await expect(w.getByTestId('s3-plane')).toHaveCount(1);
+  // c = 2a + b = (2, 1, 3)
+  await s.nth(0).fill('2'); await s.nth(2).fill('3');
+  await expect(st).toContainText('c = 2×a + 1×b');
+  // almost in the plane
+  await s.nth(0).fill('1'); await s.nth(2).fill('2.25');
+  await expect(st).toContainText('almost dependent');
+  await expect(st).toHaveClass(/warn/);
+  await expect(w.getByTestId('s3-volume')).toContainText('= 0.25 ');
+  // c = 0
+  await s.nth(0).fill('0'); await s.nth(1).fill('0'); await s.nth(2).fill('0');
+  await expect(st).toContainText('c is the zero vector');
+  await expect(w.getByTestId('s3-rank')).toContainText('= 2');
+  // parallel a, b
+  await w.getByTestId('s3-setup-par').click();
+  await expect(w.getByTestId('s3-rank')).toContainText('= 1');
+  await expect(w.getByTestId('s3-line')).toHaveCount(1);
+  await expect(st).toContainText('zero vector');
+  await s.nth(0).fill('1'); await s.nth(1).fill('1'); await s.nth(2).fill('1');
+  await expect(w.getByTestId('s3-rank')).toContainText('= 2');
+  await expect(st).toContainText('a and b are parallel');
+  await expect(w.getByTestId('s3-plane')).toHaveCount(1);
+  await s.nth(1).fill('0');
+  await expect(w.getByTestId('s3-rank')).toContainText('= 1');
+  await expect(st).toContainText('one line through the origin');
+  // exhaustive: the rank always matches the rule
+  const g = [-3, -2, -1, 0, 1, 2, 3];
+  for (const par of [false, true]) {
+    await w.getByTestId(par ? 's3-setup-par' : 's3-setup-ind').click();
+    for (const x of g) {
+      await s.nth(0).fill(String(x));
+      for (const y of g) {
+        await s.nth(1).fill(String(y));
+        for (const z of g) {
+          await s.nth(2).fill(String(z));
+          const want = par ? (y === 0 && x === z ? 1 : 2) : z === x + y ? 2 : 3;
+          await expect(w.getByTestId('s3-rank'), `par=${par} c=(${x},${y},${z})`).toContainText(`= ${want}`);
+        }
+      }
+    }
+  }
+  expect(errors).toEqual([]);
+});
+
+test('P1.B7 three-vector widget: labels and the box stay inside the picture at every view and extreme c', async ({ page }) => {
+  await page.goto(SP);
+  const w = page.locator('.s3-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const inside = () => w.evaluate((el) => {
+    const svg = el.querySelector('svg')!.getBoundingClientRect();
+    const bad: string[] = [];
+    el.querySelectorAll('svg text.lbl, svg .tip, svg .box line, svg .patch').forEach((n) => {
+      const r = n.getBoundingClientRect();
+      if (r.left < svg.left - 0.5 || r.right > svg.right + 0.5 || r.top < svg.top - 0.5 || r.bottom > svg.bottom + 0.5) bad.push(`${n.getAttribute('class')} ${n.textContent}`);
+    });
+    return bad;
+  });
+  for (const par of [false, true]) {
+    await w.getByTestId(par ? 's3-setup-par' : 's3-setup-ind').click();
+    for (const c of [[3, 3, 3], [-3, -3, -3], [3, -3, 3], [-3, 3, -3], [0, 0, 3], [0, 0, 0]]) {
+      for (let i = 0; i < 3; i++) await s.nth(i).fill(String(c[i]));
+      for (const yaw of [0, 45, 90, 135, 180, 225, 270, 315]) {
+        await s.nth(3).fill(String(yaw));
+        expect(await inside(), `par=${par} c=${c} yaw=${yaw}`).toEqual([]);
+      }
+    }
+  }
+});
+
+test('P1.B7 NumPy cells print the rank, coordinate and tolerance lines', async ({ page }) => {
+  test.skip(!process.env.NETWORK_TESTS, 'Downloads ~9 MB from a CDN; set NETWORK_TESTS=1 to run.');
+  await page.goto(SP);
+  const runners = page.locator('.runner');
+  const first = runners.nth(0);
+  await ready(first);
+  await first.getByRole('button', { name: /Run/ }).click();
+  await expect(first.locator('.runner-out')).toContainText('rank of [[1,2],[2,4]]   : 1', { timeout: 90_000 });
+  await expect(first.locator('.runner-out')).toContainText('rank of M               : 2  rank of M.T: 2');
+  await expect(first.locator('.runner-out')).toContainText('nearly parallel basis   : [-997. 1000.]');
+  await expect(first.locator('.runner-out')).toContainText('shape of the product    : (6, 6)  rank: 2');
+  await expect(first.locator('.runner-out')).toContainText('smallest one is below the tolerance: True');
+  const second = runners.nth(1);
+  await ready(second);
+  await second.getByRole('button', { name: /Run/ }).click();
+  await expect(second.locator('.runner-out')).toContainText('X.shape: (5, 3)  rank of X: 2', { timeout: 90_000 });
+  await expect(second.locator('.runner-out')).toContainText('X @ w2  : [5 6 7 7 8]');
+  await expect(second.locator('.runner-out')).toContainText('rank with 1e-9 noise   : 3');
+  await expect(second.locator('.runner-out')).toContainText('rank with tol = 1e-6   : 2');
 });

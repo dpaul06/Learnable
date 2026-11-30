@@ -5,6 +5,7 @@ import svelte from '@astrojs/svelte';
 import sitemap from '@astrojs/sitemap';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
+import rehypeMathNoBreak from './src/lib/rehypeMathNoBreak.mjs';
 import { unified } from '@astrojs/markdown-remark';
 import { SITE } from './src/site.config.mjs';
 
@@ -16,7 +17,7 @@ export default defineConfig({
     processor: unified({
       remarkPlugins: [remarkMath],
       // `output: 'htmlAndMathml'` keeps MathML for screen readers.
-      rehypePlugins: [[rehypeKatex, { output: 'htmlAndMathml', strict: false }]],
+      rehypePlugins: [[rehypeKatex, { output: 'htmlAndMathml', strict: false }], rehypeMathNoBreak],
     }),
     shikiConfig: {
       themes: { light: 'github-light', dark: 'github-dark' },
