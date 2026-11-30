@@ -78,7 +78,7 @@
   const fitText = $derived(
     np >= 10 && nq >= 10
       ? `np = ${fmt(np, 2)} and n(1−p) = ${fmt(nq, 2)} are both at least about 10, the usual rule of thumb for a good Gaussian fit.`
-      : `np = ${fmt(np, 2)} and n(1−p) = ${fmt(nq, 2)}: one of them is below about 10, so the Gaussian curve is only a rough fit.`,
+      : `np = ${fmt(np, 2)} and n(1−p) = ${fmt(nq, 2)}: ${np < 10 && nq < 10 ? 'both are' : 'one of them is'} below about 10, so the Gaussian curve is only a rough fit.`,
   );
   const status = $derived(
     (total === 0

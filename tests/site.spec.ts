@@ -72,11 +72,20 @@ for (const l of lessons()) {
         .filter((el) => size(el) > 0.9 * size(el.closest('.katex')!))
         .map((el) => el.closest('.katex')!.querySelector('annotation')?.textContent ?? el.textContent ?? '')
         .slice(0, 5);
-      return { raw, errors, fullSizeScripts };
+      // A doubled backslash before a command name (\\sigma instead of \sigma) is a line break followed by
+      // plain letters: KaTeX renders it without an error, as the italic word "sigma". It happens when math
+      // written for a quoted frontmatter or quiz string (where \\ is needed) is pasted into the lesson body.
+      const cmd = /(?<!\\)\\\\(?:sigma|alpha|beta|gamma|delta|lambda|mu|pi|theta|varepsilon|epsilon|sqrt|frac|tfrac|dfrac|mathbf|mathbb|mathcal|mathrm|boldsymbol|lt|gt|le|ge|leq|geq|cdot|times|sum|prod|bar|hat|tilde|nabla|partial|infty|text|operatorname|left|right|log|ln|exp|top|in|to)\b/;
+      const doubled = [...document.querySelectorAll('main .katex annotation')]
+        .map((a) => a.textContent ?? '')
+        .filter((t) => cmd.test(t))
+        .slice(0, 5);
+      return { raw, errors, fullSizeScripts, doubled };
     });
     expect(problems.raw, 'math that was not rendered (raw $…$ text)').toEqual([]);
     expect(problems.errors, 'math that KaTeX could not parse').toEqual([]);
     expect(problems.fullSizeScripts, 'subscripts/superscripts shown at full size (KaTeX CSS/JS version mismatch?)').toEqual([]);
+    expect(problems.doubled, 'a doubled backslash before a command, e.g. \\\\sigma, shows as plain letters').toEqual([]);
   });
 
   test(`${l.id}: the page is never wider than the screen`, async ({ page }) => {
