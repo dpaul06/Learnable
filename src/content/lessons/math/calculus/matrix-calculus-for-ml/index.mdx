@@ -1,0 +1,591 @@
+---
+id: P1.C11
+title: Matrix calculus for ML
+description: The short list of rules for gradients of vectors and matrices, with a shape check for each. Derive the gradients of a dense layer, a batch, xᵀAx, a squared norm, least squares and softmax with cross-entropy, check them by nudging, and learn to spot the common shape bugs.
+minutes: 45
+difficulty: 2
+prerequisites: [P1.C5, P1.C7, P1.B6, P1.B10]
+objectives:
+  - "State this site's layout (the gradient of a scalar has the shape of the variable, and a Jacobian is $m\\times n$), say that books differ, and use the shape check on any gradient"
+  - "Derive a matrix gradient by nudging the variable, expanding, and keeping the part that is linear in the nudge, then verify it with a central difference"
+  - "Write the gradients of $\\mathbf{a}^\\top\\mathbf{x}$, $\\lVert\\mathbf{x}\\rVert^2$, $\\lVert\\mathbf{x}\\rVert$, $\\mathbf{x}^\\top\\mathbf{A}\\mathbf{x}$ and $\\lVert\\mathbf{X}\\mathbf{w}-\\mathbf{y}\\rVert^2$, and say when $2\\mathbf{A}\\mathbf{x}$ is correct"
+  - "Write the backward pass of a dense layer (one example and a batch), of an elementwise function, and of softmax with cross-entropy, and recognise the common shape bugs"
+summary:
+  - "**Layout and the shape check.** On this site the gradient of a scalar $L$ with respect to a vector or matrix has the **shape of that vector or matrix**, and a Jacobian of $\\mathbf{f}:\\mathbb{R}^n\\to\\mathbb{R}^m$ is $m\\times n$. Books differ, and their formulas then differ by a transpose. After you write a gradient, check its shape against the thing it belongs to."
+  - "**The method.** Nudge the variable by $\\boldsymbol{\\Delta}$, expand $L(\\mathbf{x}+\\boldsymbol{\\Delta})$, and drop terms with $\\boldsymbol{\\Delta}$ twice. What is left is $\\langle\\nabla L,\\boldsymbol{\\Delta}\\rangle$, a sum of entrywise products, and the thing multiplying $\\boldsymbol{\\Delta}$ is the gradient."
+  - "**Cheat sheet.** $\\nabla(\\mathbf{a}^\\top\\mathbf{x})=\\mathbf{a}$, $\\nabla\\lVert\\mathbf{x}\\rVert^2=2\\mathbf{x}$, $\\nabla\\lVert\\mathbf{x}\\rVert=\\mathbf{x}/\\lVert\\mathbf{x}\\rVert$ for $\\mathbf{x}\\neq\\mathbf{0}$, $\\nabla(\\mathbf{x}^\\top\\mathbf{A}\\mathbf{x})=(\\mathbf{A}+\\mathbf{A}^\\top)\\mathbf{x}$ (which is $2\\mathbf{A}\\mathbf{x}$ only for symmetric $\\mathbf{A}$), and $\\nabla_{\\mathbf{w}}\\lVert\\mathbf{X}\\mathbf{w}-\\mathbf{y}\\rVert^2=2\\mathbf{X}^\\top(\\mathbf{X}\\mathbf{w}-\\mathbf{y})$. For the average over $N$ examples, divide by $N$."
+  - "**Layers.** For $\\mathbf{y}=\\mathbf{W}\\mathbf{x}+\\mathbf{b}$ with $\\mathbf{g}=\\nabla_{\\mathbf{y}}L$: $\\nabla_{\\mathbf{x}}L=\\mathbf{W}^\\top\\mathbf{g}$, $\\nabla_{\\mathbf{W}}L=\\mathbf{g}\\mathbf{x}^\\top$ (an outer product) and $\\nabla_{\\mathbf{b}}L=\\mathbf{g}$. For a batch $\\mathbf{Y}=\\mathbf{X}\\mathbf{W}^\\top+\\mathbf{b}$ with $\\mathbf{G}=\\nabla_{\\mathbf{Y}}L$: $\\mathbf{G}^\\top\\mathbf{X}$, $\\mathbf{G}\\mathbf{W}$ and the column sums of $\\mathbf{G}$. An elementwise function gives $\\mathbf{g}\\odot\\sigma'(\\mathbf{z})$."
+  - "**Softmax with cross-entropy** has the gradient $\\mathbf{p}-\\mathbf{y}$ with respect to the scores, where $\\mathbf{y}$ is the one-hot target. For scores $(1,2,3)$ and the third class correct it is $(0.0900,\\,0.2447,\\,-0.3348)$."
+  - "**Check, do not trust.** A shape check misses a missing transpose when $\\mathbf{W}$ is square, and broadcasting can turn a wrong shape into a wrong number. Compare every new gradient with a central difference on small random numbers; automatic differentiation (PyTorch) gives the same answers."
+whyItMatters:
+  summary: "Every layer of a network is a matrix product, and training needs the gradient of the loss with respect to every weight matrix and bias vector. Matrix calculus is the short list of rules that gives each of these gradients in one line, plus a shape check that catches many mistakes."
+  uses:
+    - text: "Backpropagation through a dense layer sends the gradient back with $\\mathbf{W}^\\top$ and gives the weights the gradient $\\mathbf{g}\\mathbf{x}^\\top$."
+      lesson: P4.8
+    - text: "A network built from scratch in NumPy writes each of these rules as one line of code."
+      lesson: P4.10
+    - text: "Linear regression has the gradient $2\\mathbf{X}^\\top(\\mathbf{X}\\mathbf{w}-\\mathbf{y})$, and setting it to zero gives the normal equations."
+      lesson: P3.A2
+    - text: "A softmax classifier has the gradient $\\mathbf{p}-\\mathbf{y}$ with respect to its scores."
+      lesson: P3.A8
+    - text: "Autograd libraries implement rules like these, one for each kind of node in the graph."
+      lesson: P2.6
+reviewed: 2026-12-01
+---
+import ShapeChecker from '../../../../../widgets/calculus/ShapeChecker.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+P1.C7 found that a dense layer sends the gradient back through $\mathbf{W}^\top$, and P1.C5 said that the gradient for a weight matrix is a matrix of the same shape. This lesson keeps both promises, and adds the rest of the short list: the few rules that give the gradients of many of the layers and losses you will meet.
+
+Why a list? A network has millions of weights, and people do not write the sums out one weight at a time. The rules say it in one line, such as $\mathbf{W}^\top\mathbf{g}$. A rule is only useful if you can trust it, so each one below comes with the shapes of its pieces and a number check.
+
+## Two layout conventions and one habit
+
+Take a scalar loss $L$ that depends on a vector $\mathbf{x}$ with $n$ entries. Its gradient has $n$ entries (P1.C5). Should they be written as a column or a row? And for a matrix $\mathbf{W}$, should the gradient be shaped like $\mathbf{W}$ or like $\mathbf{W}^\top$? Both choices are in use, and this site picks the following.
+
+- **Gradient of a scalar: the shape of the variable.** $\nabla_{\mathbf{x}}L$ is a column with the same shape as $\mathbf{x}$, and $\nabla_{\mathbf{W}}L$ is a matrix with the same shape as $\mathbf{W}$, with entry $\frac{\partial L}{\partial W_{ij}}$ at position $(i,j)$. This is called the **denominator layout**, because the shape comes from the variable we differentiate by. It makes the update $\mathbf{W}\leftarrow\mathbf{W}-\eta\nabla_{\mathbf{W}}L$ a plain subtraction of two arrays of one shape.
+- **Jacobian of a vector function: $m\times n$.** For $\mathbf{f}:\mathbb{R}^n\to\mathbb{R}^m$, the Jacobian has one row per output and one column per input (P1.C7). This is the **numerator layout**.
+
+Many books use the numerator layout for everything, so the gradient of a scalar becomes a **row**, and their formulas show a transpose where ours do not. Neither is wrong: the numbers are the same, only the arrangement differs. When you read a formula in another source, find out which layout it uses before comparing.
+
+From the denominator layout comes a habit that catches many mistakes, the **shape check**:
+
+<KeyIdea>
+Every gradient has the shape of the thing it is the gradient of. Write the shape of every quantity, and then check that the formula you wrote produces that shape.
+</KeyIdea>
+
+The check is cheap, and it often forces the right formula. Later we meet a $4\times5$ matrix $\mathbf{W}$, a vector $\mathbf{g}$ with $4$ entries and a vector $\mathbf{x}$ with $5$ entries. Which product of $\mathbf{g}$ and $\mathbf{x}$ has the shape of $\mathbf{W}$? Only $\mathbf{g}\mathbf{x}^\top$ ($4\times1$ times $1\times5$). But the check is not a proof: when the matrices are square, wrong formulas can keep the right shape. So every rule here also gets a numeric check.
+
+## The method: nudge, expand, keep the linear part
+
+P1.C5's first-order approximation says that for a small nudge $\boldsymbol{\Delta}$ of the input,
+
+$$
+L(\mathbf{x}+\boldsymbol{\Delta})\approx L(\mathbf{x})+\nabla L\cdot\boldsymbol{\Delta}.
+$$
+
+For a matrix variable the same holds, if the dot product is taken entry by entry. For two matrices of the same shape write $\langle\mathbf{G},\boldsymbol{\Delta}\rangle=\sum_{i,j}G_{ij}\Delta_{ij}$: multiply matching entries and add. It is the dot product you would get after listing both matrices' entries in one long column. Then
+
+$$
+L(\mathbf{W}+\boldsymbol{\Delta})\approx L(\mathbf{W})+\langle\nabla_{\mathbf{W}}L,\boldsymbol{\Delta}\rangle.
+$$
+
+This gives a method that works for every rule below:
+
+1. Replace the variable by (variable $+\,\boldsymbol{\Delta}$) and expand.
+2. Drop every term that contains $\boldsymbol{\Delta}$ twice (such terms are tiny: halve the nudge and they shrink four times).
+3. Write what remains as $\langle\,\text{something},\boldsymbol{\Delta}\rangle$. That something is the gradient.
+
+Two warm-ups. First, $L=\mathbf{a}^\top\mathbf{x}$ (a number: the dot product of P1.B3). Then $L(\mathbf{x}+\boldsymbol{\Delta})=\mathbf{a}^\top\mathbf{x}+\mathbf{a}^\top\boldsymbol{\Delta}$, so $\nabla_{\mathbf{x}}L=\mathbf{a}$, which is the result of P1.C4 and P1.C5. Second, $L=\mathbf{x}^\top\mathbf{x}=\lVert\mathbf{x}\rVert^2$:
+
+$$
+\begin{aligned}
+L(\mathbf{x}+\boldsymbol{\Delta})&=(\mathbf{x}+\boldsymbol{\Delta})^\top(\mathbf{x}+\boldsymbol{\Delta})\\
+&=\mathbf{x}^\top\mathbf{x}+\mathbf{x}^\top\boldsymbol{\Delta}\\
+&\quad+\boldsymbol{\Delta}^\top\mathbf{x}+\boldsymbol{\Delta}^\top\boldsymbol{\Delta}\\
+&=\mathbf{x}^\top\mathbf{x}+2\,\mathbf{x}^\top\boldsymbol{\Delta}+\boldsymbol{\Delta}^\top\boldsymbol{\Delta}.
+\end{aligned}
+$$
+
+The two middle terms are equal because a number equals its own transpose: $\mathbf{x}^\top\boldsymbol{\Delta}=\boldsymbol{\Delta}^\top\mathbf{x}$. The last term has $\boldsymbol{\Delta}$ twice, so it is dropped. What is left is $\langle2\mathbf{x},\boldsymbol{\Delta}\rangle$, so $\nabla\lVert\mathbf{x}\rVert^2=2\mathbf{x}$. Check with $\mathbf{x}=(3,4)$ and $\boldsymbol{\Delta}=(0.01,0.02)$: the true value is $(3.01)^2+(4.02)^2=25.2205$, and the first-order estimate is $25+2(3\cdot0.01+4\cdot0.02)=25.22$. The difference is $0.0005=\boldsymbol{\Delta}^\top\boldsymbol{\Delta}$, the dropped term.
+
+## The cheat sheet
+
+Here is the whole list. Vectors are columns. In all lines $L$ is a number, and $\mathbf{g}$ or $\mathbf{G}$ is the gradient that arrives from the rest of the network (the gradient that the layers above send back). Each rule is derived or checked below. The letter $\mathbf{y}$ is the layer output in the dense-layer lines and the target in the least-squares and softmax lines.
+
+- **Linear.** $L=\mathbf{a}^\top\mathbf{x}$ gives $\nabla_{\mathbf{x}}L=\mathbf{a}$, an $n\times1$ column.
+- **Squared length.** $L=\lVert\mathbf{x}\rVert^2$ gives $2\mathbf{x}$.
+- **Length.** $L=\lVert\mathbf{x}\rVert$ gives $\mathbf{x}/\lVert\mathbf{x}\rVert$, for $\mathbf{x}\neq\mathbf{0}$.
+- **Quadratic form.** $L=\mathbf{x}^\top\mathbf{A}\mathbf{x}$ gives $(\mathbf{A}+\mathbf{A}^\top)\mathbf{x}$, which equals $2\mathbf{A}\mathbf{x}$ when $\mathbf{A}$ is symmetric.
+- **Least squares.** $L=\lVert\mathbf{X}\mathbf{w}-\mathbf{y}\rVert^2$ gives $2\mathbf{X}^\top(\mathbf{X}\mathbf{w}-\mathbf{y})$, a $d\times1$ column. For the average over $N$ examples the factor is $\frac2N$.
+- **Dense layer.** With $\mathbf{y}=\mathbf{W}\mathbf{x}+\mathbf{b}$ and $\mathbf{g}=\nabla_{\mathbf{y}}L$ (an $m\times1$ column):
+  - $\nabla_{\mathbf{x}}L=\mathbf{W}^\top\mathbf{g}$, which is $n\times1$;
+  - $\nabla_{\mathbf{W}}L=\mathbf{g}\mathbf{x}^\top$, which is $m\times n$;
+  - $\nabla_{\mathbf{b}}L=\mathbf{g}$, which is $m\times1$.
+- **Dense layer on a batch.** With $\mathbf{Y}=\mathbf{X}\mathbf{W}^\top+\mathbf{b}$ and $\mathbf{G}=\nabla_{\mathbf{Y}}L$ ($N\times m$):
+  - $\nabla_{\mathbf{W}}L=\mathbf{G}^\top\mathbf{X}$, which is $m\times n$;
+  - $\nabla_{\mathbf{X}}L=\mathbf{G}\mathbf{W}$, which is $N\times n$;
+  - $\nabla_{\mathbf{b}}L=$ the column sums of $\mathbf{G}$, which is $m\times1$.
+- **Elementwise function.** With $\mathbf{a}=\sigma(\mathbf{z})$ applied entry by entry, $\nabla_{\mathbf{z}}L=\mathbf{g}\odot\sigma'(\mathbf{z})$, where $\odot$ multiplies matching entries.
+- **Softmax with cross-entropy.** $\nabla_{\mathbf{z}}L=\mathbf{p}-\mathbf{y}$, where $\mathbf{p}=\mathrm{softmax}(\mathbf{z})$ and $\mathbf{y}$ is the one-hot target.
+
+Before the derivations, try the shape checker. For each expression it shows the shape of every quantity, the formula with its shape arithmetic, and a check of the formula against a central difference (nudging each entry up and down by $0.00001$) on the same numbers.
+
+<Figure caption="The shape checker. Pick an expression and set the sizes with the − and + buttons. The list shows the shape of every quantity, and the line below it says which shape the gradient must have. The orange box is the formula with the shapes of its pieces. Below it, the formula's numbers (orange) are placed beside the central-difference numbers, and the status line compares them. “Lesson numbers” uses the numbers of this lesson, and “New random numbers” draws new ones between −2 and 2. “Show a common mistake” replaces the formula by a plausible wrong one, and the status says whether the shape check, the numeric check, both or neither catches it.">
+  <ShapeChecker client:visible />
+</Figure>
+
+Things to try with the **shape checker**:
+
+1. Start with $\mathbf{W}\mathbf{x}$ for $\mathbf{x}$ at the lesson numbers: the formula $\mathbf{W}^\top\mathbf{g}$ gives $(-2,-1,0)$, the shape $3\times1$ of $\mathbf{x}$, and the central difference agrees.
+2. Switch on the mistake. $\mathbf{W}\mathbf{g}$ is not defined, since $\mathbf{W}$ is $2\times3$ and $\mathbf{g}$ is $2\times1$. Now raise $m$ to $3$ so that $\mathbf{W}$ is square: the product exists, the shape fits, and the numbers are wrong. Only the numeric check catches it.
+3. Choose $\mathbf{W}\mathbf{x}$ for $\mathbf{W}$ with the mistake on: $\mathbf{x}\mathbf{g}^\top$ has the shape $3\times2$ instead of $2\times3$. Make $n$ and $m$ equal and the shape fits again.
+4. Choose $\mathbf{x}^\top\mathbf{A}\mathbf{x}$ with the mistake $2\mathbf{A}\mathbf{x}$. The shape fits and the numbers are wrong. Tick “Make A symmetric” and the status says the mistake is harmless here, because the two formulas agree for symmetric $\mathbf{A}$.
+5. Choose the batch layer for $\mathbf{b}$ at the lesson numbers: the mistaken row sums have the right shape only because $N=m=2$. Raise $N$ to $3$ and see the shape fail.
+
+## Dense layer, from components
+
+Take $\mathbf{y}=\mathbf{W}\mathbf{x}+\mathbf{b}$ with $\mathbf{W}$ of size $m\times n$ (P1.B5), so output $i$ is $y_i=\sum_j W_{ij}x_j+b_i$. The rest of the network turns $\mathbf{y}$ into the loss $L$, and the gradient $\mathbf{g}=\nabla_{\mathbf{y}}L$ with entries $g_i=\frac{\partial L}{\partial y_i}$ has arrived. We want the gradients for the layer's own variables. The chain rule (P1.C3) turns each into one product.
+
+**For the weights.** $W_{ij}$ affects only output $i$, and it does so by the amount $x_j$: $\frac{\partial y_i}{\partial W_{ij}}=x_j$. Therefore
+
+$$
+\frac{\partial L}{\partial W_{ij}}=\frac{\partial L}{\partial y_i}\,\frac{\partial y_i}{\partial W_{ij}}=g_i\,x_j.
+$$
+
+Entry $(i,j)$ is $g_ix_j$: a column $\mathbf{g}$ times a row $\mathbf{x}^\top$. This matrix is the **outer product** $\mathbf{g}\mathbf{x}^\top$ (P1.B6). In words: the gradient of a weight is (the gradient arriving at its output) times (the input it multiplies).
+
+**For the input.** $x_j$ affects every output, through the weights in column $j$, so the effects add: $\frac{\partial L}{\partial x_j}=\sum_i g_iW_{ij}$. That is entry $j$ of $\mathbf{W}^\top\mathbf{g}$. **For the bias,** $\frac{\partial y_i}{\partial b_i}=1$, so $\nabla_{\mathbf{b}}L=\mathbf{g}$.
+
+The numbers of P1.C7 and P1.B15: $\mathbf{W}=\begin{pmatrix}1&2&3\\4&5&6\end{pmatrix}$, $\mathbf{x}=(1,0,-1)$, and $\mathbf{g}=(2,-1)$, which is the gradient of the made-up loss $L=2y_1-y_2$. Then
+
+$$
+\begin{aligned}
+\nabla_{\mathbf{x}}L&=\mathbf{W}^\top\mathbf{g}=(-2,-1,0),\\
+\nabla_{\mathbf{W}}L&=\mathbf{g}\mathbf{x}^\top=\begin{pmatrix}2&0&-2\\-1&0&1\end{pmatrix},\\
+\nabla_{\mathbf{b}}L&=\mathbf{g}=(2,-1).
+\end{aligned}
+$$
+
+Check the middle line by nudging. The entry $W_{23}$ (row 2, column 3) is $6$. Raise it by $0.001$: then $y_2$ changes by $x_3\cdot0.001=-0.001$, and $L=2y_1-y_2$ changes by $+0.001$. So $\frac{\partial L}{\partial W_{23}}=1$, which is $g_2x_3=(-1)(-1)$, the entry in row 2, column 3 of $\mathbf{g}\mathbf{x}^\top$. The entries in the middle column are $0$ because $x_2=0$: a weight on a zero input cannot change the loss.
+
+**The shapes force the formula.** $\mathbf{W}$ is $m\times n$, $\mathbf{g}$ is $m\times1$ and $\mathbf{x}$ is $n\times1$. The only way to build an $m\times n$ matrix from $\mathbf{g}$ and $\mathbf{x}$ is $\mathbf{g}\mathbf{x}^\top$ ($\mathbf{x}\mathbf{g}^\top$ is $n\times m$). To build an $n\times1$ vector from $\mathbf{W}$ and $\mathbf{g}$ you need $\mathbf{W}^\top\mathbf{g}$ ($\mathbf{W}\mathbf{g}$ is not defined unless $n=m$). The shape check was nearly enough to find both formulas.
+
+<KeyIdea>
+For $\mathbf{y}=\mathbf{W}\mathbf{x}+\mathbf{b}$: the gradient goes back through $\mathbf{W}^\top$, the weights receive (arriving gradient) times (input) as an outer product $\mathbf{g}\mathbf{x}^\top$, and the bias receives $\mathbf{g}$.
+</KeyIdea>
+
+### The same layer on a batch
+
+Real training handles a batch of $N$ examples at once. Stack them as the rows of $\mathbf{X}$ ($N\times n$), as in P1.B15, so the layer is $\mathbf{Y}=\mathbf{X}\mathbf{W}^\top+\mathbf{b}$, with the bias added to every row. The gradient arriving at $\mathbf{Y}$ is $\mathbf{G}$ ($N\times m$), whose row $k$ is the $\mathbf{g}$ of example $k$. The loss adds the examples, so the weight gradients add:
+
+$$
+\nabla_{\mathbf{W}}L=\sum_{k=1}^{N}\mathbf{g}_k\mathbf{x}_k^\top=\mathbf{G}^\top\mathbf{X}.
+$$
+
+The right-hand side is one matrix product: its $(i,j)$ entry is $\sum_kG_{ki}X_{kj}$, the same sum. Because the examples are the rows of $\mathbf{X}$ and of $\mathbf{G}$, the sum over examples happens inside the matrix product. The other two are $\nabla_{\mathbf{X}}L=\mathbf{G}\mathbf{W}$ (row $k$ is $(\mathbf{W}^\top\mathbf{g}_k)^\top$, the single-example result) and $\nabla_{\mathbf{b}}L=\sum_k\mathbf{g}_k$, the column sums of $\mathbf{G}$. The bias is shared by all examples, so its gradient is added over them and has the shape of $\mathbf{b}$, not one row per example.
+
+With $\mathbf{X}=\begin{pmatrix}1&0&-1\\2&1&0\end{pmatrix}$ and $\mathbf{G}=\begin{pmatrix}2&-1\\0&1\end{pmatrix}$ (the numbers of P1.B15):
+
+$$
+\begin{aligned}
+\mathbf{G}^\top\mathbf{X}&=\begin{pmatrix}2&0&-2\\1&1&1\end{pmatrix},\\
+\mathbf{G}\mathbf{W}&=\begin{pmatrix}-2&-1&0\\4&5&6\end{pmatrix},
+\end{aligned}
+$$
+
+and the column sums of $\mathbf{G}$ are $(2,0)$.
+
+The first row of $\mathbf{G}\mathbf{W}$ is the single-example answer $(-2,-1,0)$. The first matrix is the single-example $\mathbf{g}\mathbf{x}^\top$ of above plus the second example's $\begin{pmatrix}0&0&0\\2&1&0\end{pmatrix}$.
+
+Two remarks. If the loss is an **average** over the batch, the factor $\frac1N$ is already inside $\mathbf{G}$, because $\mathbf{G}$ is the gradient of that loss. And if a library stores the weights the other way round, as an $n\times m$ matrix with $\mathbf{Y}=\mathbf{X}\mathbf{W}$, the formulas change with the shapes (exercise 8). The shape check finds them again.
+
+## Quadratics: $\mathbf{x}^\top\mathbf{A}\mathbf{x}$, the length, and least squares
+
+**The quadratic form.** For a square $n\times n$ matrix $\mathbf{A}$, $L=\mathbf{x}^\top\mathbf{A}\mathbf{x}=\sum_{i,j}A_{ij}x_ix_j$ is a number. Nudge $\mathbf{x}$:
+
+$$
+\begin{aligned}
+L(\mathbf{x}+\boldsymbol{\Delta})&=(\mathbf{x}+\boldsymbol{\Delta})^\top\mathbf{A}(\mathbf{x}+\boldsymbol{\Delta})\\
+&=\mathbf{x}^\top\mathbf{A}\mathbf{x}+\mathbf{x}^\top\mathbf{A}\boldsymbol{\Delta}\\
+&\quad+\boldsymbol{\Delta}^\top\mathbf{A}\mathbf{x}+\boldsymbol{\Delta}^\top\mathbf{A}\boldsymbol{\Delta}.
+\end{aligned}
+$$
+
+The last term is dropped. The third term is a number, so it equals its own transpose, $\boldsymbol{\Delta}^\top\mathbf{A}\mathbf{x}=\mathbf{x}^\top\mathbf{A}^\top\boldsymbol{\Delta}$ (P1.B10). The linear part is therefore $\mathbf{x}^\top(\mathbf{A}+\mathbf{A}^\top)\boldsymbol{\Delta}=\langle(\mathbf{A}+\mathbf{A}^\top)\mathbf{x},\boldsymbol{\Delta}\rangle$. The matrix $\mathbf{A}+\mathbf{A}^\top$ is symmetric, so $\mathbf{x}^\top(\mathbf{A}+\mathbf{A}^\top)=\left((\mathbf{A}+\mathbf{A}^\top)\mathbf{x}\right)^\top$. So
+
+$$
+\nabla_{\mathbf{x}}(\mathbf{x}^\top\mathbf{A}\mathbf{x})=(\mathbf{A}+\mathbf{A}^\top)\mathbf{x}.
+$$
+
+If $\mathbf{A}$ is **symmetric** ($\mathbf{A}^\top=\mathbf{A}$, P1.B10), this is $2\mathbf{A}\mathbf{x}$, which is the familiar-looking "derivative of $ax^2$ is $2ax$". For a non-symmetric $\mathbf{A}$ the shortcut is wrong. Take $\mathbf{A}=\begin{pmatrix}2&1\\0&3\end{pmatrix}$ and $\mathbf{x}=(1,2)$. Then $\mathbf{A}\mathbf{x}=(4,6)$ and $\mathbf{x}^\top\mathbf{A}\mathbf{x}=16$. By components, $L=2x_1^2+x_1x_2+3x_2^2$, whose partial derivatives are $4x_1+x_2$ and $x_1+6x_2$, which are $(6,13)$ at $(1,2)$. The formula agrees:
+
+$$
+\begin{aligned}
+(\mathbf{A}+\mathbf{A}^\top)\mathbf{x}&=\begin{pmatrix}4&1\\1&6\end{pmatrix}\begin{pmatrix}1\\2\end{pmatrix}\\
+&=\begin{pmatrix}6\\13\end{pmatrix},
+\end{aligned}
+$$
+
+while the shortcut gives $2\mathbf{A}\mathbf{x}=(8,12)$. Nudge $x_1$ from $1$ to $1.001$: $L$ rises from $16$ to $16.006002$, which is $6\times0.001$ and not $8\times0.001$.
+
+**The length.** $\lVert\mathbf{x}\rVert=\sqrt{\mathbf{x}^\top\mathbf{x}}$ is a square root of the previous case, so the chain rule (P1.C3) gives $\frac{1}{2\lVert\mathbf{x}\rVert}\cdot2\mathbf{x}$:
+
+$$
+\nabla\lVert\mathbf{x}\rVert=\frac{\mathbf{x}}{\lVert\mathbf{x}\rVert}\qquad(\mathbf{x}\neq\mathbf{0}).
+$$
+
+It is the unit vector along $\mathbf{x}$: for $\mathbf{x}=(3,4)$ it is $(0.6,0.8)$. Its length is $1$, which makes sense: moving outward along $\mathbf{x}$ by a distance $h$ lengthens $\mathbf{x}$ by $h$. At $\mathbf{x}=\mathbf{0}$ the length has a corner (a cone), like $|x|$ in P1.C1, and there is no gradient. The squared length $\lVert\mathbf{x}\rVert^2$ has no such problem: its gradient $2\mathbf{x}$ is $\mathbf{0}$ at the origin.
+
+**Least squares.** For $N$ examples with features as the rows of $\mathbf{X}$ ($N\times d$), targets $\mathbf{y}$ ($N\times1$) and weights $\mathbf{w}$ ($d\times1$), the predictions are $\mathbf{X}\mathbf{w}$ and the residual is $\mathbf{r}=\mathbf{X}\mathbf{w}-\mathbf{y}$, which has $N$ entries. The loss $L=\lVert\mathbf{r}\rVert^2$ is built from two rules we have. First, $\nabla_{\mathbf{r}}L=2\mathbf{r}$ (the squared length). Second, $\mathbf{r}$ is a linear function of $\mathbf{w}$ through $\mathbf{X}$, so the rule “$\mathbf{W}^\top$ times the arriving gradient” applies with $\mathbf{X}$ in the role of $\mathbf{W}$ and $2\mathbf{r}$ as $\mathbf{g}$:
+
+$$
+\nabla_{\mathbf{w}}\lVert\mathbf{X}\mathbf{w}-\mathbf{y}\rVert^2=2\,\mathbf{X}^\top(\mathbf{X}\mathbf{w}-\mathbf{y}).
+$$
+
+The shapes are $(d\times N)(N\times1)=d\times1$, the shape of $\mathbf{w}$. Expanding the bracket gives $2\mathbf{X}^\top\mathbf{X}\mathbf{w}-2\mathbf{X}^\top\mathbf{y}$, the form used in P1.B11. For the mean squared error (P0.2), the factor is $\frac2N$.
+
+Use the P0.2 data $(1,2),(2,3),(3,7)$. Give each example the features $(x,1)$, so that $\mathbf{w}=(w,b)$, and write $\mathbf{X}=\begin{pmatrix}1&1\\2&1\\3&1\end{pmatrix}$, $\mathbf{y}=(2,3,7)$. At $\mathbf{w}=(1,0)$:
+
+$$
+\begin{aligned}
+\mathbf{r}&=\mathbf{X}\mathbf{w}-\mathbf{y}=(-1,-1,-4),\\
+\mathbf{X}^\top\mathbf{r}&=(-15,-6),\\
+\nabla_{\mathbf{w}}L&=2\mathbf{X}^\top\mathbf{r}=(-30,-12).
+\end{aligned}
+$$
+
+The first entry of $\mathbf{X}^\top\mathbf{r}$ is $1(-1)+2(-1)+3(-4)=-15$ and the second is $-1-1-4=-6$.
+
+The sum of squared residuals is $18$ and the mean is $6$, the loss of P1.C5. The mean's gradient is $\frac23\mathbf{X}^\top\mathbf{r}=(-10,-4)$, exactly the $\nabla\mathcal{L}(1,0)$ of P1.C5, and the sum's gradient is $3$ times larger. This agrees with the per-example gradients $(-2,-2)$, $(-4,-2)$, $(-24,-8)$ of P1.C5, which add to $(-30,-12)$.
+
+Setting the gradient to zero gives $\mathbf{X}^\top\mathbf{X}\mathbf{w}=\mathbf{X}^\top\mathbf{y}$, the normal equations of P1.B11, and with these data $\begin{pmatrix}14&6\\6&3\end{pmatrix}\mathbf{w}=(29,12)$ has the solution $(2.5,-1)$, the bottom of the loss in P1.C5. P3.A2 compares this one-step solution with gradient descent.
+
+## Elementwise functions and softmax with cross-entropy
+
+**An elementwise function.** If $\mathbf{a}=\sigma(\mathbf{z})$ applies a function to each entry, output $i$ depends only on input $i$, so the Jacobian is diagonal (P1.C7) and the vector-Jacobian product is an entry-by-entry product:
+
+$$
+\nabla_{\mathbf{z}}L=\mathbf{g}\odot\sigma'(\mathbf{z}).
+$$
+
+Take the sigmoid layer of P1.C7: $\mathbf{W}=\begin{pmatrix}2&-1\\1&2\end{pmatrix}$, $\mathbf{b}=(0.5,-1)$, $\mathbf{x}=(0.5,0.5)$, so $\mathbf{z}=\mathbf{W}\mathbf{x}+\mathbf{b}=(1,0.5)$, and the gradient $\mathbf{g}=(1,-1)$ arrives at the outputs. The slopes are $\sigma'(\mathbf{z})=(0.1966,0.2350)$, so the gradient at $\mathbf{z}$ is $\boldsymbol{\delta}=\mathbf{g}\odot\sigma'(\mathbf{z})=(0.1966,-0.2350)$. Now the dense-layer rules apply to $\boldsymbol{\delta}$:
+
+$$
+\begin{aligned}
+\nabla_{\mathbf{x}}L&=\mathbf{W}^\top\boldsymbol{\delta}=(0.158,-0.667),\\
+\nabla_{\mathbf{W}}L&=\boldsymbol{\delta}\mathbf{x}^\top\\
+&=\begin{pmatrix}0.0983&0.0983\\-0.1175&-0.1175\end{pmatrix},\\
+\nabla_{\mathbf{b}}L&=\boldsymbol{\delta}.
+\end{aligned}
+$$
+
+The first line is the $(0.158,-0.667)$ of P1.C7. These three lines are the whole backward step of a dense layer with an activation: scale by the slope, then multiply by $\mathbf{W}^\top$, by $\mathbf{x}^\top$, or keep it for the bias. P4.10 builds a network from this step.
+
+**Softmax with cross-entropy.** P1.C7 derived the softmax Jacobian $\mathrm{diag}(\mathbf{p})-\mathbf{p}\mathbf{p}^\top$ and used it to pull back the cross-entropy gradient. We can reach the same result with no Jacobian at all. For scores $\mathbf{z}$ and the correct class $k$, the loss is $L=-\ln p_k$, with $p_k=\mathrm{e}^{z_k}/\sum_j\mathrm{e}^{z_j}$, so
+
+$$
+L=-z_k+\ln\sum_j\mathrm{e}^{z_j}.
+$$
+
+The first term has the derivative $-1$ with respect to $z_k$ and $0$ with respect to the others. The derivative of the second term with respect to $z_i$ is $\mathrm{e}^{z_i}/\sum_j\mathrm{e}^{z_j}=p_i$ (the chain rule on $\ln$). Therefore
+
+$$
+\nabla_{\mathbf{z}}L=\mathbf{p}-\mathbf{y},
+$$
+
+where $\mathbf{y}$ is the **one-hot** target: $1$ at position $k$, $0$ elsewhere. For $\mathbf{z}=(1,2,3)$ and the third class correct, $\mathbf{p}=(0.0900,0.2447,0.6652)$, $L=-\ln0.6652=0.4076$ and
+
+$$
+\nabla_{\mathbf{z}}L=(0.0900,\;0.2447,\;-0.3348),
+$$
+
+the result that P1.C7's vector-Jacobian product gave. Read it: the entry for the correct class is negative, so raising that score lowers the loss, and every other entry is positive, so raising a wrong class's score raises the loss. The entries add up to $0$, because adding the same number to every score changes nothing. The size of each entry is the probability error. The gradient is $\mathbf{0}$ only if $\mathbf{p}=\mathbf{y}$, which a softmax with finite scores cannot reach exactly. P3.A8 uses this gradient for softmax regression.
+
+## Verifying a gradient numerically
+
+Every rule above can be tested the way P1.C5 tested a gradient: nudge each entry of the variable up and down by a small $h$ and divide the change in $L$ by $2h$. A matrix gets the same treatment entry by entry, and costs two evaluations of $L$ per entry, which is too slow for a large model but cheap for a test on small random numbers. The habit has two steps: compare the **shape** first, then compare the **numbers**.
+
+With $h=10^{-5}$ and ordinary floating-point numbers, a correct formula usually agrees to about $10^{-8}$ or better. Much larger differences point to a bug. A mistake that is small but not zero, such as a missing $\frac1N$, shows up as a ratio: if your gradient is exactly a constant times the numeric one, look for a lost factor.
+
+Deep-learning libraries do the same job with automatic differentiation (P1.C10). In PyTorch, each tensor created with `requires_grad=True` gets a `.grad` of the same shape as the tensor. This runs in Colab or on your machine, not in the browser here:
+
+```python
+import torch
+W = torch.tensor(
+    [[1., 2, 3], [4, 5, 6]],
+    requires_grad=True)
+x = torch.tensor(
+    [1., 0, -1], requires_grad=True)
+g = torch.tensor([2., -1])
+L = g @ (W @ x)   # made-up loss
+L.backward()
+print(W.grad)     # a 2x3 matrix
+print(x.grad)     # 3 entries
+```
+
+The loss is the number $2y_1-y_2$. The two prints show $\begin{pmatrix}2&0&-2\\-1&0&1\end{pmatrix}$ and $(-2,-1,0)$, which are $\mathbf{g}\mathbf{x}^\top$ and $\mathbf{W}^\top\mathbf{g}$ of this lesson (a zero entry may print as `-0.`, which is the same number). The library has these rules built in, and a library's gradient is as correct as its rules; when you write your own backward function, the central difference is the test.
+
+## Common shape bugs
+
+- **A missing transpose in the backward pass:** $\mathbf{W}\mathbf{g}$ in place of $\mathbf{W}^\top\mathbf{g}$. For a rectangular $\mathbf{W}$, NumPy raises an error. For a square one it runs and returns wrong numbers.
+- **The outer product the wrong way round:** $\mathbf{x}\mathbf{g}^\top$ ($n\times m$) in place of $\mathbf{g}\mathbf{x}^\top$ ($m\times n$). The update $\mathbf{W}-\eta(\cdots)$ would fail, or, for square $\mathbf{W}$, silently use the transposed gradient.
+- **A gradient with the wrong orientation:** a row $(1\times n)$ in place of a column $(n\times1)$, for example because a source uses the numerator layout.
+- **A lost factor.** The $2$ of $\lVert\mathbf{x}\rVert^2$, or the $\frac1N$ of an average. A gradient that is exactly $N$ times too large still has the right shape and the right direction, and in plain gradient descent it acts like a learning rate $N$ times larger.
+- **$2\mathbf{A}\mathbf{x}$ for a non-symmetric $\mathbf{A}$.**
+- **Not summing the bias gradient over the batch.** It must have the shape of $\mathbf{b}$, not of $\mathbf{Y}$.
+- **Broadcasting a wrong shape into a wrong number.** If $\mathbf{X}\mathbf{w}$ has shape $(N,)$ and $\mathbf{y}$ has shape $(N,1)$, then $\mathbf{X}\mathbf{w}-\mathbf{y}$ is an $N\times N$ array (P1.B14). With the P0.2 data the sum of squares becomes $84$ instead of $18$, and no error is raised. The second cell below shows it.
+
+<GoDeeper title="Why books disagree: numerator and denominator layouts">
+
+Take $y=f(\mathbf{x})$ with $\mathbf{x}$ a column of $n$ entries. In the **numerator layout** the derivative $\frac{\partial y}{\partial\mathbf{x}}$ is a row $\left(\frac{\partial y}{\partial x_1},\dots,\frac{\partial y}{\partial x_n}\right)$, the $1\times n$ Jacobian, so that the first-order approximation reads $\Delta y\approx\frac{\partial y}{\partial\mathbf{x}}\,\boldsymbol{\Delta}$ with no transposes, and the chain rule is a product in the same order as the functions. In the **denominator layout** it is the column $\nabla_{\mathbf{x}}y$, which has the shape of $\mathbf{x}$, so that the update $\mathbf{x}-\eta\nabla y$ needs no transpose. The two differ by a transpose: $\nabla_{\mathbf{x}}y=\left(\frac{\partial y}{\partial\mathbf{x}}\right)^\top$.
+
+So a book in the numerator layout writes $\frac{\partial}{\partial\mathbf{x}}(\mathbf{a}^\top\mathbf{x})=\mathbf{a}^\top$ and $\frac{\partial}{\partial\mathbf{x}}(\mathbf{x}^\top\mathbf{A}\mathbf{x})=\mathbf{x}^\top(\mathbf{A}+\mathbf{A}^\top)$, rows where this lesson has columns. Transposing converts one to the other. The names are used with some variation in the literature, so check a source's own definition. This site uses the denominator layout for gradients of scalars (the shape of the variable), and the $m\times n$ numerator layout for Jacobians, which is why a gradient is the transpose of the one-row Jacobian (P1.C7).
+
+</GoDeeper>
+
+<GoDeeper title="The matrix inner product and the trace">
+
+The inner product used in this lesson, $\langle\mathbf{A},\mathbf{B}\rangle=\sum_{i,j}A_{ij}B_{ij}$, can be written with the **trace** (the sum of the diagonal entries): $\langle\mathbf{A},\mathbf{B}\rangle=\operatorname{tr}(\mathbf{A}^\top\mathbf{B})$. The trace has a cyclic property, $\operatorname{tr}(\mathbf{P}\mathbf{Q}\mathbf{R})=\operatorname{tr}(\mathbf{R}\mathbf{P}\mathbf{Q})$ whenever the products exist. Together they give the weight gradient in one line. Let $L=\mathbf{g}^\top\mathbf{W}\mathbf{x}$ (a number) and nudge $\mathbf{W}$ by $\boldsymbol{\Delta}$. The change is exactly
+
+$$
+\begin{aligned}
+\mathbf{g}^\top\boldsymbol{\Delta}\mathbf{x}&=\operatorname{tr}(\mathbf{g}^\top\boldsymbol{\Delta}\mathbf{x})\\
+&=\operatorname{tr}(\mathbf{x}\mathbf{g}^\top\boldsymbol{\Delta})\\
+&=\operatorname{tr}\!\left((\mathbf{g}\mathbf{x}^\top)^\top\boldsymbol{\Delta}\right)\\
+&=\langle\mathbf{g}\mathbf{x}^\top,\boldsymbol{\Delta}\rangle.
+\end{aligned}
+$$
+
+A number is its own trace, the second step moves $\mathbf{x}$ round the cycle, and $(\mathbf{g}\mathbf{x}^\top)^\top=\mathbf{x}\mathbf{g}^\top$. So $\nabla_{\mathbf{W}}L=\mathbf{g}\mathbf{x}^\top$, as found from components. The same pattern (bring the nudge to the right end, then read off what is in front) gives many matrix gradients. If it feels like a trick, use the component method: it always works, only more slowly.
+
+</GoDeeper>
+
+<GoDeeper title="Only the symmetric part of A matters">
+
+Split $\mathbf{A}=\mathbf{S}+\mathbf{K}$ with $\mathbf{S}=\frac12(\mathbf{A}+\mathbf{A}^\top)$ symmetric and $\mathbf{K}=\frac12(\mathbf{A}-\mathbf{A}^\top)$ antisymmetric ($\mathbf{K}^\top=-\mathbf{K}$). For an antisymmetric matrix, $\mathbf{x}^\top\mathbf{K}\mathbf{x}$ is a number equal to its own transpose, $\mathbf{x}^\top\mathbf{K}^\top\mathbf{x}=-\mathbf{x}^\top\mathbf{K}\mathbf{x}$, so it is $0$. Hence $\mathbf{x}^\top\mathbf{A}\mathbf{x}=\mathbf{x}^\top\mathbf{S}\mathbf{x}$: the antisymmetric part contributes nothing, and the gradient $(\mathbf{A}+\mathbf{A}^\top)\mathbf{x}=2\mathbf{S}\mathbf{x}$ only sees $\mathbf{S}$. For $\mathbf{A}=\begin{pmatrix}0&1\\-1&0\end{pmatrix}$ the value is $0$ for every $\mathbf{x}$, and so is the gradient. The derivative of the gradient $(\mathbf{A}+\mathbf{A}^\top)\mathbf{x}$ with respect to $\mathbf{x}$ is the matrix $\mathbf{A}+\mathbf{A}^\top$, which is the Hessian of P1.C8.
+
+</GoDeeper>
+
+<GoDeeper title="Why we avoid the full derivative of Wx with respect to W">
+
+The Jacobian of $\mathbf{y}=\mathbf{W}\mathbf{x}$ with respect to $\mathbf{x}$ is the matrix $\mathbf{W}$ (P1.C7). With respect to the matrix $\mathbf{W}$ it is stranger: each of the $m$ outputs depends on each of the $m\cdot n$ weights, so the derivative has $m\cdot m\cdot n$ entries (twelve for a $2\times3$ matrix), a three-index array with $\frac{\partial y_i}{\partial W_{kj}}=x_j$ when $i=k$ and $0$ otherwise. Almost all of it is zeros. A scalar loss avoids the problem: contracting this array with the arriving gradient $\mathbf{g}$ leaves a matrix of the shape of $\mathbf{W}$, the outer product $\mathbf{g}\mathbf{x}^\top$. That is why the rules in this lesson are stated for a scalar $L$ and an arriving gradient, which is also how automatic differentiation works (the vector-Jacobian product of P1.C7).
+
+</GoDeeper>
+
+## Matrix calculus in three depths
+
+<Depth>
+<Tab name="Intuition">
+
+Backward through a layer, the gradient meets the same matrix as the forward pass, transposed. Output $i$ was built from row $i$ of $\mathbf{W}$. Input $j$ affected every output through column $j$, so its gradient is collected from column $j$. A weight's gradient is (what arrived at its output) times (what went in at its input). A weight on a large input, whose output matters a lot to the loss, gets a large gradient, and a weight on a zero input gets none.
+
+“Blame” is only a picture. The gradient is a slope, how much the loss would change per unit change of that weight, and a weight with a large gradient may be quite right and a different one still needs a bigger move.
+
+When you are stuck, forget the shapes of the answer for a moment and write the sum with indices, as with $y_i=\sum_jW_{ij}x_j$. Differentiate one entry. Then arrange the entries back into a matrix and let the shape check confirm the arrangement.
+
+</Tab>
+<Tab name="Math">
+
+Layout: $\nabla_{\mathbf{X}}L$ has the shape of $\mathbf{X}$, with entries $\partial L/\partial X_{ij}$. Method: $L(\mathbf{X}+\boldsymbol{\Delta})-L(\mathbf{X})\approx\langle\nabla_{\mathbf{X}}L,\boldsymbol{\Delta}\rangle=\sum_{ij}(\nabla_{\mathbf{X}}L)_{ij}\Delta_{ij}$.
+
+$$
+\begin{aligned}
+\nabla(\mathbf{a}^\top\mathbf{x})&=\mathbf{a},\\
+\nabla\lVert\mathbf{x}\rVert^2&=2\mathbf{x},\\
+\nabla\lVert\mathbf{x}\rVert&=\frac{\mathbf{x}}{\lVert\mathbf{x}\rVert},\\
+\nabla(\mathbf{x}^\top\mathbf{A}\mathbf{x})&=(\mathbf{A}+\mathbf{A}^\top)\mathbf{x},
+\end{aligned}
+$$
+
+For least squares, $L=\lVert\mathbf{X}\mathbf{w}-\mathbf{y}\rVert^2$ and
+
+$$
+\nabla_{\mathbf{w}}L=2\mathbf{X}^\top(\mathbf{X}\mathbf{w}-\mathbf{y}).
+$$
+
+Layers, with $\mathbf{g}=\nabla_{\mathbf{y}}L$ and $\mathbf{G}=\nabla_{\mathbf{Y}}L$:
+
+- $\mathbf{y}=\mathbf{W}\mathbf{x}+\mathbf{b}$, for $\mathbf{x}$, $\mathbf{W}$, $\mathbf{b}$: $\mathbf{W}^\top\mathbf{g}$, $\mathbf{g}\mathbf{x}^\top$, $\mathbf{g}$.
+- $\mathbf{Y}=\mathbf{X}\mathbf{W}^\top+\mathbf{b}$, for $\mathbf{X}$, $\mathbf{W}$, $\mathbf{b}$: $\mathbf{G}\mathbf{W}$, $\mathbf{G}^\top\mathbf{X}$, $\mathbf{G}^\top\mathbf{1}$.
+- $\mathbf{a}=\sigma(\mathbf{z})$, for $\mathbf{z}$: $\mathbf{g}\odot\sigma'(\mathbf{z})$.
+- Softmax with cross-entropy, for $\mathbf{z}$: $\mathbf{p}-\mathbf{y}$.
+
+Here $\mathbf{1}$ is a column of $N$ ones, so $\mathbf{G}^\top\mathbf{1}$ is the column sums of $\mathbf{G}$. The component derivation of the dense layer is $\frac{\partial L}{\partial W_{ij}}=g_ix_j$ and $\frac{\partial L}{\partial x_j}=\sum_ig_iW_{ij}$.
+
+</Tab>
+<Tab name="Code">
+
+```python
+import numpy as np
+
+def num_grad(f, x, h=1e-5):
+    """Central differences."""
+    x = np.array(x, dtype=float)
+    g = np.zeros_like(x)
+    for i in np.ndindex(x.shape):
+        up = x.copy()
+        down = x.copy()
+        up[i] += h
+        down[i] -= h
+        fu, fd = f(up), f(down)
+        g[i] = (fu - fd) / (2*h)
+    return g
+
+# a non-symmetric A
+A = np.array([[2, 1], [0, 3]])
+x = np.array([1, 2])
+print((A + A.T) @ x)    # [ 6 13]
+f = lambda x: x @ A @ x
+print(num_grad(f, x))
+# about [ 6. 13.]
+```
+
+The gradient of every array in a PyTorch computation is stored with the shape of the array (see above), so `W.grad.shape == W.shape` is a one-line shape check.
+
+</Tab>
+</Depth>
+
+## Try it: verify the rules in code
+
+The first cell uses a `num_grad` that works for arrays of any shape and checks the rules of this lesson on the lesson's numbers: a shape check first, then the largest difference from the formula. Predict the output before you run: the differences should be tiny (of the order $10^{-10}$ or smaller). The second cell shows the shape bugs: a square matrix that hides a missing transpose, the outer product the wrong way round, and the broadcast that turns a shape error into a wrong number.
+
+<CodeRunner client:visible title="Try it: check the gradient rules numerically" code={`
+import numpy as np
+
+def num_grad(f, x, h=1e-5):
+    """Central-difference gradient of f at x."""
+    x = np.array(x, dtype=float)
+    g = np.zeros_like(x)
+    for i in np.ndindex(x.shape):
+        up, down = x.copy(), x.copy()
+        up[i] += h
+        down[i] -= h
+        g[i] = (f(up) - f(down)) / (2 * h)
+    return g
+
+def check(name, formula, f, x):
+    numeric = num_grad(f, x)
+    ok = formula.shape == np.shape(x)          # the shape check first
+    err = np.abs(formula - numeric).max()      # then the numbers
+    print(f"{name:10s} shape ok: {ok}, largest difference {err:.1e}")
+
+# 1. x^T A x with a non-symmetric A
+A = np.array([[2, 1], [0, 3]]); x = np.array([1, 2])
+check("x^T A x", (A + A.T) @ x, lambda x: x @ A @ x, x)
+print("  the wrong 2 A x gives", 2 * A @ x, "but the right gradient is", (A + A.T) @ x)
+
+# 2. least squares with the P0.2 data
+X = np.array([[1, 1], [2, 1], [3, 1]]); y = np.array([2, 3, 7]); w = np.array([1, 0])
+check("least sq.", 2 * X.T @ (X @ w - y), lambda w: np.sum((X @ w - y) ** 2), w)
+print("  mean version:", 2 / 3 * X.T @ (X @ w - y))
+
+# 3. dense layer, L = g . (W x), one example
+W = np.array([[1, 2, 3], [4, 5, 6]]); x = np.array([1, 0, -1]); g = np.array([2, -1])
+check("dL/dx", W.T @ g, lambda x: g @ (W @ x), x)
+check("dL/dW", np.outer(g, x), lambda W: g @ (W @ x), W)
+
+# 4. the same layer on a batch, Y = X W^T + b, L = sum(G * Y)
+Xb = np.array([[1, 0, -1], [2, 1, 0]]); G = np.array([[2, -1], [0, 1]]); b = np.array([10, 20])
+L = lambda W, Xb, b: np.sum(G * (Xb @ W.T + b))
+check("batch dW", G.T @ Xb, lambda W: L(W, Xb, b), W)
+check("batch dX", G @ W, lambda Xb: L(W, Xb, b), Xb)
+check("batch db", G.sum(axis=0), lambda b: L(W, Xb, b), b)
+
+# 5. softmax + cross-entropy, correct class = index 2
+z = np.array([1.0, 2.0, 3.0])
+p = np.exp(z) / np.exp(z).sum()
+y1 = np.array([0, 0, 1])
+check("softmax-CE", p - y1, lambda z: -np.log((np.exp(z) / np.exp(z).sum())[2]), z)
+print("  p - y =", np.round(p - y1, 4))
+`} />
+
+**Challenge:** check the gradient of $\mathbf{x}^\top\mathbf{A}\mathbf{x}$ for a random $4\times4$ matrix `A = np.random.rand(4, 4)` and a random `x`. Then replace $\mathbf{A}$ by `(A + A.T) / 2` and see that $2\mathbf{A}\mathbf{x}$ passes the check too.
+
+<CodeRunner client:visible title="Try it: shape bugs that run without an error" code={`
+import numpy as np
+
+# 1. A square W hides a missing transpose: both lines run, only the numbers differ
+W = np.array([[1, 2, 0], [0, 1, 3], [2, 0, 1]]); g = np.array([1, 2, 3])
+print("W.T @ g =", W.T @ g, "   W @ g =", W @ g)
+print("same shape:", (W.T @ g).shape == (W @ g).shape, "  same numbers:", np.array_equal(W.T @ g, W @ g))
+
+# 2. A rectangular W cannot hide it: NumPy raises an error
+W = np.array([[1, 2, 3], [4, 5, 6]]); g = np.array([2, -1])
+try:
+    W @ g
+except ValueError as err:
+    print("W @ g raises", type(err).__name__)
+
+# 3. The gradient for W has the shape of W: g x^T is 2x3, x g^T would be 3x2
+x = np.array([1, 0, -1])
+print("outer(g, x) shape", np.outer(g, x).shape, "  outer(x, g) shape", np.outer(x, g).shape)
+
+# 4. Broadcasting turns a wrong shape into a wrong number instead of an error
+X = np.array([[1, 1], [2, 1], [3, 1]]); w = np.array([1, 0])
+y_col = np.array([[2], [3], [7]])               # shape (3, 1)
+r_bad = X @ w - y_col                           # (3,) minus (3, 1) -> (3, 3)
+r_good = X @ w - y_col.ravel()                  # (3,) minus (3,)   -> (3,)
+print("bad residual shape", r_bad.shape, "  sum of squares", np.sum(r_bad ** 2))
+print("good residual shape", r_good.shape, "  sum of squares", np.sum(r_good ** 2))
+
+# 5. The bias gradient of a batch is summed over the examples
+G = np.array([[2, -1], [0, 1]])
+print("db =", G.sum(axis=0), "  not", G.tolist())
+`} />
+
+**Challenge:** write the backward pass of the sigmoid layer of this lesson as three lines of NumPy (`delta`, then `W.T @ delta`, then `np.outer(delta, x)`) and check each with `num_grad`.
+
+## Common mistakes
+
+<Misconception>
+“If the shapes match, the gradient is right.” The shape check catches many errors, but not all. A square $\mathbf{W}$ makes $\mathbf{W}\mathbf{g}$ and $\mathbf{W}^\top\mathbf{g}$ the same shape, a lost factor $\frac1N$ keeps every shape, and broadcasting can even turn a shape error into a different, valid shape. Compare the numbers with a central difference as well.
+</Misconception>
+
+<Misconception>
+“The gradient of $\mathbf{x}^\top\mathbf{A}\mathbf{x}$ is $2\mathbf{A}\mathbf{x}$.” That holds only for a symmetric $\mathbf{A}$. In general it is $(\mathbf{A}+\mathbf{A}^\top)\mathbf{x}$: for $\mathbf{A}=\begin{pmatrix}2&1\\0&3\end{pmatrix}$ at $(1,2)$ the right answer is $(6,13)$ and the shortcut gives $(8,12)$.
+</Misconception>
+
+<Misconception>
+“The backward pass through $\mathbf{y}=\mathbf{W}\mathbf{x}$ multiplies by $\mathbf{W}$.” It multiplies by $\mathbf{W}^\top$: the forward map goes from $n$ numbers to $m$, so the backward map goes from $m$ numbers to $n$, and only $\mathbf{W}^\top$ has that shape.
+</Misconception>
+
+<Misconception>
+“The bias gradient of a batch has one row per example.” The bias is shared, so its gradient is added over the examples and has the shape of $\mathbf{b}$: the column sums of $\mathbf{G}$.
+</Misconception>
+
+<Misconception>
+“Two books give different formulas for the same gradient, so one must be wrong.” Often the books use different layouts, one writing a row where the other writes a column. Convert with a transpose, and test both on a small example.
+</Misconception>
+
+<Quiz questions={[
+  {
+    q: 'Let $\\mathbf{A}=\\begin{pmatrix}1&2\\\\0&3\\end{pmatrix}$ and $L=\\mathbf{x}^\\top\\mathbf{A}\\mathbf{x}$. What is $\\nabla_{\\mathbf{x}}L$ at $\\mathbf{x}=(1,1)$?',
+    options: ['$(4,\\,8)$', '$(6,\\,6)$', '$(3,\\,3)$', '$(1,\\,5)$'],
+    answer: 0,
+    explain: 'The gradient is $(\\mathbf{A}+\\mathbf{A}^\\top)\\mathbf{x}=\\begin{pmatrix}2&2\\\\2&6\\end{pmatrix}(1,1)=(4,8)$. The pair $(6,6)$ is $2\\mathbf{A}\\mathbf{x}$, which is right only for a symmetric $\\mathbf{A}$, and this $\\mathbf{A}$ is not. The pair $(3,3)$ is $\\mathbf{A}\\mathbf{x}$ and $(1,5)$ is $\\mathbf{A}^\\top\\mathbf{x}$, each only half of the sum.',
+  },
+  {
+    q: 'A layer computes $\\mathbf{y}=\\mathbf{W}\\mathbf{x}$ with $\\mathbf{W}$ of shape $4\\times5$. The gradient $\\mathbf{g}=\\nabla_{\\mathbf{y}}L$ arrives. What is the shape of $\\nabla_{\\mathbf{W}}L=\\mathbf{g}\\mathbf{x}^\\top$?',
+    options: ['$4\\times5$', '$5\\times4$', '$4\\times4$', '$5\\times5$'],
+    answer: 0,
+    explain: 'The gradient has the shape of the matrix it belongs to, $4\\times5$, and the product has it: $\\mathbf{g}$ is $4\\times1$ and $\\mathbf{x}^\\top$ is $1\\times5$, so the outer product is $4\\times5$. The shape $5\\times4$ is what $\\mathbf{x}\\mathbf{g}^\\top$ would give, which is the transposed (and wrong) arrangement. The square shapes would need $\\mathbf{g}$ and $\\mathbf{x}$ to have the same length.',
+  },
+  {
+    q: 'A batch of $32$ examples goes through $\\mathbf{Y}=\\mathbf{X}\\mathbf{W}^\\top+\\mathbf{b}$, where $\\mathbf{b}$ has $4$ entries. What shape does $\\nabla_{\\mathbf{b}}L$ have?',
+    options: ['$4$ numbers (one per entry of $\\mathbf{b}$)', '$32\\times4$ (one row per example)', '$32$ numbers (one per example)', '$4\\times32$'],
+    answer: 0,
+    explain: 'A gradient has the shape of the variable, and the bias has $4$ entries. It is shared by all $32$ examples, so their per-example gradients are added: the column sums of $\\mathbf{G}$. A $32\\times4$ array is the shape of $\\mathbf{G}$ itself, before the sum, and the other two shapes do not match the bias.',
+  },
+  {
+    q: 'A classifier with three classes outputs the probabilities $\\mathbf{p}=(0.7,\\,0.2,\\,0.1)$, and the correct class is the second. What is the gradient of the cross-entropy loss with respect to the three scores?',
+    options: ['$(0.7,\\,-0.8,\\,0.1)$', '$(-0.7,\\,0.8,\\,-0.1)$', '$(0.7,\\,0.2,\\,-0.9)$', '$(0.7,\\,0.2,\\,0.1)$'],
+    answer: 0,
+    explain: 'The gradient is $\\mathbf{p}-\\mathbf{y}$ with $\\mathbf{y}=(0,1,0)$, which is $(0.7,0.2-1,0.1)=(0.7,-0.8,0.1)$. The entries add up to $0$. The vector with all signs reversed is $\\mathbf{y}-\\mathbf{p}$, which would push the loss up if used to descend. Subtracting $1$ at the third entry uses the wrong class, and $\\mathbf{p}$ alone forgets the target.',
+  },
+  {
+    q: 'A backward pass through $\\mathbf{y}=\\mathbf{W}\\mathbf{x}$ with a square $3\\times3$ matrix $\\mathbf{W}$ is coded as `W @ g` instead of `W.T @ g`. No error appears. What is the right conclusion?',
+    options: [
+      'The shapes of the two products agree, so nothing flags the bug, but the numbers differ; a numeric gradient check would catch it',
+      'It is harmless, because $\\mathbf{W}\\mathbf{g}$ and $\\mathbf{W}^\\top\\mathbf{g}$ are equal whenever $\\mathbf{W}$ is square',
+      'NumPy transposes a square matrix automatically, so the result is the same',
+      'The gradient is right, because the result has the shape of $\\mathbf{x}$',
+    ],
+    answer: 0,
+    explain: 'For a square matrix both products are $3\\times1$, so the shape check passes, yet the entries differ unless $\\mathbf{W}$ is symmetric. A matrix product multiplies exactly the matrix it is given, so there is no automatic transpose. Having the shape of $\\mathbf{x}$ is necessary for a correct gradient but does not prove it.',
+  },
+]} />
+
+## Exercises
+
+1. Find $\nabla\lVert\mathbf{x}\rVert^2$ and $\nabla\lVert\mathbf{x}\rVert$ at $\mathbf{x}=(1,-2,2)$. <Answer>$\lVert\mathbf{x}\rVert=\sqrt{1+4+4}=3$. So $\nabla\lVert\mathbf{x}\rVert^2=2\mathbf{x}=(2,-4,4)$ and $\nabla\lVert\mathbf{x}\rVert=\mathbf{x}/3=(\tfrac13,-\tfrac23,\tfrac23)$, which has length $1$.</Answer>
+2. For $\mathbf{A}=\begin{pmatrix}1&2\\3&4\end{pmatrix}$ and $\mathbf{x}=(1,-1)$, find $\nabla(\mathbf{x}^\top\mathbf{A}\mathbf{x})$, and the wrong $2\mathbf{A}\mathbf{x}$. <Answer>$\mathbf{A}+\mathbf{A}^\top=\begin{pmatrix}2&5\\5&8\end{pmatrix}$, so the gradient is $(2-5,\;5-8)=(-3,-3)$. The shortcut $2\mathbf{A}\mathbf{x}=2(-1,-1)=(-2,-2)$ is wrong because $\mathbf{A}$ is not symmetric.</Answer>
+3. For $\mathbf{X}=\begin{pmatrix}1&0\\1&1\\1&2\end{pmatrix}$ and $\mathbf{y}=(1,2,2)$, find the gradient of $\lVert\mathbf{X}\mathbf{w}-\mathbf{y}\rVert^2$ at $\mathbf{w}=\mathbf{0}$, then solve the normal equations. <Answer>At $\mathbf{w}=\mathbf{0}$ the residual is $-\mathbf{y}=(-1,-2,-2)$, $\mathbf{X}^\top\mathbf{r}=(-5,-6)$ and the gradient is $2\mathbf{X}^\top\mathbf{r}=(-10,-12)$. The normal equations $\begin{pmatrix}3&3\\3&5\end{pmatrix}\mathbf{w}=(5,6)$ give $\mathbf{w}=(\tfrac76,\tfrac12)\approx(1.167,0.5)$.</Answer>
+4. A layer has $\mathbf{W}=\begin{pmatrix}1&0\\2&1\\0&3\end{pmatrix}$, input $\mathbf{x}=(2,1)$ and arriving gradient $\mathbf{g}=(1,0,-1)$. Find $\nabla_{\mathbf{x}}L$ and $\nabla_{\mathbf{W}}L$, and give their shapes. <Answer>$\nabla_{\mathbf{x}}L=\mathbf{W}^\top\mathbf{g}=(1-0,\;0-3)=(1,-3)$, with $2$ entries like $\mathbf{x}$. $\nabla_{\mathbf{W}}L=\mathbf{g}\mathbf{x}^\top=\begin{pmatrix}2&1\\0&0\\-2&-1\end{pmatrix}$, shape $3\times2$ like $\mathbf{W}$.</Answer>
+5. A ReLU acts on $\mathbf{z}=(-2,0.5,3)$, and the gradient $(1,2,3)$ arrives at its outputs. What does it send back? <Answer>The slope of ReLU is $0$ for negative inputs and $1$ for positive ones, so $\mathbf{g}\odot\mathrm{ReLU}'(\mathbf{z})=(0,2,3)$. (At exactly $0$ the slope is not defined and software picks a convention; none of the entries here is $0$.)</Answer>
+6. Two classes have equal scores $\mathbf{z}=(0,0)$ and the first class is correct. Find the gradient of the cross-entropy loss. <Answer>$\mathbf{p}=(0.5,0.5)$ and $\mathbf{y}=(1,0)$, so $\mathbf{p}-\mathbf{y}=(-0.5,0.5)$: raise the first score, lower the second.</Answer>
+7. A batch of $64$ examples with $784$ features goes through a layer with $128$ outputs, $\mathbf{Y}=\mathbf{X}\mathbf{W}^\top+\mathbf{b}$. Give the shapes of $\mathbf{W}$, $\mathbf{G}$, $\nabla_{\mathbf{W}}L$, $\nabla_{\mathbf{b}}L$ and $\nabla_{\mathbf{X}}L$. <Answer>$\mathbf{W}$ is $128\times784$ and $\mathbf{G}$ is $64\times128$. Then $\nabla_{\mathbf{W}}L=\mathbf{G}^\top\mathbf{X}$ is $(128\times64)(64\times784)=128\times784$. $\nabla_{\mathbf{b}}L$ has $128$ entries, and $\nabla_{\mathbf{X}}L=\mathbf{G}\mathbf{W}$ is $(64\times128)(128\times784)=64\times784$.</Answer>
+8. A library stores the weights as $\mathbf{W}$ of shape $n\times m$ and computes $\mathbf{Y}=\mathbf{X}\mathbf{W}$ (no transpose). Find $\nabla_{\mathbf{W}}L$ and $\nabla_{\mathbf{X}}L$ from $\mathbf{G}$. <Answer>$\nabla_{\mathbf{W}}L=\mathbf{X}^\top\mathbf{G}$, shape $(n\times N)(N\times m)=n\times m$, and $\nabla_{\mathbf{X}}L=\mathbf{G}\mathbf{W}^\top$, shape $(N\times m)(m\times n)=N\times n$. These are the earlier formulas with $\mathbf{W}$ replaced by $\mathbf{W}^\top$. A central-difference check on random $\mathbf{X}$, $\mathbf{W}$ and $\mathbf{G}$ agrees to about $10^{-9}$.</Answer>
+9. Why is $\mathbf{p}-\mathbf{y}$ a sensible error signal for softmax? <Answer>Its entry for the correct class is $p_k-1\le0$, so a gradient step raises that score, and its other entries $p_i\ge0$ lower the wrong scores, more for the classes the model prefers. The entries add up to $0$, so the step moves probability between classes without changing the total. It is small when $\mathbf{p}$ is already close to $\mathbf{y}$.</Answer>
+
+**Next:** P1.C8 takes the second derivative of these formulas, the Hessian, and explains bowls and saddles. P4.8 and P4.10 use the dense-layer rules above to run backpropagation through a whole network, and P3.A2 and P3.A8 use the least-squares and softmax gradients to train models.
