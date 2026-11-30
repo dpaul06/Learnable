@@ -50,6 +50,23 @@ for (const url of pages) {
   });
 }
 
+for (const l of lessons()) {
+  test(`${l.id}: all math renders (no raw $…$ and no KaTeX errors anywhere on the page)`, async ({ page }) => {
+    await page.goto(l.url, { waitUntil: 'networkidle' });
+    const problems = await page.evaluate(() => {
+      const root = document.querySelector('main')!.cloneNode(true) as HTMLElement;
+      // Code, rendered math and widget source are allowed to contain "$".
+      root.querySelectorAll('pre, code, .katex, script, style, textarea, svg').forEach((el) => el.remove());
+      const text = root.textContent ?? '';
+      const raw = [...text.matchAll(/\$[^$\s][^$]{0,80}?\$/g)].map((m) => m[0]);
+      const errors = [...document.querySelectorAll('.katex-error')].map((el) => el.textContent ?? '');
+      return { raw, errors };
+    });
+    expect(problems.raw, 'math that was not rendered (raw $…$ text)').toEqual([]);
+    expect(problems.errors, 'math that KaTeX could not parse').toEqual([]);
+  });
+}
+
 for (const l of lessons().filter((l) => l.id.startsWith('P1.'))) {
   test(`math lesson ${l.id} explains why it matters before any content`, async ({ page }) => {
     await page.goto(l.url);
