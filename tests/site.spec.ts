@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 
@@ -18,6 +18,12 @@ function lessons() {
   };
   walk(root);
   return out;
+}
+
+/** Scroll a widget into view and wait until its JavaScript has loaded (Astro removes `ssr` from the island). */
+async function ready(w: Locator) {
+  await w.scrollIntoViewIfNeeded();
+  await w.locator('xpath=ancestor-or-self::astro-island[not(@ssr)]').first().waitFor();
 }
 
 function watchErrors(page: Page) {
@@ -87,7 +93,7 @@ test('quiz scores, completion is saved, and progress moves to another device', a
 test('gradient descent widget reports each learning-rate regime', async ({ page }) => {
   await page.goto('/math/optimization/gradient-descent/');
   const w = page.locator('.widget').first();
-  await w.scrollIntoViewIfNeeded();
+  await ready(w);
   const status = w.locator('.status');
   const run = async (preset: RegExp, steps: number) => {
     await w.getByRole('button', { name: preset }).click();
@@ -105,7 +111,7 @@ test('gradient descent widget reports each learning-rate regime', async ({ page 
 test('backprop stepper reaches the update with the right numbers', async ({ page }) => {
   await page.goto('/neural-networks/backprop-step-by-step/');
   const w = page.locator('.bp');
-  await w.scrollIntoViewIfNeeded();
+  await ready(w);
   for (let i = 0; i < 10; i++) await w.getByRole('button', { name: 'Next →' }).click();
   await expect(w.locator('.explain-text')).toContainText('w ← 1.5 − 0.05 × (−4) = 1.7');
   await expect(w.locator('.explain-text')).toContainText('the loss would be 0.25');
@@ -129,7 +135,7 @@ test('Python runs in the browser', async ({ page }) => {
   test.skip(!process.env.NETWORK_TESTS, 'Downloads ~9 MB from a CDN; set NETWORK_TESTS=1 to run.');
   await page.goto('/math/linear-algebra/dot-product/');
   const runner = page.locator('.runner').first();
-  await runner.scrollIntoViewIfNeeded();
+  await ready(runner);
   await runner.getByRole('button', { name: /Run/ }).click();
   await expect(runner.locator('.runner-out')).toContainText('cosine = 0.99', { timeout: 90_000 });
 });
@@ -137,7 +143,7 @@ test('Python runs in the browser', async ({ page }) => {
 test('dot product widget distinguishes exactly, almost and not perpendicular (keyboard)', async ({ page }) => {
   await page.goto('/math/linear-algebra/dot-product/');
   const w = page.locator('.dot-widget');
-  await w.scrollIntoViewIfNeeded();
+  await ready(w);
   const status = w.locator('.status');
   await w.getByRole('button', { name: 'Perpendicular', exact: true }).click();   // a = (3, 1), b = (−1, 3)
   await expect(status).toContainText('Perpendicular (exactly 90°)');
@@ -149,4 +155,27 @@ test('dot product widget distinguishes exactly, almost and not perpendicular (ke
   await page.keyboard.press('ArrowUp');
   await page.keyboard.press('ArrowUp');                                        // b = (−1, 3.3): a·b = 0.3, cos ≈ 0.0275
   await expect(status).toContainText('Pointing roughly the same way');
+});
+
+test('P0.1 sort game gives feedback by tap, and the timeline marks both AI winters', async ({ page }) => {
+  await page.goto('/start/what-is-ai-ml-dl/');
+  const w = page.locator('.sort-widget');
+  await ready(w);
+  const status = w.locator('.status');
+  await w.getByRole('button', { name: /A face recognizer built from a deep/ }).click();
+  await w.getByRole('button', { name: 'Machine learning, but not deep learning' }).click();
+  await expect(status).toContainText('Not quite');
+  await expect(status).toContainText('Not far enough in');
+  await w.getByRole('button', { name: 'Deep learning', exact: true }).click();
+  await expect(status).toContainText('Correct');
+  await expect(w.locator('.score')).toContainText('Placed 1 of 9');
+  // Tapping the circle in the picture works too (the centre circle is deep learning).
+  await w.getByRole('button', { name: /A chatbot powered by a large language model/ }).click();
+  await w.locator('svg circle.z.dl').click();
+  await expect(status).toContainText('Correct');
+  await expect(w.locator('.score')).toContainText('Placed 2 of 9');
+
+  const tl = page.locator('.timeline-widget');
+  await expect(tl.locator('.ev.winter')).toHaveCount(2);
+  await expect(tl.locator('.ev.winter').first()).toContainText('First AI winter');
 });
