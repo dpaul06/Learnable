@@ -486,3 +486,44 @@ test('P1.A3 sigma widget never shows x₀ or NaN for the data expressions', asyn
   await expect(w).not.toContainText('NaN');
   await expect(w).not.toContainText('undefined');
 });
+
+test('sets-and-notation cheat sheet searches, filters and expands', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto('/math/precalculus/sets-and-notation/');
+  const w = page.locator('.ns');
+  await ready(w);
+  const count = w.getByTestId('ns-count');
+  await expect(count).toContainText('symbols');
+  const total = Number((await count.innerText()).match(/of (\d+)/)![1]);
+  expect(total).toBeGreaterThan(50);
+  expect(await w.locator('[data-testid=ns-list] > li').count()).toBe(total);
+  await w.getByTestId('ns-search').fill('learning rate');
+  await expect(count).toContainText(`2 of ${total}`);
+  await w.getByTestId('ns-search').fill('argmax');
+  await expect(w.locator('[data-testid=ns-list] > li').first()).toContainText('argmax');
+  const head = w.locator('[data-testid=ns-list] .head').first();
+  await expect(head).toHaveAttribute('aria-expanded', 'false');
+  await head.click();
+  await expect(head).toHaveAttribute('aria-expanded', 'true');
+  await expect(w.locator('.item.open .detail').first()).toContainText('LOCATION');
+  await w.getByTestId('ns-search').fill('');
+  await w.getByRole('group', { name: 'Filter by category' }).getByRole('button', { name: 'Greek letters', exact: true }).click();
+  await expect(w.locator('[data-testid=ns-list] > li').first()).toContainText('θ');
+  await w.getByTestId('ns-search').fill('zzzz');
+  await expect(count).toContainText(`0 of ${total}`);
+  expect(errors).toEqual([]);
+});
+
+test('sets-and-notation formula translator explains each part', async ({ page }) => {
+  await page.goto('/math/precalculus/sets-and-notation/');
+  const w = page.locator('.ft');
+  await ready(w);
+  await expect(w.getByTestId('ft-title')).toContainText('the average loss');
+  await w.getByTestId('tok').nth(3).click();
+  await expect(w.getByTestId('ft-title')).toContainText('Σ: sum');
+  await w.getByRole('button', { name: 'argmin', exact: true }).click();
+  await w.getByTestId('tok').nth(2).click();
+  await expect(w.getByTestId('ft-body')).toContainText('not the smallest output itself');
+  await w.getByRole('button', { name: 'softmax', exact: true }).click();
+  await expect(w.getByTestId('ft-aloud')).toContainText('divided by the sum');
+});
