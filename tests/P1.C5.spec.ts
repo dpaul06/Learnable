@@ -1,5 +1,5 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
-import { MAPS, makeGrid, contour, numGrad, contourAngle } from '../src/widgets/calculus/gradientFns';
+import { MAPS, makeGrid, contour, numGrad, contourAngle, measureAngle, NEAR_FLAT } from '../src/widgets/calculus/gradientFns';
 
 const URL = '/math/calculus/the-gradient/';
 
@@ -173,4 +173,54 @@ test('P1.C5 page fits 360 px with every Go-deeper and tab open', async ({ page }
     const over = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(over).toBeLessThanOrEqual(0);
   }
+});
+
+test('P1.C5 angle readout is within 1 degree of 90 near every flat spot (and is a dash at the flat spot itself)', () => {
+  let measured = 0;
+  for (const m of MAPS) {
+    const centre: [number, number][] = m.flat ? [m.flat] : [[m.x0, m.y0]];
+    for (const [cx, cy] of centre) {
+      for (const dist of [0.02, 0.05, 0.1, 0.2, 0.3, 0.5]) {
+        for (let k = 0; k < 8; k++) {
+          const x = cx + dist * Math.cos((k * Math.PI) / 4);
+          const y = cy + dist * Math.sin((k * Math.PI) / 4);
+          const g = m.grad(x, y);
+          const a = measureAngle(m, x, y);
+          if (Math.hypot(g[0], g[1]) < NEAR_FLAT * m.gref) { expect(a, `${m.key} ${x},${y}`).toBeNull(); continue; }
+          expect(a, `${m.key} ${x},${y}`).not.toBeNull();
+          expect(Math.abs(90 - a!), `${m.key} at ${x.toFixed(3)},${y.toFixed(3)}`).toBeLessThan(1);
+          measured++;
+        }
+      }
+    }
+  }
+  expect(measured).toBeGreaterThan(100);
+  for (const m of MAPS) if (m.flat) expect(measureAngle(m, m.flat[0], m.flat[1]), m.key).toBeNull();
+});
+
+test('P1.C5 widget readout near flat spots: 90 degrees or a dash, never a wrong angle', async ({ page }) => {
+  await page.goto(URL, { waitUntil: 'networkidle' });
+  const w = page.locator('.gm-widget');
+  await ready(w);
+  for (const k of ['stretched', 'saddle', 'bowl', 'loss']) {
+    await w.getByTestId(`gm-${k}`).click();
+    for (const key of ['ArrowRight', 'ArrowUp']) {
+      await w.getByTestId('gm-flat').click();
+      await w.getByTestId('gm-handle').focus();
+      await expect(w.getByTestId('gm-angle')).toHaveText('—');
+      for (let i = 0; i < 8; i++) {
+        await page.keyboard.press(key);
+        const txt = (await w.getByTestId('gm-angle').textContent())!.trim();
+        expect(['90°', '—'], `${k} ${key} step ${i + 1}: ${txt}`).toContain(txt);
+      }
+    }
+  }
+  // a point just off the minimum of the stretched bowl: (0.1, 0) has a long enough gradient to be measured
+  await w.getByTestId('gm-stretched').click();
+  await w.getByTestId('gm-flat').click();
+  await w.getByTestId('gm-handle').focus();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowRight');
+  await expect(w.getByTestId('gm-point')).toHaveText('(0.1, 0)');
+  await expect(w.getByTestId('gm-angle')).toHaveText('90°');
 });

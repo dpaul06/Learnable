@@ -35,9 +35,9 @@
 
   const verdict = $derived.by(() => {
     const r = slope / gn;
-    if (r > 0.995) return { cls: 'good', text: `The direction u lines up with the gradient: the slope is as large as it can be, ${fmt(gn, 2)}. Going this way, ${nm} climbs fastest.` };
-    if (r < -0.995) return { cls: 'bad', text: `The direction u is opposite to the gradient: the slope is as negative as it can be, ${fmt(-gn, 2)}. Going this way, ${nm} falls fastest.` };
-    if (Math.abs(r) < 0.02) return { cls: '', text: 'The direction u is (almost) along the contour line, at a right angle to the gradient: the slope is (almost) 0, so f barely changes for a tiny step.' };
+    if (r > 0.9995) return { cls: 'good', text: `The direction u lines up with the gradient: the slope is as large as it can be, ${fmt(gn, 2)}. Going this way, ${nm} climbs fastest.` };
+    if (r < -0.9995) return { cls: 'bad', text: `The direction u is opposite to the gradient: the slope is as negative as it can be, ${fmt(-gn, 2)}. Going this way, ${nm} falls fastest.` };
+    if (Math.abs(r) < 0.02) return { cls: '', text: `The direction u is (almost) along the contour line, at a right angle to the gradient: the slope is (almost) 0, so ${nm} barely changes for a tiny step.` };
     return r > 0
       ? { cls: 'good', text: `The slope is positive: ${nm} rises along u, but less steeply than the best direction (${fmt(gn, 2)}).` }
       : { cls: 'bad', text: `The slope is negative: ${nm} falls along u, but less steeply than the best direction (${fmt(-gn, 2)}).` };

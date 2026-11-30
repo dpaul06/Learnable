@@ -8,7 +8,7 @@
   import type { Scales } from '../kit/Plot.svelte';
   import { arrowGeometry, clamp, fmt, niceTicks } from '../kit/math';
   import { placeLabels, type LabelIn, type Rect } from '../linear-algebra/labels';
-  import { MAPS, gridFor, contour, segPath, contourAngle } from './gradientFns';
+  import { MAPS, gridFor, contour, segPath, measureAngle } from './gradientFns';
 
   let { initial = 'loss' }: { initial?: string } = $props();
 
@@ -61,7 +61,7 @@
   const grid = $derived(gridFor(M));
   const levelsD = $derived(segPath(M.levels.flatMap((lv) => contour(grid, lv))));
   const throughD = $derived(segPath(contour(grid, f0)));
-  const angle = $derived(contourAngle(M.f, px, py, g[0], g[1], 0.06 * (M.xr[1] - M.xr[0])));
+  const angle = $derived(measureAngle(M, px, py));
 
   // ---- arrows (pixel lengths) ----
   const unit = $derived(0.28 * Math.min(bw, bh));
@@ -166,6 +166,7 @@
   const yt = $derived(niceTicks(M.yr[0], M.yr[1], Math.max(3, Math.round(bh / 45))));
   const nm = $derived(M.vf);
   const angleTxt = $derived(angle === null ? '—' : `${Math.round(angle)}°`);
+  const gsym = $derived(nm === 'ℒ' ? '∇ℒ' : '∇f');
 
   const status = $derived.by(() => {
     if (last && trail.length) {
@@ -178,7 +179,7 @@
     }
     if (flat) return { cls: 'warn', text: `The gradient is exactly zero here, so there is no uphill direction to draw. A point like this can be a bottom, a top or a saddle${M.flat ? ` (this one is ${M.flatKind})` : ''}.` };
     if (nearFlat) return { cls: '', text: `The gradient is nearly zero here (length ${fmt(gn, 3)}): the ground is almost flat, so the arrow is very short.` };
-    return { cls: '', text: `The orange arrow points uphill and crosses the contour line at a right angle. Its length, ‖∇f‖ = ${fmt(gn, 2)}, is the steepest slope at this point${capped ? ' (drawn shortened to fit)' : ''}.` };
+    return { cls: '', text: `The orange arrow points uphill and crosses the contour line at a right angle. Its length, ‖${gsym}‖ = ${fmt(gn, 2)}, is the steepest slope at this point${capped ? ' (drawn shortened to fit)' : ''}.` };
   });
 </script>
 
@@ -268,7 +269,7 @@
     <div>{nm}({M.vx}, {M.vy}) = <b data-testid="gm-f">{fmt(f0, 3)}</b></div>
     <div class="c-grad">∇{nm === 'ℒ' ? 'ℒ' : 'f'} = <b data-testid="gm-grad">({fmt(g[0], 3)}, {fmt(g[1], 3)})</b></div>
     <div class="c-grad">length ‖∇{nm === 'ℒ' ? 'ℒ' : 'f'}‖ = <b data-testid="gm-norm">{fmt(gn, 3)}</b></div>
-    <div class="full">angle between the arrow and the contour line, measured on the drawn line: <b data-testid="gm-angle">{angleTxt}</b></div>
+    <div class="full">angle between the arrow and the contour line, measured on a short piece of the drawn line: <b data-testid="gm-angle">{angleTxt}</b>{#if angle === null} (no angle is measured where the gradient is zero or nearly zero){/if}</div>
     {#if showStep}
       <div class="full" data-testid="gm-next">
         {#if flat}no step: the gradient is zero here
@@ -278,7 +279,7 @@
     {/if}
   </div>
   <p class={`status ${status.cls}`} aria-live="polite" data-testid="gm-status">{status.text}</p>
-  <p class="widget-hint">Thin lines are contour lines at equally spaced values ({M.levelsText}); the thick line is the one through your point. The arrow length is drawn in proportion to ‖∇f‖ (the same scale everywhere on this map), so it is not a distance on the map. The dashed ring and the blue trail use true map distances.</p>
+  <p class="widget-hint">Thin lines are contour lines at equally spaced values ({M.levelsText}); the thick line is the one through your point. The arrow length is drawn in proportion to ‖{gsym}‖ (the same scale everywhere on this map), so it is not a distance on the map. The dashed ring and the blue trail use true map distances.</p>
 </div>
 
 <style>

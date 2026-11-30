@@ -151,3 +151,20 @@ export function contourAngle(f: (x: number, y: number) => number, px: number, py
 export function numGrad(f: (x: number, y: number) => number, x: number, y: number, h = 1e-5): [number, number] {
   return [(f(x + h, y) - f(x - h, y)) / (2 * h), (f(x, y + h) - f(x, y - h)) / (2 * h)];
 }
+
+/** Below this fraction of the typical gradient length the widget does not measure an angle (at or extremely close to a flat spot). */
+export const NEAR_FLAT = 0.001;
+
+/** The angle between the gradient and the contour line, measured on a very short piece of the line. The window shrinks
+ *  with ‖∇f‖ / (how fast the gradient changes), so the line cannot bend inside it. Null at (near) flat points. */
+export function measureAngle(m: Map2, x: number, y: number): number | null {
+  const [gx, gy] = m.grad(x, y);
+  const gn = Math.hypot(gx, gy);
+  if (gn < NEAR_FLAT * m.gref) return null;
+  const range = m.xr[1] - m.xr[0];
+  const d = 1e-4 * range;
+  const [ax, ay] = m.grad(x + d, y), [bx, by] = m.grad(x, y + d);
+  const kappa = Math.max(Math.hypot(ax - gx, ay - gy), Math.hypot(bx - gx, by - gy)) / d; // size of the second derivatives
+  const span = kappa > 1e-9 ? Math.min(0.06 * range, Math.max(1e-6 * range, (0.003 * gn) / kappa)) : 0.06 * range;
+  return contourAngle(m.f, x, y, gx, gy, span);
+}
