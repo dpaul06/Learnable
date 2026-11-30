@@ -153,6 +153,7 @@ test('P1.D10 Gaussian: every data set has the right maximum, and the edge cases 
   await setSigma(w, 0.5);
   const b = await num(w.getByTestId('ls-ll'));
   expect(b - a).toBeCloseTo(6 * Math.LN2, 1); // halving sigma adds N ln 2
+  await expect(w.getByTestId('ls-jump')).toHaveText('Jump to the narrowest σ');
   await w.getByTestId('ls-jump').click();
   await expect(w.getByTestId('ls-sigma')).toHaveText('0.05');
   expect(await num(w.getByTestId('ls-ll'))).toBeCloseTo(12.46, 1);

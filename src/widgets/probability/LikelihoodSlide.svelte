@@ -73,7 +73,7 @@
     const ll = fmt(LL, 2);
     if (degenerate) {
       if (atMuBest) {
-        return `All ${N} values are ${fmt(xbar, 2)}, so a curve centred there gives every point the same tall bar, ${fmt(peak, 3)}. A narrower curve makes the bars taller still: each halving of σ adds ${N} ln 2 = ${fmt(N * Math.LN2, 2)} to the log-likelihood. There is no best σ (the maximum is infinitely narrow), so the maximum-likelihood fit is degenerate. The slider stops at σ = ${SIGMA_MIN}. Density values above 1 are fine: they are heights, not probabilities.`;
+        return `All ${N} values are ${fmt(xbar, 2)}, so a curve centred there gives every point the same tall bar, ${fmt(peak, 3)}. A narrower curve makes the bars taller still: each halving of σ adds ${N} ln 2 = ${fmt(N * Math.LN2, 2)} to the log-likelihood. There is no best σ (the maximum is infinitely narrow), so the maximum-likelihood fit is degenerate. The slider stops at σ = ${SIGMA_MIN}, and the jump button goes there. Density values above 1 are fine: they are heights, not probabilities.`;
       }
       return `The points all sit at ${fmt(xbar, 2)}, but the curve is centred at ${fmt(mu, 2)}, so every bar is short. Move μ to ${fmt(xbar, 2)} first, then shrink σ and watch the log-likelihood rise without limit.`;
     }
@@ -207,7 +207,7 @@
   <div class="widget-row">
     <button type="button" class="btn btn-small" data-testid="ls-best-mu" onclick={bestMu}>Best μ (keep σ)</button>
     <button type="button" class="btn btn-small" data-testid="ls-best-sigma" onclick={bestSig}>Best σ (keep μ)</button>
-    <button type="button" class="btn btn-small btn-primary" data-testid="ls-jump" onclick={jump}>Jump to the maximum</button>
+    <button type="button" class="btn btn-small btn-primary" data-testid="ls-jump" onclick={jump}>{degenerate ? 'Jump to the narrowest σ' : 'Jump to the maximum'}</button>
   </div>
 
   <div class="readouts two" data-testid="ls-readouts">
