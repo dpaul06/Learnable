@@ -11,7 +11,12 @@ import { SITE } from './src/site.config.mjs';
 
 export default defineConfig({
   site: SITE.url,
-  integrations: [mdx(), svelte(), sitemap()],
+  integrations: [
+    mdx(),
+    svelte(),
+    // Pages marked noindex (personal progress, the search box) stay out of the sitemap too.
+    sitemap({ filter: (page) => !/\/(progress|search)\/$/.test(new URL(page).pathname) }),
+  ],
   markdown: {
     // The classic remark/rehype pipeline, needed for the math plugins.
     processor: unified({
