@@ -46,3 +46,4 @@ scripts/render-animation.sh <scene.py> <SceneClass> <output-name>   # Manim → 
 
 - Manim lives in `animations/.venv` (built from the conda Python). The render script preloads the system fontconfig, which ManimPango needs on this machine.
 - Astro 7 runs `astro dev` and `astro preview` as background daemons; use `astro dev stop` / `astro preview stop`.
+- KaTeX must be **one version** everywhere: `package.json` `overrides` forces rehype-katex to use the same `katex` as the stylesheet. KaTeX 0.19 renamed CSS classes, so a mismatch silently shows subscripts and superscripts at full size (the math test checks this).
