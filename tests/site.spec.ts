@@ -2479,3 +2479,349 @@ test('P1.B10 NumPy cells print the transpose, symmetric, orthogonal and QR lines
   await expect(second.locator('.runner-out')).toContainText('T T^T = I     : False');
   await expect(second.locator('.runner-out')).toContainText('QR: Q^T Q = I : True');
 });
+
+// ---------- P1.B11 Projections and least squares ----------
+const PROJ = '/math/linear-algebra/projections-and-least-squares/';
+
+test('P1.B11 projection widget: start, then p, e, |e|, Aᵀe and Pythagoras for the plane of P1.B7', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(PROJ);
+  const w = page.locator('.pp-widget');
+  await ready(w);
+  await expect(w.getByTestId('pp-b')).toContainText('b = (0, 1, 4)');
+  await expect(w.getByTestId('pp-xhat')).toContainText('(1, 2)');
+  await expect(w.getByTestId('pp-p')).toContainText('(1, 2, 3)');
+  await expect(w.getByTestId('pp-e-read')).toContainText('(−1, −1, 1)');
+  await expect(w.getByTestId('pp-norm-e')).toContainText('1.732');
+  await expect(w.getByTestId('pp-ate')).toContainText('Aᵀe = (0, 0)');
+  await expect(w.getByTestId('pp-pyth')).toContainText('17 = 14 + 3');
+  await expect(w.getByTestId('pp-status')).toContainText('b is off the plane');
+  await expect(w.getByTestId('pp-plane')).toHaveCount(1);
+  await expect(w.getByTestId('pp-rightangle')).toHaveCount(1);
+  // move b: Aᵀe stays 0 and Pythagoras stays true at many settings
+  const s = w.getByRole('slider');
+  for (const v of [['2', '-1', '3'], ['-4', '4', '-4'], ['0.5', '0.5', '0.5'], ['4', '4', '4']]) {
+    for (let i = 0; i < 3; i++) await s.nth(i).fill(v[i]);
+    await expect(w.getByTestId('pp-ate')).toContainText('Aᵀe = (0, 0)');
+    const txt = (await w.getByTestId('pp-pyth').textContent())!;
+    const [bb, pp, ee] = txt.replace(/^.*?:/, '').split(/[=+]/).map((t) => parseFloat(t.replace('−', '-')));
+    expect(Math.abs(bb - pp - ee), v.join(',')).toBeLessThan(0.01);
+  }
+  expect(errors).toEqual([]);
+});
+
+test('P1.B11 projection widget: b in the plane, b perpendicular, b = 0, in every preset', async ({ page }) => {
+  await page.goto(PROJ);
+  const w = page.locator('.pp-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  for (const [key, plane] of [['line', false], ['plane', true], ['ortho', true], ['fit', true]] as const) {
+    await w.getByTestId(`pp-preset-${key}`).click();
+    const thing = plane ? 'plane' : 'line';
+    await expect(w.getByTestId('pp-plane')).toHaveCount(plane ? 1 : 0);
+    await expect(w.getByTestId('pp-line')).toHaveCount(plane ? 0 : 1);
+    await w.getByTestId('pp-b-inplane').click();
+    await expect(w.getByTestId('pp-status')).toContainText(`b is already in the ${thing}`);
+    await expect(w.getByTestId('pp-norm-e')).toContainText('‖e‖ = 0');
+    await expect(w.getByTestId('pp-e')).toHaveCount(0);
+    await expect(w.getByTestId('pp-label-b')).toHaveText('b = p');
+    await w.getByTestId('pp-b-perp').click();
+    await expect(w.getByTestId('pp-status')).toContainText(`b is perpendicular to the ${thing}`);
+    await expect(w.getByTestId('pp-p')).toContainText('(0, 0, 0)');
+    await expect(w.getByTestId('pp-e')).toHaveCount(1);
+    for (let i = 0; i < 3; i++) await s.nth(i).fill('0');
+    await expect(w.getByTestId('pp-status')).toContainText('zero vector');
+  }
+});
+
+test('P1.B11 projection widget: the presets give the lesson numbers', async ({ page }) => {
+  await page.goto(PROJ);
+  const w = page.locator('.pp-widget');
+  await ready(w);
+  await w.getByTestId('pp-preset-line').click();
+  await expect(w.getByTestId('pp-b')).toContainText('b = (3, 1, 2)');
+  await expect(w.getByTestId('pp-p')).toContainText('(2, 2, 0)');
+  await expect(w.getByTestId('pp-e-read')).toContainText('(1, −1, 2)');
+  await expect(w.getByTestId('pp-ate')).toContainText('Aᵀe = (0)');
+  await w.getByTestId('pp-preset-ortho').click();
+  await expect(w.getByTestId('pp-xhat')).toContainText('(5, 1)');
+  await expect(w.getByTestId('pp-p')).toContainText('(2.333, 2.667, 3.667)');
+  await expect(w.getByTestId('pp-norm-e')).toContainText('‖e‖ = 1');
+  await expect(w.getByTestId('pp-pyth')).toContainText('27 = 26 + 1');
+  await w.getByTestId('pp-preset-fit').click();
+  await expect(w.getByTestId('pp-xhat')).toContainText('(1.5, 0.5)');
+  await expect(w.getByTestId('pp-p')).toContainText('(1.5, 2, 2.5)');
+  await expect(w.getByTestId('pp-e-read')).toContainText('(−0.5, 1, −0.5)');
+  await expect(w.getByTestId('pp-pyth')).toContainText('14 = 12.5 + 1.5');
+});
+
+test('P1.B11 projection widget: another point q is never closer than p (Pythagoras)', async ({ page }) => {
+  await page.goto(PROJ);
+  const w = page.locator('.pp-widget');
+  await ready(w);
+  await w.getByTestId('pp-guess').check();
+  await expect(w.getByTestId('pp-q')).toHaveCount(1);
+  await expect(w.getByTestId('pp-guess-read')).toContainText('q = (2, 1.5, 3.5)');
+  await expect(w.getByTestId('pp-guess-read')).toContainText('3 + 1.5 = 4.5');
+  const s = w.getByRole('slider');
+  // sliders: b1, b2, b3, view, then the two weights
+  await s.nth(4).fill('1');
+  await s.nth(5).fill('2');
+  await expect(w.getByTestId('pp-guess-read')).toContainText('3 + 0 = 3');
+  for (const [a, b] of [['-6', '6'], ['6', '-6'], ['0', '0'], ['3.25', '-1.75']]) {
+    await s.nth(4).fill(a);
+    await s.nth(5).fill(b);
+    const txt = (await w.getByTestId('pp-guess-read').textContent())!;
+    const nums = [...txt.matchAll(/(\d+(?:\.\d+)?)/g)].map((m) => parseFloat(m[1]));
+    const [e2, gap, dist] = nums.slice(-3);
+    expect(dist).toBeGreaterThanOrEqual(e2 - 1e-9);
+    expect(Math.abs(dist - e2 - gap)).toBeLessThan(0.01);
+  }
+  // with a line there is one weight only
+  await w.getByTestId('pp-preset-line').click();
+  await expect(s).toHaveCount(5);
+});
+
+test('P1.B11 projection widget: labels stay inside the picture and apart at extreme settings', async ({ page }) => {
+  await page.goto(PROJ);
+  const w = page.locator('.pp-widget');
+  await ready(w);
+  const bad = async () => w.evaluate((el) => {
+    const out: string[] = [];
+    const svg = el.querySelector('svg[data-testid="pp-svg"]')!;
+    const sr = svg.getBoundingClientRect();
+    const labels = [...svg.querySelectorAll('text.lbl')].map((t) => ({ t: t.textContent, r: t.getBoundingClientRect() }));
+    labels.forEach(({ t, r }, i) => {
+      if (r.left < sr.left - 0.5 || r.right > sr.right + 0.5 || r.top < sr.top - 0.5 || r.bottom > sr.bottom + 0.5) out.push(`${t} outside`);
+      labels.slice(i + 1).forEach((o) => { if (r.left < o.r.right && r.right > o.r.left && r.top < o.r.bottom && r.bottom > o.r.top) out.push(`${t} overlaps ${o.t}`); });
+    });
+    if (/NaN/.test(el.textContent ?? '')) out.push('NaN in the widget');
+    return out;
+  });
+  const s = w.getByRole('slider');
+  await w.getByTestId('pp-guess').check();
+  for (const key of ['line', 'plane', 'ortho', 'fit']) {
+    await w.getByTestId(`pp-preset-${key}`).click();
+    await s.nth(4).fill('6');
+    for (const v of [['4', '4', '4'], ['-4', '-4', '-4'], ['4', '-4', '0'], ['0', '0', '0'], ['0.5', '0', '0.5']]) {
+      for (let i = 0; i < 3; i++) await s.nth(i).fill(String(v[i]));
+      for (const ang of ['0', '45', '90', '180', '270', '355']) {
+        await s.nth(3).fill(ang);
+        expect(await bad(), `${key} ${v.join(',')} view ${ang}`).toEqual([]);
+      }
+    }
+    await w.getByTestId('pp-b-inplane').click();
+    await s.nth(3).fill('35');
+    expect(await bad(), `${key} in plane`).toEqual([]);
+    await w.getByTestId('pp-b-perp').click();
+    expect(await bad(), `${key} perpendicular`).toEqual([]);
+  }
+});
+
+test('P1.B11 projection widget: at every preset\'s default view the drop b to p is clearly visible and inside the picture', async ({ page }) => {
+  await page.goto(PROJ);
+  const w = page.locator('.pp-widget');
+  await ready(w);
+  for (const key of ['line', 'plane', 'ortho', 'fit']) {
+    await w.getByTestId(`pp-preset-${key}`).click();
+    const info = await w.evaluate((el) => {
+      const svg = el.querySelector('svg[data-testid="pp-svg"]')!.getBoundingClientRect();
+      const c = (q: string) => { const r = el.querySelector(q)!.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; };
+      const b = c('.btip'), p = c('.ptip');
+      const inside = [b, p].every((m) => m.x > svg.left + 6 && m.x < svg.right - 6 && m.y > svg.top + 6 && m.y < svg.bottom - 6);
+      return { dist: Math.hypot(b.x - p.x, b.y - p.y), inside };
+    });
+    const ne = parseFloat(((await w.getByTestId('pp-norm-e').textContent()) ?? '').replace(/[^0-9.]/g, ''));
+    expect(ne, key).toBeGreaterThan(0.5);
+    expect(info.dist, `${key}: on-screen distance b to p`).toBeGreaterThanOrEqual(30);
+    expect(info.inside, key).toBe(true);
+  }
+});
+
+test('P1.B11 projection widget: the view angle is still a slider and q stays inside the picture', async ({ page }) => {
+  await page.goto(PROJ);
+  const w = page.locator('.pp-widget');
+  await ready(w);
+  await w.getByTestId('pp-guess').check();
+  const s = w.getByRole('slider');
+  for (const key of ['line', 'plane', 'ortho', 'fit']) {
+    await w.getByTestId(`pp-preset-${key}`).click();
+    for (const ang of ['0', '90', '180', '270']) {
+      await s.nth(3).fill(ang);
+      for (const wt of ['-100', '100']) {
+        await s.nth(4).fill(wt);
+        if (key !== 'line') await s.nth(5).fill(wt);
+        const inside = await w.evaluate((el) => {
+          const svg = el.querySelector('svg[data-testid="pp-svg"]')!.getBoundingClientRect();
+          const r = el.querySelector('[data-testid="pp-q"]')!.getBoundingClientRect();
+          return r.left >= svg.left && r.right <= svg.right && r.top >= svg.top && r.bottom <= svg.bottom;
+        });
+        expect(inside, `${key} view ${ang} weights ${wt}`).toBe(true);
+      }
+    }
+  }
+});
+
+test('P1.B11 line-fit widget: best line, residuals, your line and the Pythagoras gap', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(PROJ);
+  const w = page.locator('.lsq-widget');
+  await ready(w);
+  await expect(w.getByTestId('lsq-best')).toContainText('y = 1.5 + 0.5 x');
+  await expect(w.getByTestId('lsq-ssr')).toContainText('= 1.5');
+  await expect(w.getByTestId('lsq-sumres')).toContainText('Σ residuals = 0');
+  await expect(w.getByTestId('lsq-sumxres')).toContainText('Σ x · residual = 0');
+  await expect(w.getByTestId('lsq-dataspace')).toContainText('x = (0, 1, 2), y = (1, 3, 2)');
+  await expect(w.getByTestId('lsq-dataspace')).toContainText('(1.5, 2, 2.5)');
+  await expect(w.getByTestId('lsq-dataspace')).toContainText('(−0.5, 1, −0.5)');
+  await expect(w.getByTestId('lsq-residual')).toHaveCount(3);
+  // the starting line y = 1 + x has SSR 2 = 1.5 + 0.5
+  await expect(w.getByTestId('lsq-mine')).toContainText('= 2 (best + 0.5');
+  await expect(w.getByTestId('lsq-mine')).toContainText('gives 0.5');
+  await expect(w.getByTestId('lsq-mine-status')).toContainText('worse by 0.5');
+  const s = w.getByRole('slider');
+  await s.nth(0).fill('1.5');
+  await s.nth(1).fill('0.5');
+  await expect(w.getByTestId('lsq-mine-status')).toContainText('is the best line');
+  // nothing beats the best line, and the gap formula agrees
+  for (let c = -3; c <= 7; c += 1.25) {
+    for (let m = -3; m <= 3; m += 0.75) {
+      await s.nth(0).fill(String(c));
+      await s.nth(1).fill(String(m));
+      const txt = (await w.getByTestId('lsq-mine').textContent())!;
+      const [, ssr, gap, form] = txt.match(/= (\d+(?:\.\d+)?) \(best \+ (\d+(?:\.\d+)?); the formula .* gives (\d+(?:\.\d+)?)\)/)!;
+      expect(parseFloat(ssr), `c=${c} m=${m}`).toBeGreaterThanOrEqual(1.5 - 1e-6);
+      expect(Math.abs(parseFloat(ssr) - 1.5 - parseFloat(gap))).toBeLessThan(0.01);
+      expect(Math.abs(parseFloat(gap) - parseFloat(form))).toBeLessThan(0.01);
+    }
+  }
+  expect(errors).toEqual([]);
+});
+
+test('P1.B11 line-fit widget: adding and removing points, and the sums of residuals', async ({ page }) => {
+  await page.goto(PROJ);
+  const w = page.locator('.lsq-widget');
+  await ready(w);
+  await w.getByTestId('lsq-add').click();
+  await expect(w.getByTestId('lsq-best')).toContainText('y = 1.3 + 0.8 x');
+  await expect(w.getByTestId('lsq-ssr')).toContainText('= 1.8');
+  await expect(w.getByTestId('lsq-dataspace')).toContainText('(−0.3, 0.9, −0.9, 0.3)');
+  await expect(w.getByTestId('lsq-sumres')).toContainText('Σ residuals = 0');
+  await expect(w.getByTestId('lsq-sumxres')).toContainText('Σ x · residual = 0');
+  await w.getByTestId('lsq-add').click();
+  await w.getByTestId('lsq-add').click();
+  await expect(w.getByTestId('lsq-add')).toBeDisabled();
+  await expect(w.getByTestId('lsq-residual')).toHaveCount(6);
+  await expect(w.getByTestId('lsq-sumres')).toContainText('Σ residuals = 0');
+  for (let i = 0; i < 4; i++) await w.getByTestId('lsq-remove').click();
+  await expect(w.getByTestId('lsq-remove')).toBeDisabled();
+  await expect(w.getByTestId('lsq-residual')).toHaveCount(2);
+  await expect(w.getByTestId('lsq-ssr')).toContainText('= 0');
+  await w.getByTestId('lsq-reset').click();
+  await expect(w.getByTestId('lsq-best')).toContainText('y = 1.5 + 0.5 x');
+});
+
+test('P1.B11 line-fit widget: two points, all the same x (slope undefined), and copy the best line', async ({ page }) => {
+  await page.goto(PROJ);
+  const w = page.locator('.lsq-widget');
+  await ready(w);
+  await w.getByTestId('lsq-two').click();
+  await expect(w.getByTestId('lsq-status')).toContainText('Two points with different x');
+  await expect(w.getByTestId('lsq-ssr')).toContainText('= 0');
+  await expect(w.getByTestId('lsq-best')).toContainText('y = 0.333 + 0.667 x');
+  await w.getByTestId('lsq-samex').click();
+  await expect(w.getByTestId('lsq-best')).toContainText('not unique');
+  await expect(w.getByTestId('lsq-status')).toContainText('slope is undefined');
+  await expect(w.getByTestId('lsq-ssr')).toContainText('= 2');
+  await expect(w.getByTestId('lsq-fan')).toHaveCount(3);
+  await expect(w.getByTestId('lsq-best-line')).toHaveCount(0);
+  await expect(w.getByTestId('lsq-sumres')).toContainText('Σ residuals = 0');
+  // your line: any line through (2, 2) is one of the best; other lines are worse
+  const s = w.getByRole('slider');
+  await s.nth(0).fill('0');
+  await s.nth(1).fill('1');
+  await expect(w.getByTestId('lsq-mine-status')).toContainText('one of the best lines');
+  await s.nth(0).fill('1');
+  await expect(w.getByTestId('lsq-mine-status')).toContainText('worse by 3');
+  await w.getByTestId('lsq-copy').click();
+  await expect(w.getByTestId('lsq-mine-status')).toContainText('one of the best lines');
+  // hiding my line removes its readouts
+  await w.getByTestId('lsq-show-mine').uncheck();
+  await expect(w.getByTestId('lsq-mine')).toHaveCount(0);
+  await expect(w.getByTestId('lsq-mine-line')).toHaveCount(0);
+  await expect(w.getByTestId('lsq-copy')).toBeDisabled();
+});
+
+test('P1.B11 line-fit widget: points move by keyboard and by dragging, and the sums stay 0', async ({ page }) => {
+  await page.goto(PROJ);
+  const w = page.locator('.lsq-widget');
+  await ready(w);
+  await w.getByTestId('lsq-point-1').focus();
+  await page.keyboard.press('ArrowUp');
+  await expect(w.getByTestId('lsq-dataspace')).toContainText('y = (1, 3.25, 2)');
+  await page.keyboard.press('ArrowRight');
+  await expect(w.getByTestId('lsq-dataspace')).toContainText('x = (0, 1.25, 2)');
+  await expect(w.getByTestId('lsq-sumres')).toContainText('Σ residuals = 0');
+  await expect(w.getByTestId('lsq-sumxres')).toContainText('Σ x · residual = 0');
+  for (let i = 0; i < 40; i++) await page.keyboard.press('ArrowDown');
+  await expect(w.getByTestId('lsq-dataspace')).toContainText('y = (1, 0, 2)');
+  // drag point 0 with the mouse
+  const box = (await w.getByTestId('lsq-point-0').boundingBox())!;
+  const before = await w.getByTestId('lsq-dataspace').textContent();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2 + 60, box.y + box.height / 2 - 60, { steps: 6 });
+  await page.mouse.up();
+  expect(await w.getByTestId('lsq-dataspace').textContent()).not.toEqual(before);
+  await expect(w.getByTestId('lsq-sumres')).toContainText('Σ residuals = 0');
+  await expect(w.getByTestId('lsq-sumxres')).toContainText('Σ x · residual = 0');
+});
+
+test('P1.B11 line-fit widget: extreme points and lines stay readable, no NaN, page not wider than the screen', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(PROJ);
+  const w = page.locator('.lsq-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const check = async (what: string) => {
+    expect(await w.evaluate((el) => /NaN|Infinity/.test(el.textContent ?? '')), what).toBe(false);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth), what).toBeLessThanOrEqual(0);
+  };
+  for (const [c, m] of [['-3', '-3'], ['7', '3'], ['-3', '3'], ['7', '-3']]) {
+    await s.nth(0).fill(c);
+    await s.nth(1).fill(m);
+    await check(`line ${c},${m}`);
+  }
+  // push every point into a corner and make a very steep fit
+  for (let i = 0; i < 3; i++) {
+    await w.getByTestId(`lsq-point-${i}`).focus();
+    for (let k = 0; k < 30; k++) await page.keyboard.press(i === 1 ? 'ArrowUp' : 'ArrowDown');
+    await check(`corner ${i}`);
+  }
+  await w.getByTestId('lsq-add').click();
+  await w.getByTestId('lsq-point-3').focus();
+  for (let k = 0; k < 30; k++) await page.keyboard.press('ArrowLeft');
+  await check('steep');
+  expect(errors).toEqual([]);
+});
+
+test('P1.B11 NumPy cells print the projection, lstsq and conditioning lines', async ({ page }) => {
+  test.skip(!process.env.NETWORK_TESTS, 'Downloads ~9 MB from a CDN; set NETWORK_TESTS=1 to run.');
+  await page.goto(PROJ);
+  const runners = page.locator('.runner');
+  const first = runners.nth(0);
+  await ready(first);
+  await first.getByRole('button', { name: /Run/ }).click();
+  await expect(first.locator('.runner-out')).toContainText('p = [2. 2.]  e = [ 1. -1.]', { timeout: 90_000 });
+  await expect(first.locator('.runner-out')).toContainText('P @ P == P: True');
+  await expect(first.locator('.runner-out')).toContainText('xhat = [1. 2.]');
+  await expect(first.locator('.runner-out')).toContainText('trace P = 2.0');
+  await expect(first.locator('.runner-out')).toContainText('|e| = 1.0');
+  const second = runners.nth(1);
+  await ready(second);
+  await second.getByRole('button', { name: /Run/ }).click();
+  await expect(second.locator('.runner-out')).toContainText('c, m          : [1.3 0.8]', { timeout: 90_000 });
+  await expect(second.locator('.runner-out')).toContainText('residuals (SSR): [1.8]  rank: 2');
+  await expect(second.locator('.runner-out')).toContainText('dependent: w = [0.4 0.8]  residuals = []  rank = 1');
+  await expect(second.locator('.runner-out')).toContainText('cond(A^T A)   : 8.0e+11');
+});
