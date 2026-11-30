@@ -14,6 +14,8 @@
     rows: string[];
     cols: string[];
     w: number[][]; // weights, adding up to 100 so each probability is a clean hundredth
+    xs?: number[]; // numeric values of the rows variable (only when the labels are numbers)
+    ys?: number[]; // numeric values of the columns variable
     note: string;
   };
 
@@ -36,6 +38,8 @@
       rows: ['1', '2', '3', '4'],
       cols: ['1', '2', '3', '4'],
       w: [[4, 3, 2, 1], [8, 6, 4, 2], [12, 9, 6, 3], [16, 12, 8, 4]],
+      xs: [1, 2, 3, 4],
+      ys: [1, 2, 3, 4],
       note: 'Each cell is the product of its row total and its column total, so every row has the same shape.',
     },
     {
@@ -46,6 +50,8 @@
       rows: ['1', '2', '3', '4'],
       cols: ['1', '2', '3', '4'],
       w: [[19, 2, 2, 2], [2, 19, 2, 2], [2, 2, 19, 2], [2, 2, 2, 19]],
+      xs: [1, 2, 3, 4],
+      ys: [1, 2, 3, 4],
       note: 'Y usually equals X. Both marginals are uniform, yet the joint table is far from uniform.',
     },
     {
@@ -56,7 +62,21 @@
       rows: ['−2', '−1', '0', '1', '2'],
       cols: ['0', '1', '4'],
       w: [[0, 0, 20], [0, 20, 0], [20, 0, 0], [0, 20, 0], [0, 0, 20]],
+      xs: [-2, -1, 0, 1, 2],
+      ys: [0, 1, 4],
       note: 'Y is completely determined by X, so the variables are dependent, even though they are uncorrelated (the covariance is 0).',
+    },
+    {
+      key: 'hours',
+      label: 'Hours and score',
+      xName: 'hours studied',
+      yName: 'exam score',
+      rows: ['1', '2', '3'],
+      cols: ['50', '70', '90'],
+      w: [[20, 8, 2], [8, 20, 12], [2, 8, 20]],
+      xs: [1, 2, 3],
+      ys: [50, 70, 90],
+      note: 'More study hours go with higher scores. Both variables are numbers, so each slice also has a mean.',
     },
   ];
 
@@ -92,6 +112,20 @@
     return d > 1e-12 ? { denom: d, values: p.map((row) => row[cond.i] / d), marg: px } : { denom: 0, values: [] as number[], marg: px };
   });
   const sliceDiff = $derived(slice && slice.denom > 0 ? Math.max(...slice.values.map((v, k) => Math.abs(v - slice.marg[k]))) : 0);
+
+  // Means, only for tables whose values are numbers (the weather table has no numbers to average).
+  const numeric = $derived(!!preset.xs && !!preset.ys);
+  const meanX = $derived(preset.xs ? preset.xs.reduce((s, v, i) => s + v * px[i], 0) : 0);
+  const meanY = $derived(preset.ys ? preset.ys.reduce((s, v, j) => s + v * py[j], 0) : 0);
+  // E[Y | X = row i] for every row with P(X = x) > 0
+  const rowMeans = $derived(preset.ys ? p.map((row, i) => (px[i] > 1e-12 ? row.reduce((s, v, j) => s + preset.ys![j] * (v / px[i]), 0) : null)) : []);
+  const totalExpY = $derived(rowMeans.reduce((s: number, m, i) => s + (m === null ? 0 : m * px[i]), 0));
+  const sliceMean = $derived.by(() => {
+    if (!cond || !slice || slice.denom === 0 || !numeric) return null;
+    return cond.kind === 'row'
+      ? preset.ys!.reduce((s, v, j) => s + v * slice.values[j], 0)
+      : preset.xs!.reduce((s, v, i) => s + v * slice.values[i], 0);
+  });
 
   // Bar scales: the longest bar is the largest number drawn on that edge (at least 0.1, so tiny tables do not look huge).
   const rightMax = $derived(Math.max(0.1, ...px, ...(cond?.kind === 'col' && slice ? slice.values : [])));
@@ -228,6 +262,7 @@
           style:--a={`${cellAlpha(p[i][j])}%`}
           aria-label={`P(${xEq(i)}, ${yEq(j)}) = ${f3(p[i][j])}${inS && slice && slice.denom > 0 ? `; conditional ${f3(cond!.kind === 'row' ? slice.values[j] : slice.values[i])}` : ''}`}
           aria-pressed={sel.r === i && sel.c === j}
+          tabindex={sel.r === i && sel.c === j ? 0 : -1}
           data-cell={`${i}-${j}`}
           data-testid={`cell-${i}-${j}`}
           onclick={() => (sel = { r: i, c: j })}
@@ -279,6 +314,8 @@
     <span class="lg"><span class="sw c"></span>conditional (the slice divided by its total; pink, striped)</span>
   </p>
 
+  <p class="widget-hint">Numbers are rounded to 2 decimals, so a row or column can look like it adds to 0.99 or 1.01. Bar lengths are scaled to the largest number on that edge, so the bars stretch when you condition.</p>
+
   <div class="editor">
     <span class="ed-label" data-testid="selected-name">Selected cell: {xEq(sel.r)}, {yEq(sel.c)}</span>
     <div class="ed-row">
@@ -299,6 +336,15 @@
     <span class="full">product of marginals P(X)·P(Y) for this cell = <b data-testid="r-prod">{f3(px[sel.r] * py[sel.c])}</b>, the joint is <b>{f3(selJoint)}</b></span>
     {#if cond && slice && slice.denom > 0}
       <span class="full" data-testid="r-slice">P({cond.kind === 'row' ? 'Y' : 'X'} | {cond.kind === 'row' ? xEq(cond.i) : yEq(cond.i)}) = ({(cond.kind === 'row' ? preset.cols : preset.rows).map((n, k) => `${n}: ${f3(slice.values[k])}`).join(', ')}), adding to <b>{f3(slice.values.reduce((a, b) => a + b, 0))}</b></span>
+    {/if}
+    {#if numeric}
+      <span class="full">means: 𝔼[X] = <b data-testid="r-ex">{fmt(meanX, 3)}</b>, 𝔼[Y] = <b data-testid="r-ey">{fmt(meanY, 3)}</b></span>
+      {#if sliceMean !== null && cond}
+        <span class="full" data-testid="r-slicemean-line">{cond.kind === 'row' ? `𝔼[Y | ${xEq(cond.i)}]` : `𝔼[X | ${yEq(cond.i)}]`} = mean of the conditioned slice = <b data-testid="r-slicemean">{fmt(sliceMean, 3)}</b></span>
+      {/if}
+      <span class="full">law of total expectation: the sum over x of 𝔼[Y | X = x]·P(X = x) = <b data-testid="r-total">{fmt(totalExpY, 3)}</b>, equal to 𝔼[Y]</span>
+    {:else}
+      <span class="full">conditional means are not shown here: the values of {preset.xName} and {preset.yName} in this table are not numbers, so there is nothing to average.</span>
     {/if}
     <span class="full">independence check: the largest |P(x,y) − P(x)·P(y)| over all cells = <b data-testid="r-dev">{f3(maxDev)}</b> ({independent ? 'zero, so X and Y are independent' : 'not zero, so X and Y are dependent'})</span>
   </div>

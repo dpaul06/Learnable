@@ -236,6 +236,38 @@ test('P1.D5 widget: colour is not the only signal (every cell shows its number; 
   expect(await w.locator('.bar.c').first().evaluate((el) => getComputedStyle(el).backgroundImage)).toContain('repeating-linear-gradient');
 });
 
+test('P1.D5 widget: conditional means for numeric tables, none for the weather table', async ({ page }) => {
+  const { w } = await open(page);
+  await expect(w.getByTestId('r-ey')).toHaveCount(0);
+  await expect(w.getByTestId('readouts')).toContainText('conditional means are not shown');
+  await preset(w, 'Hours and score');
+  expect(await num(w.getByTestId('r-ex'))).toBeCloseTo(2, 6);
+  expect(await num(w.getByTestId('r-ey'))).toBeCloseTo(70.8, 6);
+  expect(await num(w.getByTestId('r-total'))).toBeCloseTo(70.8, 6);
+  for (const [i, m] of [[0, 58], [1, 72], [2, 82]]) {
+    await w.getByTestId(`row-${i}`).click();
+    expect(await num(w.getByTestId('r-slicemean'))).toBeCloseTo(m, 6);
+  }
+  await w.getByTestId('col-0').click(); // E[X | Y = 50] = 1.4
+  expect(await num(w.getByTestId('r-slicemean'))).toBeCloseTo(1.4, 6);
+  await preset(w, 'Y = X squared');
+  await w.getByTestId('row-0').click();
+  expect(await num(w.getByTestId('r-slicemean'))).toBeCloseTo(4, 6);
+  expect(await num(w.getByTestId('r-ey'))).toBeCloseTo(2, 6);
+  // the law of total expectation still holds after an edit
+  await w.getByTestId('cell-2-0').click();
+  await w.getByTestId('plus').click();
+  expect(await num(w.getByTestId('r-total'))).toBeCloseTo(await num(w.getByTestId('r-ey')), 2);
+});
+
+test('P1.D5 widget: the grid has one tab stop (roving tabindex)', async ({ page }) => {
+  const { w } = await open(page);
+  expect(await w.locator('.cell[tabindex="0"]').count()).toBe(1);
+  await w.getByTestId('cell-0-0').click();
+  await expect(w.getByTestId('cell-0-0')).toHaveAttribute('tabindex', '0');
+  expect(await w.locator('.cell[tabindex="0"]').count()).toBe(1);
+});
+
 test('P1.D5 display equations fit their box (Go-deeper boxes, answers and every tab open)', async ({ page }) => {
   await page.goto(URL, { waitUntil: 'networkidle' });
   await page.evaluate(() => document.querySelectorAll('details').forEach((d) => (d.open = true)));
