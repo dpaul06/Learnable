@@ -59,6 +59,9 @@ test('P1.C3 rates multiply: blocked, squashed, negative rates and the mistakes',
   await w.getByTestId('rm-f-sq').click();
   await s.nth(0).fill('0');
   await expect(w.getByTestId('rm-status')).toHaveAttribute('data-state', 'blocked');
+  await w.getByTestId('rm-mistakes').click();
+  await expect(w.getByTestId('rm-mist')).toContainText('the chain is blocked here');
+  await w.getByTestId('rm-mistakes').click();
   await w.getByTestId('rm-g-neg').click();
   await s.nth(0).fill('1');
   await expect(w.getByTestId('rm-product')).toContainText('= 0.5');
@@ -106,6 +109,9 @@ test('P1.C3 chain of rates: logistic chain and the stack of sigmoids', async ({ 
   await expect(w.getByTestId('cr-bound')).toContainText('9.766×10⁻⁴');
   await expect(w.getByTestId('cr-bound')).toContainText('6.763×10⁻⁴');
   await expect(w.getByTestId('cr-status')).toHaveAttribute('data-state', 'vanish');
+  await w.getByRole('slider').nth(0).fill('2');
+  await expect(w.getByTestId('cr-status')).toHaveAttribute('data-state', 'shrunk');
+  await w.getByRole('slider').nth(0).fill('5');
   const s = w.getByRole('slider');
   await s.nth(0).fill('10');
   await expect(w.getByTestId('cr-bound')).toContainText('3.875×10⁻⁷');

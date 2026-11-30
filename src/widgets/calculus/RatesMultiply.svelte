@@ -188,8 +188,8 @@
   </div>
   {#if mistakes}
     <div class="readouts rm-mist" data-testid="rm-mist">
-      <div class="c-bad">Wrong: forgot the inside rate, so f′(u) alone = <b>{g(wrongInner, 6)}</b>{#if same(wrongInner)} (equal to the true slope here only because g′(x) = 1){/if}</div>
-      <div class="c-bad">Wrong: f′ taken at x, not at u, so f′(x) × g′(x) = <b>{g(wrongPoint, 6)}</b>{#if same(wrongPoint)} (equal to the true slope here by coincidence){/if}</div>
+      <div class="c-bad">Wrong: forgot the inside rate, so f′(u) alone = <b>{g(wrongInner, 6)}</b>{#if same(wrongInner)}{#if Math.abs(total) < 1e-9} (both are 0: the chain is blocked here){:else if Math.abs(gp - 1) < 1e-9} (equal to the true slope here only because g′(x) = 1){:else} (equal to the true slope here by coincidence){/if}{/if}</div>
+      <div class="c-bad">Wrong: f′ taken at x, not at u, so f′(x) × g′(x) = <b>{g(wrongPoint, 6)}</b>{#if same(wrongPoint)}{#if Math.abs(total) < 1e-9} (both are 0: the chain is blocked here){:else} (equal to the true slope here by coincidence){/if}{/if}</div>
       <div class="c-good">Right: f′ at u = g(x), times g′(x) = <b>{g(total, 6)}</b>, and the central difference says {g(fd, 6)}</div>
     </div>
   {/if}

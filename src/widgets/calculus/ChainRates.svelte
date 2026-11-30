@@ -60,7 +60,7 @@
     else if (r >= 0.1) what = 'The nudge arrives at about its original size.';
     else if (r >= 1e-3) what = 'The nudge is shrunk a lot.';
     else what = 'The nudge has almost vanished: the layers near the input hardly learn.';
-    return { state: r > 10 ? 'explode' : r >= 0.1 ? 'steady' : 'vanish', cls: r >= 0.1 && r <= 10 ? 'good' : 'warn', text: `${what} Each layer multiplies it by w·σ′, at most |w|/4 = ${g(Math.abs(sw) / 4, 3)} in size, so after ${n} layers the factor is at most ${g(bound, 4)}; here it is ${g(lo, 4)}.` };
+    return { state: r > 10 ? 'explode' : r >= 0.1 ? 'steady' : r >= 1e-3 ? 'shrunk' : 'vanish', cls: r >= 0.1 && r <= 10 ? 'good' : 'warn', text: `${what} Each layer multiplies it by w·σ′, at most |w|/4 = ${g(Math.abs(sw) / 4, 3)} in size, so after ${n} layers the factor is at most ${g(bound, 4)}; here it is ${g(lo, 4)}.` };
   });
 
   const titleOf = $derived(
