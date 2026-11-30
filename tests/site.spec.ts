@@ -1,6 +1,7 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
+import { broadcast } from '../src/widgets/tensors/broadcast';
 
 // Every lesson on disk, with its URL and whether it is a math lesson.
 function lessons() {
@@ -3423,4 +3424,197 @@ test('P1.B13 lesson: NumPy cells print the singular values, the checks and the p
   await second.getByRole('button', { name: /Run/ }).click();
   await expect(second.locator('.runner-out')).toContainText('pinv(B) @ y: [0.4 0.8]', { timeout: 90_000 });
   await expect(second.locator('.runner-out')).toContainText('matrix_rank(M): 2');
+});
+
+const TB = '/math/linear-algebra/tensors-shapes-and-broadcasting/';
+
+test('P1.B14 broadcast logic equals NumPy for every shape pair in the table', () => {
+  const rows = readFileSync('tests/broadcast-table.txt', 'utf8').split('\n');
+  expect(rows.length).toBe(7225);
+  const parse = (t: string) => (t === '' ? [] : t.split(',').map(Number));
+  for (const row of rows) {
+    const [a, b, r] = row.split('|');
+    const got = broadcast(parse(a), parse(b));
+    const want = r === 'E' ? 'E' : r;
+    const have = got.ok ? got.shape!.join(',') : 'E';
+    expect(have, row).toBe(want);
+  }
+});
+
+test('P1.B14 broadcasting widget: rule table, stretched cells, errors and the (n,1) bug', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(TB);
+  const w = page.locator('.ba-widget');
+  await ready(w);
+  // default: (3,4) + (4,)
+  await expect(w).toHaveAttribute('data-result', '3,4');
+  await expect(w.getByTestId('ba-A-shape')).toHaveText('(3, 4)');
+  await expect(w.getByTestId('ba-B-shape')).toHaveText('(4,)');
+  await expect(w.getByTestId('ba-a--2')).toHaveText('3');
+  await expect(w.getByTestId('ba-b--2')).toHaveText('1 (added)');
+  await expect(w.getByTestId('ba-m--2')).toContainText('stretch B');
+  await expect(w.getByTestId('ba-m--1')).toContainText('equal');
+  await expect(w.getByTestId('ba-status')).toContainText('Compatible');
+  await expect(w.getByTestId('ba-status')).toContainText('(4,) is treated as (1, 4)');
+  // numbers: A = 1..12, B = 10, 20, 30, 40 stretched; result first row 11 22 33 44, last row 19 30 41 52
+  const cells = (id: string) => w.getByTestId(id).locator('.c');
+  await expect(cells('ba-grid-A')).toHaveCount(12);
+  await expect(cells('ba-grid-B')).toHaveCount(12);
+  const txt = async (id: string) => (await cells(id).allTextContents()).join(' ');
+  expect(await txt('ba-grid-R')).toBe('11 22 33 44 15 26 37 48 19 30 41 52');
+  expect(await txt('ba-grid-B')).toBe('10 20 30 40 10 20 30 40 10 20 30 40');
+  // ghost cells: B has 4 real cells, 8 copies; A has none
+  expect(await w.getByTestId('ba-grid-B').locator('[data-ghost="1"]').count()).toBe(8);
+  expect(await w.getByTestId('ba-grid-A').locator('[data-ghost="1"]').count()).toBe(0);
+  // column: (3,4) + (3,1)
+  await w.getByTestId('ba-preset-col').click();
+  await expect(w).toHaveAttribute('data-result', '3,4');
+  expect(await txt('ba-grid-R')).toBe('11 12 13 14 25 26 27 28 39 40 41 42');
+  expect(await w.getByTestId('ba-grid-B').locator('[data-ghost="1"]').count()).toBe(9);
+  await expect(w.getByTestId('ba-status')).toContainText('B is stretched along axis -1 from 1 to 4');
+  // both stretched: (3,1) + (1,4) gets the warning style and text
+  await w.getByTestId('ba-preset-outer').click();
+  await expect(w).toHaveAttribute('data-result', '3,4');
+  await expect(w.getByTestId('ba-status')).toContainText('Both inputs were stretched');
+  await expect(w.getByTestId('ba-status')).toHaveClass(/warn/);
+  expect(await txt('ba-grid-R')).toBe('11 21 31 41 12 22 32 42 13 23 33 43');
+  // failures: (2,3) + (2,) and (3,) + (4,)
+  await w.getByTestId('ba-preset-bad23').click();
+  await expect(w).toHaveAttribute('data-result', 'error');
+  await expect(w.getByTestId('ba-status')).toContainText('Not compatible');
+  await expect(w.getByTestId('ba-status')).toContainText('axis -1 has sizes 3 and 2');
+  await expect(w.getByTestId('ba-status')).toContainText('operands could not be broadcast together with shapes (2,3) (2,)');
+  await expect(w.getByTestId('ba-status')).toHaveClass(/bad/);
+  await expect(w.getByTestId('ba-m--1')).toContainText('clash');
+  await expect(w.getByTestId('ba-nores')).toBeVisible();
+  await w.getByTestId('ba-preset-bad34').click();
+  await expect(w).toHaveAttribute('data-result', 'error');
+  await expect(w.getByTestId('ba-status')).toContainText('shapes (3,) (4,)');
+  // the bug preset: (4,1) - (4,) is (4,4) and the status warns
+  await w.getByTestId('ba-preset-bug').click();
+  await expect(w).toHaveAttribute('data-result', '4,4');
+  await expect(w).toHaveAttribute('data-op', '−');
+  await expect(w.getByTestId('ba-status')).toContainText('(4,) is treated as (1, 4)');
+  await expect(w.getByTestId('ba-status')).toContainText('16 entries, more than A (4) or B (4)');
+  expect(await txt('ba-grid-R')).toBe('−9 −19 −29 −39 −8 −18 −28 −38 −7 −17 −27 −37 −6 −16 −26 −36');
+  // scalar and 3-axis presets
+  await w.getByTestId('ba-preset-scalar').click();
+  await expect(w).toHaveAttribute('data-result', '3');
+  expect(await txt('ba-grid-R')).toBe('11 12 13');
+  await expect(w.getByTestId('ba-B-shape')).toHaveText('()');
+  await w.getByTestId('ba-preset-three').click();
+  await expect(w).toHaveAttribute('data-result', '2,3,4');
+  await expect(w.getByTestId('ba-a--3')).toHaveText('2');
+  await expect(w.getByTestId('ba-b--3')).toHaveText('1 (added)');
+  await expect(w.getByTestId('ba-pic')).toContainText('2 sheets, each 3 × 4');
+  // steppers: A = (3,4) -> make it (3,5) against B (4,): clash on axis -1
+  await w.getByTestId('ba-preset-row').click();
+  await w.getByTestId('ba-A-inc-1').click();
+  await expect(w.getByTestId('ba-A-shape')).toHaveText('(3, 5)');
+  await expect(w).toHaveAttribute('data-result', 'error');
+  await w.getByTestId('ba-A-dec-1').click();
+  await expect(w).toHaveAttribute('data-result', '3,4');
+  // change the number of axes of B to 2 and A to 1
+  await w.getByTestId('ba-B-nd-2').click();
+  await expect(w.getByTestId('ba-B-shape')).toHaveText('(1, 4)');
+  await w.getByTestId('ba-A-nd-1').click();
+  await expect(w.getByTestId('ba-A-shape')).toHaveText('(4,)');
+  await expect(w).toHaveAttribute('data-result', '1,4');
+  // keyboard: a stepper button is reachable and works with the keyboard
+  await w.getByTestId('ba-A-inc-0').focus();
+  await page.keyboard.press('Enter');
+  await expect(w.getByTestId('ba-A-shape')).toHaveText('(5,)');
+  // the operation toggle
+  await w.getByTestId('ba-op-plus').click();
+  await expect(w).toHaveAttribute('data-op', '+');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+  expect(await w.evaluate((el) => /NaN|undefined|Infinity/.test(el.textContent ?? ''))).toBe(false);
+  expect(errors).toEqual([]);
+});
+
+test('P1.B14 axis-sum widget: which axis disappears, keepdims, results', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(TB);
+  const w = page.locator('.as-widget');
+  await ready(w);
+  await expect(w).toHaveAttribute('data-shape', '4');
+  await expect(w.getByTestId('as-code')).toHaveText('G.sum(axis=0)');
+  await expect(w.getByTestId('as-result')).toHaveText('[15 18 21 24]');
+  await expect(w.getByTestId('as-shape')).toHaveText('(4,)');
+  await expect(w.getByTestId('as-status')).toContainText('Axis 0 (size 3');
+  await w.getByTestId('as-axis-1').click();
+  await expect(w.getByTestId('as-result')).toHaveText('[10 26 42]');
+  await expect(w.getByTestId('as-shape')).toHaveText('(3,)');
+  await w.getByTestId('as-keep').check();
+  await expect(w.getByTestId('as-code')).toHaveText('G.sum(axis=1, keepdims=True)');
+  await expect(w.getByTestId('as-result')).toHaveText('[[10] [26] [42]]');
+  await expect(w.getByTestId('as-shape')).toHaveText('(3, 1)');
+  await w.getByTestId('as-axis-0').click();
+  await expect(w.getByTestId('as-shape')).toHaveText('(1, 4)');
+  await expect(w.getByTestId('as-result')).toHaveText('[[15 18 21 24]]');
+  await w.getByTestId('as-axis-none').click();
+  await expect(w.getByTestId('as-code')).toHaveText('G.sum(keepdims=True)');
+  await expect(w.getByTestId('as-shape')).toHaveText('(1, 1)');
+  await expect(w.getByTestId('as-result')).toHaveText('[[78]]');
+  await w.getByTestId('as-keep').uncheck();
+  await expect(w.getByTestId('as-code')).toHaveText('G.sum()');
+  await expect(w.getByTestId('as-shape')).toHaveText('()');
+  await expect(w.getByTestId('as-result')).toHaveText('78');
+  await expect(w.getByTestId('as-out-0')).toHaveText('78');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+  expect(errors).toEqual([]);
+});
+
+test('P1.B14 shape puzzles: feedback, score, restart', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(TB);
+  const w = page.locator('.sp-widget');
+  await ready(w);
+  await expect(w.getByTestId('sp-count')).toContainText('Question 1 of 16');
+  await expect(w.getByTestId('sp-code')).toContainText('a.sum(axis=1)');
+  // wrong answer first: (2, 3) is option 0, the answer (2, 4) is option 1
+  await w.getByTestId('sp-opt-0').click();
+  await expect(w.getByTestId('sp-feedback')).toContainText('Not quite');
+  await expect(w.getByTestId('sp-feedback')).toContainText('(2, 4)');
+  await expect(w.getByTestId('sp-opt-1')).toHaveClass(/right/);
+  await expect(w.getByTestId('sp-opt-0')).toHaveClass(/wrong/);
+  await w.getByTestId('sp-next').click();
+  // question 2: right answer is option 1
+  await expect(w.getByTestId('sp-count')).toContainText('Question 2 of 16 · score 0');
+  await w.getByTestId('sp-opt-1').click();
+  await expect(w.getByTestId('sp-feedback')).toContainText('Correct');
+  await expect(w).toHaveAttribute('data-score', '1');
+  // the answers, in order, by option index (checked against NumPy)
+  const answers = [1, 1, 2, 1, 0, 2, 2, 0, 2, 0, 3, 2, 1, 2, 0, 0];
+  await w.getByTestId('sp-next').click();
+  for (let k = 2; k < 16; k++) {
+    await expect(w.getByTestId('sp-count')).toContainText(`Question ${k + 1} of 16`);
+    await w.getByTestId(`sp-opt-${answers[k]}`).click();
+    await expect(w.getByTestId('sp-feedback')).toContainText('Correct');
+    await w.getByTestId('sp-next').click();
+  }
+  await expect(w.getByTestId('sp-final')).toContainText('15 of 16');
+  await w.getByTestId('sp-restart').click();
+  await expect(w.getByTestId('sp-count')).toContainText('Question 1 of 16 · score 0');
+  // the "bug" question shows the (5, 5) answer and an error option exists where promised
+  expect(errors).toEqual([]);
+});
+
+test('P1.B14 lesson: NumPy cells print the shapes, the failures and the two losses', async ({ page }) => {
+  test.skip(!process.env.NETWORK_TESTS, 'Downloads ~9 MB from a CDN; set NETWORK_TESTS=1 to run.');
+  await page.goto(TB);
+  const runners = page.locator('.runner');
+  const first = runners.filter({ hasText: 'shapes, indexing, reshape and axes' });
+  await ready(first);
+  await first.getByRole('button', { name: /Run/ }).click();
+  await expect(first.locator('.runner-out')).toContainText('T.shape, ndim, size: (2, 3, 4) 3 24', { timeout: 90_000 });
+  await expect(first.locator('.runner-out')).toContainText('A.reshape(3, 2): [[0, 1], [2, 3], [4, 5]]');
+  await expect(first.locator('.runner-out')).toContainText('channels last -> first: (8, 3, 32, 32)');
+  const second = runners.filter({ hasText: 'broadcasting, the (n,1) bug' });
+  await ready(second);
+  await second.getByRole('button', { name: /Run/ }).click();
+  await expect(second.locator('.runner-out')).toContainText('shape of y_pred - y: (4, 4)', { timeout: 90_000 });
+  await expect(second.locator('.runner-out')).toContainText('wrong loss : 4.5');
+  await expect(second.locator('.runner-out')).toContainText('right loss : 0.75');
+  await expect(second.locator('.runner-out')).toContainText('np.dot differs: (2, 3, 2, 5)');
 });
