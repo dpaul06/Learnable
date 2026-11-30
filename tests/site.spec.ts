@@ -179,3 +179,49 @@ test('P0.1 sort game gives feedback by tap, and the timeline marks both AI winte
   await expect(tl.locator('.ev.winter')).toHaveCount(2);
   await expect(tl.locator('.ev.winter').first()).toContainText('First AI winter');
 });
+
+test('P0.2 learning loop: worked example numbers, phases, run 20, divergence, keyboard drag', async ({ page }) => {
+  await page.goto('/start/how-machines-learn/');
+  const w = page.locator('.widget.loop');
+  await ready(w);
+  const next = w.getByTestId('next');
+  await w.getByRole('radio', { name: /Worked example/ }).click();
+  await next.click();                                   // Predict
+  await expect(w.getByTestId('loop-status')).toContainText('Predict');
+  await next.click();                                   // Measure loss: 6
+  await expect(w.getByTestId('loss')).toHaveText('6');
+  await next.click();                                   // Update: w 1.5, b 0.2
+  await expect(w.getByTestId('w')).toHaveText('1.5');
+  await expect(w.getByTestId('b')).toHaveText('0.2');
+  // The status must report the update just made (slopes −10 and −4 at w = 1, b = 0), not the next one.
+  await expect(w.getByTestId('loop-status')).toContainText('w changed by 0.5 and b by 0.2');
+  await next.click();
+  await next.click();                                   // loss after one update: 1.807
+  await expect(w.getByTestId('loss')).toHaveText('1.807');
+  await w.getByTestId('run20').click();
+  await expect(w.getByTestId('steps')).toHaveText('21', { timeout: 10000 });
+  const loss = parseFloat((await w.getByTestId('loss').textContent())!);
+  expect(loss).toBeLessThan(0.7);
+  // too big diverges
+  await w.getByRole('button', { name: /too big/ }).click();
+  await w.getByTestId('run20').click();
+  await expect(w.getByTestId('loop-status')).toContainText('Diverged', { timeout: 10000 });
+  // keyboard: move data point 1 with arrow keys; the loss curve restarts
+  await w.getByRole('button', { name: /about right/ }).click();
+  const p1 = w.locator('[data-point="0"]');
+  await p1.focus();
+  await p1.press('ArrowUp');
+  await expect(p1).toHaveAttribute('aria-valuetext', 'x = 1, y = 2.1');
+  await expect(w.getByTestId('steps')).toHaveText('0');
+});
+
+test('P0.2 train versus new data: wiggly curve has zero training loss and a worse new loss', async ({ page }) => {
+  await page.goto('/start/how-machines-learn/');
+  const t = page.locator('.widget').filter({ hasText: 'loss on the new points' });
+  await ready(t);
+  await expect(t.getByTestId('train-loss')).toHaveText('0.36');
+  await expect(t.getByTestId('new-loss')).toHaveText('0.29');
+  await t.getByRole('radio', { name: /Wiggly/ }).click();
+  await expect(t.getByTestId('train-loss')).toHaveText('0');
+  await expect(t.getByTestId('new-loss')).toHaveText('8.57');
+});
