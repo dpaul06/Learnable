@@ -4043,3 +4043,307 @@ test('P1.C1 lesson: the NumPy-free cells print the secant slopes and the error t
   await expect(b.locator('.runner-out')).toContainText('1e-16', { timeout: 90_000 });
   await expect(b.locator('.runner-out')).toContainText('central difference:   0.5');
 });
+
+// ---------- P1.C2 Derivative rules ----------
+const DR = '/math/calculus/derivative-rules/';
+
+test('P1.C2 rule cards: product rule at the defaults, the check agrees, the mistake is far off', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(DR);
+  const w = page.locator('.rc-widget');
+  await ready(w);
+  await expect(w).toHaveAttribute('data-rule', 'product');
+  await expect(w.getByTestId('rc-exact')).toContainText('8.154845');
+  await expect(w.getByTestId('rc-fd')).toContainText('8.15484');
+  await expect(w.getByTestId('rc-status')).toHaveAttribute('data-state', 'ok');
+  await expect(w.getByTestId('rc-card-rule')).toContainText('f′ · g + f · g′');
+  // the tangent is a long visible line, the dot is inside the picture
+  const bb = await w.getByTestId('rc-tangent').boundingBox();
+  expect(Math.hypot(bb!.width, bb!.height)).toBeGreaterThan(120);
+  await expect(w.getByTestId('rc-wrong-line')).toHaveCount(0);
+  await w.getByTestId('rc-mistake').click();
+  await expect(w.getByTestId('rc-status')).toHaveAttribute('data-state', 'mistake-off');
+  await expect(w.getByTestId('rc-wrong')).toContainText('5.436564');
+  await expect(w.getByTestId('rc-status')).toContainText('off by');
+  const wl = await w.getByTestId('rc-wrong-line').boundingBox();
+  expect(Math.hypot(wl!.width, wl!.height)).toBeGreaterThan(100);
+  await w.getByTestId('rc-mistake').click();
+  await expect(w.getByTestId('rc-wrong-line')).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+  expect(errors).toEqual([]);
+});
+
+test('P1.C2 rule cards: power, exponential, logarithm, sum and quotient values, and the mistake for each', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(DR);
+  const w = page.locator('.rc-widget');
+  await ready(w);
+  const x = w.getByRole('slider');
+  const exact = w.getByTestId('rc-exact');
+  const st = w.getByTestId('rc-status');
+  // power: n = 3 at x = 2 is 12; the mistake n·xⁿ gives 24
+  await w.getByTestId('rc-rule-power').click();
+  await x.fill('2');
+  await expect(exact).toContainText('rule: 12');
+  await expect(st).toHaveAttribute('data-state', 'ok');
+  await w.getByTestId('rc-mistake').click();
+  await expect(w.getByTestId('rc-wrong')).toContainText('gives 24');
+  await w.getByTestId('rc-mistake').click();
+  // exponential: 2^x at 3 is (ln 2)·8; the mistake x·aˣ⁻¹ gives 3·4 = 12; for a = e at x = 1 the rule is e
+  await w.getByTestId('rc-rule-exp').click();
+  await x.fill('3');
+  await expect(exact).toContainText('5.545177');
+  await w.getByTestId('rc-mistake').click();
+  await expect(w.getByTestId('rc-wrong')).toContainText('gives 12');
+  await w.getByTestId('rc-a-e').click();
+  await x.fill('1');
+  await expect(exact).toContainText('2.718282');
+  await expect(w.getByTestId('rc-wrong')).toContainText('gives 1,');
+  await w.getByTestId('rc-mistake').click();
+  // logarithm: base 2 at x = 8 is 1/(8 ln 2); base e: the "forgot ln b" mistake is the same formula
+  await w.getByTestId('rc-rule-ln').click();
+  await w.getByTestId('rc-b-2').click();
+  await x.fill('3');
+  await w.getByTestId('rc-b-e').click();
+  await x.fill('2');
+  await expect(exact).toContainText('rule: 0.5');
+  await w.getByTestId('rc-mistake').click();
+  await expect(st).toHaveAttribute('data-state', 'mistake-same');
+  await expect(st).toContainText('same as the rule');
+  await w.getByTestId('rc-b-10').click();
+  await expect(st).toHaveAttribute('data-state', 'mistake-off');
+  await w.getByTestId('rc-mistake').click();
+  // sum f + g with x² and eˣ at 1 is 2 + e; with the minus it is 2 − e
+  await w.getByTestId('rc-rule-sum').click();
+  await x.fill('1');
+  await expect(exact).toContainText('4.718282');
+  await w.getByTestId('rc-minus').click();
+  await expect(exact).toContainText('−0.71828');
+  await expect(st).toHaveAttribute('data-state', 'ok');
+  // quotient eˣ / x² at 3 is e³/27; at x = 2 the slope is 0 and still agrees with the finite difference
+  await w.getByTestId('rc-rule-quotient').click();
+  await w.getByTestId('rc-f').selectOption('exp');
+  await w.getByTestId('rc-g').selectOption('sq');
+  await x.fill('3');
+  await expect(exact).toContainText('0.7439088');
+  await x.fill('2');
+  await expect(st).toHaveAttribute('data-state', 'ok');
+  await expect(exact).toContainText('rule: 0');
+  expect(errors).toEqual([]);
+});
+
+test('P1.C2 rule cards: domains give a message, not NaN, and the vertical tangent is named', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(DR);
+  const w = page.locator('.rc-widget');
+  await ready(w);
+  const x = w.getByRole('slider');
+  const st = w.getByTestId('rc-status');
+  await w.getByTestId('rc-rule-ln').click();
+  for (const v of ['0', '-1']) {
+    await x.fill(v);
+    await expect(st).toHaveAttribute('data-state', 'domain');
+    await expect(st).toContainText('x > 0');
+    await expect(w.getByTestId('rc-exact')).toHaveCount(0);
+  }
+  await w.getByTestId('rc-b-e').click();
+  await x.fill('0.05');
+  await expect(st).toHaveAttribute('data-state', 'ok');
+  await expect(w.getByTestId('rc-exact')).toContainText('rule: 20');
+  await w.getByTestId('rc-rule-power').click();
+  await w.getByTestId('rc-n-0.5').click();
+  await x.fill('-1');
+  await expect(st).toHaveAttribute('data-state', 'domain');
+  await expect(st).toContainText('real number only for x ≥ 0');
+  await x.fill('0');
+  await expect(st).toHaveAttribute('data-state', 'nodiff');
+  await expect(st).toContainText('vertical tangent');
+  await w.getByTestId('rc-n--1').click();
+  await expect(st).toHaveAttribute('data-state', 'domain');
+  await w.getByTestId('rc-n-0').click();
+  await expect(st).toHaveAttribute('data-state', 'ok');
+  await expect(w.getByTestId('rc-exact')).toContainText('rule: 0');
+  await w.getByTestId('rc-rule-quotient').click();
+  await w.getByTestId('rc-f').selectOption('exp');
+  await w.getByTestId('rc-g').selectOption('sq');
+  await x.fill('0');
+  await expect(st).toHaveAttribute('data-state', 'zero');
+  await expect(st).toContainText('divides by zero');
+  await w.getByTestId('rc-g').selectOption('ln');
+  await x.fill('1');
+  await expect(st).toHaveAttribute('data-state', 'zero');
+  await w.getByTestId('rc-rule-product').click();
+  await w.getByTestId('rc-f').selectOption('sqrt');
+  await x.fill('-1');
+  await expect(st).toHaveAttribute('data-state', 'domain');
+  await expect(st).toContainText('This function is not defined at x = −1: √x is defined only for x ≥ 0, and ln x is defined only for x > 0. Move x until the condition holds.');
+  expect(errors).toEqual([]);
+});
+
+test('P1.C2 rule cards: every rule, pair of functions and x gives numbers or a message (no NaN), and every valid rule agrees with the check', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(DR);
+  const w = page.locator('.rc-widget');
+  await ready(w);
+  const x = w.getByRole('slider');
+  const keys = ['sq', 'cube', 'exp', 'ln', 'sqrt', 'recip', 'sin'];
+  const bad = (t: string) => /NaN|undefined|Infinity/.test(t);
+  for (const rule of ['product', 'quotient', 'sum']) {
+    await w.getByTestId(`rc-rule-${rule}`).click();
+    for (const f of keys) for (const g of keys) {
+      await w.getByTestId('rc-f').selectOption(f);
+      await w.getByTestId('rc-g').selectOption(g);
+      for (const v of ['-1', '0', '1.5']) {
+        await x.fill(v);
+        const t = await w.innerText();
+        expect(bad(t), `${rule} ${f} ${g} ${v}`).toBe(false);
+        const state = await w.getAttribute('data-status');
+        expect(['ok', 'domain', 'zero', 'nodiff']).toContain(state);
+        if (v === '1.5') expect(state, `${rule} ${f} ${g} at 1.5`).toBe('ok');
+      }
+    }
+  }
+  for (const rule of ['power', 'exp', 'ln']) {
+    await w.getByTestId(`rc-rule-${rule}`).click();
+    for (const v of ['-3', '-1', '0', '0.05', '1', '3']) {
+      await x.fill(v);
+      expect(bad(await w.innerText()), `${rule} ${v}`).toBe(false);
+    }
+  }
+  // every power, base: valid points agree with the finite difference
+  await w.getByTestId('rc-rule-power').click();
+  await x.fill('1.5');
+  for (const n of ['-2', '-1', '-0.5', '0', '0.5', '1', '2', '3']) {
+    await w.getByTestId(`rc-n-${n}`).click();
+    await expect(w.getByTestId('rc-status'), `n=${n}`).toHaveAttribute('data-state', 'ok');
+  }
+  await w.getByTestId('rc-rule-exp').click();
+  for (const a of ['e', '2', '3', '10', '0.5']) {
+    await w.getByTestId(`rc-a-${a}`).click();
+    await expect(w.getByTestId('rc-status'), `a=${a}`).toHaveAttribute('data-state', 'ok');
+  }
+  // the curve stays inside the picture for a steep slope
+  await x.fill('3');
+  await w.getByTestId('rc-a-10').click();
+  const inside = await w.evaluate((el) => {
+    const svg = el.querySelector('svg')!.getBoundingClientRect();
+    const r = el.querySelector('[data-testid=rc-curve]')!.getBoundingClientRect();
+    return r.width > 20 && r.left >= svg.left - 1 && r.right <= svg.right + 1;
+  });
+  expect(inside).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+  expect(errors).toEqual([]);
+});
+
+test('P1.C2 product rule rectangle: strips and corner follow the formulas, the corner shrinks as dx squared', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(DR);
+  const w = page.locator('.pr-widget');
+  await ready(w);
+  const s = w.getByRole('slider'); // f, g, f', g', dx
+  await expect(w.getByTestId('pr-area')).toContainText('= 6');
+  await expect(w.getByTestId('pr-top-v')).toContainText('= 2.25');
+  await expect(w.getByTestId('pr-right-v')).toContainText('= 1');
+  await expect(w.getByTestId('pr-corner-v')).toContainText('= 0.375');
+  await expect(w.getByTestId('pr-total')).toContainText('= 3.625');
+  // all three pieces are visible at the default
+  for (const id of ['pr-base', 'pr-top', 'pr-right', 'pr-corner']) {
+    const bb = await w.getByTestId(id).boundingBox();
+    expect(bb!.width, id).toBeGreaterThan(8);
+    expect(bb!.height, id).toBeGreaterThan(8);
+  }
+  await s.nth(4).fill('0.1');
+  await expect(w.getByTestId('pr-top-v')).toContainText('= 0.45');
+  await expect(w.getByTestId('pr-right-v')).toContainText('= 0.2');
+  await expect(w.getByTestId('pr-corner-v')).toContainText('= 0.015');
+  await expect(w.getByTestId('pr-ratio')).toContainText('= 6.65');
+  await expect(w.getByTestId('pr-ratio')).toContainText('= 6.5');
+  await s.nth(4).fill('0.01');
+  await expect(w.getByTestId('pr-ratio')).toContainText('= 6.515');
+  // extreme settings stay inside the picture and show no NaN
+  await s.nth(0).fill('4'); await s.nth(1).fill('4'); await s.nth(2).fill('3'); await s.nth(3).fill('3'); await s.nth(4).fill('1');
+  expect(await w.evaluate((el) => /NaN|undefined/.test(el.textContent ?? ''))).toBe(false);
+  const inside = await w.evaluate((el) => {
+    const svg = el.querySelector('svg')!.getBoundingClientRect();
+    const r = el.querySelector('[data-testid=pr-corner]')!.getBoundingClientRect();
+    return r.right <= svg.right + 1 && r.top >= svg.top - 1;
+  });
+  expect(inside).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+  expect(errors).toEqual([]);
+});
+
+test('P1.C2 wording fixes: ln domain message, √x at 0, rectangle share, sum mistake, power n = 0 and 1', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(DR);
+  const w = page.locator('.rc-widget');
+  await ready(w);
+  const x = w.getByRole('slider');
+  const st = w.getByTestId('rc-status');
+  await w.getByTestId('rc-rule-sum').click();
+  await w.getByTestId('rc-f').selectOption('ln');
+  await w.getByTestId('rc-g').selectOption('ln');
+  await x.fill('-1');
+  await expect(st).toHaveText('This function is not defined at x = −1: ln x is defined only for x > 0. Move x until the condition holds.');
+  expect(((await st.innerText()).match(/needs/g) ?? []).length).toBeLessThanOrEqual(1);
+  // √x is defined at 0 but has no derivative there
+  await w.getByTestId('rc-rule-product').click();
+  await w.getByTestId('rc-f').selectOption('sqrt');
+  await w.getByTestId('rc-g').selectOption('sq');
+  await x.fill('0');
+  await expect(st).toHaveAttribute('data-state', 'nodiff');
+  await expect(st).toContainText('vertical tangent');
+  await expect(st).toContainText('no derivative');
+  await expect(st).not.toContainText('not defined at x = 0');
+  // the sum mistake is one term only, not f′ · g′
+  await w.getByTestId('rc-rule-sum').click();
+  await w.getByTestId('rc-f').selectOption('sq');
+  await w.getByTestId('rc-g').selectOption('exp');
+  await x.fill('1');
+  await w.getByTestId('rc-mistake').click();
+  await expect(w).toContainText('f′ only');
+  await expect(w).not.toContainText('f′ · g′');
+  await expect(st).toHaveAttribute('data-state', 'mistake-off');
+  await expect(st).toContainText('off by');
+  await w.getByTestId('rc-mistake').click();
+  // power n = 0 and n = 1 at x = 0
+  await w.getByTestId('rc-rule-power').click();
+  await x.fill('0');
+  await w.getByTestId('rc-n-1').click();
+  await expect(st).toHaveAttribute('data-state', 'ok');
+  await expect(w).toContainText('x⁰ taken as 1');
+  await w.getByTestId('rc-n-0').click();
+  await w.getByTestId('rc-mistake').click();
+  await expect(st).toContainText('For n = 0 the derivative is 0 everywhere');
+  await expect(st).not.toContainText('coincidence');
+  expect(errors).toEqual([]);
+});
+
+test('P1.C2 product rectangle: the status follows the corner share', async ({ page }) => {
+  await page.goto(DR);
+  const w = page.locator('.pr-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const st = w.getByTestId('pr-status');
+  await s.nth(0).fill('0.5'); await s.nth(1).fill('0.5'); await s.nth(2).fill('3'); await s.nth(3).fill('3'); await s.nth(4).fill('0.1');
+  await expect(w.getByTestId('pr-total')).toContainText('corner is 23%');
+  await expect(st).toContainText('corner is 23% of the change');
+  await expect(st).not.toContainText('nearly all');
+  await s.nth(4).fill('0.01');
+  await expect(st).toContainText('nearly all');
+});
+
+test('P1.C2 lesson: the NumPy-free cells print the rule checks and the mistakes', async ({ page }) => {
+  test.skip(!process.env.NETWORK_TESTS, 'Downloads the Python runtime from a CDN; set NETWORK_TESTS=1 to run.');
+  await page.goto(DR);
+  const a = page.locator('.runner').filter({ hasText: 'every rule against a finite difference' });
+  await ready(a);
+  await a.getByRole('button', { name: /Run/ }).click();
+  await expect(a.locator('.runner-out')).toContainText('2^x at 3', { timeout: 90_000 });
+  await expect(a.locator('.runner-out')).toContainText('tanh at 2');
+  const b = page.locator('.runner').filter({ hasText: 'common mistakes, and where the rules stop' });
+  await ready(b);
+  await b.getByRole('button', { name: /Run/ }).click();
+  await expect(b.locator('.runner-out')).toContainText('mistake f\'g\':           120.5132', { timeout: 90_000 });
+  await expect(b.locator('.runner-out')).toContainText('finite difference 2.0');
+});
