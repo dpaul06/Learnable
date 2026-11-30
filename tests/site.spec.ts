@@ -527,3 +527,37 @@ test('sets-and-notation formula translator explains each part', async ({ page })
   await w.getByRole('button', { name: 'softmax', exact: true }).click();
   await expect(w.getByTestId('ft-aloud')).toContainText('divided by the sum');
 });
+
+test('sigmoid-and-tanh squash curves: outputs, slopes and keyboard', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto('/math/precalculus/sigmoid-and-tanh/');
+  const w = page.locator('.squash');
+  await ready(w);
+  const handle = w.getByTestId('sq-handle');
+  await handle.focus();
+  await handle.press('Home');
+  await expect(w.getByTestId('sq-row-sigmoid')).toContainText('0.5');
+  await expect(w.getByTestId('sq-row-sigmoid')).toContainText('0.25');
+  await expect(w.getByTestId('sq-row-tanh')).toContainText('1');
+  await handle.press('PageUp');
+  await handle.press('PageUp');
+  await expect(handle).toHaveAttribute('aria-valuenow', '2');
+  await expect(w.getByTestId('sq-row-sigmoid')).toContainText('0.881');
+  await expect(w.getByTestId('sq-row-sigmoid')).toContainText('0.105');
+  for (let i = 0; i < 3; i++) await handle.press('PageUp');
+  await expect(w.getByTestId('sq-status')).toContainText('Saturated');
+  await w.getByTestId('sq-toggle-step').click();
+  await expect(w.getByTestId('sq-row-step')).toContainText('1');
+  expect(errors).toEqual([]);
+});
+
+test('sigmoid-and-tanh shift widget finds the 0.5 crossing', async ({ page }) => {
+  await page.goto('/math/precalculus/sigmoid-and-tanh/');
+  const w = page.locator('.shift');
+  await ready(w);
+  await expect(w.getByTestId('sh-note')).toContainText('z = −b/a = 0');
+  await w.getByRole('slider').nth(0).fill('2');
+  await w.getByRole('slider').nth(1).fill('-3');
+  await expect(w.getByTestId('sh-formula')).toContainText('σ(2·z − 3)');
+  await expect(w.getByTestId('sh-note')).toContainText('3 / 2 = 1.5');
+});
