@@ -246,6 +246,8 @@ test('P1.D12 histogram: the slider changes only the bin width; counts add up to 
   }
   await slider.fill('0');
   await expect(w.getByTestId('status')).toContainText('jagged');
+  await slider.fill('2');
+  await expect(w.getByTestId('status')).toContainText('Several stretches');
   await slider.fill('3');
   await expect(w.getByTestId('status')).toContainText('two clusters');
   await slider.fill('7');

@@ -161,9 +161,9 @@ export function statusText(start: Summary, now: Summary, preset: Preset, touched
   } else if (Math.abs(dMed) < 1e-9) {
     why = 'The median did not move: it depends on the order of the values, not on how far out the extreme ones lie. The mean uses every value, so it moved.';
   } else if (Math.abs(dMean) > 2 * Math.abs(dMed)) {
-    why = 'The mean moved more than twice as far as the median, because it uses the size of every value and a far-away point pulls on it.';
+    why = 'The mean moved more than twice as far as the median. The mean uses the size of every value, so a change far from the middle moves it, while the median depends mostly on the order near the middle.';
   } else if (Math.abs(dMed) > 2 * Math.abs(dMean)) {
-    why = 'The median moved more than twice as far as the mean: points changed places near the middle of the order.';
+    why = 'The median moved more than twice as far as the mean, which can happen when the change is near the middle of the order.';
   } else {
     why = 'They moved by similar amounts.';
   }
@@ -196,7 +196,7 @@ export function histCounts(data: number[], w: number): number[] {
   return c;
 }
 
-export type HistFacts = { bins: number; tallest: number; empty: number; innerEmpty: number; singles: number; filled: number };
+export type HistFacts = { bins: number; tallest: number; empty: number; innerEmpty: number; innerRuns: number; singles: number; filled: number };
 
 export function histFacts(counts: number[]): HistFacts {
   const first = counts.findIndex((c) => c > 0);
@@ -206,6 +206,7 @@ export function histFacts(counts: number[]): HistFacts {
     tallest: Math.max(...counts),
     empty: counts.filter((c) => c === 0).length,
     innerEmpty: counts.slice(first, last + 1).filter((c) => c === 0).length,
+    innerRuns: counts.slice(first, last + 1).filter((c, i, a) => c === 0 && (i === 0 || a[i - 1] > 0)).length,
     singles: counts.filter((c) => c === 1).length,
     filled: counts.filter((c) => c > 0).length,
   };
@@ -216,7 +217,8 @@ export function histStatus(w: number, f: HistFacts, n: number): string {
   let note: string;
   if (f.bins === 1) note = ' One bar holds every value, so the shape is gone.';
   else if (w <= 2) note = ' Narrow bins follow individual values, so the outline is jagged.';
-  else if (f.innerEmpty > 0) note = ' Empty bars between filled ones show a gap in the data: two clusters.';
+  else if (f.innerRuns === 1) note = ' One stretch of empty bars between filled ones shows a gap in the data: two clusters.';
+  else if (f.innerRuns > 1) note = ' Several stretches of empty bars between filled ones show gaps in the data.';
   else if (f.bins <= 5) note = ' With bins this wide no empty bar is left to show the gap between the two clusters.';
   else note = '';
   return base + note;
