@@ -41,6 +41,10 @@ test('P1.C8 maths: Taylor coefficients, derivatives and radii', () => {
   const cs = coeffs(sig, 0, 5);
   [0.5, 0.25, 0, -1 / 48, 0, 1 / 480].forEach((v, k) => near(cs[k], v, 1e-10));
   [0, 1, 0, -1 / 6, 0, 1 / 120].forEach((v, k) => near(coeffs(sin, 0, 5)[k], v, 1e-10));
+  // tiny rounding values are snapped to exactly 0 (sin at centre 0 and the sigmoid's even coefficients)
+  expect(coeffs(sin, 0, 5)[2]).toBe(0);
+  expect(coeffs(sin, 0, 5)[4]).toBe(0);
+  expect(coeffs(sig, 0, 5)[2]).toBe(0);
   [0, 1, -1 / 2, 1 / 3].forEach((v, k) => near(coeffs(ln, 0, 3)[k], v, 1e-10));
   [1, 1, 1, 1].forEach((v, k) => near(coeffs(geo, 0, 3)[k], v, 1e-10));
   // numbers quoted in the lesson
@@ -340,7 +344,7 @@ test('P1.C8 Hessian map: classification at the flat point of every preset', asyn
     saddle: { l: ['2', '−2'], type: 'saddle', status: /this flat point is a saddle/ },
     stretched: { l: ['20', '2'], type: 'bowl', status: /bowl, a local minimum/ },
     loss: { l: ['11.093', '0.24'], type: 'bowl', status: /bowl, a local minimum/ },
-    quartic: { l: ['2', '0'], type: 'an eigenvalue is 0', status: /says nothing here/ },
+    quartic: { l: ['2', '0'], type: 'an eigenvalue is 0', status: /cannot decide here/ },
     valley: { l: ['51.612', '0.388'], type: 'bowl', status: /bowl, a local minimum/ },
   };
   for (const m of HMAPS) {

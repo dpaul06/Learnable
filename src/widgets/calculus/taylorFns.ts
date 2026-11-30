@@ -75,7 +75,7 @@ export const TFNS: TFn[] = [
 
 /** The Taylor coefficients c_k = f^(k)(a) / k! for k = 0 … n. */
 export function coeffs(fn: TFn, a: number, n: number): number[] {
-  return Array.from({ length: n + 1 }, (_, k) => fn.deriv(a, k) / fact(k));
+  return Array.from({ length: n + 1 }, (_, k) => { const c = fn.deriv(a, k) / fact(k); return Math.abs(c) < 1e-12 ? 0 : c; });
 }
 
 /** The degree-n Taylor polynomial at the centre a, evaluated at x (Horner's rule). */

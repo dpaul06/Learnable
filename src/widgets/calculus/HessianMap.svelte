@@ -145,7 +145,7 @@
       if (kind === 'bowl') { t = 'The gradient is zero here and both eigenvalues are positive: this flat point is a bowl, a local minimum.'; cls = 'good'; }
       else if (kind === 'hill') { t = 'The gradient is zero here and both eigenvalues are negative: this flat point is a hill, a local maximum.'; cls = 'good'; }
       else if (kind === 'saddle') { t = 'The gradient is zero here, one eigenvalue is positive and one is negative: this flat point is a saddle, neither a minimum nor a maximum. The ground curves up along the λ₁ axis and down along the λ₂ axis.'; cls = 'warn'; }
-      else { t = M.zeroNote ?? 'The gradient is zero here but an eigenvalue is 0, so the second-derivative test says nothing.'; cls = 'warn'; }
+      else { t = M.zeroNote ?? 'The gradient is zero here but an eigenvalue is 0, so the Hessian alone cannot decide.'; cls = 'warn'; }
     } else {
       t = `The gradient is not zero here (length ${fmt(gn, 2)}), so this is not a flat point and the Hessian does not name a minimum, maximum or saddle. It still says how the ground bends: ${kindWord}.`;
     }
@@ -249,7 +249,7 @@
     <div class="full c-second">curvature along u = ({fmt(ux, 3)}, {fmt(uy, 3)}): uᵀHu = <b data-testid="hm-curv">{fmt(kappa, 3)}</b></div>
   </div>
   <p class={`status ${status.cls}`} aria-live="polite" data-testid="hm-status">{status.text}</p>
-  <p class="widget-hint">Thin lines are contour lines ({M.levelsText}); the thick line passes through your point. λ₁ ≥ λ₂ are the eigenvalues of the Hessian at the point: the solid blue line is the direction in which the ground bends most upward, the dashed blue line the perpendicular direction. The pink arrow u is the direction whose curvature uᵀHu is read out; it always lies between λ₂ and λ₁.</p>
+  <p class="widget-hint">Thin lines are contour lines ({M.levelsText}); the thick line passes through your point. λ₁ ≥ λ₂ are the eigenvalues of the Hessian at the point: the solid blue line is the direction in which the ground bends most upward, the dashed blue line the perpendicular direction. The pink arrow u is the direction whose curvature uᵀHu is read out; that curvature always lies between λ₂ and λ₁.</p>
 </div>
 
 <style>

@@ -68,7 +68,7 @@ export const HMAPS: HMap[] = [
     f: (x, y) => x ** 4 + y * y, grad: (x, y) => [4 * x ** 3, 2 * y], hess: (x) => [12 * x * x, 0, 2], hessText: 'H = [[12x², 0], [0, 2]]',
     xr: [-2, 2], yr: [-2, 2], levels: [0.5, 1, 2, 3, 4, 6, 8, 12, 16], levelsText: 'f = 0.5, 1, 2, 3, 4, 6, 8, 12, 16', x0: 1, y0: 0.5,
     quadratic: false, flat: [0, 0], flatKind: 'the bottom',
-    zeroNote: 'The second-derivative test says nothing here, because one eigenvalue is 0. Higher-order terms decide: x⁴ ≥ 0 and y² ≥ 0, so this point is in fact a minimum.',
+    zeroNote: 'The Hessian alone cannot decide here, because one eigenvalue is 0 (it rules out a maximum, since the other eigenvalue is positive). Higher-order terms decide: x⁴ ≥ 0 and y² ≥ 0, so this point is in fact a minimum.',
   },
   {
     key: 'valley', name: 'curved valley', label: 'f(x, y) = (1 − x)² + 5(y − x²)²', vx: 'x', vy: 'y', vf: 'f',
