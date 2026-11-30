@@ -398,3 +398,43 @@ test('functions-and-graphs transformations describe what each slider did', async
   await expect(w.getByTestId('tformula')).toHaveText('g(x) = f(x − 2)');
   await expect(w.locator('.notes')).toContainText('moves right by 2');
 });
+
+test('exponents-and-logarithms log axis toggle labels ticks as powers of 10', async ({ page }) => {
+  await page.goto('/math/precalculus/exponents-and-logarithms/');
+  const w = page.locator('.logaxis');
+  await ready(w);
+  await expect(w.getByTestId('logstatus')).toContainText('Linear axis');
+  await w.getByRole('button', { name: 'Log y-axis' }).click();
+  await expect(w.getByTestId('logstatus')).toContainText('Log axis');
+  const ticks = await w.getByTestId('ytick').allTextContents();
+  expect(ticks).toEqual(['10²', '10³', '10⁴', '10⁵', '10⁶', '10⁷', '10⁸', '10⁹']);   // top value 104,857,600 is just above 10⁸
+  await w.getByRole('slider').focus();                                           // t = 10: 100 * 2^10
+  await expect(w.getByTestId('logreadout')).toContainText('y = 102,400');
+  await w.getByRole('button', { name: 'Training loss' }).click();
+  const t2 = await w.getByTestId('ytick').allTextContents();
+  expect(t2).toEqual(['10⁻³', '10⁻²', '10⁻¹', '10⁰', '10¹']);
+});
+
+test('exponents-and-logarithms products underflow but sums of logs do not', async ({ page }) => {
+  await page.goto('/math/precalculus/exponents-and-logarithms/');
+  const w = page.locator('.p2s');
+  await ready(w);
+  await w.getByRole('slider').nth(1).fill('1000');
+  await expect(w.getByTestId('prod')).toHaveText('0.0');
+  await expect(w.getByTestId('prodnote')).toContainText('Underflow');
+  await expect(w.getByTestId('logsum')).toHaveText('−2302.59');
+  await w.getByRole('slider').nth(1).fill('323');
+  await expect(w.getByTestId('prod')).not.toHaveText('0.0');
+  await w.getByRole('slider').nth(1).fill('324');
+  await expect(w.getByTestId('prod')).toHaveText('0.0');
+});
+
+test('exponents-and-logarithms inverse widget shows the same fact two ways', async ({ page }) => {
+  await page.goto('/math/precalculus/exponents-and-logarithms/');
+  const w = page.locator('.loginv');
+  await ready(w);
+  await expect(w.getByTestId('power')).toContainText('= 8');
+  await expect(w.getByTestId('logline')).toHaveText('log₂(8) = 3');
+  await w.getByRole('button', { name: 'base 10' }).click();
+  await expect(w.getByTestId('logline')).toContainText('log₁₀(7.943) = 0.9');
+});
