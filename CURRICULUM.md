@@ -57,7 +57,7 @@ Principle: every math lesson **starts** with a **"Why this matters for machine l
 | P1.B10 | Transpose, symmetric and orthogonal matrices | Rotations and reflections preserve length | 🎛️ Rotation matrix with angle slider |
 | P1.B11 | Projections and least squares | Projecting onto a subspace; foundation of linear regression | 🎞️ Point dropping a perpendicular onto a plane |
 | P1.B12 | Eigenvalues and eigenvectors | Directions that only stretch | 🎛️ Grid warp with eigen-directions highlighted in color |
-| P1.B13 | Singular Value Decomposition | Rotate–stretch–rotate, low-rank approximation | 🎛️ Image compression with a "rank k" slider (→ LoRA preview) |
+| P1.B13 | Singular Value Decomposition | Rotate–stretch–rotate, low-rank approximation, the pseudo-inverse | 🎛️ Image compression with a "rank k" slider (→ LoRA preview) |
 | P1.B14 | Tensors, shapes and broadcasting | N-D arrays, axes, reshape, broadcasting rules | 🎞️ Broadcasting "stretching" a smaller array; 💻 shape puzzles |
 | P1.B15 | Linear algebra in neural nets: a map | Wx + b everywhere, embeddings as rows, attention as matmuls | 🖼️ Concept map linking forward to later lessons |
 

@@ -1938,3 +1938,239 @@ test('P1.B8 NumPy cells print the rule checks, the singular matrix and the slogd
   await expect(second.locator('.runner-out')).toContainText('slogdet                : 1.0 -2302.585');
   await expect(second.locator('.runner-out')).toContainText('cond X, cond Y         : 1.0e+10 1.0e+00');
 });
+
+// ---------- P1.B9 Inverse and linear systems ----------
+
+const INV = '/math/linear-algebra/inverse-and-linear-systems/';
+
+test('P1.B9 inverse-warp widget: grid returns at step 2, A inverse entries, check, point trace', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(INV);
+  const w = page.locator('.iw-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  await expect(w.getByTestId('iw-inverse')).toContainText(/0\.4\s*0\.2\s*−0\.2\s*0\.4/);
+  await expect(w.getByTestId('iw-formula')).toContainText('= 5');
+  await expect(w.getByTestId('iw-check')).toContainText('(1, 0; 0, 1), the identity');
+  await expect(w.getByTestId('iw-cond')).toContainText('1');
+  await expect(w.getByTestId('iw-point')).toContainText('p = (1, 1) → A p = (1, 3) → A⁻¹(A p) = (1, 1)');
+  const g0 = await w.getByTestId('iw-grid').innerHTML();
+  const f0 = await w.getByTestId('iw-f').getAttribute('points');
+  await w.getByTestId('iw-after').click();
+  await expect(w.getByTestId('iw-status')).toContainText('After A: p = (1, 1) has landed at A p = (1, 3)');
+  expect(await w.getByTestId('iw-f').getAttribute('points')).not.toEqual(f0);
+  await s.nth(0).fill('1.5');
+  await expect(w.getByTestId('iw-status')).toContainText('Undoing');
+  await w.getByTestId('iw-undo').click();
+  await expect(w.getByTestId('iw-status')).toContainText('Back where we started');
+  expect(await w.getByTestId('iw-f').getAttribute('points')).toEqual(f0);
+  expect(await w.getByTestId('iw-grid').innerHTML()).toEqual(g0);
+  // inverses of the presets
+  await w.getByTestId('iw-stretch').click();
+  await expect(w.getByTestId('iw-inverse')).toContainText(/0\.5\s*0\s*0\s*2/);
+  await w.getByTestId('iw-shear').click();
+  await expect(w.getByTestId('iw-inverse')).toContainText(/1\s*−1\s*0\s*1/);
+  await w.getByTestId('iw-reflect').click();
+  await expect(w.getByTestId('iw-inverse')).toContainText(/−1\s*0\s*0\s*1/);
+  expect(errors).toEqual([]);
+});
+
+test('P1.B9 inverse-warp widget: no inverse when squashed (status, Undo disabled, p and q land together), edge cases', async ({ page }) => {
+  await page.goto(INV);
+  const w = page.locator('.iw-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const set = async (a: string, b: string, c: string, d: string) => {
+    await s.nth(1).fill(a); await s.nth(2).fill(b); await s.nth(3).fill(c); await s.nth(4).fill(d);
+  };
+  const st = w.getByTestId('iw-status');
+  await w.getByTestId('iw-after').click();
+  await w.getByTestId('iw-squash').click();
+  await expect(st).toContainText('No inverse (det = 0)');
+  await expect(st).toContainText('both land on (3, 6)');
+  await expect(w.getByTestId('iw-undo')).toBeDisabled();
+  await expect(w.getByTestId('iw-inverse')).toContainText('does not exist');
+  await expect(w.getByTestId('iw-q-now')).toHaveCount(1);
+  const pc = await w.getByTestId('iw-p-now').getAttribute('cx');
+  expect(await w.getByTestId('iw-q-now').getAttribute('cx')).toEqual(pc);
+  // the slider cannot pass 1 while squashed
+  await w.getByTestId('iw-lesson').click();
+  await s.nth(0).fill('2');
+  await w.getByTestId('iw-project').click();
+  await expect(st).toContainText('No inverse (det = 0)');
+  await expect(s.nth(0)).toHaveValue('1');
+  // a zero matrix
+  await set('0', '0', '0', '0');
+  await expect(st).toContainText('sends every point to (0, 0)');
+  // exact zero with entries not exact in floating point
+  await set('0.3', '0.1', '0.6', '0.2');
+  await expect(st).toContainText('No inverse (det = 0)');
+  // tiny but non-zero determinant: 1*1 - 0.99*1.01 = 0.0001 still has an inverse
+  await set('1', '0.99', '1.01', '1');
+  await expect(st).not.toContainText('No inverse');
+  await expect(w.getByTestId('iw-undo')).toBeEnabled();
+  await expect(st).toContainText('condition number');
+  // nearly squashed preset: inverse has entries 51 and -50, condition number about 202
+  await w.getByTestId('iw-near').click();
+  await expect(w.getByTestId('iw-inverse')).toContainText(/51\s*−50/);
+  await expect(w.getByTestId('iw-cond')).toContainText('202');
+  // a small but invertible matrix is not a problem and has no warning
+  await set('0.1', '0', '0', '0.1');
+  await expect(st).not.toContainText('No inverse');
+  await expect(st).not.toContainText('condition number');
+  await expect(w.getByTestId('iw-inverse')).toContainText('10');
+});
+
+test('P1.B9 inverse-warp widget: keyboard moves the test point; labels stay inside the plot at extreme settings', async ({ page }) => {
+  await page.goto(INV);
+  const w = page.locator('.iw-widget');
+  await ready(w);
+  await w.getByTestId('iw-handle-p').focus();
+  for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowRight');
+  await expect(w.getByTestId('iw-handle-p')).toHaveAttribute('aria-label', /\(2, 1\)/);
+  await expect(w.getByTestId('iw-point')).toContainText('p = (2, 1) → A p = (3, 4)');
+  const s = w.getByRole('slider');
+  const sets: [string, string, string, string][] = [['4', '4', '4', '4'], ['-4', '0', '0', '4'], ['0', '0', '0', '0'], ['0.05', '0', '0', '0.05'], ['4', '-4', '-4', '-4'], ['1', '2', '3', '4'], ['2', '-1', '1', '2'], ['1', '2', '2', '4']];
+  for (const [a, b, c, d] of sets) {
+    await s.nth(1).fill(a); await s.nth(2).fill(b); await s.nth(3).fill(c); await s.nth(4).fill(d);
+    for (const st of ['0', '1', '2']) {
+      await s.nth(0).fill(st);
+      expect(await badLabels(w), `A=(${a},${b};${c},${d}) step ${st}`).toEqual([]);
+    }
+  }
+  for (const key of ['ArrowRight', 'ArrowUp', 'ArrowLeft', 'ArrowDown']) {
+    await w.getByTestId('iw-handle-p').focus();
+    for (let i = 0; i < 20; i++) await page.keyboard.press(key);
+    await s.nth(0).fill('1');
+    expect(await badLabels(w), key).toEqual([]);
+  }
+  for (const k of ['iw-squash', 'iw-project', 'iw-near', 'iw-rotate', 'iw-lesson']) {
+    await w.getByTestId(k).click();
+    expect(await badLabels(w), k).toEqual([]);
+  }
+});
+
+test('P1.B9 system-lines widget: one, none and many solutions, ranks and the presets of the lesson', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(INV);
+  const w = page.locator('.sl-widget');
+  await ready(w);
+  const st = w.getByTestId('sl-status');
+  await expect(w.getByTestId('sl-solution-text')).toContainText('(1, 1)');
+  await expect(st).toContainText('One solution: x₁ = 1, x₂ = 1');
+  await expect(w.getByTestId('sl-det')).toContainText('5');
+  await expect(w.getByTestId('sl-rank')).toContainText('rank A = 2, rank of [A | b] = 2');
+  await expect(w.getByTestId('sl-solution')).toHaveCount(1);
+  await expect(w.getByTestId('sl-path')).toHaveCount(1);
+  await w.getByTestId('sl-none').click();
+  await expect(st).toContainText('No solution: the two lines are parallel');
+  await expect(w.getByTestId('sl-rank')).toContainText('rank A = 1, rank of [A | b] = 2');
+  await expect(w.getByTestId('sl-solution')).toHaveCount(0);
+  await expect(w.getByTestId('sl-reach')).toHaveCount(1);
+  await w.getByTestId('sl-many').click();
+  await expect(st).toContainText('Infinitely many solutions: the two equations describe the same line');
+  await expect(w.getByTestId('sl-rank')).toContainText('rank A = 1, rank of [A | b] = 1');
+  await expect(w.getByTestId('sl-solution-text')).toContainText('t ×');
+  await w.getByTestId('sl-near').click();
+  await expect(st).toContainText('One solution: x₁ = 1, x₂ = 1');
+  await expect(st).toContainText('almost parallel (condition number 202');
+  const s = w.getByRole('slider');
+  await s.nth(5).fill('2.03');
+  await expect(st).toContainText('x₁ = 0.5, x₂ = 1.5');
+  await w.getByTestId('sl-zerorow').click();
+  await expect(st).toContainText('reads 0 = c with c ≠ 0');
+  expect(errors).toEqual([]);
+});
+
+test('P1.B9 system-lines widget: status at the edge cases (zero rows, zero matrix, same line, tiny determinant)', async ({ page }) => {
+  await page.goto(INV);
+  const w = page.locator('.sl-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const st = w.getByTestId('sl-status');
+  const set = async (v: string[]) => { for (let i = 0; i < 6; i++) await s.nth(i).fill(v[i]); };
+  await set(['0', '0', '0', '0', '0', '0']);
+  await expect(st).toContainText('every point of the plane is a solution');
+  await expect(w.getByTestId('sl-solution-text')).toContainText('every x');
+  await set(['0', '0', '0', '0', '1', '0']);
+  await expect(st).toContainText('A is all zeros');
+  await expect(st).toContainText('No solution');
+  // a 0 = 0 row: x1 + x2 = 2 and 0 = 0
+  await set(['1', '1', '0', '0', '2', '0']);
+  await expect(st).toContainText('one equation reads 0 = 0');
+  await expect(w.getByTestId('sl-rank')).toContainText('rank A = 1, rank of [A | b] = 1');
+  // zero row first
+  await set(['0', '0', '1', '1', '0', '2']);
+  await expect(st).toContainText('one equation reads 0 = 0');
+  await set(['0', '0', '1', '1', '1', '2']);
+  await expect(st).toContainText('reads 0 = c with c ≠ 0');
+  // parallel with unequal scale, same line with entries not exact in floating point: 0.3x+0.1y=0.2 and 0.6x+0.2y=0.4
+  await set(['0.3', '0.1', '0.6', '0.2', '0.2', '0.4']);
+  await expect(st).toContainText('same line');
+  await set(['0.3', '0.1', '0.6', '0.2', '0.2', '0.5']);
+  await expect(st).toContainText('parallel and never meet');
+  // opposite directions
+  await set(['1', '-1', '-1', '1', '1', '-1']);
+  await expect(st).toContainText('same line');
+  // tiny determinant is still one solution: det = 1 - 0.99*1.01 = 0.0001
+  await set(['1', '0.99', '1.01', '1', '1', '1']);
+  await expect(st).toContainText('One solution');
+  await expect(w.getByTestId('sl-rank')).toContainText('rank A = 2');
+  // small but invertible matrix: no almost-parallel warning
+  await set(['0.1', '0', '0', '0.1', '1', '1']);
+  await expect(st).toContainText('One solution: x₁ = 10, x₂ = 10');
+  await expect(st).not.toContainText('almost parallel');
+  // huge solution: the dot and the path are hidden but the text still has the numbers
+  await set(['1', '1', '1', '1.01', '2', '2.01']);
+  await set(['0.1', '0', '0', '0.1', '6', '6']);
+  await expect(w.getByTestId('sl-solution-text')).toContainText('(60, 60)');
+  await expect(w.getByTestId('sl-solution')).toHaveCount(0);
+});
+
+test('P1.B9 system-lines widget: labels stay inside the plots at extreme settings', async ({ page }) => {
+  await page.goto(INV);
+  const w = page.locator('.sl-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const bad = async () => w.evaluate((el) => {
+    const out: string[] = [];
+    for (const svg of el.querySelectorAll('svg')) {
+      const sr = svg.getBoundingClientRect();
+      const nums = [...svg.querySelectorAll('.axes text')].map((t) => t.getBoundingClientRect());
+      const labels = [...svg.querySelectorAll('text.lbl')].map((t) => ({ t: t.textContent, r: t.getBoundingClientRect() }));
+      labels.forEach(({ t, r }, i) => {
+        if (r.left < sr.left - 0.5 || r.right > sr.right + 0.5 || r.top < sr.top - 0.5 || r.bottom > sr.bottom + 0.5) out.push(`${t} outside`);
+        for (const n of nums) if (r.left < n.right && r.right > n.left && r.top < n.bottom && r.bottom > n.top) out.push(`${t} on axis number`);
+        labels.slice(i + 1).forEach((o) => { if (r.left < o.r.right && r.right > o.r.left && r.top < o.r.bottom && r.bottom > o.r.top) out.push(`${t} overlaps ${o.t}`); });
+      });
+    }
+    return out;
+  });
+  const sets = [['4', '4', '4', '4', '6', '-6'], ['-4', '0', '0', '4', '0', '0'], ['0', '0', '0', '0', '0', '0'], ['4', '-4', '-4', '-4', '6', '6'], ['1', '2', '3', '4', '-6', '6'], ['2', '-1', '1', '2', '1', '3'], ['1', '2', '2', '4', '3', '6'], ['0.1', '0', '0', '0.1', '5', '5'], ['1', '1', '1', '1.02', '2', '2.02']];
+  for (const v of sets) {
+    for (let i = 0; i < 6; i++) await s.nth(i).fill(v[i]);
+    expect(await bad(), v.join(',')).toEqual([]);
+  }
+  for (const k of ['sl-one', 'sl-none', 'sl-many', 'sl-near', 'sl-zerorow']) {
+    await w.getByTestId(k).click();
+    expect(await bad(), k).toEqual([]);
+  }
+});
+
+test('P1.B9 NumPy cells print the inverse, solve, singular error and conditioning lines', async ({ page }) => {
+  test.skip(!process.env.NETWORK_TESTS, 'Downloads ~9 MB from a CDN; set NETWORK_TESTS=1 to run.');
+  await page.goto(INV);
+  const runners = page.locator('.runner');
+  const first = runners.nth(0);
+  await ready(first);
+  await first.getByRole('button', { name: /Run/ }).click();
+  await expect(first.locator('.runner-out')).toContainText('A_inv * 5            : [[2.0, 1.0], [-1.0, 2.0]]', { timeout: 90_000 });
+  await expect(first.locator('.runner-out')).toContainText('allclose(H @ inv(H)) : True');
+  await expect(first.locator('.runner-out')).toContainText('3x3 solve            : [1.0, 2.0, 3.0]');
+  await expect(first.locator('.runner-out')).toContainText('LinAlgError: Singular matrix');
+  const second = runners.nth(1);
+  await ready(second);
+  await second.getByRole('button', { name: /Run/ }).click();
+  await expect(second.locator('.runner-out')).toContainText('cond of Bn                : 2000', { timeout: 90_000 });
+  await expect(second.locator('.runner-out')).toContainText('[-997.0, 1000.0]');
+});
