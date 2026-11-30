@@ -438,3 +438,51 @@ test('exponents-and-logarithms inverse widget shows the same fact two ways', asy
   await w.getByRole('button', { name: 'base 10' }).click();
   await expect(w.getByTestId('logline')).toContainText('log₁₀(7.943) = 0.9');
 });
+
+test('summation-and-products sigma widget unrolls and adds term by term', async ({ page }) => {
+  await page.goto('/math/precalculus/summation-and-products/');
+  const w = page.locator('.su');
+  await ready(w);
+  await expect(w.getByTestId('aloud')).toContainText('the sum of i², for i from 1 to 4');
+  await expect(w.getByTestId('total')).toContainText('?');
+  const step = w.getByRole('button', { name: 'Step', exact: true });
+  for (let k = 0; k < 4; k++) await step.click();
+  await expect(w.getByTestId('running')).toContainText('1 + 4 + 9 + 16 = 30');
+  await expect(w.getByTestId('total')).toHaveText('Σ = 30');
+  await w.getByRole('button', { name: '(xᵢ − x̄)²' }).click();
+  await w.getByRole('slider').nth(1).fill('5');
+  for (let k = 0; k < 5; k++) await step.click();
+  await expect(w.getByTestId('total')).toHaveText('Σ = 10');
+  await w.getByRole('slider').nth(1).fill('0');
+  await expect(w.getByTestId('unrolled')).toContainText('empty sum');
+  await expect(w.getByTestId('total')).toHaveText('Σ = 0');
+});
+
+test('summation-and-products double sum grid agrees in both orders', async ({ page }) => {
+  await page.goto('/math/precalculus/summation-and-products/');
+  const w = page.locator('.dsum');
+  await ready(w);
+  await expect(w.getByTestId('grand')).toHaveText('180');
+  await expect(w.getByTestId('order')).toContainText('30 + 60 + 90 = 180');
+  await w.getByRole('button', { name: 'Add columns first' }).click();
+  await expect(w.getByTestId('order')).toContainText('60 + 120 = 180');
+  await expect(w.getByTestId('agree')).toContainText('180 = 180');
+  await expect(w.getByTestId('factor')).toContainText('= 180: the same total');
+  await w.getByRole('button', { name: 'aᵢ + bⱼ' }).click();
+  await expect(w.getByTestId('factor')).toContainText('which is not');
+});
+
+test('P1.A3 sigma widget never shows x₀ or NaN for the data expressions', async ({ page }) => {
+  await page.goto('/math/precalculus/summation-and-products/');
+  const w = page.locator('.widget').filter({ hasText: 'Unroll a sum' }).first();
+  await ready(w);
+  const lower = w.getByRole('slider', { name: /Lower limit/ });
+  await lower.focus();
+  await page.keyboard.press('Home');                         // try to start at 0 on the i² expression
+  await w.getByRole('button', { name: /xᵢ \(data\)/ }).click();
+  await lower.focus();
+  await page.keyboard.press('Home');                         // data runs x₁…x₅: the minimum must be 1
+  await expect(lower).toHaveValue('1');
+  await expect(w).not.toContainText('NaN');
+  await expect(w).not.toContainText('undefined');
+});
