@@ -161,7 +161,7 @@
           else if (dp.y < -1e-9) t = Math.min(t, (s.box.top + m - o.y) / dp.y);
           return t;
         }}
-        <clipPath id={cid}><rect x={s.box.left} y={s.box.top} width={s.box.right - s.box.left} height={s.box.bottom - s.box.top} /></clipPath>
+        <clipPath id={cid}><rect x={s.box.left} y={s.box.top} width={Math.max(0, s.box.right - s.box.left)} height={Math.max(0, s.box.bottom - s.box.top)} /></clipPath>
 
         <g class="orig">
           {#each [-8, -7, -6, -5, -4, -3, -2, -1, 1, 2, 3, 4, 5, 6, 7, 8].filter((q) => Math.abs(q) < R) as q (q)}

@@ -163,7 +163,7 @@
     label={`Scatter of ${n} data points with the line y = ${fmt(w, 2)}·x + ${fmt(b, 2)}. The loss is ${phase >= 2 ? fmt(loss, 3) : 'not measured yet'}. Each point can be moved with the arrow keys.`}>
     {#snippet children(s)}
       <defs>
-        <clipPath id={`clip-${uid}`}><rect x={s.box.left} y={s.box.top} width={s.box.right - s.box.left} height={s.box.bottom - s.box.top} /></clipPath>
+        <clipPath id={`clip-${uid}`}><rect x={s.box.left} y={s.box.top} width={Math.max(0, s.box.right - s.box.left)} height={Math.max(0, s.box.bottom - s.box.top)} /></clipPath>
       </defs>
       <g clip-path={`url(#clip-${uid})`}>
         {#if prev && phase === 3}

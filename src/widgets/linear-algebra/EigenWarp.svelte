@@ -190,7 +190,7 @@
           return t;
         }}
 
-        <clipPath id={cid}><rect x={s.box.left} y={s.box.top} width={s.box.right - s.box.left} height={s.box.bottom - s.box.top} /></clipPath>
+        <clipPath id={cid}><rect x={s.box.left} y={s.box.top} width={Math.max(0, s.box.right - s.box.left)} height={Math.max(0, s.box.bottom - s.box.top)} /></clipPath>
 
         <!-- the original grid, faint -->
         <g class="orig">

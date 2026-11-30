@@ -188,7 +188,7 @@
 
         {#if kind === 'independent'}
           <!-- the whole plane is reachable: tint it and draw the grid of whole-number weights -->
-          <rect x={s.box.left} y={s.box.top} width={s.box.right - s.box.left} height={s.box.bottom - s.box.top} class="plane" data-testid="sp-plane" />
+          <rect x={s.box.left} y={s.box.top} width={Math.max(0, s.box.right - s.box.left)} height={Math.max(0, s.box.bottom - s.box.top)} class="plane" data-testid="sp-plane" />
           <g class="lattice" data-testid="sp-lattice">
             {#each ks as k (k)}
               {@const p1 = P({ x: k * a.x - FAR * b.x, y: k * a.y - FAR * b.y })}

@@ -1,0 +1,509 @@
+---
+id: P1.B13
+title: Singular Value Decomposition
+description: See every matrix as rotate, stretch, rotate. Learn singular values and the SVD, keep only the biggest layers to compress a picture or a weight matrix, build the pseudo-inverse, and read the condition number and numerical rank off the singular values.
+minutes: 50
+difficulty: 2
+prerequisites: [P1.B5, P1.B7, P1.B10, P1.B12]
+objectives:
+  - Describe how a $2\times2$ matrix turns the unit circle into an ellipse, name its semi-axes $\sigma_1\mathbf{u}_1$ and $\sigma_2\mathbf{u}_2$, and read $\mathbf{A}=\mathbf{U}\boldsymbol{\Sigma}\mathbf{V}^\top$ as rotate or reflect, stretch, rotate or reflect
+  - State the shapes of the full and thin SVD, the properties of singular values (non-negative, sorted, rank $=$ number of non-zero ones), and how they relate to the eigenvalues of $\mathbf{A}^\top\mathbf{A}$
+  - Build a rank-$k$ approximation from the top $k$ layers, state its error (Eckart–Young), and count the storage $k(m+n+1)$ against $mn$
+  - Form the pseudo-inverse $\mathbf{A}^+=\mathbf{V}\boldsymbol{\Sigma}^+\mathbf{U}^\top$, and use singular values for the condition number $\sigma_1/\sigma_n$, numerical rank and PCA, with `np.linalg.svd`, `pinv`, `cond`
+summary:
+  - "Every real matrix $\\mathbf{A}$ can be written $\\mathbf{A}=\\mathbf{U}\\boldsymbol{\\Sigma}\\mathbf{V}^\\top$ with $\\mathbf{U}$ and $\\mathbf{V}$ orthogonal and $\\boldsymbol{\\Sigma}$ holding the singular values $\\sigma_1\\ge\\sigma_2\\ge\\dots\\ge0$ on its diagonal. Read it right to left: rotate or reflect ($\\mathbf{V}^\\top$), stretch along the axes ($\\boldsymbol{\\Sigma}$), rotate or reflect ($\\mathbf{U}$). The unit circle becomes an ellipse with semi-axes $\\sigma_i\\mathbf{u}_i$, and $\\mathbf{A}\\mathbf{v}_i=\\sigma_i\\mathbf{u}_i$."
+  - "The singular values are the square roots of the eigenvalues of $\\mathbf{A}^\\top\\mathbf{A}$, the columns of $\\mathbf{V}$ are its eigenvectors, and the number of non-zero singular values is the rank. For a symmetric positive semi-definite matrix they equal the eigenvalues; in general they do not (the shear has eigenvalues $1,1$ but singular values $1.618$ and $0.618$)."
+  - "$\\mathbf{A}=\\sum_i\\sigma_i\\mathbf{u}_i\\mathbf{v}_i^\\top$ is a sum of rank-1 layers. Keeping the top $k$ gives the best rank-$k$ approximation (Eckart–Young): the error is $\\sigma_{k+1}$ in the 2-norm and $\\sqrt{\\sigma_{k+1}^2+\\sigma_{k+2}^2+\\cdots}$ in the Frobenius norm. It stores $k(m+n+1)$ numbers instead of $mn$, which saves space only for small $k$."
+  - "The pseudo-inverse $\\mathbf{A}^+=\\mathbf{V}\\boldsymbol{\\Sigma}^+\\mathbf{U}^\\top$ inverts the non-zero singular values and leaves the zeros. It gives the minimum-length least-squares solution, equals $(\\mathbf{A}^\\top\\mathbf{A})^{-1}\\mathbf{A}^\\top$ when the columns are independent, and equals $\\mathbf{A}^{-1}$ when that exists."
+  - "The condition number is $\\sigma_1/\\sigma_n$: inverting divides by every singular value, so tiny ones blow up noise. Numerical rank counts the singular values above a tolerance. PCA is the SVD of the centred data matrix; LoRA bets that a useful weight update is close to low rank."
+whyItMatters:
+  summary: "The SVD shows what any matrix really does (rotate, stretch, rotate), ranks its directions from most to least important, and so tells you which parts of a matrix you can drop, which parts you must not divide by, and what the best simple summary of a data set is."
+  uses:
+    - text: "PCA is the SVD of the centred data matrix: the right singular vectors are the principal directions, and the squared singular values (divided by $N-1$) are the variances along them."
+      lesson: P3.C3
+    - text: "LoRA fine-tunes a big weight matrix by learning a low-rank update $\\mathbf{B}\\mathbf{A}$, betting that a useful update is close to low rank; the SVD is the tool that measures how low."
+      lesson: P10.E3
+    - text: "Recommender systems factor a big users-by-items table into two thin matrices of user and item features, the same low-rank idea as a truncated SVD."
+      lesson: P11.3
+    - text: "A weight matrix can be compressed by replacing it with two thin factors, which is one of several model-compression ideas."
+      lesson: P11.8
+    - text: "Linear regression with dependent or nearly dependent features is solved safely by an SVD-based least-squares routine, which uses the pseudo-inverse and the condition number."
+      lesson: P3.A2
+    - text: "The largest singular value of a weight matrix is the most that layer can stretch any vector, which is one reason very large ones can make signals and gradients explode through a deep network."
+      lesson: P4.16
+reviewed: 2026-11-30
+---
+import SvdWarp from '../../../../../widgets/linear-algebra/SvdWarp.svelte';
+import LowRankImage from '../../../../../widgets/linear-algebra/LowRankImage.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+In P1.B12 you looked for directions that a matrix only stretches. That works well for symmetric matrices, but a general matrix can turn every direction, and its eigenvalues can even be complex. This lesson gives the answer that works for **every** real matrix, of **any shape**: there is always a pair of perpendicular input directions that the matrix sends to a pair of perpendicular output directions, stretching each by some amount. That is the **singular value decomposition**, or **SVD**.
+
+It is one of the most useful facts in applied linear algebra. It shows what a matrix does, it measures how many directions really matter, and it hands you the best simple approximation of a matrix, the pseudo-inverse, the condition number and PCA, all from one factorisation.
+
+## The picture: a circle becomes an ellipse
+
+Start with the shear of P1.B12:
+
+$$
+\mathbf{A}=\begin{pmatrix}1&1\\0&1\end{pmatrix}
+$$
+
+Take **all** vectors of length $1$: they form the unit circle. Send each one through $\mathbf{A}$. The circle comes out as an **ellipse** (a stretched circle). This is true for every $2\times2$ matrix that is not squashed flat: a linear map turns a circle into an ellipse.
+
+An ellipse has a longest axis and a shortest axis, and they are perpendicular. Call the half-lengths $\sigma_1\ge\sigma_2$ (**sigma**) and the unit directions of the axes $\mathbf{u}_1$ and $\mathbf{u}_2$. So the axes are the arrows $\sigma_1\mathbf{u}_1$ and $\sigma_2\mathbf{u}_2$. Now ask which inputs land on the ends of these axes. Those inputs are two **perpendicular** unit vectors, $\mathbf{v}_1$ and $\mathbf{v}_2$:
+
+$$
+\mathbf{A}\mathbf{v}_1=\sigma_1\mathbf{u}_1,\qquad\mathbf{A}\mathbf{v}_2=\sigma_2\mathbf{u}_2
+$$
+
+The numbers $\sigma_1,\sigma_2$ are the **singular values** of $\mathbf{A}$. For the shear they are $\sigma_1=\tfrac12(1+\sqrt5)\approx1.618$ and $\sigma_2=\tfrac12(\sqrt5-1)\approx0.618$, the numbers promised in P1.B12. The widget shows all of this and lets you apply the three steps one at a time.
+
+<Figure caption="Rotate, stretch, rotate. The dashed grey circle is the unit circle (the input); the thick blue curve is its image, an ellipse. The blue arrows are v₁ and its image, the pink arrows are v₂ and its image. At stage 3 the image arrows are the semi-axes σ₁u₁ and σ₂u₂. The Start, 1, 2 and 3 buttons, the Stage slider and Play all apply Vᵀ, then Σ, then U to the plane; the thin blue lines are the grid at the current stage. The sliders and presets change the matrix. The readout gives the singular values, v₁, v₂, u₁, u₂ and a check that Av₁ = σ₁u₁ and Av₂ = σ₂u₂, and the status says whether the matrix has rank 2, rank 1 or rank 0, equal singular values, or a reflection.">
+  <SvdWarp client:visible />
+</Figure>
+
+Things to try:
+
+1. At the start (the shear, stage 3): the ellipse is long and thin, tilted up to the right. The pink arrow $\sigma_2\mathbf{u}_2$ is the short axis and the blue $\sigma_1\mathbf{u}_1$ the long one. On the dashed circle, the thin arrows $\mathbf{v}_1$ and $\mathbf{v}_2$ are perpendicular. The check lines show $\mathbf{A}\mathbf{v}_1=\sigma_1\mathbf{u}_1$ and $\mathbf{A}\mathbf{v}_2=\sigma_2\mathbf{u}_2$.
+2. Press **Start**, then **1: Vᵀ**, **2: Σ**, **3: U**. Step 1 turns the plane (the circle looks the same, but $\mathbf{v}_1,\mathbf{v}_2$ now lie on the axes). Step 2 stretches the horizontal axis by $\sigma_1$ and the vertical one by $\sigma_2$. Step 3 turns the ellipse into its final place. Or drag the **Stage** slider, or press **Play all**.
+3. Press **Diagonal**: the matrix already stretches along the axes, so the turns are $0^\circ$ (or a flip of an axis). Press **Symmetric** ($\sigma=3$ and $1$, the eigenvalues of P1.B12): the ellipse axes lie along $(1,1)$ and $(1,-1)$.
+4. Press **Rotate 30°**: $\sigma_1=\sigma_2=1$ and the ellipse is a circle. A circle has no longest direction, so the status says that any perpendicular pair would work for $\mathbf{v}_1,\mathbf{v}_2$.
+5. Press **Rank 1**: the ellipse collapses to a line segment, $\sigma_2=0$, and the status says that $\mathbf{v}_2$ is the direction that is squashed to the origin. Press **Zero**: everything collapses to a point.
+6. Press **Reflect**: $\sigma_1=\sigma_2=1$, and the status mentions a reflection ($\det<0$). Use the sliders to make $\det$ negative in other ways, and watch the Stage-3 step flip the plane over.
+
+<Depth>
+<Tab name="Intuition">
+
+Every matrix, however messy, does three simple things in a row: it **turns** the plane (or flips it), it **stretches** along the two axes by different amounts, and it **turns** again. The first turn lines up the two special input directions with the axes. The stretch is the only part that changes lengths. The last turn puts the result where it belongs. The singular values are the stretch factors, so they are the "size" of each of the two directions.
+
+The picture of a rubber sheet from P1.B12 breaks in two places. A flip is not something a sheet can do by pulling (it is a reflection, when $\det<0$). And for a matrix that is not square, the "plane" you start in and the space you end in have different numbers of dimensions, so the turns happen in different spaces.
+
+</Tab>
+<Tab name="Math">
+
+Every real $m\times n$ matrix can be written
+
+$$
+\mathbf{A}=\mathbf{U}\boldsymbol{\Sigma}\mathbf{V}^\top
+$$
+
+with $\mathbf{U}$ an orthogonal $m\times m$ matrix, $\mathbf{V}$ an orthogonal $n\times n$ matrix (P1.B10), and $\boldsymbol{\Sigma}$ an $m\times n$ matrix that is zero except for the numbers $\sigma_1\ge\sigma_2\ge\dots\ge0$ on its main diagonal. The proof that this always exists is not needed here. The columns $\mathbf{v}_i$ of $\mathbf{V}$ are the **right singular vectors**, the columns $\mathbf{u}_i$ of $\mathbf{U}$ the **left singular vectors**, and $\mathbf{A}\mathbf{v}_i=\sigma_i\mathbf{u}_i$.
+
+</Tab>
+<Tab name="Code">
+
+```python
+import numpy as np
+
+A = np.array([[1.0, 1.0], [0.0, 1.0]])
+U, S, Vh = np.linalg.svd(A)    # S: the singular values (a 1-D array); Vh: V transposed
+print(S)                        # about [1.618 0.618]
+print(U @ np.diag(S) @ Vh)      # gives A back
+```
+
+The NumPy section below runs this with all the checks.
+
+</Tab>
+</Depth>
+
+## Rotate, stretch, rotate
+
+Read $\mathbf{A}=\mathbf{U}\boldsymbol{\Sigma}\mathbf{V}^\top$ from **right to left**, because $\mathbf{A}\mathbf{x}=\mathbf{U}(\boldsymbol{\Sigma}(\mathbf{V}^\top\mathbf{x}))$ applies $\mathbf{V}^\top$ first (P1.B6):
+
+1. $\mathbf{V}^\top$ **rotates or reflects**. It is orthogonal, so it keeps lengths and angles (P1.B10). The dot products $\mathbf{v}_i^\top\mathbf{x}$ are the coordinates of $\mathbf{x}$ along the new axes $\mathbf{v}_1,\mathbf{v}_2,\dots$, and $\mathbf{V}^\top\mathbf{v}_i$ is the $i$-th axis arrow $\mathbf{e}_i$.
+2. $\boldsymbol{\Sigma}$ **stretches** along the axes: coordinate $i$ is multiplied by $\sigma_i$. This is the only step that changes lengths.
+3. $\mathbf{U}$ **rotates or reflects** again, so the $i$-th axis ends up along $\mathbf{u}_i$.
+
+Putting the middle step into words for the unit circle: step 1 maps it to itself, step 2 makes an axis-aligned ellipse with semi-axes $\sigma_1,\sigma_2$, step 3 moves that ellipse. That is exactly what the widget stages show.
+
+For the shear, with numbers rounded to three decimals:
+
+$$
+\mathbf{v}_1=\begin{pmatrix}0.526\\0.851\end{pmatrix},\quad
+\mathbf{v}_2=\begin{pmatrix}-0.851\\0.526\end{pmatrix}
+$$
+
+$$
+\mathbf{u}_1=\begin{pmatrix}0.851\\0.526\end{pmatrix},\quad
+\mathbf{u}_2=\begin{pmatrix}-0.526\\0.851\end{pmatrix}
+$$
+
+$\mathbf{V}^\top$ is a rotation by $58.3^\circ$ clockwise and $\mathbf{U}$ is a rotation by $31.7^\circ$ counterclockwise. Check: $\mathbf{A}\mathbf{v}_1=(0.526+0.851,\ 0.851)=(1.376,\ 0.851)=1.618\,\mathbf{u}_1$.
+
+### The properties to remember
+
+- **Singular values are non-negative and sorted**: $\sigma_1\ge\sigma_2\ge\dots\ge0$. A negative sign, if there is one, is moved into $\mathbf{U}$ or $\mathbf{V}$. That is why a **reflection** shows up as an orthogonal matrix with $\det=-1$: when $\det\mathbf{A}<0$, one of the two turns is really a flip. For a square matrix, $|\det\mathbf{A}|=\sigma_1\sigma_2\cdots\sigma_n$, since turns and flips do not change areas or volumes (P1.B8); the shear has $\sigma_1\sigma_2=1$.
+- **Rank = number of non-zero singular values** (P1.B7). A zero $\sigma_i$ means the direction $\mathbf{v}_i$ is squashed to $\mathbf{0}$: the vectors $\mathbf{v}_i$ with $\sigma_i=0$ (together with any extra $\mathbf{v}_i$ when $n>m$) span the null space, and the vectors $\mathbf{u}_i$ with $\sigma_i>0$ span the column space.
+- **The factorisation exists for every real matrix.** Not only square, not only symmetric, not only invertible.
+- **Not unique in the details.** The singular values are unique. If you flip the signs of $\mathbf{v}_i$ and $\mathbf{u}_i$ together, you get another valid SVD, and software may return either. If two singular values are equal (a rotation has $1,1$), then **any** perpendicular pair in that plane works: the circle stays a circle.
+- **Norms.** The largest stretch $\max\lVert\mathbf{A}\mathbf{x}\rVert/\lVert\mathbf{x}\rVert$ over all $\mathbf{x}\ne\mathbf{0}$ is $\sigma_1$, the **2-norm** $\lVert\mathbf{A}\rVert_2$ (it is the longest semi-axis of the ellipse). The **Frobenius norm** $\lVert\mathbf{A}\rVert_F$, the square root of the sum of the squares of all entries, equals $\sqrt{\sigma_1^2+\sigma_2^2+\cdots}$. For the shear, $\lVert\mathbf{A}\rVert_F=\sqrt3$ and $1.618^2+0.618^2=3$.
+
+### Full and thin SVD
+
+If $\mathbf{A}$ is $m\times n$ then the **full SVD** has $\mathbf{U}$ of shape $m\times m$, $\boldsymbol{\Sigma}$ of shape $m\times n$ and $\mathbf{V}$ of shape $n\times n$. There are only $\min(m,n)$ singular values, so for a tall matrix ($m>n$) the extra $m-n$ columns of $\mathbf{U}$ multiply rows of zeros in $\boldsymbol{\Sigma}$ and do nothing. The **thin** (or **economy**) SVD drops them: $\mathbf{U}$ is $m\times r_0$, $\boldsymbol{\Sigma}$ is $r_0\times r_0$ and $\mathbf{V}$ is $n\times r_0$, where $r_0=\min(m,n)$. It rebuilds the same $\mathbf{A}$, and it is what you want for tall data matrices. For the $3\times2$ matrix $\mathbf{A}_3$ of P1.B9 the full $\mathbf{U}$ is $3\times3$ and the thin one $3\times2$.
+
+## Finding an SVD by hand
+
+The singular values and vectors hide in a matrix you already know how to handle. Multiply $\mathbf{A}^\top\mathbf{A}$ out using $\mathbf{A}=\mathbf{U}\boldsymbol{\Sigma}\mathbf{V}^\top$ and $\mathbf{U}^\top\mathbf{U}=\mathbf{I}$:
+
+$$
+\begin{aligned}
+\mathbf{A}^\top\mathbf{A}&=\mathbf{V}\boldsymbol{\Sigma}^\top\mathbf{U}^\top\mathbf{U}\boldsymbol{\Sigma}\mathbf{V}^\top\\
+&=\mathbf{V}\,(\boldsymbol{\Sigma}^\top\boldsymbol{\Sigma})\,\mathbf{V}^\top
+\end{aligned}
+$$
+
+This is an eigen-decomposition of the symmetric matrix $\mathbf{A}^\top\mathbf{A}$ (P1.B12 spectral theorem). So **the columns of $\mathbf{V}$ are eigenvectors of $\mathbf{A}^\top\mathbf{A}$ and the eigenvalues are $\sigma_i^2$**. In the same way, $\mathbf{A}\mathbf{A}^\top=\mathbf{U}(\boldsymbol{\Sigma}\boldsymbol{\Sigma}^\top)\mathbf{U}^\top$: the columns of $\mathbf{U}$ are eigenvectors of $\mathbf{A}\mathbf{A}^\top$ with the same non-zero eigenvalues. A one-line reason that the $\sigma_i^2$ are never negative: $\lVert\mathbf{A}\mathbf{v}\rVert^2=\mathbf{v}^\top\mathbf{A}^\top\mathbf{A}\mathbf{v}\ge0$ (P1.B12: $\mathbf{A}^\top\mathbf{A}$ is positive semi-definite).
+
+The recipe, for the shear:
+
+1. $\mathbf{A}^\top\mathbf{A}=\begin{pmatrix}1&1\\1&2\end{pmatrix}$, with trace $3$ and determinant $1$. The characteristic equation $\lambda^2-3\lambda+1=0$ gives $\lambda=\tfrac12(3\pm\sqrt5)\approx2.618$ and $0.382$.
+2. $\sigma_i=\sqrt{\lambda_i}$: $\sqrt{2.618}=1.618$ and $\sqrt{0.382}=0.618$. (Indeed $\left(\tfrac{1+\sqrt5}{2}\right)^2=\tfrac{3+\sqrt5}{2}$.)
+3. $\mathbf{v}_i$ is a unit eigenvector. For $\lambda=2.618$: $(1-\lambda)x+y=0$ gives $y=1.618\,x$, so $\mathbf{v}_1\propto(1,1.618)$, which as a unit vector is $(0.526,0.851)$.
+4. $\mathbf{u}_i=\mathbf{A}\mathbf{v}_i/\sigma_i$ (when $\sigma_i\ne0$). For the full SVD, complete the $\mathbf{u}$'s (and $\mathbf{v}$'s) with any extra perpendicular unit vectors. For the shear, $\mathbf{u}_1=(1.376,0.851)/1.618=(0.851,0.526)$.
+
+This is the method for hand work. Software does not form $\mathbf{A}^\top\mathbf{A}$ for real problems, because it squares the condition number (P1.B11), and it uses other algorithms that work on $\mathbf{A}$ directly.
+
+## Eigenvalues are not singular values
+
+P1.B12 promised this comparison. The eigenvalues of a matrix are about directions that stay **on their own line**; the singular values are about the **largest and smallest stretch** over all directions.
+
+- **Shear** $\begin{pmatrix}1&1\\0&1\end{pmatrix}$: eigenvalues $1,1$, singular values $1.618$ and $0.618$. It stretches $(1,1)/\sqrt2$ (length $1$) to $(2,1)/\sqrt2$ (length $1.58$), which no eigenvalue of $1$ could explain.
+- **Rotation**: complex eigenvalues (P1.B12), singular values $1$ and $1$. A rotation does not stretch anything.
+- **Symmetric matrix** $\begin{pmatrix}1&2\\2&1\end{pmatrix}$: eigenvalues $3$ and $-1$, singular values $3$ and $1$. For a symmetric matrix the singular values are the **absolute values** of the eigenvalues; the minus sign becomes a flip. And for a symmetric **positive semi-definite** matrix, such as $\begin{pmatrix}2&1\\1&2\end{pmatrix}$ (eigenvalues $3,1$), the SVD **is** the eigen-decomposition: $\mathbf{U}=\mathbf{V}=\mathbf{Q}$ and $\boldsymbol{\Sigma}=\boldsymbol{\Lambda}$ (P1.B12 spectral theorem).
+- **A non-square matrix** has no eigenvalues at all, but it always has singular values.
+
+Both $\mathbf{U}$ and $\mathbf{V}$ appear in the SVD, and they are different matrices in general: the eigen-decomposition $\mathbf{V}\boldsymbol{\Lambda}\mathbf{V}^{-1}$ uses one basis for input and output, while the SVD lets the input and output axes differ and keeps both perpendicular.
+
+## A matrix as a sum of layers
+
+Write $\mathbf{A}=\mathbf{U}\boldsymbol{\Sigma}\mathbf{V}^\top$ column by column, using the outer-product view of P1.B6 (a product is a sum of columns times rows):
+
+$$
+\begin{aligned}
+\mathbf{A}&=\sigma_1\mathbf{u}_1\mathbf{v}_1^\top+\sigma_2\mathbf{u}_2\mathbf{v}_2^\top\\
+&\quad+\cdots+\sigma_r\mathbf{u}_r\mathbf{v}_r^\top
+\end{aligned}
+$$
+
+with $r$ the rank. Each term $\sigma_i\mathbf{u}_i\mathbf{v}_i^\top$ is a **rank-1 layer** (every row is a multiple of one row, P1.B6). The layers come in decreasing order of importance: the first has the largest $\sigma$. A **low-rank approximation** keeps only the first $k$:
+
+$$
+\mathbf{A}_k=\sigma_1\mathbf{u}_1\mathbf{v}_1^\top+\cdots+\sigma_k\mathbf{u}_k\mathbf{v}_k^\top
+$$
+
+It has rank at most $k$. A first example uses the matrix $\mathbf{M}=\begin{pmatrix}1&2&3\\4&5&6\\7&8&9\end{pmatrix}$ of P1.B7. Its singular values are about $16.848$, $1.068$ and (almost exactly) $0$, so its rank is $2$, and the first layer already gets close:
+
+$$
+\mathbf{M}_1\approx\begin{pmatrix}1.74&2.07&2.41\\4.21&5.02&5.83\\6.68&7.97&9.26\end{pmatrix}
+$$
+
+Every entry is within $0.75$ of the entry of $\mathbf{M}$, and the error (in the 2-norm) is exactly $\sigma_2$.
+
+### How good is the truncation? Eckart–Young
+
+The **Eckart–Young theorem** (Eckart and Young proved it for the Frobenius norm; the 2-norm version is usually credited to Mirsky) says that $\mathbf{A}_k$ is the best rank-$k$ approximation there is, in two senses. Among **all** matrices $\mathbf{B}$ of rank at most $k$:
+
+$$
+\begin{aligned}
+\lVert\mathbf{A}-\mathbf{B}\rVert_2&\ge\sigma_{k+1}\\
+\lVert\mathbf{A}-\mathbf{B}\rVert_F&\ge\sqrt{\sigma_{k+1}^2+\sigma_{k+2}^2+\cdots}
+\end{aligned}
+$$
+
+and $\mathbf{A}_k$ reaches both values:
+
+$$
+\begin{aligned}
+\lVert\mathbf{A}-\mathbf{A}_k\rVert_2&=\sigma_{k+1}\\
+\lVert\mathbf{A}-\mathbf{A}_k\rVert_F&=\sqrt{\sigma_{k+1}^2+\sigma_{k+2}^2+\cdots}
+\end{aligned}
+$$
+
+(Both statements are given without a full proof; the 2-norm one is proved in the box below, for $k<\min(m,n)$.) For $\mathbf{M}$ and $k=1$ both errors are $\sigma_2=1.068$, because $\sigma_3\approx0$. A good rule: **the error is made of the singular values you throw away.** A relative error is $\lVert\mathbf{A}-\mathbf{A}_k\rVert_F/\lVert\mathbf{A}\rVert_F$, and it is small exactly when the discarded $\sigma$'s are small next to the kept ones. For $\mathbf{M}$, the first layer holds $283.86$ of the total $285$ in the sum of squares, about $99.6\%$.
+
+<GoDeeper title="Why no rank-k matrix beats the cut-off, in the 2-norm">
+
+Let $\mathbf{B}$ have rank at most $k$. Its null space has dimension at least $n-k$ (P1.B7, rank plus nullity). The span of $\mathbf{v}_1,\dots,\mathbf{v}_{k+1}$ has dimension $k+1$. In $n$ dimensions, a space of dimension $n-k$ and one of dimension $k+1$ must share a non-zero vector $\mathbf{x}$ (their dimensions add up to $n+1$), so take it with length $1$. Then $\mathbf{B}\mathbf{x}=\mathbf{0}$, so $\lVert(\mathbf{A}-\mathbf{B})\mathbf{x}\rVert=\lVert\mathbf{A}\mathbf{x}\rVert$. Write $\mathbf{x}=c_1\mathbf{v}_1+\dots+c_{k+1}\mathbf{v}_{k+1}$ with $\sum c_i^2=1$. Then $\mathbf{A}\mathbf{x}=\sum c_i\sigma_i\mathbf{u}_i$ and $\lVert\mathbf{A}\mathbf{x}\rVert^2=\sum c_i^2\sigma_i^2\ge\sigma_{k+1}^2$, because each of $\sigma_1,\dots,\sigma_{k+1}$ is at least $\sigma_{k+1}$. So $\lVert\mathbf{A}-\mathbf{B}\rVert_2\ge\sigma_{k+1}$.
+
+</GoDeeper>
+
+### Storage: when does it really compress?
+
+Keeping $\mathbf{A}_k$ means keeping the first $k$ columns of $\mathbf{U}$ (each has $m$ numbers), the first $k$ columns of $\mathbf{V}$ (each has $n$ numbers) and the $k$ singular values. That is
+
+$$
+k\,(m+n+1)
+$$
+
+numbers, against $mn$ for the original. This is smaller only when $k<\dfrac{mn}{m+n+1}$. For a $64\times64$ picture, $mn=4096$ and $m+n+1=129$, so $k\le31$ saves space ($31\cdot129=3999$) and $k=32$ does not ($4128$). The larger the matrix, the more it saves: for a $1000\times1000$ matrix, rank $8$ needs $8\cdot2001=16{,}008$ numbers instead of $1{,}000{,}000$.
+
+### Image compression
+
+A grey picture is a matrix of brightness numbers (P1.B1 treated a picture as a list of numbers). The widget below makes a $64\times64$ picture in code (a house, a sun and a tree; no image file is loaded), computes its SVD in your browser, and rebuilds it from the first $k$ layers.
+
+<Figure caption="Image compression. Left: the original 64 by 64 picture. Right: the picture rebuilt from its k largest singular layers. The slider and the buttons set k from 0 to 64; the bar chart shows the 64 singular values (blue for the layers kept; tap a bar to set k, or tick the log scale to see the small ones). The readouts give the storage k(m + n + 1) against m·n, the relative error computed from the singular values and the one measured on the pictures, and the next singular value.">
+  <LowRankImage client:visible />
+</Figure>
+
+Things to try:
+
+1. At $k=1$ the picture is a pattern of horizontal and vertical bands: one layer is one column pattern times one row pattern. The relative error is about $26.5\%$. At $k=5$ the house and the sun are clear, and at $k=10$ the picture is a good copy (about $5.6\%$ error) with $1290$ numbers instead of $4096$, about $31.5\%$.
+2. Look at the bar chart. The first singular value is about $8343$, the second about $1613$, and by the tenth they are near $190$. A **few** big values and many small ones is why compression works: the small layers add little detail. Tick **Log scale** to see them.
+3. The two error lines agree to the digits shown at every $k$: one is computed from the singular values with the formula, the other by subtracting the pictures. At each $k$ the next singular value $\sigma_{k+1}$ is the 2-norm error.
+4. Slide to $k=32$: the picture is almost exactly the original, but the storage line shows $4128$ numbers against $4096$: **no saving**, and the status says so. At $k=64$ the picture is rebuilt exactly (up to rounding). At $k=0$ the picture is black and the error is $100\%$.
+5. This particular picture has about $34$ non-zero singular values; the last $30$ or so are zero up to rounding errors, because the picture is made of a few flat shapes. A photograph usually has many more non-zero values, with a slower fall.
+
+## A preview of LoRA
+
+P1.B6 and P1.B7 met LoRA, the method behind P10.E3. The weight matrix $\mathbf{W}$ is frozen, and the update is learned as a product $\mathbf{B}\mathbf{A}$ of a $d\times r$ and an $r\times k$ matrix (the paper's letters: these $\mathbf{A}$ and $\mathbf{B}$ are new matrices, not the ones of this lesson), so the update has rank at most $r$ and only $r(d+k)$ numbers to learn. For $d=k=1000$ and $r=8$ that is $16{,}000$ numbers instead of $1{,}000{,}000$. (The SVD form above stores $16{,}008$: the extra $8$ are the singular values. A product $\mathbf{B}\mathbf{A}$ has no separate $\sigma$'s.)
+
+The SVD says what this restriction means: a rank-$r$ matrix is a sum of $r$ layers, and by Eckart–Young the best rank-$r$ stand-in for any matrix is its top $r$ layers. LoRA's authors **hypothesised** that the change in weights during adaptation has a low "intrinsic rank", so a small $r$ can be enough. That is an empirical bet that worked well in their experiments, not a theorem. Also note that LoRA does not compute an SVD. It learns $\mathbf{B}$ and $\mathbf{A}$ by gradient descent, starting from a random $\mathbf{A}$ and $\mathbf{B}=\mathbf{0}$ so that the update starts at zero. P10.E3 covers the method.
+
+## The pseudo-inverse
+
+A non-square or singular matrix has no inverse (P1.B9). But its SVD still shows what to do. A matrix does three things: $\mathbf{V}^\top$ turns, $\boldsymbol{\Sigma}$ stretches, $\mathbf{U}$ turns. To undo it, undo each step in reverse order: $\mathbf{U}^\top$ undoes $\mathbf{U}$, then divide by each $\sigma_i$, then $\mathbf{V}$ undoes $\mathbf{V}^\top$. The only problem is a zero $\sigma_i$, which cannot be divided by. The fix is to **leave those directions at zero**. The result is the **pseudo-inverse**:
+
+$$
+\mathbf{A}^+=\mathbf{V}\boldsymbol{\Sigma}^+\mathbf{U}^\top
+$$
+
+where $\boldsymbol{\Sigma}^+$ is made from $\boldsymbol{\Sigma}$ by **inverting every non-zero singular value and transposing the shape** (an $m\times n$ matrix becomes $n\times m$). It exists for every matrix and is unique.
+
+**What it is for.** $\mathbf{x}=\mathbf{A}^+\mathbf{b}$ is the **minimum-length least-squares solution** of $\mathbf{A}\mathbf{x}=\mathbf{b}$: among all $\mathbf{x}$ that make $\lVert\mathbf{A}\mathbf{x}-\mathbf{b}\rVert$ smallest (P1.B11), it is the shortest one. When $\mathbf{A}$ is square and invertible, $\mathbf{A}^+=\mathbf{A}^{-1}$.
+
+**Example 1: independent columns.** The tall matrix $\mathbf{A}_3=\begin{pmatrix}1&0\\0&1\\1&1\end{pmatrix}$ of P1.B9 has $\mathbf{A}_3^\top\mathbf{A}_3=\begin{pmatrix}2&1\\1&2\end{pmatrix}$, with eigenvalues $3$ and $1$ (the matrix of P1.B12). So $\sigma_1=\sqrt3$ and $\sigma_2=1$. Inverting these and rebuilding gives
+
+$$
+\mathbf{A}_3^+=\frac13\begin{pmatrix}2&-1&1\\-1&2&1\end{pmatrix}
+$$
+
+which is the left inverse $\mathbf{L}$ that P1.B9 wrote down and promised to explain. It equals $(\mathbf{A}_3^\top\mathbf{A}_3)^{-1}\mathbf{A}_3^\top$, the least-squares formula of P1.B11. This is the general fact: **if the columns of $\mathbf{A}$ are independent, then $\mathbf{A}^+=(\mathbf{A}^\top\mathbf{A})^{-1}\mathbf{A}^\top$**, because then $\mathbf{A}^\top\mathbf{A}=\mathbf{V}\boldsymbol{\Sigma}^2\mathbf{V}^\top$ is invertible and its inverse times $\mathbf{A}^\top$ gives $\mathbf{V}\boldsymbol{\Sigma}^{-1}\mathbf{U}^\top$ (the shape version of $\boldsymbol{\Sigma}^+$). Then $\mathbf{A}^+\mathbf{A}=\mathbf{I}$.
+
+**Example 2: dependent columns.** The "same $x$" matrix of P1.B11 has two columns that are multiples of one another:
+
+$$
+\mathbf{B}=\begin{pmatrix}1&2\\1&2\\1&2\end{pmatrix},\qquad\mathbf{y}=\begin{pmatrix}1\\3\\2\end{pmatrix}
+$$
+
+It has rank $1$ with $\sigma_1=\sqrt{15}\approx3.873$ and $\sigma_2=0$. Only one layer exists, $\mathbf{B}=\sigma_1\mathbf{u}_1\mathbf{v}_1^\top$, so $\mathbf{B}^+=\tfrac1{\sigma_1}\mathbf{v}_1\mathbf{u}_1^\top=\tfrac1{15}\mathbf{B}^\top$, and
+
+$$
+\begin{aligned}
+\mathbf{B}^+\mathbf{y}&=\frac1{15}\begin{pmatrix}1&1&1\\2&2&2\end{pmatrix}\begin{pmatrix}1\\3\\2\end{pmatrix}\\
+&=\frac{6}{15}\begin{pmatrix}1\\2\end{pmatrix}=\begin{pmatrix}0.4\\0.8\end{pmatrix}
+\end{aligned}
+$$
+
+This is the answer `np.linalg.lstsq` gave in P1.B11. Many weights fit equally well (any $c+2m=2$): $(2,0)$ has length $2$, $(0,1)$ has length $1$, and $(0.4,0.8)$ has length $\sqrt{0.8}\approx0.894$, the shortest. The pseudo-inverse picks it because it leaves the direction $\mathbf{v}_2$ (the null space) at zero: it never adds a null-space part, which could only make $\mathbf{x}$ longer.
+
+**Warnings.** $\mathbf{A}^+\mathbf{A}$ is the identity only when the columns are independent (otherwise it is the projection onto the row space), and $\mathbf{A}\mathbf{A}^+$ is the identity only when the rows are independent. In floating point, "zero" means "below a cutoff": `np.linalg.pinv` treats singular values that are tiny compared with $\sigma_1$ as zero, much as `matrix_rank` does, though the default cutoff differs (`pinv` drops singular values up to $10^{-15}$ times $\sigma_1$).
+
+## Conditioning and numerical rank
+
+The condition number from P1.B8 and P1.B9 can now be written down. It is the ratio of the largest to the smallest stretch, **$\kappa(\mathbf{A})=\sigma_1/\sigma_n$** for a square $n\times n$ matrix (for any shape, the largest singular value over the smallest of the $\min(m,n)$ of them; if the smallest is $0$, $\kappa$ is infinite). The shear has $\kappa=2.618$, a rotation $\kappa=1$.
+
+Why do small singular values matter? Inverting divides by each $\sigma_i$: $\mathbf{A}^{-1}=\mathbf{V}\boldsymbol{\Sigma}^{-1}\mathbf{U}^\top$. Any noise in $\mathbf{b}$ along $\mathbf{u}_n$ is multiplied by $1/\sigma_n$, and if $\sigma_n$ is tiny that is a huge number. The nearly parallel basis of P1.B9, $\mathbf{C}=\begin{pmatrix}1&1\\0&0.001\end{pmatrix}$, has $\sigma_1\approx1.414$ and $\sigma_2\approx0.000707$, so $\kappa\approx2000$. With $\mathbf{b}=(3,1)$ the solution is $(-997,1000)$; changing $b_2$ by $0.001$ moves the answer to $(-998,1001)$, a change of $1$ in each weight from a change of $0.001$ in the data.
+
+**Numerical rank** is the count of singular values above a tolerance: `np.linalg.matrix_rank` uses (by default) $\sigma_{\max}\cdot\max(m,n)\cdot\varepsilon$, with $\varepsilon\approx2.2\times10^{-16}$ (P1.B7). For $\mathbf{M}$ that is about $1.1\times10^{-14}$, and the third singular value of $\mathbf{M}$ is far below it, so the rank is $2$. In real data the question is rarely "is this exactly zero" but "where do the singular values fall off", and a good cutoff is a modelling choice.
+
+Notice the contrast: to **approximate** $\mathbf{A}$ the small singular values are the ones to drop, but to **invert** $\mathbf{A}$ they are the dangerous ones, because their inverses are the largest. Ridge regression (P3.A6) is a gentler way to handle them than cutting them off.
+
+## PCA via the SVD
+
+Let $\mathbf{X}$ be an $N\times d$ data matrix whose columns have been **centred** (each column has mean $0$, P1.D7), with one row per example. Its sample covariance matrix is $\mathbf{C}=\tfrac1{N-1}\mathbf{X}^\top\mathbf{X}$ (some books divide by $N$ instead; then the numbers below change by that factor). If $\mathbf{X}=\mathbf{U}\boldsymbol{\Sigma}\mathbf{V}^\top$, then
+
+$$
+\mathbf{C}=\mathbf{V}\,\frac{\boldsymbol{\Sigma}^\top\boldsymbol{\Sigma}}{N-1}\,\mathbf{V}^\top
+$$
+
+So the **right singular vectors $\mathbf{v}_i$ are the principal directions** (the eigenvectors of the covariance matrix of P1.B12), and the **variance along $\mathbf{v}_i$ is $\sigma_i^2/(N-1)$**. The coordinates of the data along them are the columns of $\mathbf{X}\mathbf{V}=\mathbf{U}\boldsymbol{\Sigma}$. Keeping only the first $k$ is the best rank-$k$ approximation of the data (Eckart–Young), the idea of P3.C3.
+
+Example: four points $(-2,-1)$, $(1,2)$, $(1,-1)$, $(0,0)$ have mean $(0,0)$ and sample covariance $\begin{pmatrix}2&1\\1&2\end{pmatrix}$, the matrix of P1.B12. The SVD of the $4\times2$ matrix $\mathbf{X}$ has $\sigma_1=3$ and $\sigma_2=\sqrt3$, so the variances are $9/3=3$ and $3/3=1$: the eigenvalues $3$ and $1$ of P1.B12, along $(1,1)/\sqrt2$ and $(1,-1)/\sqrt2$ (up to sign). Why use the SVD rather than form $\mathbf{C}$ and take its eigenvectors? It works on $\mathbf{X}$ itself and so avoids squaring the condition number (P1.B11).
+
+## Try it in NumPy
+
+`np.linalg.svd(A)` returns three things: `U`, a **1-D array `S`** of singular values (largest first, not a matrix: use `np.diag(S)` to make $\boldsymbol{\Sigma}$), and **`Vh`, which is $\mathbf{V}^\top$** (so the right singular vector $\mathbf{v}_i$ is row `Vh[i]`, not a column). By default it returns the **full** SVD; pass `full_matrices=False` for the thin one. The signs of the singular vectors are arbitrary: your `U` and `Vh` may differ in sign from the numbers below (a column of `U` and the matching row of `Vh` flip together). `np.linalg.pinv(A)` is the pseudo-inverse, `np.linalg.norm(A, 2)` is $\sigma_1$, and `np.linalg.cond(A)` is $\sigma_1/\sigma_n$.
+
+<CodeRunner client:visible title="Try it: the SVD of the shear and the shapes" code={`
+import numpy as np
+np.set_printoptions(precision=4, suppress=True)
+
+A = np.array([[1.0, 1.0], [0.0, 1.0]])           # the shear
+U, S, Vh = np.linalg.svd(A)                        # S is a 1-D array; Vh is V transposed
+print("singular values:", S)
+print("U:")
+print(U)
+print("Vh (this is V^T):")
+print(Vh)
+print("rebuilt U S V^T equals A:", np.allclose(U @ np.diag(S) @ Vh, A))
+for i in range(2):
+    v, u = Vh[i], U[:, i]                          # row i of Vh is v_i; column i of U is u_i
+    print(f"A v{i+1} = {A @ v}   sigma{i+1} u{i+1} = {S[i] * u}")
+print("sigma squared:", S**2, "  eigenvalues of A^T A:", np.linalg.eigvalsh(A.T @ A)[::-1])
+print("product of sigmas:", round(S.prod(), 6), "  |det A|:", round(abs(np.linalg.det(A)), 6))
+print("norm(A, 2):", round(np.linalg.norm(A, 2), 4), "  cond(A):", round(np.linalg.cond(A), 4))
+
+T = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])  # the tall matrix A3 of P1.B9
+Uf, Sf, Vhf = np.linalg.svd(T)                      # full: U is 3x3
+Ut, St, Vht = np.linalg.svd(T, full_matrices=False) # thin: U is 3x2
+print("full shapes:", Uf.shape, Sf.shape, Vhf.shape)
+print("thin shapes:", Ut.shape, St.shape, Vht.shape)
+print("singular values of A3:", St, " sqrt(3) =", round(np.sqrt(3), 4))
+`} />
+
+What to expect:
+
+- The singular values are $1.618$ and $0.618$. The rebuilt $\mathbf{U}\boldsymbol{\Sigma}\mathbf{V}^\top$ equals $\mathbf{A}$ (`True`), and both lines `A v_i` and `sigma_i u_i` agree.
+- The $\sigma^2$ values $2.618$ and $0.382$ are the eigenvalues of $\mathbf{A}^\top\mathbf{A}$. The product of the $\sigma$'s is $1=|\det\mathbf{A}|$, `norm(A, 2)` is $1.618=\sigma_1$ and `cond` is $2.618$.
+- `U` and `Vh` on your machine may differ from the numbers in this lesson by signs (for example a column of `U` and the matching row of `Vh` both negated).
+- The shapes: full `(3, 3) (2,) (2, 2)` and thin `(3, 2) (2,) (2, 2)`. The singular values of $\mathbf{A}_3$ are $\sqrt3$ and $1$.
+
+The second cell does the low-rank approximation, the pseudo-inverse and conditioning.
+
+<CodeRunner client:visible title="Try it: low rank, pseudo-inverse and conditioning" code={`
+import numpy as np
+np.set_printoptions(precision=4, suppress=True)
+
+M = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]])   # the matrix of P1.B7
+U, S, Vh = np.linalg.svd(M)
+print("singular values:", S)
+k = 1
+Mk = (U[:, :k] * S[:k]) @ Vh[:k, :]                # keep the top k layers
+print("rank-1 approximation:")
+print(Mk)
+print("rank:", np.linalg.matrix_rank(Mk))
+print("2-norm error:", round(np.linalg.norm(M - Mk, 2), 4), " sigma_2:", round(S[1], 4))
+print("Frobenius error:", round(np.linalg.norm(M - Mk), 4), " sqrt(sigma_2^2 + sigma_3^2):", round(np.sqrt((S[1:] ** 2).sum()), 4))
+print("matrix_rank(M):", np.linalg.matrix_rank(M), " tolerance:", f"{S.max() * 3 * np.finfo(float).eps:.1e}")
+
+B = np.array([[1.0, 2.0], [1.0, 2.0], [1.0, 2.0]])  # the "same x" points of P1.B11
+y = np.array([1.0, 3.0, 2.0])
+Bp = np.linalg.pinv(B)
+print("pinv(B) =")
+print(Bp)
+print("pinv(B) @ y:", Bp @ y)
+print("lstsq      :", np.linalg.lstsq(B, y, rcond=None)[0])
+
+T = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])  # A3 again
+print("3 * pinv(A3) =")
+print(3 * np.linalg.pinv(T))
+print("equals (A^T A)^-1 A^T:", np.allclose(np.linalg.pinv(T), np.linalg.inv(T.T @ T) @ T.T))
+
+C = np.array([[1.0, 1.0], [0.0, 0.001]])            # nearly parallel columns (P1.B9)
+print("singular values of C:", np.linalg.svd(C)[1], " cond:", round(np.linalg.cond(C)))
+print("solve, b = (3, 1)      :", np.linalg.solve(C, [3.0, 1.0]))
+print("solve, b = (3, 1.001)  :", np.linalg.solve(C, [3.0, 1.001]))
+`} />
+
+- The singular values of $\mathbf{M}$ are about $16.848$, $1.068$ and a number that prints as `0.` (really about $10^{-16}$). The rank-1 approximation matches the matrix shown earlier, has rank $1$, and both error lines equal $\sigma_2=1.0684$. `matrix_rank(M)` is $2$ and the tolerance is about $1.1\times10^{-14}$ (the exact digits can differ between machines).
+- `pinv(B)` has rows with entries $0.0667$ and $0.1333$ ($=1/15$ and $2/15$), `pinv(B) @ y` and `lstsq` both give $(0.4,0.8)$.
+- `3 * pinv(A3)` shows the left inverse of P1.B9 (a zero entry may print as `-0.`), and `allclose` prints `True`.
+- `C` has singular values $1.4142$ and about $0.0007$ and condition number about $2000$. The two solves return $(-997,1000)$ and $(-998,1001)$, up to rounding in the last printed digits.
+
+## Where you will meet it next
+
+- **PCA (P3.C3).** The SVD of the centred data matrix, above.
+- **LoRA and low-rank fine-tuning (P10.E3).** A weight update restricted to rank $r$.
+- **Recommender systems (P11.3).** A table of user ratings is approximated by a product of two thin matrices (user features times item features). Real systems have **missing** ratings, so they fit the factors to the known entries instead of computing a plain SVD of the table, but the low-rank idea is the same.
+- **Model compression (P11.8).** A big weight matrix can be replaced by two thin factors, one of several compression ideas.
+- **Linear regression and least squares (P3.A2).** NumPy's `lstsq` is computed from the SVD, and that is how it copes with dependent features (P1.B11).
+- **Exploding gradients (P4.16).** $\lVert\mathbf{W}\mathbf{x}\rVert\le\sigma_1\lVert\mathbf{x}\rVert$ for every $\mathbf{x}$, so $\sigma_1$ (the 2-norm, or spectral norm) is the most a layer can stretch a vector. Keeping it near $1$ is one way to keep signals and gradients stable.
+- **Tensors and shapes (P1.B14)** and **the map of linear algebra in a neural network (P1.B15)** come next.
+
+<GoDeeper title="The four subspaces and the SVD">
+
+The SVD gives orthonormal bases for all four fundamental subspaces of an $m\times n$ matrix of rank $r$. $\mathbf{v}_1,\dots,\mathbf{v}_r$ span the **row space**, $\mathbf{v}_{r+1},\dots,\mathbf{v}_n$ span the **null space** ($\mathbf{A}\mathbf{v}_i=\mathbf{0}$), $\mathbf{u}_1,\dots,\mathbf{u}_r$ span the **column space**, and $\mathbf{u}_{r+1},\dots,\mathbf{u}_m$ span the null space of $\mathbf{A}^\top$. The matrix is an invertible map from the row space to the column space (stretching $\mathbf{v}_i$ to $\sigma_i\mathbf{u}_i$) and sends the null space to zero. The pseudo-inverse runs the invertible part backwards and sends the null space of $\mathbf{A}^\top$ to zero.
+
+</GoDeeper>
+
+<GoDeeper title="Ridge regression as a soft cut-off of small singular values">
+
+For $\mathbf{X}=\mathbf{U}\boldsymbol{\Sigma}\mathbf{V}^\top$, ridge regression with penalty $\lambda>0$ (P3.A6) has the solution $\mathbf{w}=\mathbf{V}\,\mathrm{diag}\!\left(\tfrac{\sigma_i}{\sigma_i^2+\lambda}\right)\mathbf{U}^\top\mathbf{y}$. Compare with the pseudo-inverse, which uses $1/\sigma_i$: for a large $\sigma_i$ the two factors are almost equal, but for a tiny $\sigma_i$ the ridge factor is near $\sigma_i/\lambda$ (small) instead of the huge $1/\sigma_i$. So ridge turns the sharp "keep or drop" of the pseudo-inverse into a smooth shrinking of the directions with small singular values.
+
+</GoDeeper>
+
+## Common mistakes
+
+<Misconception>
+“Singular values are the same as eigenvalues.” Only for symmetric positive semi-definite matrices. The shear has eigenvalues $1,1$ and singular values $1.618,0.618$; a non-square matrix has no eigenvalues at all.
+</Misconception>
+
+<Misconception>
+“The SVD needs a square or symmetric matrix.” It exists for every real matrix of any shape. That is its advantage over the eigen-decomposition.
+</Misconception>
+
+<Misconception>
+“`np.linalg.svd` returns $\mathbf{V}$.” It returns `Vh`, which is $\mathbf{V}^\top$, and `S` is a 1-D array, not the matrix $\boldsymbol{\Sigma}$. Writing `U @ S @ Vh` fails or gives nonsense; use `U @ np.diag(S) @ Vh` (thin shapes) or put `S` in a matrix of the right shape.
+</Misconception>
+
+<Misconception>
+“The singular vectors are unique.” The singular values are, but each pair $\mathbf{u}_i,\mathbf{v}_i$ can be flipped together, and when two singular values are equal any perpendicular pair in their plane works (a circle has no longest axis). Never rely on a particular sign.
+</Misconception>
+
+<Misconception>
+“A low-rank approximation always saves space.” It needs $k(m+n+1)$ numbers, so it only saves when $k<mn/(m+n+1)$. The widget at $k=32$ for the $64\times64$ picture stores more numbers than the original.
+</Misconception>
+
+<Misconception>
+“Small singular values are unimportant.” Small compared with the first ones, they add little to the matrix itself, so they can be dropped when **approximating**. But when you **invert** the matrix they become the largest numbers $1/\sigma_i$, so they decide how unstable a solution is.
+</Misconception>
+
+<Quiz questions={[
+  {
+    q: 'The shear $\\begin{pmatrix}1&1\\\\0&1\\end{pmatrix}$ has eigenvalues $1$ and $1$. What is the largest factor by which it can stretch a vector?',
+    options: ['About $1.618$, its largest singular value', '$1$, because both eigenvalues are $1$', '$\\sqrt2\\approx1.41$, the length of the first row', 'About $0.618$, its smallest singular value'],
+    answer: 0,
+    explain: 'The largest stretch of a matrix over all directions is its largest singular value, $\\tfrac12(1+\\sqrt5)\\approx1.618$. The eigenvalues $1,1$ only describe the one direction that stays on its own line. For example $(1,1)/\\sqrt2$ has length $1$ and goes to $(2,1)/\\sqrt2$, of length about $1.58$, so the largest stretch is more than $1$. The length of a row is not a stretch factor, and $0.618$ is the smallest stretch, not the largest.',
+  },
+  {
+    q: 'A real $5\\times3$ matrix has rank $3$. What are the shapes of $\\mathbf{U}$, $\\boldsymbol{\\Sigma}$ and $\\mathbf{V}$ in its **thin** (economy) SVD?',
+    options: ['$\\mathbf{U}$ is $5\\times3$, $\\boldsymbol{\\Sigma}$ is $3\\times3$, $\\mathbf{V}$ is $3\\times3$', '$\\mathbf{U}$ is $5\\times5$, $\\boldsymbol{\\Sigma}$ is $5\\times3$, $\\mathbf{V}$ is $3\\times3$', '$\\mathbf{U}$ is $3\\times3$, $\\boldsymbol{\\Sigma}$ is $3\\times3$, $\\mathbf{V}$ is $5\\times3$', '$\\mathbf{U}$ is $5\\times1$, $\\boldsymbol{\\Sigma}$ is $1\\times1$, $\\mathbf{V}$ is $3\\times1$'],
+    answer: 0,
+    explain: 'The thin SVD keeps $\\min(m,n)=3$ singular values: $\\mathbf{U}$ is $m\\times3$, $\\boldsymbol{\\Sigma}$ is $3\\times3$ and $\\mathbf{V}$ is $n\\times3$ with $n=3$. The option with a $5\\times5$ $\\mathbf{U}$ and a $5\\times3$ $\\boldsymbol{\\Sigma}$ describes the full SVD. The third swaps the roles of $\\mathbf{U}$ and $\\mathbf{V}$ (the left vectors live in the output space of dimension $5$). The last keeps one singular value, which is the shape of a rank-1 approximation.',
+  },
+  {
+    q: 'A matrix has singular values $5$, $2$ and $1$. The best rank-1 approximation of it (the top layer) has what error in the Frobenius norm?',
+    options: ['$\\sqrt5\\approx2.24$', '$2$', '$1$', '$\\sqrt{30}\\approx5.48$'],
+    answer: 0,
+    explain: 'By Eckart–Young the Frobenius error is the square root of the sum of the squares of the singular values that are dropped: $\\sqrt{2^2+1^2}=\\sqrt5$. The value $2$ is the error in the 2-norm, $\\sigma_2$, not the Frobenius norm. The value $1$ is only $\\sigma_3$, and $\\sqrt{30}=\\sqrt{25+4+1}$ is the size of the whole matrix, not the error.',
+  },
+  {
+    q: 'The equation $c+2m=2$ has many solutions $(c,m)$ for the least-squares problem with the matrix $\\mathbf{B}$ of this lesson. Which one does the pseudo-inverse $\\mathbf{B}^+\\mathbf{y}$ pick?',
+    options: ['$(0.4,\\,0.8)$, the shortest', '$(2,\\,0)$', '$(0,\\,1)$', '$(1,\\,0.5)$'],
+    answer: 0,
+    explain: 'All four options satisfy $c+2m=2$ (for $(1,0.5)$: $1+1=2$), so all fit equally well. The pseudo-inverse chooses the one of smallest length. The lengths are $0.894$ for $(0.4,0.8)$, $2$ for $(2,0)$, $1$ for $(0,1)$ and $1.118$ for $(1,0.5)$.',
+  },
+  {
+    q: 'A square matrix has singular values $100$ and $0.01$. What is its condition number, and what does it mean?',
+    options: ['$10^4$: a badly conditioned matrix, where relative errors in the data can be magnified by up to about $10^4$ in the solution', '$10^2$: the largest stretch, which is not a ratio', '$0.0001$: the matrix is very well conditioned', '$100.01$: the sum of the singular values'],
+    answer: 0,
+    explain: 'The condition number is the largest singular value over the smallest, $100/0.01=10^4$. A value this large means the matrix is badly conditioned: a small relative error in the data can become a relative error up to about $10^4$ times larger in the solution (P1.B9). The value $10^2$ is just the largest singular value, not a ratio. $0.0001$ is the inverse ratio and would be below $1$, which the condition number never is. The sum is not a measure of conditioning.',
+  },
+  {
+    q: 'A real $2\\times2$ matrix has singular values $2$ and $2$. What is it?',
+    options: ['$2$ times a rotation or a reflection', 'A shear', 'A projection', 'The zero matrix'],
+    answer: 0,
+    explain: 'Equal singular values mean the unit circle goes to a circle of radius $2$, so every vector is stretched by the same factor $2$ and angles are kept: the matrix is $2$ times an orthogonal matrix. A shear has two different singular values, a projection has a zero one, and the zero matrix has both equal to $0$.',
+  },
+  {
+    q: 'A data matrix $\\mathbf{X}$ with $N=101$ rows has centred columns, and its first singular value is $\\sigma_1=50$. Using the sample covariance with $N-1$ in the denominator, what is the variance of the data along the first principal direction?',
+    options: ['$\\sigma_1^2/(N-1)=25$', '$\\sigma_1=50$', '$\\sigma_1/(N-1)=0.5$', '$\\sigma_1^2\\cdot(N-1)=250{,}000$'],
+    answer: 0,
+    explain: 'With $\\mathbf{C}=\\mathbf{X}^\\top\\mathbf{X}/(N-1)=\\mathbf{V}(\\boldsymbol{\\Sigma}^2/(N-1))\\mathbf{V}^\\top$, the variance along $\\mathbf{v}_1$ is $\\sigma_1^2/(N-1)=2500/100=25$. The singular value itself is not a variance, dividing it without squaring is wrong, and multiplying by $N-1$ goes the wrong way.',
+  },
+]} />
+
+## Exercises
+
+1. Find the singular values of $\begin{pmatrix}3&0\\0&-4\end{pmatrix}$ and say what the minus sign becomes. <Answer>The matrix stretches the axes by $3$ and $4$ and flips the second one. $\mathbf{A}^\top\mathbf{A}=\mathrm{diag}(9,16)$, so $\sigma=4$ and $3$ (sorted). The minus sign is moved into $\mathbf{U}$ (or $\mathbf{V}$) as a reflection, so $\det=-12<0$ and $\sigma_1\sigma_2=12=|\det|$. The eigenvalues are $3$ and $-4$ and the singular values are their absolute values.</Answer>
+2. Find the singular values of $\begin{pmatrix}1&2\\1&2\end{pmatrix}$ and its rank, and say where $\mathbf{v}_2$ points. <Answer>$\mathbf{A}^\top\mathbf{A}=\begin{pmatrix}2&4\\4&8\end{pmatrix}$ has trace $10$ and determinant $0$, so eigenvalues $10$ and $0$ and $\sigma=\sqrt{10}\approx3.162$ and $0$. The rank is $1$. $\mathbf{v}_2$ is the direction squashed to the origin: $\mathbf{A}(2,-1)=(0,0)$, so $\mathbf{v}_2=(2,-1)/\sqrt5$ up to sign.</Answer>
+3. A $2\times2$ matrix has singular values $5$ and $3$. Give $\lvert\det\mathbf{A}\rvert$, $\lVert\mathbf{A}\rVert_2$, $\kappa(\mathbf{A})$ and the singular values of $\mathbf{A}^{-1}$. <Answer>$\lvert\det\rvert=5\cdot3=15$, $\lVert\mathbf{A}\rVert_2=\sigma_1=5$, $\kappa=5/3\approx1.67$. $\mathbf{A}^{-1}=\mathbf{V}\boldsymbol{\Sigma}^{-1}\mathbf{U}^\top$ has singular values $1/3$ and $1/5$, so its largest is $1/\sigma_2=1/3$.</Answer>
+4. Find an SVD of $\mathbf{A}=\begin{pmatrix}0&2\\1&0\end{pmatrix}$ by the recipe. <Answer>$\mathbf{A}^\top\mathbf{A}=\mathrm{diag}(1,4)$, so the eigenvalues are $4$ (eigenvector $(0,1)$) and $1$ (eigenvector $(1,0)$): $\sigma_1=2$, $\mathbf{v}_1=(0,1)$ and $\sigma_2=1$, $\mathbf{v}_2=(1,0)$. Then $\mathbf{u}_1=\mathbf{A}\mathbf{v}_1/\sigma_1=(2,0)/2=(1,0)$ and $\mathbf{u}_2=\mathbf{A}\mathbf{v}_2/\sigma_2=(0,1)$. It swaps the axes while stretching one by $2$. (The eigenvalues of $\mathbf{A}$ itself are $\pm\sqrt2$, not the singular values.)</Answer>
+5. A $200\times100$ matrix is approximated with rank $5$. How many numbers are stored, against the original, and up to which $k$ does the approximation save space? <Answer>$5\cdot(200+100+1)=1505$ against $20{,}000$ (about $7.5\%$). It saves space while $k<20000/301\approx66.4$, so for $k\le66$.</Answer>
+6. Find the pseudo-inverse of the column vector $\mathbf{a}=\begin{pmatrix}3\\4\end{pmatrix}$ (a $2\times1$ matrix) and use it to solve $\mathbf{a}x\approx\mathbf{b}$ for $\mathbf{b}=(1,2)$ in the least-squares sense. <Answer>The only singular value is $\lVert\mathbf{a}\rVert=5$, with $\mathbf{u}_1=(3,4)/5$ and $\mathbf{v}_1=(1)$. So $\mathbf{a}^+=\tfrac15\cdot\tfrac15(3,4)=\tfrac1{25}(3,4)$, a $1\times2$ matrix. Then $x=\mathbf{a}^+\mathbf{b}=(3+8)/25=0.44$. This is also $(\mathbf{a}^\top\mathbf{a})^{-1}\mathbf{a}^\top\mathbf{b}=11/25$, since the one column is independent.</Answer>
+7. Show that for any real matrix $\mathbf{A}$ and unit vector $\mathbf{v}$, $\lVert\mathbf{A}\mathbf{v}\rVert^2=\mathbf{v}^\top\mathbf{A}^\top\mathbf{A}\mathbf{v}$, and use it to say why $\sigma_1^2$ is the largest eigenvalue of $\mathbf{A}^\top\mathbf{A}$. <Answer>$\lVert\mathbf{A}\mathbf{v}\rVert^2=(\mathbf{A}\mathbf{v})^\top(\mathbf{A}\mathbf{v})=\mathbf{v}^\top\mathbf{A}^\top\mathbf{A}\mathbf{v}$. For a symmetric matrix such as $\mathbf{A}^\top\mathbf{A}$ this is largest, over unit $\mathbf{v}$, along the eigenvector of its largest eigenvalue, where it equals that eigenvalue (P1.B12, covariance and PCA). So the largest stretch squared, $\sigma_1^2$, is the largest eigenvalue of $\mathbf{A}^\top\mathbf{A}$.</Answer>
+8. Give the eigenvalues and the singular values of $\begin{pmatrix}0&1\\0&0\end{pmatrix}$. <Answer>It is triangular, so the eigenvalues are the diagonal entries, $0$ and $0$. But $\mathbf{A}^\top\mathbf{A}=\mathrm{diag}(0,1)$, so the singular values are $1$ and $0$: the matrix sends $(0,1)$ to $(1,0)$, a stretch of $1$. The eigenvalues say nothing about this stretch.</Answer>
+9. Predict the shapes `np.linalg.svd(np.ones((5, 3)), full_matrices=False)` returns, then check with code. <Answer>`U` is $5\times3$ `(5, 3)`, `S` is `(3,)` and `Vh` is `(3, 3)`. The matrix has rank $1$, so only the first value of `S` is clearly non-zero (it is $\sqrt{15}\approx3.873$) and the other two are zero up to rounding (around $10^{-16}$, or exactly $0$).</Answer>
+10. For the four-point data of the PCA section, what are the principal directions and the variances, from the singular values $3$ and $\sqrt3$? <Answer>The variances are $\sigma_i^2/(N-1)$ with $N=4$: $9/3=3$ along $(1,1)/\sqrt2$ and $3/3=1$ along $(1,-1)/\sqrt2$ (signs are arbitrary). Their sum $4$ is the trace of the covariance matrix, the total variance.</Answer>

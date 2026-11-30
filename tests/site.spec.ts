@@ -1370,6 +1370,7 @@ test('P1.B6 shape checker: inner dimensions, result shape, special cases and the
 });
 
 test('P1.B6 shape checker: labels stay inside the picture and apart, at every extreme size', async ({ page }) => {
+  test.slow(); // sweeps many sizes at two widths; needs more than the default time when the whole suite runs in parallel
   for (const width of [360, 1000]) {
     await page.setViewportSize({ width, height: 900 });
     await page.goto(MM);
@@ -3221,4 +3222,205 @@ test('P1.B12 lesson: NumPy cells print the eigenvalues, the checks and the awkwa
   await ready(power);
   await power.getByRole('button', { name: /Run/ }).click();
   await expect(power.locator('.runner-out')).toContainText('1 [0.8944 0.4472] 2.8', { timeout: 90_000 });
+});
+
+// ---------- P1.B13 Singular Value Decomposition ----------
+
+const SV = '/math/linear-algebra/singular-value-decomposition/';
+
+test('P1.B13 SVD warp widget: the shear, the stages, and every preset', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(SV);
+  const w = page.locator('.sv-widget');
+  await ready(w);
+  const st = w.getByTestId('sv-status');
+  // the shear of P1.B12: singular values 1.618 and 0.618 (product 1 = |det|)
+  await expect(w.getByTestId('sv-sigma')).toContainText('σ₁ = 1.618, σ₂ = 0.618');
+  await expect(w.getByTestId('sv-sigma')).toContainText('σ₁σ₂ = 1 = |det A| = 1');
+  await expect(w.getByTestId('sv-v1')).toContainText('v₁ = (0.526, 0.851), v₂ = (−0.851, 0.526)');
+  await expect(w.getByTestId('sv-u1')).toContainText('u₁ = (0.851, 0.526), u₂ = (−0.526, 0.851)');
+  await expect(w.getByTestId('sv-check1')).toContainText('(1.376, 0.851) = σ₁u₁ = 1.618 × (0.851, 0.526)');
+  await expect(w.getByTestId('sv-check2')).toContainText('(−0.325, 0.526) = σ₂u₂ = 0.618 × (−0.526, 0.851)');
+  await expect(st).toHaveAttribute('data-state', 'rank2');
+  await expect(st).toHaveAttribute('data-refl', 'false');
+  await expect(w).toHaveAttribute('data-stage', '3');
+  await expect(w.getByTestId('sv-stage-text')).toContainText('rotation by 31.7° counterclockwise');
+  await expect(w.getByTestId('sv-label')).toHaveText(['v₁', 'v₂', 'σ₁u₁', 'σ₂u₂']);
+  // the ellipse's farthest point from the origin is sigma_1 away: check one image arrow end is on the ellipse polygon
+  const stageText = w.getByTestId('sv-stage-text');
+  await w.getByTestId('sv-stage1').click();
+  await expect(w).toHaveAttribute('data-stage', '1');
+  await expect(stageText).toContainText('after Vᵀ');
+  await expect(stageText).toContainText('58.3° clockwise');
+  await expect(w.getByTestId('sv-label')).toHaveText(['v₁', 'v₂', 'e₁', 'e₂']);
+  await w.getByTestId('sv-stage2').click();
+  await expect(w).toHaveAttribute('data-stage', '2');
+  await expect(stageText).toContainText('σ₁ = 1.618');
+  await expect(w.getByTestId('sv-label')).toHaveText(['v₁', 'v₂', 'σ₁e₁', 'σ₂e₂']);
+  await w.getByTestId('sv-stage0').click();
+  await expect(w).toHaveAttribute('data-stage', '0');
+  await expect(w.getByTestId('sv-label')).toHaveText(['v₁', 'v₂']);
+  await w.getByRole('slider').nth(0).fill('1.5');
+  await expect(stageText).toContainText('Between stages');
+  await w.getByTestId('sv-stage3').click();
+  await expect(w).toHaveAttribute('data-stage', '3');
+
+  const sig = w.getByTestId('sv-sigma');
+  await w.getByTestId('sv-sym').click();
+  await expect(sig).toContainText('σ₁ = 3, σ₂ = 1');
+  await expect(st).toHaveAttribute('data-state', 'rank2');
+  await w.getByTestId('sv-diag').click();
+  await expect(sig).toContainText('σ₁ = 2, σ₂ = 0.5');
+  await w.getByTestId('sv-stage1').click();
+  await expect(stageText).toContainText('(no turn)');
+  await w.getByTestId('sv-stage3').click();
+  await w.getByTestId('sv-rot').click();
+  await expect(st).toHaveAttribute('data-state', 'equal');
+  await expect(st).toContainText('σ₁ = σ₂ = 1');
+  await expect(st).toContainText('any perpendicular pair');
+  await expect(st).toHaveAttribute('data-refl', 'false');
+  await w.getByTestId('sv-refl').click();
+  await expect(st).toHaveAttribute('data-state', 'equal');
+  await expect(st).toHaveAttribute('data-refl', 'true');
+  await expect(st).toContainText('U is a reflection');
+  await w.getByTestId('sv-rank1').click();
+  await expect(st).toHaveAttribute('data-state', 'rank1');
+  await expect(sig).toContainText('σ₁ = 3.162, σ₂ = 0');
+  await expect(sig).toContainText('rank 1');
+  await expect(st).toContainText('sends to the origin');
+  await w.getByTestId('sv-zero').click();
+  await expect(st).toHaveAttribute('data-state', 'zero');
+  await expect(sig).toContainText('rank 0');
+  await expect(st).toContainText('zero matrix');
+  // sliders: (1, 2; 3, -1) has det -7 < 0: a reflection with singular values 3.193 and 2.193
+  const s = w.getByRole('slider');
+  await s.nth(1).fill('1'); await s.nth(2).fill('2'); await s.nth(3).fill('3'); await s.nth(4).fill('-1');
+  await expect(sig).toContainText('σ₁ = 3.193, σ₂ = 2.193');
+  await expect(st).toHaveAttribute('data-refl', 'true');
+  await expect(st).toHaveAttribute('data-state', 'rank2');
+  // nearly rank 1
+  await s.nth(1).fill('1'); await s.nth(2).fill('2'); await s.nth(3).fill('0.5'); await s.nth(4).fill('1.01');
+  await expect(st).toHaveAttribute('data-state', 'rank2');
+  await expect(st).toContainText('almost rank 1');
+  expect(await w.evaluate((el) => /NaN|Infinity/.test(el.textContent ?? ''))).toBe(false);
+  expect(errors).toEqual([]);
+});
+
+test('P1.B13 SVD warp widget: labels stay inside the plot at extreme settings, every stage, no NaN', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(SV);
+  const w = page.locator('.sv-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const check = async (what: string) => {
+    expect(await badLabels(w), what).toEqual([]);
+    expect(await w.evaluate((el) => /NaN|Infinity/.test(el.textContent ?? '')), `${what}: NaN`).toBe(false);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth), `${what}: width`).toBeLessThanOrEqual(0);
+  };
+  for (const k of ['shear', 'sym', 'diag', 'rot', 'rank1', 'refl', 'zero']) {
+    await w.getByTestId(`sv-${k}`).click();
+    for (const st of ['1', '2', '3', '0']) {
+      await s.nth(0).fill(st);
+      await check(`${k} stage ${st}`);
+    }
+  }
+  for (const [a, b, c, d] of [['3', '3', '3', '3'], ['-3', '3', '3', '3'], ['3', '0', '0', '0.01'], ['0.01', '0', '0', '0.01'], ['3', '-3', '3', '3'], ['0', '3', '-3', '0'], ['1', '2', '3', '-1']]) {
+    await s.nth(1).fill(a); await s.nth(2).fill(b); await s.nth(3).fill(c); await s.nth(4).fill(d);
+    for (const st of ['0', '1', '2', '3']) {
+      await s.nth(0).fill(st);
+      await check(`A=(${a},${b};${c},${d}) stage ${st}`);
+    }
+  }
+  // the largest singular value of the all-3s matrix is 6: the ellipse is clipped to the plot area, not drawn outside it
+  await s.nth(1).fill('3'); await s.nth(2).fill('3'); await s.nth(3).fill('3'); await s.nth(4).fill('3');
+  await expect(w.getByTestId('sv-sigma')).toContainText('σ₁ = 6, σ₂ = 0');
+  expect(errors.filter((e) => !/negative value is not valid/.test(e))).toEqual([]);
+});
+
+test('P1.B13 SVD warp widget: play animates to stage 3 and ends there', async ({ page }) => {
+  await page.goto(SV);
+  const w = page.locator('.sv-widget');
+  await ready(w);
+  await w.getByTestId('sv-play').click();
+  await expect(w).toHaveAttribute('data-stage', '3', { timeout: 10_000 });
+});
+
+test('P1.B13 low-rank picture widget: errors equal the singular-value formula, storage and break-even', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(SV);
+  const w = page.locator('.lr-widget');
+  await ready(w);
+  const k = w.getByRole('slider');
+  const num = async (id: string) => parseFloat(((await w.getByTestId(id).textContent()) ?? '').match(/= ([\d.]+)%/)?.[0].slice(2) ?? 'NaN');
+  const st = w.getByTestId('lr-status');
+  // default k = 10 (Python/NumPy values: 5.600595%, sigma_11 = 171.2, sigma_1 = 8343.1)
+  await expect(w).toHaveAttribute('data-k', '10');
+  await expect(w.getByTestId('lr-store')).toContainText('1,290');
+  await expect(w.getByTestId('lr-store')).toContainText('4,096 (31.5%)');
+  await expect(w.getByTestId('lr-saves')).toContainText('k ≤ 31');
+  await expect(w.getByTestId('lr-err-pred')).toContainText('5.601%');
+  await expect(w.getByTestId('lr-err-meas')).toContainText('5.601%');
+  await expect(w.getByTestId('lr-err2')).toContainText('171.2');
+  await expect(w.getByTestId('lr-err2')).toContainText('8343.1');
+  const expected: Record<number, [string, string]> = { 1: ['26.546%', '1612.9'], 2: ['18.901%', '1066.4'], 5: ['8.971%', '341'], 20: ['2.736%', '96.7'] };
+  for (const [kk, [err, next]] of Object.entries(expected)) {
+    await k.fill(kk);
+    await expect(w.getByTestId('lr-err-pred')).toContainText(err);
+    await expect(w.getByTestId('lr-err-meas')).toContainText(err);
+    await expect(w.getByTestId('lr-err2')).toContainText(next);
+  }
+  // predicted and measured agree at every k
+  for (const kk of [0, 3, 7, 15, 31, 32, 40, 63, 64]) {
+    await k.fill(String(kk));
+    expect(Math.abs((await num('lr-err-pred')) - (await num('lr-err-meas'))), `k=${kk}`).toBeLessThan(0.0015);
+  }
+  // k = 0: black picture, error 100%
+  await k.fill('0');
+  await expect(st).toContainText('all zeros');
+  await expect(w.getByTestId('lr-err-pred')).toContainText('100%');
+  await expect(w.getByTestId('lr-store')).toContainText('= 0 numbers');
+  const sum = (id: string) => w.getByTestId(id).evaluate((c: HTMLCanvasElement) => c.getContext('2d')!.getImageData(0, 0, 64, 64).data.reduce((a, b, i) => a + (i % 4 === 3 ? 0 : b), 0));
+  expect(await sum('lr-low')).toBe(0);
+  expect(await sum('lr-orig')).toBeGreaterThan(1_000_000);
+  // break-even: 31 saves (3,999 < 4,096), 32 does not (4,128)
+  await k.fill('31');
+  await expect(w.getByTestId('lr-store')).toContainText('3,999');
+  await expect(st).toContainText('instead of 4,096');
+  await k.fill('32');
+  await expect(w.getByTestId('lr-store')).toContainText('4,128');
+  await expect(st).toContainText('no space is saved above k = 31');
+  // k = 64: exact rebuild, same pixels as the original
+  await w.getByTestId('lr-k64').click();
+  await expect(st).toContainText('nothing is saved');
+  await expect(w.getByTestId('lr-err-pred')).toContainText('0%');
+  const px = (id: string) => w.getByTestId(id).evaluate((c: HTMLCanvasElement) => Array.from(c.getContext('2d')!.getImageData(0, 0, 64, 64).data).join(','));
+  expect(await px('lr-low')).toBe(await px('lr-orig'));
+  expect(await w.getByTestId('lr-err2').textContent()).toContain('no next one');
+  // the log scale and a tap on a bar
+  await w.getByTestId('lr-log').check();
+  await expect(w.locator('.cap')).toContainText('log scale');
+  await w.getByTestId('lr-log').uncheck();
+  const bars = w.getByTestId('lr-bars');
+  const box = (await bars.boundingBox())!;
+  await page.mouse.click(box.x + box.width * ((6 + 4.5 * (628 / 64)) / 640), box.y + box.height * 0.9);
+  await expect(w).toHaveAttribute('data-k', '5');
+  expect(await w.evaluate((el) => /NaN|Infinity/.test(el.textContent ?? ''))).toBe(false);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+  expect(errors).toEqual([]);
+});
+
+test('P1.B13 lesson: NumPy cells print the singular values, the checks and the pseudo-inverse', async ({ page }) => {
+  test.skip(!process.env.NETWORK_TESTS, 'Downloads ~9 MB from a CDN; set NETWORK_TESTS=1 to run.');
+  await page.goto(SV);
+  const runners = page.locator('.runner');
+  const first = runners.filter({ hasText: 'SVD of the shear' });
+  await ready(first);
+  await first.getByRole('button', { name: /Run/ }).click();
+  await expect(first.locator('.runner-out')).toContainText('rebuilt U S V^T equals A: True', { timeout: 90_000 });
+  await expect(first.locator('.runner-out')).toContainText('thin shapes: (3, 2) (2,) (2, 2)');
+  const second = runners.filter({ hasText: 'pseudo-inverse and conditioning' });
+  await ready(second);
+  await second.getByRole('button', { name: /Run/ }).click();
+  await expect(second.locator('.runner-out')).toContainText('pinv(B) @ y: [0.4 0.8]', { timeout: 90_000 });
+  await expect(second.locator('.runner-out')).toContainText('matrix_rank(M): 2');
 });

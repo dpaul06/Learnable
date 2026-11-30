@@ -86,7 +86,7 @@
 <div class="plot" bind:clientWidth={width}>
   <svg bind:this={svg} viewBox={`0 0 ${width} ${height}`} width="100%" {height} role="img" aria-label={label}>
     <defs>
-      <clipPath id={`clip-${width}-${height}`}><rect x={box.left} y={box.top} width={box.right - box.left} height={box.bottom - box.top} /></clipPath>
+      <clipPath id={`clip-${width}-${height}`}><rect x={box.left} y={box.top} width={Math.max(0, box.right - box.left)} height={Math.max(0, box.bottom - box.top)} /></clipPath>
     </defs>
     {#if grid}
       <g class="grid">
