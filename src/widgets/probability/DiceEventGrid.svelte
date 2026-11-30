@@ -128,7 +128,7 @@
     <span class="full" data-testid="view">Highlighted, “{V.words}” ({V.math}): {nView} outcomes, P = {pr(nView)}.{#if view === 'notA'} This equals 1 − P(A) = 1 − {nA}/36.{/if}</span>
   </div>
   <div class="status" class:good={nAnd === 0} aria-live="polite" data-testid="disjoint">
-    {#if nAnd === 0}No outcome is in both A and B: the events are mutually exclusive (disjoint), so P(A or B) = P(A) + P(B) exactly.
+    {#if nAnd === 0}No outcome is in both A and B: the events are mutually exclusive (disjoint), so P(A or B) = P(A) + P(B) exactly.{#if nA === 0 || nB === 0} (An empty event is mutually exclusive with every event.){/if}
     {:else}{nAnd} outcome{nAnd === 1 ? ' is' : 's are'} in both A and B, so adding P(A) and P(B) counts {nAnd === 1 ? 'it' : 'them'} twice. Subtract the overlap once.{/if}
   </div>
 </div>
