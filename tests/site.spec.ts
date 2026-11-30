@@ -249,3 +249,58 @@ test('P0.3 kinds tabs switch by keyboard and the which-kind game gives feedback'
   await g.getByRole('button', { name: 'Supervised', exact: true }).click();
   await expect(g.getByTestId('score')).toContainText('Solved 2 of 8 (1 on the first try)');
 });
+
+test('P0.4 notebook-state widget keeps hidden state and the chooser changes its advice', async ({ page }) => {
+  await page.goto('/start/your-toolkit/');
+  const n = page.locator('.nb-widget');
+  await ready(n);
+  await expect(n.getByTestId('x')).toHaveText('x does not exist yet');
+  await n.getByRole('button', { name: /Run cell 3/ }).click();
+  await expect(n.getByTestId('out-3')).toContainText('NameError');
+  await n.getByRole('button', { name: /Run cell 1/ }).click();
+  await n.getByRole('button', { name: /Run cell 2/ }).click();
+  await n.getByRole('button', { name: /Run cell 2/ }).click();
+  await expect(n.getByTestId('x')).toHaveText('x = 200');
+  await n.getByRole('button', { name: /Run cell 3/ }).click();
+  await expect(n.getByTestId('out-3')).toHaveText('200');
+  await n.getByTestId('runall').click();
+  await expect(n.getByTestId('x')).toHaveText('x = 20');
+  await expect(n.getByTestId('history')).toHaveText('1, 2, 3');
+  await n.getByTestId('restart').click();
+  await expect(n.getByTestId('x')).toHaveText('x does not exist yet');
+
+  const r = page.locator('.widget').filter({ hasText: 'What do you have?' });
+  await ready(r);
+  await expect(r.getByTestId('start')).toContainText('no account and no install');
+  await r.getByRole('radio', { name: /computer with a GPU/ }).check();
+  await expect(r.getByTestId('start')).toContainText('A GPU is a bonus');
+});
+
+test('P0.4 first cells run in the browser; state is not shared between cells', async ({ page }) => {
+  test.skip(!process.env.NETWORK_TESTS, 'Downloads ~9 MB of Python from a CDN; set NETWORK_TESTS=1 to run.');
+  test.setTimeout(120000);
+  await page.goto('/start/your-toolkit/');
+  const first = page.locator('.runner').filter({ hasText: 'Your first cell' }).first();
+  await ready(first);
+  await first.getByRole('button', { name: /Run/ }).click();
+  await expect(first.locator('.runner-out')).toContainText('Total: 12', { timeout: 90000 });
+  await expect(first.locator('.runner-out')).toContainText('Average of 2, 4 and 9: 5.0');
+  const np = page.locator('.runner').filter({ hasText: 'Your first NumPy array' }).first();
+  await ready(np);
+  await np.getByRole('button', { name: /Run/ }).click();
+  await expect(np.locator('.runner-out')).toContainText('[10 20 30]', { timeout: 90000 });
+  await expect(np.locator('.runner-out')).toContainText('shape: (3,)');
+  const a = page.locator('.runner').filter({ hasText: 'Cell A: make x' }).first();
+  await ready(a);
+  await a.getByRole('button', { name: /Run/ }).click();
+  await expect(a.locator('.runner-out')).toContainText('x is 5');
+  const b = page.locator('.runner').filter({ hasText: 'Cell B: use x' }).first();
+  await ready(b);
+  await b.getByRole('button', { name: /Run/ }).click();
+  await expect(b.locator('.runner-out')).toContainText("NameError: name 'x' is not defined");
+  const e = page.locator('.runner').filter({ hasText: 'Find the typo' }).first();
+  await ready(e);
+  await e.getByRole('button', { name: /Run/ }).click();
+  await expect(e.locator('.runner-out')).toContainText("name 'scors' is not defined");
+  console.log('TYPO OUTPUT:\n' + (await e.locator('.runner-out').innerText()));
+});
