@@ -3618,3 +3618,190 @@ test('P1.B14 lesson: NumPy cells print the shapes, the failures and the two loss
   await expect(second.locator('.runner-out')).toContainText('right loss : 0.75');
   await expect(second.locator('.runner-out')).toContainText('np.dot differs: (2, 3, 2, 5)');
 });
+
+// ---------- P1.B15: concept map of a transformer-style block ----------
+const MAP = '/math/linear-algebra/linear-algebra-in-neural-nets-a-map/';
+const MAP_NODES = ['ids', 'embed', 'qkv', 'scores', 'softmax', 'wsum', 'resid', 'norm', 'dense', 'out'];
+
+/** Expected shapes (computed by hand from the lesson's shape rules) for B=2, T=3, d=4, h=2 (d_k=2, m=16, V=1000). */
+const MAP_DEFAULT: Record<string, string[]> = {
+  ids: ['(2, 3)'],
+  embed: ['(2, 3)', '(1000, 4)', '(2, 3, 4)'],
+  qkv: ['(2, 3, 4)', '(4, 4)', '(2, 3, 4)', '(2, 2, 3, 2)'],
+  scores: ['(2, 2, 3, 2)', '(2, 2, 2, 3)', '(2, 2, 3, 3)'],
+  softmax: ['(2, 2, 3, 3)', '(2, 2, 3, 1)', '(2, 2, 3, 3)'],
+  wsum: ['(2, 2, 3, 3)', '(2, 2, 3, 2)', '(2, 2, 3, 2)', '(2, 3, 4)', '(4, 4)', '(2, 3, 4)'],
+  resid: ['(2, 3, 4)', '(2, 3, 4)', '(2, 3, 4)'],
+  norm: ['(2, 3, 4)', '(2, 3, 1)', '(2, 3, 4)'],
+  dense: ['(2, 3, 4)', '(4, 16)', '(2, 3, 16)', '(16, 4)', '(2, 3, 4)'],
+  out: ['(2, 3, 4)', '(4, 1000)', '(2, 3, 1000)'],
+};
+/** The lesson's example: B=1, T=3, d=2, h=1 (d_k=2, m=8). */
+const MAP_EXAMPLE: Record<string, string[]> = {
+  ids: ['(1, 3)'],
+  embed: ['(1, 3)', '(1000, 2)', '(1, 3, 2)'],
+  qkv: ['(1, 3, 2)', '(2, 2)', '(1, 3, 2)', '(1, 1, 3, 2)'],
+  scores: ['(1, 1, 3, 2)', '(1, 1, 2, 3)', '(1, 1, 3, 3)'],
+  softmax: ['(1, 1, 3, 3)', '(1, 1, 3, 1)', '(1, 1, 3, 3)'],
+  wsum: ['(1, 1, 3, 3)', '(1, 1, 3, 2)', '(1, 1, 3, 2)', '(1, 3, 2)', '(2, 2)', '(1, 3, 2)'],
+  resid: ['(1, 3, 2)', '(1, 3, 2)', '(1, 3, 2)'],
+  norm: ['(1, 3, 2)', '(1, 3, 1)', '(1, 3, 2)'],
+  dense: ['(1, 3, 2)', '(2, 8)', '(1, 3, 8)', '(8, 2)', '(1, 3, 2)'],
+  out: ['(1, 3, 2)', '(2, 1000)', '(1, 3, 1000)'],
+};
+/** B=4, T=8, d=16, h=4 (d_k=4, m=64). */
+const MAP_BIG: Record<string, string[]> = {
+  qkv: ['(4, 8, 16)', '(16, 16)', '(4, 8, 16)', '(4, 4, 8, 4)'],
+  scores: ['(4, 4, 8, 4)', '(4, 4, 4, 8)', '(4, 4, 8, 8)'],
+  softmax: ['(4, 4, 8, 8)', '(4, 4, 8, 1)', '(4, 4, 8, 8)'],
+  norm: ['(4, 8, 16)', '(4, 8, 1)', '(4, 8, 16)'],
+  dense: ['(4, 8, 16)', '(16, 64)', '(4, 8, 64)', '(64, 16)', '(4, 8, 16)'],
+};
+
+async function mapCheck(w: Locator, expected: Record<string, string[]>) {
+  for (const key of Object.keys(expected)) {
+    await w.getByTestId(`cm-node-${key}`).click();
+    await expect(w).toHaveAttribute('data-node', key);
+    const rows = expected[key];
+    for (let k = 0; k < rows.length; k++) await expect(w.getByTestId(`cm-shape-${k}`)).toHaveText(rows[k]);
+    await expect(w.getByTestId(`cm-shape-${rows.length}`)).toHaveCount(0);
+    // the node button shows the last shape of the node
+    await expect(w.getByTestId(`cm-out-${key}`)).toHaveText(rows[rows.length - 1]);
+  }
+}
+
+test('P1.B15 concept map: shapes of every node for several (B, T, d, h)', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(MAP);
+  const w = page.getByTestId('cm-root');
+  await ready(w);
+  await expect(w.getByTestId('cm-B')).toHaveText('2');
+  await expect(w.getByTestId('cm-T')).toHaveText('3');
+  await expect(w.getByTestId('cm-d')).toHaveText('4');
+  await expect(w.getByTestId('cm-h')).toHaveText('2');
+  await expect(w.getByTestId('cm-dk')).toContainText('d / h = 2');
+  await mapCheck(w, MAP_DEFAULT);
+  // symbols are shown next to the numbers
+  await w.getByTestId('cm-node-scores').click();
+  await expect(w.getByTestId('cm-sym-2')).toHaveText('(B, h, T, T)');
+  // the lesson example
+  await w.getByTestId('cm-example').click();
+  await expect(w.getByTestId('cm-d')).toHaveText('2');
+  await expect(w.getByTestId('cm-h')).toHaveText('1');
+  await mapCheck(w, MAP_EXAMPLE);
+  // B=4, T=8, d=16, h=4 reached with the steppers
+  await w.getByTestId('cm-example').click();
+  for (let i = 0; i < 3; i++) await w.getByTestId('cm-B-inc').click();
+  for (let i = 0; i < 3; i++) await w.getByTestId('cm-T-inc').click();
+  for (let i = 0; i < 3; i++) await w.getByTestId('cm-d-inc').click();
+  for (let i = 0; i < 2; i++) await w.getByTestId('cm-h-inc').click();
+  await expect(w.getByTestId('cm-B')).toHaveText('4');
+  await expect(w.getByTestId('cm-T')).toHaveText('8');
+  await expect(w.getByTestId('cm-d')).toHaveText('16');
+  await expect(w.getByTestId('cm-h')).toHaveText('4');
+  await expect(w.getByTestId('cm-dk')).toContainText('d / h = 4');
+  await mapCheck(w, MAP_BIG);
+  // h can never exceed d: lowering d to 2 lowers h to 2 (d_k = 1)
+  for (let i = 0; i < 3; i++) await w.getByTestId('cm-d-dec').click();
+  await expect(w.getByTestId('cm-d')).toHaveText('2');
+  await expect(w.getByTestId('cm-h')).toHaveText('2');
+  await expect(w.getByTestId('cm-h-inc')).toBeDisabled();
+  await expect(w.getByTestId('cm-dk')).toContainText('d / h = 1');
+  expect(errors).toEqual([]);
+});
+
+test('P1.B15 concept map: learned-number counts and the T squared growth', async ({ page }) => {
+  await page.goto(MAP);
+  const w = page.getByTestId('cm-root');
+  await ready(w);
+  // B=2, T=3, d=4, h=2
+  const params: Record<string, string> = {
+    ids: 'none in this step', embed: '= 4,000', qkv: '= 48', scores: 'none in this step', softmax: 'none in this step',
+    wsum: '= 16', resid: 'none in this step', norm: '= 8', dense: '= 148', out: '= 4,000',
+  };
+  for (const key of MAP_NODES) {
+    await w.getByTestId(`cm-node-${key}`).click();
+    await expect(w.getByTestId('cm-params')).toContainText(params[key]);
+  }
+  // scores entries: B*h*T*T = 2*2*3*3 = 36; at T=16 it is 2*2*16*16 = 1,024
+  await w.getByTestId('cm-node-scores').click();
+  await expect(w.getByTestId('cm-extra')).toContainText('= 36');
+  for (let i = 0; i < 4; i++) await w.getByTestId('cm-T-inc').click();
+  await expect(w.getByTestId('cm-T')).toHaveText('16');
+  await expect(w.getByTestId('cm-extra')).toContainText('= 1,024');
+  // the number of weights in Q, K, V does not depend on the number of heads
+  await w.getByTestId('cm-node-qkv').click();
+  await expect(w.getByTestId('cm-params')).toContainText('= 48');
+  await w.getByTestId('cm-h-dec').click();
+  await expect(w.getByTestId('cm-params')).toContainText('= 48');
+});
+
+test('P1.B15 concept map: keyboard, previous/next, links and layout', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(MAP);
+  const w = page.getByTestId('cm-root');
+  await ready(w);
+  const siteUrls = new Set(lessons().map((l) => l.url));
+  const siteIds = new Set(lessons().map((l) => l.id));
+  // keyboard: focus a node and press Enter
+  await w.getByTestId('cm-node-resid').focus();
+  await page.keyboard.press('Enter');
+  await expect(w).toHaveAttribute('data-node', 'resid');
+  await expect(w.getByTestId('cm-node-resid')).toHaveAttribute('aria-pressed', 'true');
+  await expect(w.getByTestId('cm-node-embed')).toHaveAttribute('aria-pressed', 'false');
+  // previous and next
+  await w.getByTestId('cm-prev').click();
+  await expect(w).toHaveAttribute('data-node', 'wsum');
+  await w.getByTestId('cm-next').click();
+  await w.getByTestId('cm-next').click();
+  await expect(w).toHaveAttribute('data-node', 'norm');
+  await w.getByTestId('cm-node-ids').click();
+  await expect(w.getByTestId('cm-prev')).toBeDisabled();
+  await w.getByTestId('cm-node-out').click();
+  await expect(w.getByTestId('cm-next')).toBeDisabled();
+  // every link on every node points to an existing lesson; unpublished lessons are plain "coming soon" text
+  let links = 0;
+  let soon = 0;
+  for (const key of MAP_NODES) {
+    await w.getByTestId(`cm-node-${key}`).click();
+    const hrefs = await w.getByTestId('cm-link').evaluateAll((as) => as.map((a) => [a.getAttribute('href'), a.textContent]));
+    for (const [href, text] of hrefs) {
+      expect(siteUrls.has(href!), `${key}: ${href}`).toBe(true);
+      const id = text!.split(':')[0];
+      expect(siteIds.has(id), `${key}: ${text}`).toBe(true);
+      links++;
+    }
+    const soons = await w.getByTestId('cm-soon').allTextContents();
+    for (const t of soons) {
+      expect(t).toMatch(/\(coming soon\)$/);
+      expect(siteIds.has(t.split(':')[0]), t).toBe(false);
+      soon++;
+    }
+    // each node lists at least one linear-algebra lesson, and all of those are published
+    expect(await w.getByTestId('cm-la').locator('a').count()).toBeGreaterThan(0);
+    expect(await w.getByTestId('cm-la').getByTestId('cm-soon').count()).toBe(0);
+  }
+  expect(links).toBeGreaterThan(15);
+  expect(soon).toBeGreaterThan(5);
+  // a known link
+  await w.getByTestId('cm-node-qkv').click();
+  await expect(w.getByTestId('cm-la').locator('a', { hasText: 'P1.B14' })).toHaveAttribute('href', TB);
+  // no horizontal overflow, also for the widest settings
+  await w.getByTestId('cm-node-wsum').click();
+  for (let i = 0; i < 4; i++) await w.getByTestId('cm-d-inc').click();
+  for (let i = 0; i < 3; i++) await w.getByTestId('cm-B-inc').click();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+  expect(await w.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+  expect(errors).toEqual([]);
+});
+
+test('P1.B15 lesson: the NumPy cell reproduces the worked numbers', async ({ page }) => {
+  test.skip(!process.env.NETWORK_TESTS, 'Downloads ~9 MB from a CDN; set NETWORK_TESTS=1 to run.');
+  await page.goto(MAP);
+  const cell = page.locator('.runner').filter({ hasText: 'one block, step by step' });
+  await ready(cell);
+  await cell.getByRole('button', { name: /Run/ }).click();
+  await expect(cell.locator('.runner-out')).toContainText('X W^T + b: [[8, 18], [14, 33]]', { timeout: 90_000 });
+  await expect(cell.locator('.runner-out')).toContainText('scores: [[1, 1, 0], [3, 4, 1], [2, 3, 1]]');
+  await expect(cell.locator('.runner-out')).toContainText('Q per head: (2, 2, 3, 4)');
+});

@@ -1,0 +1,460 @@
+---
+id: P1.B15
+title: "Linear algebra in neural nets: a map"
+description: See where the tools of the linear algebra module live inside a neural network, from a dense layer to a tiny attention example worked by hand, and which later lesson teaches each piece.
+minutes: 25
+difficulty: 2
+prerequisites: [P1.B5, P1.B6, P1.B10, P1.B14]
+objectives:
+  - Say what a dense layer computes on one example and on a batch, give the shapes, and count its learned numbers
+  - Explain why a nonlinearity must sit between two layers, and how the backward pass uses $\mathbf{W}^\top$
+  - Show that an embedding lookup is a one-hot vector times a matrix, and compute attention for three tokens as a few matrix products and one softmax
+  - Match each tool of the linear algebra module to the place in a network where it is used, and name the lesson that teaches that place
+summary:
+  - "A dense layer is $\\mathbf{y}=\\mathbf{W}\\mathbf{x}+\\mathbf{b}$; on a batch with one example per row it is $\\mathbf{X}\\mathbf{W}^\\top+\\mathbf{b}$, with the bias broadcast over the rows. A layer from $d$ inputs to $m$ outputs has $md+m$ learned numbers."
+  - "Two linear layers with nothing between them are one linear layer ($\\mathbf{W}_2\\mathbf{W}_1$), so a nonlinearity such as ReLU goes between them."
+  - "The backward pass sends a gradient $\\mathbf{g}$ through $\\mathbf{y}=\\mathbf{W}\\mathbf{x}+\\mathbf{b}$ with $\\mathbf{W}^\\top\\mathbf{g}$; the gradient of $\\mathbf{W}$ is $\\mathbf{g}\\mathbf{x}^\\top$. Every gradient has the shape of the thing it belongs to."
+  - "A one-hot vector times the embedding matrix $\\mathbf{E}$ picks one row of $\\mathbf{E}$, so a lookup is a matrix product that code does by indexing."
+  - "Attention is $\\mathbf{Q}=\\mathbf{X}\\mathbf{W}_Q$, $\\mathbf{K}=\\mathbf{X}\\mathbf{W}_K$, $\\mathbf{V}=\\mathbf{X}\\mathbf{W}_V$, scores $\\mathbf{Q}\\mathbf{K}^\\top/\\sqrt{d_k}$, a softmax along each row, and one more product with $\\mathbf{V}$. For a batch the scores form an array of shape $(B,h,T,T)$."
+  - "A residual connection adds the input back onto a layer's output, which needs equal shapes; normalisation subtracts a mean and divides by a spread over the last axis, one token at a time."
+  - "Almost every tool of P1.B1 to P1.B14 appears in this picture (the determinant and the inverse live elsewhere); the map says which later lesson teaches each piece in full."
+whyItMatters:
+  summary: "A neural network is a short list of matrix operations repeated many times, so knowing which tool of linear algebra lives where tells you what a network computes, what shapes it needs and where its cost comes from."
+  uses:
+    - text: "A dense layer on a batch is one product, $\\mathbf{X}\\mathbf{W}^\\top+\\mathbf{b}$, with the bias broadcast over the examples."
+      lesson: P4.5
+    - text: "An embedding layer is a table with one row per token, and picking a row is the same as multiplying a one-hot vector by the table."
+      lesson: P4.21
+    - text: "Attention builds queries, keys and values with three matrices and scores every pair of tokens with one product."
+      lesson: P7.3
+    - text: "Backpropagation sends gradients backward through a layer with the transpose of its weight matrix."
+      lesson: P4.8
+    - text: "LoRA fine-tunes a big weight matrix by learning a low-rank update, which is two thin matrices."
+      lesson: P10.E3
+reviewed: 2026-11-30
+---
+import ConceptMap from '../../../../../widgets/linear-algebra/ConceptMap.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+import { getOutline } from '../../../../../lib/curriculum';
+
+export const outline = await getOutline();
+export const mapLessons = Object.fromEntries(outline.flat.map((l) => [l.id, { title: l.title, url: l.url ?? null }]));
+
+Open the code of a modern language model and look for the linear algebra you have just learned. You will not find anything new. There is a lookup in a table of vectors, a few matrix products, a softmax, an addition, a division by a spread, and the same again, many times over. This lesson is a **map**: it takes the fourteen lessons of this module and shows where each one lives inside a neural network, with small numbers you can follow by hand. It teaches no new technique. Every section points to the later lesson that teaches that part properly.
+
+## The whole map
+
+Below is one block of a transformer-style network, cut into ten steps. The steps are the ones this lesson works through. Pick a step to see what it does, the shape of each array for sizes you choose, the linear algebra it uses (with links to the lessons) and the later lesson that covers it.
+
+<Figure caption="Concept map of one transformer-style block. Ten steps run from the token ids to the output scores. Tap a step (or use the Previous and Next buttons) to see what it does, the shape of every array in it, how many numbers it learns, the linear-algebra lessons it uses and the lesson that teaches it in full. The steppers set the batch size B, the number of tokens T, the width d of a token vector and the number of heads h; the shapes and counts update at once. The button resets the sizes to the example used in this lesson. Lessons not yet written are shown as coming soon.">
+  <ConceptMap client:visible lessons={mapLessons} />
+</Figure>
+
+Things to try:
+
+1. Select **Q, K, V projections** and then **Scores**. Change $T$ from 3 to 16 and watch the scores array. Its entry count grows with $T\cdot T$, and that square is why long inputs are costly (P7.12).
+2. Raise $h$ from 1 to 4 and look at **Q, K, V projections** again. The shape of the weights does not change: heads cut the same $d$ numbers into pieces. Only $d_k=d/h$ shrinks.
+3. Select **Residual add**. All three arrays have the same shape. That is the condition for adding them.
+4. Select **Dense layer** and change $d$. With the hidden width $m=4d$ it has about $8d^2$ learned numbers, so it grows with the square of $d$, while the embedding table and the output layer grow only in proportion to $d$ (they are still bigger here, because the made-up vocabulary has $1000$ entries).
+5. Press the example button, which sets $B=1$, $T=3$, $d=2$, $h=1$. These are the sizes of the hand-worked example in this lesson.
+
+The sections below work through the steps that matter most, in the order of the map. A word on notation first. This lesson writes a dense layer as $\mathbf{W}\mathbf{x}$ with the weight matrix of shape (outputs, inputs), the way P1.B5 does. Papers on attention usually store the weights already transposed, with shape (inputs, outputs), and write $\mathbf{X}\mathbf{W}_Q$ with no transpose. It is the same operation. When you read code or a paper, check the shape of the weight first.
+
+## 1. A dense layer: $\mathbf{W}\mathbf{x}+\mathbf{b}$
+
+A **dense layer** (also called a fully connected or linear layer) turns a vector of $d$ numbers into a vector of $h$ numbers. P1.B5 gave the matrix, P1.B3 gave the dot product behind each output. Take
+
+$$
+\begin{aligned}
+\mathbf{W}&=\begin{pmatrix}1&2&3\\4&5&6\end{pmatrix}\\
+\mathbf{x}&=\begin{pmatrix}1\\0\\-1\end{pmatrix}\\
+\mathbf{b}&=\begin{pmatrix}10\\20\end{pmatrix}
+\end{aligned}
+$$
+
+The matrix has 2 rows and 3 columns, so it turns 3 numbers into 2. Each row is one neuron’s weight vector, and each output is one dot product plus the neuron’s bias. The first output is $1\cdot1+2\cdot0+3\cdot(-1)=-2$ and the second is $4\cdot1+5\cdot0+6\cdot(-1)=-2$, so:
+
+$$
+\begin{aligned}
+\mathbf{W}\mathbf{x}&=\begin{pmatrix}-2\\-2\end{pmatrix}\\
+\mathbf{y}=\mathbf{W}\mathbf{x}+\mathbf{b}&=\begin{pmatrix}8\\18\end{pmatrix}
+\end{aligned}
+$$
+
+**On a batch.** Real data comes in batches. Stack the examples as the rows of $\mathbf{X}$ (P1.B5) and the layer becomes one product (P1.B6). Take the two examples $(1,0,-1)$ and $(2,1,0)$:
+
+$$
+\begin{aligned}
+\mathbf{X}\mathbf{W}^\top&=\begin{pmatrix}1&0&-1\\2&1&0\end{pmatrix}\begin{pmatrix}1&4\\2&5\\3&6\end{pmatrix}\\
+&=\begin{pmatrix}-2&-2\\4&13\end{pmatrix}
+\end{aligned}
+$$
+
+and then the bias is added to every row. The shapes are $(2,3)$ and $(3,2)$, so the product is $(2,2)$, and the bias has shape $(2,)$. Broadcasting (P1.B14) stretches it down the rows:
+
+$$
+\begin{pmatrix}-2&-2\\4&13\end{pmatrix}+\begin{pmatrix}10&20\end{pmatrix}=\begin{pmatrix}8&18\\14&33\end{pmatrix}
+$$
+
+The first row is the single-example answer $(8,18)$. In general $(N,d)\cdot(d,m)+(m,)\to(N,m)$.
+
+**Counting the learned numbers.** The layer above has $2\cdot3=6$ weights and $2$ biases: $8$ numbers. A layer from $d$ inputs to $m$ outputs has $md+m$. A layer from 784 inputs (a $28\times28$ image, P1.B1) to 128 outputs has $784\cdot128+128=100{,}480$.
+
+- **Tools:** the matrix as a map (P1.B5), matrix products (P1.B6), broadcasting (P1.B14).
+- **Taught later:** the neuron and the layer (P4.1), the forward pass in matrix form (P4.5).
+
+## 2. Why a nonlinearity sits between layers
+
+P1.B6 showed that two layers in a row multiply their matrices. With $\mathbf{W}_1=\begin{pmatrix}1&1\\1&-1\\0&1\end{pmatrix}$, $\mathbf{W}_2=\begin{pmatrix}1&0&1\\0&1&1\end{pmatrix}$ and $\mathbf{x}=(1,2)$:
+
+$$
+\begin{aligned}
+\mathbf{W}_2\mathbf{W}_1&=\begin{pmatrix}1&2\\1&0\end{pmatrix}\\
+\mathbf{W}_1\mathbf{x}&=(3,-1,2)\\
+\mathbf{W}_2(\mathbf{W}_1\mathbf{x})&=(5,1)=(\mathbf{W}_2\mathbf{W}_1)\mathbf{x}
+\end{aligned}
+$$
+
+Two layers with nothing between them are **one** layer, and so are ten. Put $\mathrm{ReLU}(z)=\max(0,z)$ on each entry between them (P4.4): $\mathrm{ReLU}(3,-1,2)=(3,0,2)$, and $\mathbf{W}_2(3,0,2)=(5,2)$. That is not $(5,1)$, so the single matrix $\mathbf{W}_2\mathbf{W}_1$ can no longer stand in for the network.
+
+In the map, the nonlinearity sits **inside the dense layer** (step 9), between its two matrices. Attention has a nonlinearity of its own: the softmax makes the weights depend on the input in a way no single matrix can copy.
+
+- **Tools:** matrix composition (P1.B6).
+- **Taught later:** multi-layer perceptrons (P4.3), activation functions (P4.4).
+
+## 3. The backward pass uses $\mathbf{W}^\top$
+
+Training needs the gradient of a loss with respect to every learned number. P1.B10 showed that the gradient travels backward through $\mathbf{y}=\mathbf{W}\mathbf{x}+\mathbf{b}$ by way of $\mathbf{W}^\top$. Use the layer of section 1, with $\mathbf{x}=(1,0,-1)$, so that $\mathbf{y}=(8,18)$. Suppose the loss is $L=2y_1-y_2$. This is a made-up loss, chosen so that the gradient arriving at $\mathbf{y}$ is easy to see: $\mathbf{g}=\nabla_{\mathbf{y}}L=(2,-1)$. Then
+
+$$
+\begin{aligned}
+\nabla_{\mathbf{x}}L&=\mathbf{W}^\top\mathbf{g}\\
+&=\begin{pmatrix}1&4\\2&5\\3&6\end{pmatrix}\begin{pmatrix}2\\-1\end{pmatrix}\\
+&=\begin{pmatrix}-2\\-1\\0\end{pmatrix}\\
+\nabla_{\mathbf{W}}L&=\mathbf{g}\mathbf{x}^\top\\
+&=\begin{pmatrix}2&0&-2\\-1&0&1\end{pmatrix}\\
+\nabla_{\mathbf{b}}L&=\mathbf{g}=(2,-1)
+\end{aligned}
+$$
+
+Check the first one by nudging. Raise $x_1$ from $1$ to $1.001$. The first column of $\mathbf{W}$ is $(1,4)$, so $\mathbf{y}$ becomes $(8.001,\,18.004)$ and $L=2\cdot8.001-18.004=-2.002$, down from $-2$. The change is $-0.002=-2\cdot0.001$, which is what $\partial L/\partial x_1=-2$ predicts.
+
+Each gradient has the **shape of the thing it belongs to**: $\nabla_{\mathbf{x}}L$ has the shape of $\mathbf{x}$, and $\nabla_{\mathbf{W}}L$ has the shape of $\mathbf{W}$, namely $(2,3)$. That rule is a quick way to catch a missing transpose.
+
+**On a batch.** Let the gradients arriving for the two examples be the rows of $\mathbf{G}=\begin{pmatrix}2&-1\\0&1\end{pmatrix}$, shape $(N,h)$. Then $\nabla_{\mathbf{W}}L=\mathbf{G}^\top\mathbf{X}$, the sum over examples of $\mathbf{g}\mathbf{x}^\top$, again one matrix product:
+
+$$
+\begin{aligned}
+\mathbf{G}^\top\mathbf{X}&=\begin{pmatrix}2&0\\-1&1\end{pmatrix}\begin{pmatrix}1&0&-1\\2&1&0\end{pmatrix}\\
+&=\begin{pmatrix}2&0&-2\\1&1&1\end{pmatrix}
+\end{aligned}
+$$
+
+The gradient for the inputs is $\mathbf{G}\mathbf{W}$, with rows $(-2,-1,0)$ and $(4,5,6)$, and the gradient of the bias is the column sums of $\mathbf{G}$, $(2,0)$.
+
+**Many layers.** A gradient that passes through many layers is multiplied by many transposed matrices (and by the slopes of the nonlinearities). Take the matrix $\begin{pmatrix}2&1\\1&2\end{pmatrix}$ of P1.B12, whose eigenvalues are $3$ and $1$, and start from $(1,0)$. One multiplication gives $(2,1)$, two give $(5,4)$, three give $(14,13)$, and ten give $(29525,\,29524)$: the length grows by about a factor of $3$ per step. (This simple chain has no nonlinearity. It is the idea behind exploding and vanishing gradients, not a model of a real network.)
+
+- **Tools:** the transpose and its dot-product rule (P1.B10), eigenvalues of repeated products (P1.B12).
+- **Taught later:** backpropagation by hand (P4.8), matrix calculus (P1.C11), exploding and vanishing gradients (P4.16), initialisation (P4.12).
+
+## 4. Embeddings: a lookup that is a matrix product
+
+A model cannot multiply with a word, so every token gets a vector. The vectors are stored as the rows of a table, the **embedding matrix** $\mathbf{E}$ (P1.B5), with one row per entry of the vocabulary. Make a toy vocabulary of four tokens, numbered $0$ to $3$, with vectors of $d=2$ numbers (made-up values, not trained):
+
+$$
+\mathbf{E}=\begin{pmatrix}1&0\\1&1\\0&1\\1&2\end{pmatrix}\begin{matrix}\text{the}\\\text{cat}\\\text{sat}\\\text{mat}\end{matrix}
+$$
+
+The token “cat” is number 1. Its **one-hot** vector has a 1 in place 1 and zeros elsewhere, and a product with $\mathbf{E}$ picks out row 1 (P1.B6 reads a product as a mix of rows, with the one-hot vector as the mixing weights):
+
+$$
+\begin{pmatrix}0&1&0&0\end{pmatrix}\mathbf{E}=\begin{pmatrix}1&1\end{pmatrix}
+$$
+
+For the two tokens “cat sat”, numbers $1$ and $2$, stack the one-hot vectors as rows and multiply:
+
+$$
+\begin{pmatrix}0&1&0&0\\0&0&1&0\end{pmatrix}\mathbf{E}=\begin{pmatrix}1&1\\0&1\end{pmatrix}
+$$
+
+That is rows 1 and 2 of $\mathbf{E}$. So a lookup **is** a matrix product. Real code does not build the one-hot matrix: it indexes the table, which gives the same answer without multiplying $V$ numbers by zero for every token (here $V=4$ is the vocabulary size). Knowing the two are equal explains how gradients behave: the lookup sends a gradient only to the rows that were used (other parts of a model, such as an output layer that reuses the table, can still reach the other rows).
+
+**Similarity** between tokens is the dot product or the cosine of their vectors (P1.B3). In the toy table, $\cos(\text{cat},\text{mat})=\dfrac{3}{\sqrt2\,\sqrt5}\approx0.95$, $\cos(\text{cat},\text{sat})=\dfrac1{\sqrt2}\approx0.71$ and $\cos(\text{the},\text{sat})=0$. Trained tables are not like this toy: they have hundreds or thousands of numbers per row, and their similarities come from training data.
+
+- **Tools:** a matrix as a table of rows (P1.B5), a product as a mix of rows (P1.B6), dot product and cosine (P1.B3).
+- **Taught later:** embedding layers (P4.21), word embeddings (P6.3).
+
+## 5. Attention: matrix products and one softmax
+
+Attention lets every token collect information from the others. In the map it is steps 3 to 6: matrix products, with one softmax between them. Use the three tokens “the cat sat”. Their vectors are rows 0, 1 and 2 of the table above:
+
+$$
+\mathbf{X}=\begin{pmatrix}1&0\\1&1\\0&1\end{pmatrix}
+$$
+
+Three small matrices, which a real model would learn, turn each token vector into a **query** (what it looks for), a **key** (what it offers) and a **value** (what it passes on). These are made-up numbers:
+
+$$
+\begin{aligned}
+\mathbf{W}_Q&=\begin{pmatrix}1&0\\1&1\end{pmatrix}\\
+\mathbf{W}_K&=\begin{pmatrix}1&1\\0&1\end{pmatrix}\\
+\mathbf{W}_V&=\begin{pmatrix}1&0\\0&2\end{pmatrix}
+\end{aligned}
+$$
+
+**Projections** (shapes $(3,2)\cdot(2,2)\to(3,2)$).
+
+$$
+\begin{aligned}
+\mathbf{Q}=\mathbf{X}\mathbf{W}_Q&=\begin{pmatrix}1&0\\2&1\\1&1\end{pmatrix}\\
+\mathbf{K}=\mathbf{X}\mathbf{W}_K&=\begin{pmatrix}1&1\\1&2\\0&1\end{pmatrix}\\
+\mathbf{V}=\mathbf{X}\mathbf{W}_V&=\begin{pmatrix}1&0\\1&2\\0&2\end{pmatrix}
+\end{aligned}
+$$
+
+**Scores** (shapes $(3,2)\cdot(2,3)\to(3,3)$). Entry $(i,j)$ is the dot product of the query of token $i$ with the key of token $j$ (P1.B3, P1.B10):
+
+$$
+\begin{aligned}
+\mathbf{Q}\mathbf{K}^\top&=\begin{pmatrix}1&0\\2&1\\1&1\end{pmatrix}\begin{pmatrix}1&1&0\\1&2&1\end{pmatrix}\\
+&=\begin{pmatrix}1&1&0\\3&4&1\\2&3&1\end{pmatrix}
+\end{aligned}
+$$
+
+The scores are divided by $\sqrt{d_k}=\sqrt2$ (P7.4 explains why). To two decimals the result is
+$$
+\frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt2}\approx\begin{pmatrix}0.71&0.71&0\\2.12&2.83&0.71\\1.41&2.12&0.71\end{pmatrix}
+$$
+
+**Softmax along each row.** The softmax turns a row of scores into positive weights that add up to 1. Rounded to two decimals (the exact values have more digits), the weights are
+
+$$
+\mathbf{A}\approx\begin{pmatrix}0.40&0.40&0.20\\0.31&0.62&0.07\\0.28&0.58&0.14\end{pmatrix}
+$$
+
+Row $i$ says how much token $i$ listens to each token. The token “cat” (the second row, row 1 counting from 0) puts $0.62$ of its attention on itself. Each row adds to 1 up to rounding.
+
+**Weighted sum of values** (shapes $(3,3)\cdot(3,2)\to(3,2)$). The first row is
+
+$$
+\begin{aligned}
+&0.4011\cdot(1,0)+0.4011\cdot(1,2)\\
+&\quad+0.1978\cdot(0,2)\approx(0.80,\,1.20)
+\end{aligned}
+$$
+
+Each output row is a **linear combination of the rows of $\mathbf{V}$** (P1.B2), with that token's weights as the coefficients. All three rows, rounded:
+
+$$
+\mathbf{A}\mathbf{V}\approx\begin{pmatrix}0.80&1.20\\0.93&1.39\\0.86&1.43\end{pmatrix}
+$$
+
+The output has the same shape as the input $\mathbf{X}$, $(3,2)$, and that is what lets the layers stack.
+
+This toy leaves out several things that real models have: position information (P7.6), a mask that stops a token looking at later tokens (P7.8), and often more than one head.
+
+**A batch with heads.** With $B$ sequences of $T$ tokens, $\mathbf{X}$ has shape $(B,T,d)$ and the matrix products are batched (P1.B14). The $d$ numbers of each query, key and value are cut into $h$ heads of $d_k=d/h$ numbers (in the original transformer, $d=512$ and $h=8$ gave $d_k=64$). The shapes then run as
+
+$$
+\begin{aligned}
+\mathbf{Q},\mathbf{K},\mathbf{V}&:\ (B,T,d)\to(B,h,T,d_k)\\
+\mathbf{Q}\mathbf{K}^\top&:\ (B,h,T,d_k)\cdot(B,h,d_k,T)\\
+&\qquad\to(B,h,T,T)\\
+\mathbf{A}\mathbf{V}&:\ (B,h,T,T)\cdot(B,h,T,d_k)\\
+&\qquad\to(B,h,T,d_k)
+\end{aligned}
+$$
+
+and the heads are put side by side again to give $(B,T,d)$, followed by one more matrix $\mathbf{W}_O$ of shape $(d,d)$. The softmax runs over the last axis, so each row of weights sums to 1. The score array has $B\cdot h\cdot T\cdot T$ entries, which grows with the square of the sequence length. The number of weights in $\mathbf{W}_Q$, $\mathbf{W}_K$ and $\mathbf{W}_V$ does not depend on $h$: more heads cut the same $d$ numbers into more, smaller pieces.
+
+- **Tools:** matrix products (P1.B6), dot product (P1.B3), the transpose (P1.B10), linear combinations (P1.B2), reshape, axes and batched products (P1.B14).
+- **Taught later:** queries, keys and values (P7.3), scaled attention (P7.4), multiple heads (P7.5), position (P7.6, P7.14), masking (P7.8).
+
+## 6. Residual connections and normalisation
+
+**Residual.** Many layers do not replace their input; they add something to it: $\mathbf{x}+f(\mathbf{x})$. For the first token, $\mathbf{x}=(1,0)$ and the attention output is $(0.80,1.20)$, so the sum is $(1.80,1.20)$ (P1.B2). The addition needs both arrays to have the same shape. Putting the heads side by side already gives $(B,T,d)$ again (when $h\cdot d_k=d$, as usual), and $\mathbf{W}_O$ of shape $(d,d)$ then mixes the heads without changing the shape. The backward pass benefits too: the derivative of $\mathbf{x}+f(\mathbf{x})$ with respect to $\mathbf{x}$ includes the identity, so a gradient has a direct path back (P4.20).
+
+**Normalisation.** Layer normalisation rescales each token's vector. Take $(1,2,3)$. Its mean is $2$, the deviations from the mean are $(-1,0,1)$, and the **standard deviation** (the square root of the average squared deviation) is $\sqrt{2/3}\approx0.816$. Dividing the deviations by it gives
+
+$$
+\frac{(1,2,3)-2}{0.816}\approx(-1.22,\ 0,\ 1.22)
+$$
+
+This vector has length $\sqrt d=\sqrt3$: the squares are $1.5+0+1.5=3$ (P1.B4; real layers add a tiny constant to avoid dividing by zero and then apply a learned scale and shift). On an array of shape $(B,T,d)$ the mean is taken over the **last axis** with `keepdims`, giving shape $(B,T,1)$ (P1.B14), so every token is handled on its own. Other normalisation layers differ in which axes they average over, and in what they subtract.
+
+- **Tools:** vector addition (P1.B2), norms (P1.B4), reductions over an axis (P1.B14).
+- **Taught later:** residual connections (P4.20), normalisation layers (P4.19), how they fit together in one block (P7.7).
+
+## Which tool lives where
+
+One line for each lesson of this module.
+
+- **P1.B1 Scalars, vectors and spaces.** A token embedding, a row of weights and a data example are all vectors.
+- **P1.B2 Vector operations.** Residual add, the gradient-descent step, and attention's weighted sum (a linear combination).
+- **P1.B3 The dot product.** One neuron's output, every attention score, cosine similarity of embeddings.
+- **P1.B4 Norms and distances.** Normalisation layers, weight decay, gradient clipping, nearest-neighbour search.
+- **P1.B5 Matrices as data and transformations.** The data matrix, the weights $\mathbf{W}$ of a layer, the embedding table.
+- **P1.B6 Matrix multiplication.** A layer on a batch, stacked layers, $\mathbf{Q}\mathbf{K}^\top$, the product of two thin matrices in LoRA.
+- **P1.B7 Span, independence and rank.** What a layer with a narrow middle can produce; the rank of a low-rank update.
+- **P1.B8 The determinant.** How a map scales volume; needed by normalising flows (P8.6), not by the block in the map.
+- **P1.B9 Inverse and linear systems.** Solving for the best weights of linear regression (P3.A2); also not in the block.
+- **P1.B10 Transpose, symmetric and orthogonal matrices.** The backward pass, $\mathbf{K}^\top$ in the scores, rotations in RoPE (P7.14), orthogonal initialisation (P4.12).
+- **P1.B11 Projections and least squares.** Linear regression (P3.A2) and PCA (P3.C3).
+- **P1.B12 Eigenvalues and eigenvectors.** Why repeated products explode or fade, and PCA (P3.C3).
+- **P1.B13 The singular value decomposition.** Low-rank approximation, LoRA (P10.E3), PCA and compression.
+- **P1.B14 Tensors, shapes and broadcasting.** The $(B,T,d)$ and $(B,h,T,T)$ shapes, the bias broadcast, the axis a softmax or a normalisation runs over.
+
+Two of these, the determinant and the inverse, do not appear in the block of this map. They matter elsewhere: in fitting linear models (P3.A2) and in models that must be able to undo their steps (P8.6).
+
+<GoDeeper title="A convolution is a sparse matrix with shared weights">
+
+A convolutional layer (P5.2) slides a small kernel over its input, taking a dot product at each position. That is also a matrix product, with a special matrix. Take the input $\mathbf{x}=(3,1,4,1)$ and the kernel $(1,-1)$. At each position, the output is the entry minus the next entry: $(3-1,\ 1-4,\ 4-1)=(2,-3,3)$. As a matrix:
+
+$$
+\begin{aligned}
+&\begin{pmatrix}1&-1&0&0\\0&1&-1&0\\0&0&1&-1\end{pmatrix}\begin{pmatrix}3\\1\\4\\1\end{pmatrix}\\
+&\quad=\begin{pmatrix}2\\-3\\3\end{pmatrix}
+\end{aligned}
+$$
+
+Each row is the kernel, shifted one place to the right. Most entries are zero, and the two numbers that are not zero are **the same** in every row. So the layer has 2 learned numbers instead of $3\cdot4=12$. Deep-learning libraries compute this slide-and-multiply without flipping the kernel (which makes it, strictly, a cross-correlation); P5.2 explains the detail. Libraries usually do not build this matrix. They slide the kernel, which takes far less memory.
+
+</GoDeeper>
+
+<GoDeeper title="Low rank: why LoRA stores two thin matrices">
+
+Fine-tuning a weight matrix of shape $d\times d$ means learning a change of the same shape, which is $d^2$ numbers. LoRA (Hu et al., 2021) keeps the weights frozen and learns the change as a product $\mathbf{B}\mathbf{A}$ of two thin matrices of shapes $d\times r$ and $r\times d$ (P1.B13). For $d=1000$ and $r=8$ that is $1000\cdot8+8\cdot1000=16{,}000$ numbers instead of $1{,}000{,}000$. A product of thin matrices has rank at most $r$ (P1.B7), so LoRA bets that the useful change is close to low rank. The layer is computed as $\mathbf{W}\mathbf{x}+\mathbf{B}(\mathbf{A}\mathbf{x})$, with shapes $(d,)\to(r,)\to(d,)$, so the large $d\times d$ product is never formed. The paper applied the method mainly to attention weight matrices such as $\mathbf{W}_Q$ and $\mathbf{W}_V$. P10.E3 covers the method.
+
+</GoDeeper>
+
+## Try it in NumPy
+
+This cell reproduces the numbers of the lesson: the dense layer on a batch, the collapse of two layers, the backward pass, the lookup as a product, the attention example, normalisation, and the shapes for a batch with heads.
+
+<CodeRunner client:visible title="Try it: one block, step by step" code={`
+import numpy as np
+np.set_printoptions(precision=2, suppress=True)
+
+# 1. Dense layer, one example and a batch
+W = np.array([[1, 2, 3], [4, 5, 6]]); b = np.array([10, 20])
+X = np.array([[1, 0, -1], [2, 1, 0]])
+print("W x + b  :", W @ X[0] + b)
+print("X W^T + b:", (X @ W.T + b).tolist(), " params:", W.size + b.size)
+
+# 2. Two layers collapse; a ReLU in between stops that
+W1 = np.array([[1, 1], [1, -1], [0, 1]]); W2 = np.array([[1, 0, 1], [0, 1, 1]]); x = np.array([1, 2])
+print("two layers:", W2 @ (W1 @ x), " one matrix:", (W2 @ W1) @ x, " with ReLU:", W2 @ np.maximum(0, W1 @ x))
+
+# 3. Backward pass for L = 2*y1 - y2 at x = (1, 0, -1)
+g = np.array([2, -1])
+print("grad x:", W.T @ g, " grad W:", np.outer(g, X[0]).tolist(), " grad b:", g)
+G = np.array([[2, -1], [0, 1]])
+print("batch grad W:", (G.T @ X).tolist(), " grad X:", (G @ W).tolist(), " grad b:", G.sum(axis=0))
+
+# 4. Embedding lookup is a one-hot product
+E = np.array([[1, 0], [1, 1], [0, 1], [1, 2]])
+ids = [1, 2]
+print("one-hot @ E:", (np.eye(4, dtype=int)[ids] @ E).tolist(), " E[ids]:", E[ids].tolist())
+
+# 5. Attention for "the cat sat"
+Xa = E[[0, 1, 2]]
+WQ = np.array([[1, 0], [1, 1]]); WK = np.array([[1, 1], [0, 1]]); WV = np.array([[1, 0], [0, 2]])
+Q, K, V = Xa @ WQ, Xa @ WK, Xa @ WV
+S = Q @ K.T
+Z = S / np.sqrt(2)
+A = np.exp(Z) / np.exp(Z).sum(axis=-1, keepdims=True)
+print("scores:", S.tolist())
+print("weights:\\n", A, "\\n row sums:", A.sum(axis=-1))
+print("output:\\n", A @ V)
+
+# 6. Layer normalisation of (1, 2, 3), over the last axis
+v = np.array([1.0, 2.0, 3.0])
+n = (v - v.mean()) / v.std()
+print("normalised:", n, " length^2:", round((n ** 2).sum(), 2))
+
+# 7. Shapes with a batch and heads
+B, T, d, h = 2, 3, 8, 2
+Xb = np.zeros((B, T, d)); Wq = np.zeros((d, d))
+Qb = (Xb @ Wq).reshape(B, T, h, d // h).transpose(0, 2, 1, 3)
+print("Q per head:", Qb.shape, " scores:", (Qb @ Qb.swapaxes(-1, -2)).shape)
+`} />
+
+What to expect: the dense layer prints $(8,18)$ for one example and $[[8,18],[14,33]]$ for the batch, with $8$ learned numbers. The two layers give $(5,1)$ both ways, and $(5,2)$ with the ReLU. The gradients are $(-2,-1,0)$ for $\mathbf{x}$ and the matrices of section 3. The lookup prints $[[1,1],[0,1]]$ twice. The attention scores are $[[1,1,0],[3,4,1],[2,3,1]]$, the weights are the rounded matrix of section 5 with row sums $1$, and the output rows are $(0.8,1.2)$, $(0.93,1.39)$ and $(0.86,1.43)$ (printed to two decimals, so $0.80$ appears as $0.8$). The normalised vector is $(-1.22,0,1.22)$ with squared length $3$. The last line prints `(2, 2, 3, 4)` and `(2, 2, 3, 3)`.
+
+## Where you will meet it next
+
+- **Dense layers and the forward pass (P4.1 to P4.5).** The layer of section 1, one step at a time, then in matrix form with a batch.
+- **Backpropagation (P4.8, P1.C11, P4.10).** Section 3 with real losses, then a whole network built in NumPy.
+- **Embeddings (P4.21, P6.3).** Learned tables, and how word vectors are trained.
+- **Attention (P7.3 to P7.5) and the transformer block (P7.7).** Section 5 with real sentences, then all the steps of the map in one block, with the residual and normalisation placed.
+- **Images (P5.1, P5.2).** The convolution of the first Go deeper box.
+- **Fine-tuning (P10.E3).** LoRA, the second Go deeper box.
+- **PCA (P3.C3) and linear regression (P3.A2).** The parts of the module that this block does not use: projections, the inverse, the SVD of data.
+
+## Common mistakes
+
+<Misconception>
+“Attention is a different kind of operation from the rest of a network.” In the toy example it is three matrix products to make $\mathbf{Q}$, $\mathbf{K}$, $\mathbf{V}$, one product for the scores, one for the weighted sum, and a softmax in between. The softmax is the only step that is not linear algebra, and even without it the block is not one fixed matrix acting on $\mathbf{X}$: $\mathbf{Q}\mathbf{K}^\top$ multiplies two things that both depend on the input.
+</Misconception>
+
+<Misconception>
+“An embedding layer needs a matrix multiplication.” The lookup is equal to a one-hot vector times the table, but real code indexes the table. Both give the same numbers; only the multiplications by zero are skipped.
+</Misconception>
+
+<Misconception>
+“Stacking more linear layers lets a network learn more complicated functions.” Without a nonlinearity between them, any number of layers equals one matrix and one bias. The example of section 2 gives $(5,1)$ from two layers and from the one matrix $\mathbf{W}_2\mathbf{W}_1$, and $(5,2)$ once a ReLU is added.
+</Misconception>
+
+<Misconception>
+“More attention heads means more weights.” In the usual design the $d$ numbers are cut into $h$ heads of $d/h$ numbers each, so $\mathbf{W}_Q$, $\mathbf{W}_K$ and $\mathbf{W}_V$ keep the shape $(d,d)$. Heads change how the numbers are grouped, not how many weights there are.
+</Misconception>
+
+<Misconception>
+“The backward pass multiplies by $\mathbf{W}$, as the forward pass does.” It multiplies by $\mathbf{W}^\top$. A check that never fails: the gradient with respect to $\mathbf{x}$ has the shape of $\mathbf{x}$, and only $\mathbf{W}^\top\mathbf{g}$ has that shape.
+</Misconception>
+
+<Quiz questions={[
+  {
+    q: 'A batch $\\mathbf{X}$ of $N=32$ examples with $d=10$ features goes through a dense layer with weights $\\mathbf{W}$ of shape $(m,d)=(4,10)$ and bias $\\mathbf{b}$ of shape $(4,)$. What is the shape of $\\mathbf{X}\\mathbf{W}^\\top+\\mathbf{b}$?',
+    options: ['$(32,4)$', '$(32,10)$', '$(4,32)$', '$(10,4)$'],
+    answer: 0,
+    explain: '$\\mathbf{W}^\\top$ has shape $(10,4)$, so $(32,10)\\cdot(10,4)$ gives $(32,4)$, and the bias of shape $(4,)$ is broadcast down the 32 rows. The shape $(32,10)$ would be the input, $(4,32)$ is the transposed output, and $(10,4)$ is the shape of $\\mathbf{W}^\\top$ alone.',
+  },
+  {
+    q: 'A layer computes $\\mathbf{y}=\\mathbf{W}\\mathbf{x}+\\mathbf{b}$ with $\\mathbf{W}$ of shape $(3,5)$. The gradient $\\mathbf{g}$ with respect to $\\mathbf{y}$ arrives. How is the gradient with respect to $\\mathbf{x}$ found?',
+    options: ['$\\mathbf{W}^\\top\\mathbf{g}$, a vector with 5 entries', '$\\mathbf{W}\\mathbf{g}$, a vector with 3 entries', '$\\mathbf{g}$ itself, passed on unchanged', '$\\mathbf{W}^{-1}\\mathbf{g}$, which is the inverse of the forward step'],
+    answer: 0,
+    explain: 'The gradient with respect to $\\mathbf{x}$ must have 5 entries, like $\\mathbf{x}$, and only $\\mathbf{W}^\\top\\mathbf{g}$, of shape $(5,3)\\cdot(3,)$, does. The product $\\mathbf{W}\\mathbf{g}$ is not even defined for these shapes, passing $\\mathbf{g}$ on unchanged would give 3 entries, and a $3\\times5$ matrix has no inverse.',
+  },
+  {
+    q: 'The attention scores of a sequence of $T$ tokens form a $T\\times T$ matrix for each example and head. What happens to the number of score entries when $T$ is doubled?',
+    options: ['It becomes four times as large', 'It becomes twice as large', 'It stays the same', 'It becomes eight times as large'],
+    answer: 0,
+    explain: 'The count is $B\\cdot h\\cdot T\\cdot T$, so doubling $T$ multiplies it by $2\\cdot2=4$. It would only double if the count grew with $T$ alone, and it would grow eight-fold only with a third axis of size $T$, which the scores do not have.',
+  },
+  {
+    q: 'The one-hot vector of token number 2 is multiplied by an embedding matrix $\\mathbf{E}$ that has one row per token. What is the result?',
+    options: ['Row 2 of $\\mathbf{E}$', 'Column 2 of $\\mathbf{E}$', 'The sum of all rows of $\\mathbf{E}$', 'A single number, the sum of the entries of $\\mathbf{E}$'],
+    answer: 0,
+    explain: 'A row vector times a matrix mixes the rows of the matrix with the vector\'s entries as weights. With a single 1 in place 2 and zeros elsewhere, the mix is row 2 alone. Taking a column would need the one-hot vector on the right of $\\mathbf{E}$, and a sum of all rows would need a vector of all ones.',
+  },
+  {
+    q: 'Two dense layers with matrices $\\mathbf{W}_1$ and $\\mathbf{W}_2$ are stacked with nothing between them. Why is that no more powerful than one layer?',
+    options: ['The result is one layer with the matrix $\\mathbf{W}_2\\mathbf{W}_1$', 'The second layer always learns weights equal to zero', 'The two matrices add up to one matrix $\\mathbf{W}_1+\\mathbf{W}_2$', 'The backward pass cannot pass through two matrices in a row'],
+    answer: 0,
+    explain: '$\\mathbf{W}_2(\\mathbf{W}_1\\mathbf{x})=(\\mathbf{W}_2\\mathbf{W}_1)\\mathbf{x}$ by the rule for matrix products, so the pair is one matrix (and two biases also merge into one). The layers add nothing in this setting, but the second layer need not learn zeros. Training deep networks does pass gradients through many matrices.',
+  },
+]} />
+
+## Exercises
+
+1. For the layer of section 1 ($\mathbf{W}=\begin{pmatrix}1&2&3\\4&5&6\end{pmatrix}$, $\mathbf{b}=(10,20)$) compute $\mathbf{y}$ for $\mathbf{x}=(0,1,2)$. <Answer>$\mathbf{W}\mathbf{x}=(0+2+6,\ 0+5+12)=(8,17)$, and adding $\mathbf{b}$ gives $\mathbf{y}=(18,37)$.</Answer>
+2. How many learned numbers has a dense layer from 10 inputs to 4 outputs? And from 784 inputs to 10 outputs? <Answer>$md+m$: $4\cdot10+4=44$, and $10\cdot784+10=7850$.</Answer>
+3. The same layer receives the gradient $\mathbf{g}=(1,3)$ at its output. Find the gradient at its input $\mathbf{x}$. <Answer>$\mathbf{W}^\top\mathbf{g}=(1\cdot1+4\cdot3,\ 2\cdot1+5\cdot3,\ 3\cdot1+6\cdot3)=(13,17,21)$. It has 3 entries, like $\mathbf{x}$.</Answer>
+4. Use the toy table $\mathbf{E}$ of section 4 to embed the sequence “mat the” (numbers 3 and 0) as a product with one-hot rows. What is the result? <Answer>$\begin{pmatrix}0&0&0&1\\1&0&0&0\end{pmatrix}\mathbf{E}=\begin{pmatrix}1&2\\1&0\end{pmatrix}$: rows 3 and 0 of $\mathbf{E}$.</Answer>
+5. A model has $B=4$, $T=10$, $d=64$ and $h=8$ heads. Give $d_k$, the shape of the scores and the number of score entries. <Answer>$d_k=64/8=8$. The scores have shape $(4,8,10,10)$, which is $4\cdot8\cdot10\cdot10=3200$ entries.</Answer>
+6. A row of scores is $(0,0,0)$. What are its softmax weights, and what does that token's output equal? <Answer>The three weights are equal, so each is $1/3$. The output is the average of the three value vectors: $\tfrac13(\mathbf{v}_1+\mathbf{v}_2+\mathbf{v}_3)$.</Answer>
+7. Why must the output of the attention step have the same shape as the input for a residual add, and what makes it so? <Answer>The sum $\mathbf{x}+f(\mathbf{x})$ adds entry by entry, so both arrays need the same shape (or shapes that broadcast). In the map, putting the $h$ heads of $d_k=d/h$ numbers side by side gives $(B,T,d)$ again, and the output matrix $\mathbf{W}_O$ of shape $(d,d)$ mixes them without changing the shape.</Answer>
+8. Normalise $(10,20,30)$ with layer normalisation (mean, then division by the standard deviation). How does the answer compare with that of $(1,2,3)$? <Answer>The mean is $20$, the deviations are $(-10,0,10)$, the standard deviation is $\sqrt{200/3}\approx8.16$, and the result is $(-1.22,0,1.22)$: the same as for $(1,2,3)$. Subtracting the mean removes a shift, and dividing by the spread removes a scale.</Answer>
+9. The dense layer of the map has $m=4d$. How many learned numbers does it have for $d=4$? <Answer>$m=16$. The first matrix has $4\cdot16=64$ weights and $16$ biases, the second has $16\cdot4=64$ weights and $4$ biases: $64+16+64+4=148$.</Answer>
+10. Challenge: for the $(1,-1)$ kernel of the convolution box, write the matrix for an input of length 5. <Answer>It has 4 rows and 5 columns: row $i$ has $1$ in column $i$, $-1$ in column $i+1$ and zeros elsewhere. The first row is $(1,-1,0,0,0)$ and the last is $(0,0,0,1,-1)$. The layer still has 2 learned numbers.</Answer>
