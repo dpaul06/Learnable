@@ -45,7 +45,9 @@
   const state = $derived(Math.abs(fx) < FLAT ? 'flat' : fx > 0 ? 'rising' : 'falling');
   const status = $derived(
     state === 'flat'
-      ? `f(x) = ${g(fx, 3)} is about 0, so A is almost flat here: the shaded area is neither growing nor shrinking.`
+      ? (Math.abs(fx) < 1e-9
+          ? `f(x) = 0 here, so A is flat at this instant: the area is neither growing nor shrinking.`
+          : `f(x) = ${g(fx, 3)} is very close to 0, so the area A(x) is ${fx > 0 ? 'growing' : 'shrinking'} only very slowly here.`)
       : state === 'rising'
         ? `f(x) = ${g(fx, 4)} is above the axis, so the area A(x) is growing as x moves right, at the rate f(x) = ${g(fx, 4)} per unit of x.`
         : `f(x) = ${g(fx, 4)} is below the axis, so the area A(x) is shrinking as x moves right, at the rate f(x) = ${g(fx, 4)} per unit of x.`,

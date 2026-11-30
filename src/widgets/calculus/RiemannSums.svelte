@@ -68,6 +68,7 @@
     if (state === 'exact') t = `The ${ruleName.name} sum with n = ${n} strips matches the exact integral (to the precision shown).`;
     else if (state === 'under') t = `The ${ruleName.name} sum with n = ${n} strips is ${g(-err, 3)} below the exact integral.`;
     else t = `The ${ruleName.name} sum with n = ${n} strips is ${g(err, 3)} above the exact integral.`;
+    if (P.key === 'sin' && bi - ai === 8) t += ' Over a whole period of sin x the heights cancel by symmetry, so this case gives 0 for every n: a special case, not a sign that n is large enough.';
     if (S.neg > 0) t += ` Strips below the axis count as negative: they take ${g(S.neg, 4)} away from the ${g(S.pos, 4)} gained above it.`;
     return t;
   });

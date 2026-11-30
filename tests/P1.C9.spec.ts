@@ -262,3 +262,22 @@ test('P1.C9 lesson: fits a phone screen, math renders, widgets present', async (
   expect(await page.locator('.katex-error').count()).toBe(0);
   expect(errors).toEqual([]);
 });
+
+test('P1.C9 widgets: review fixes (slowly-changing status, whole-period note)', async ({ page }) => {
+  await page.goto(URL);
+  const ac = page.locator('.ac-widget');
+  await ready(ac);
+  await ac.getByTestId('ac-p-exp').click();
+  await ac.getByRole('slider').fill('4');
+  await expect(ac.getByTestId('ac-status')).toHaveAttribute('data-state', 'flat');
+  await expect(ac.getByTestId('ac-status')).toContainText('very slowly');
+  await ac.getByTestId('ac-p-quad').click();
+  await ac.getByRole('slider').fill('1');
+  await expect(ac.getByTestId('ac-status')).toContainText('flat at this instant');
+  const w = page.locator('.rs-widget');
+  await ready(w);
+  await w.getByTestId('rs-p-sin').click();
+  await expect(w.getByTestId('rs-status')).not.toContainText('whole period');
+  await w.getByRole('slider').nth(2).fill('8');
+  await expect(w.getByTestId('rs-status')).toContainText('whole period of sin x');
+});
