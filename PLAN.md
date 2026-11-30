@@ -267,7 +267,7 @@ Images: use Astro's `<Image>` to serve AVIF/WebP at responsive sizes. Videos: pr
 ## 9. Repository Structure
 
 ```
-LearnMachineLearning/
+Learnable/
 ├── src/
 │   ├── content/
 │   │   ├── lessons/                 # one folder per lesson

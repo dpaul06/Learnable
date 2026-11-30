@@ -1,3 +1,4 @@
+import { withBase } from './base';
 import { getCollection, type CollectionEntry } from 'astro:content';
 import data from '../data/curriculum.json';
 
@@ -17,7 +18,7 @@ export async function getOutline() {
     for (const module of part.modules)
       for (const lesson of module.lessons) {
         const entry = byId.get(lesson.id);
-        flat.push({ ...lesson, entry, url: entry ? `/${entry.id}/` : undefined, part, module });
+        flat.push({ ...lesson, entry, url: entry ? withBase(`/${entry.id}/`) : undefined, part, module });
       }
 
   for (const e of published)

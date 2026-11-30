@@ -1,4 +1,4 @@
-# LearnMachineLearning: instructions for Claude
+# Learnable: instructions for Claude
 
 The site is called **Learnable** (set in `src/site.config.mjs`; internal storage keys keep the old `lml-` prefix so saved progress is not lost). A free, visual, mobile-first website teaching ML and deep learning from basic math to advanced LLMs. Built with Astro 7 + MDX + Svelte 5 + KaTeX. Read [PLAN.md](PLAN.md) for the vision and [CURRICULUM.md](CURRICULUM.md) for the course (the site's navigation is generated from it).
 
