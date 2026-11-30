@@ -1,0 +1,315 @@
+---
+id: P4.8
+title: "Backpropagation: step by step with numbers"
+description: Follow every number through a forward pass, a backward pass and one weight update, and see the local rules that make backprop work, then learn how to check it.
+minutes: 25
+difficulty: 2
+prerequisites: [P1.C3, P1.F3, P4.6, P4.7]
+whyItMatters:
+  summary: "Backpropagation is how every neural network finds out which way to adjust each of its weights. Without it, training a network with millions of weights would be hopelessly slow."
+  uses:
+    - text: "Gradient descent needs the gradient of the loss for every weight; backprop computes all of them in one backward sweep."
+      lesson: P1.F3
+    - text: "PyTorch's loss.backward() runs exactly this algorithm on whatever computation you write."
+      lesson: P2.6
+    - text: "Vanishing and exploding gradients, a classic problem in deep networks, come from multiplying many local gradients along the backward path."
+      lesson: P4.16
+objectives:
+  - Break a model's computation into a graph of tiny steps
+  - Run a forward pass and a backward pass through that graph by hand
+  - Apply the local rules for add, subtract, multiply, square, ReLU, sigmoid, exp and log nodes
+  - Explain why the backward pass runs in reverse order and why the forward pass must store its values
+  - Use the resulting gradients to take one gradient-descent step, and average them over a batch
+  - Check backprop with finite differences
+summary:
+  - "Backprop computes how much the loss changes when each value is nudged: one gradient per value, in a single backward sweep."
+  - "Each node only needs its local derivative. Its gradient = gradient arriving from above × local derivative. That's the chain rule."
+  - "Add nodes copy the gradient to every input. Multiply nodes swap: each input gets the gradient times the other input."
+  - "When a value is used in several places, the gradients from each use add up."
+  - "The backward pass runs in reverse because a node needs the gradient from everything downstream of it first. It also needs the values stored during the forward pass."
+  - "With many examples the loss is an average, so the gradient is the average of the per-example gradients."
+  - "Check any backprop code against finite differences: nudge a weight both ways and compare the slope with the gradient."
+  - "Backprop finds the gradients; gradient descent uses them to update the weights. They are two separate steps."
+reviewed: 2026-11-30
+---
+import BackpropStepper from '../../../../widgets/neural-networks/BackpropStepper.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+
+A neural network makes a wrong prediction. It has millions of weights. **Which way should each one move, and how sensitive is the loss to it?**
+
+You could nudge each weight a tiny bit, rerun the whole network, and see what happens to the loss. With a million weights that is a million extra forward passes, for every single training step. Backpropagation gets *all* of those answers in **one backward pass**. That pass typically costs a small multiple of one forward pass (about twice as much). That is what makes training deep networks practical.
+
+The best way to understand it is to do it once with real numbers.
+
+## The smallest possible model
+
+One input $x$, one weight $w$, one bias $b$, and a target answer $y$:
+
+$$
+\hat{y} = w\,x + b \qquad\qquad L = (\hat{y} - y)^2
+$$
+
+$\hat{y}$ ("y-hat") is the prediction and $L$ is the squared-error loss. We'll use $x = 2$, $y = 3$, $w = 1.5$ and $b = -1$.
+
+The trick is to break the computation into **tiny steps**, one operation each, so every step is easy on its own. Each step is a *node* in a **computation graph**:
+
+$$
+u = w \cdot x \;\;\rightarrow\;\; \hat{y} = u + b \;\;\rightarrow\;\; e = \hat{y} - y \;\;\rightarrow\;\; L = e^2
+$$
+
+<Figure caption="A computation graph for one neuron with squared-error loss. Step forward to compute the values (blue), then backward to compute the gradients (orange), then apply one gradient-descent update. On a phone the graph runs top to bottom.">
+  <BackpropStepper client:visible />
+</Figure>
+
+Two passes happened. The **forward pass** computed the values, from inputs to loss. The **backward pass** computed a **gradient** for every node: $\partial L/\partial(\text{node})$, which means "how much does $L$ change if I nudge this node a tiny bit?". Notice that the data $x$ and $y$ also received gradients. We ignore them, because we never change data. We only update the parameters $w$ and $b$.
+
+## The local rules
+
+Going backward, every node did the same thing: **take the gradient arriving from above and multiply it by the node's own local derivative.** That's the chain rule, applied one node at a time. A *local derivative* says how a node's output changes when one of its inputs changes, ignoring the rest of the network.
+
+| node | local derivative(s) | so the gradient… |
+|---|---|---|
+| add: $s = a + c$ | $1$ for both inputs | is **copied** unchanged to both inputs |
+| subtract: $s = a - c$ | $+1$ for $a$, $-1$ for $c$ | is copied, with the sign flipped for $c$ |
+| multiply: $u = w \cdot x$ | $\dfrac{\partial u}{\partial w} = x$, $\dfrac{\partial u}{\partial x} = w$ | is multiplied by the **other** input ("swap") |
+| square: $L = e^2$ | $2e$ | is multiplied by $2e$ |
+| ReLU: $r = \max(0, z)$ | $1$ if $z > 0$, $0$ if $z < 0$ (undefined at exactly 0; PyTorch uses 0 there) | passes through if $z > 0$, is **blocked** (becomes 0) otherwise |
+| sigmoid: $s = \sigma(z)$ | $\sigma(z)\,(1 - \sigma(z))$ | is multiplied by that; never more than $0.25$ |
+| exp: $r = \exp(z)$ | $\exp(z)$ (the output itself) | is multiplied by the output |
+| log: $r = \ln z$ (for $z > 0$) | $1/z$ | is multiplied by $1/z$ |
+
+The first four rows are all the widget used. Subtract is just add with one sign flipped. The last four are activation and helper nodes you will meet in real networks (sigmoid is introduced in P1.A5; ReLU and the other activations in P4.4). Every node, however fancy, follows the same pattern: a local derivative, multiplied by the gradient arriving from above.
+
+<KeyIdea>
+No node needs to know anything about the rest of the network. It only needs the gradient handed to it from above and its own local derivative. That's why backprop works for any computation, however large.
+</KeyIdea>
+
+## Why backward, and why store the forward values?
+
+**Why in reverse order?** The gradient of a node is: (gradient from the nodes that use it) × (its local derivative). So a node can only finish its gradient after every node *downstream* of it (closer to the loss) has finished. The loss is the end of the graph and has the simplest gradient, $\partial L/\partial L = 1$. So we start there and walk back. Going forward would not work: $\partial L/\partial w$ needs $\partial L/\partial u$ first, which needs $\partial L/\partial \hat{y}$, and so on.
+
+**Why must the forward pass store its values?** Look at the local rules. Multiply needs the *other input* ($x$ or $w$). Square needs $e$. Sigmoid needs its output. ReLU needs to know whether $z$ was positive. All of these are numbers from the forward pass. So training keeps every intermediate value in memory until the backward pass has used it. This is why **training needs much more memory than just running a trained model**, and it is a big reason large models need big GPUs. P10.B4 counts exactly how much.
+
+<Depth>
+<Tab name="Intuition">
+
+Think of the gradient as **blame**: how much each value is responsible for the loss, and in which direction. The loss starts with a gradient of 1. Each node then hands a gradient back to whatever produced its inputs.
+
+But blame is **not shared out like a pie**. An add node does not split the gradient between its inputs. It gives the *full* gradient to *each* of them, because nudging either input moves the sum by the same amount. A multiply node scales the gradient by the *other* input: if $x$ is large, a small change in $w$ has a big effect. Gradients can also be negative, so they are not "shares" that add up to the total.
+
+The sign says which way to move. Here $\partial L/\partial w = -4$: increasing $w$ would *decrease* the loss, so gradient descent increases $w$.
+
+</Tab>
+<Tab name="Math">
+
+Chaining the local derivatives from the loss down to $w$:
+
+$$
+\frac{\partial L}{\partial w}
+= \frac{\partial L}{\partial e}\cdot\frac{\partial e}{\partial \hat{y}}\cdot\frac{\partial \hat{y}}{\partial u}\cdot\frac{\partial u}{\partial w}
+= 2e \cdot 1 \cdot 1 \cdot x
+= 2(wx + b - y)\,x
+$$
+
+With our numbers: $2 \times (3 - 1 - 3) \times 2 = -4$. Similarly $\dfrac{\partial L}{\partial b} = 2(wx + b - y) = -2$.
+
+Backprop computes these products **from the loss downward**, reusing each partial result: $\partial L/\partial u$ is computed once and then used for both $\partial L/\partial w$ and $\partial L/\partial x$. In a big network, this sharing is what makes one backward pass enough. The general version is reverse-mode automatic differentiation (P1.C10).
+
+</Tab>
+<Tab name="Code">
+
+PyTorch does all of this for you. It records the operations during the forward pass, then `backward()` walks the graph in reverse:
+
+```python
+import torch
+
+x, y = torch.tensor(2.0), torch.tensor(3.0)
+w = torch.tensor(1.5, requires_grad=True)
+b = torch.tensor(-1.0, requires_grad=True)
+
+L = (w * x + b - y) ** 2   # forward pass
+L.backward()               # backward pass
+
+print(L.item(), w.grad.item(), b.grad.item())   # 1.0  -4.0  -2.0
+```
+
+Same numbers as the widget.
+
+</Tab>
+</Depth>
+
+## From gradients to learning
+
+Backprop only *measures*. The last step in the widget is plain gradient descent from P1.F3: move each parameter against its gradient, scaled by the learning rate $\eta = 0.05$:
+
+$$
+w \leftarrow 1.5 - 0.05 \times (-4) = 1.7 \qquad b \leftarrow -1 - 0.05 \times (-2) = -0.9
+$$
+
+The new prediction is $1.7 \times 2 - 0.9 = 2.5$, and the loss falls from 1 to **0.25**. Press "Apply update and run another round" in the widget to keep going. Training a neural network is exactly this loop, repeated: forward, backward, update.
+
+<CodeRunner client:visible title="Try it: the whole training loop by hand" code={`
+x, y = 2.0, 3.0      # one training example
+w, b = 1.5, -1.0     # starting parameters
+lr = 0.05            # learning rate
+
+for step in range(1, 11):
+    # forward pass (keep e and x: the square and multiply rules below need them)
+    u = w * x
+    y_hat = u + b
+    e = y_hat - y
+    L = e ** 2
+    print(f"step {step:2d}: loss = {L:.6f}   (w = {w:.4f}, b = {b:.4f} produced this loss)")
+
+    # backward pass: local derivative x gradient from above
+    dL_de = 2 * e
+    dL_dyhat = dL_de * 1
+    dL_du = dL_dyhat * 1
+    dL_db = dL_dyhat * 1
+    dL_dw = dL_du * x
+
+    # gradient-descent update (after printing)
+    w -= lr * dL_dw
+    b -= lr * dL_db
+
+print(f"after 10 updates: w = {w:.4f}, b = {b:.4f}")
+`} />
+
+## More than one training example
+
+So far we had one example. Real training data has many. The loss is then the **average** of the per-example losses:
+
+$$
+\mathcal{L} = \frac{1}{N}\sum_{i=1}^{N} L_i
+$$
+
+The gradient of an average is the average of the gradients. So: run forward and backward for each example, then **average the gradients** before the update. (In practice a *batch* of $B$ examples is used per step, and the average is over the batch.)
+
+Example with $w = 1.5$, $b = -1$ and two examples, $(x, y) = (2, 3)$ and $(1, 0)$:
+
+| example | $e$ | $L_i$ | $\partial L_i/\partial w$ | $\partial L_i/\partial b$ |
+|---|---|---|---|---|
+| $(2, 3)$ | $-1$ | $1$ | $-4$ | $-2$ |
+| $(1, 0)$ | $0.5$ | $0.25$ | $1$ | $1$ |
+| **average** | | $0.625$ | $-1.5$ | $-0.5$ |
+
+With $\eta = 0.05$: $w \leftarrow 1.5 - 0.05(-1.5) = 1.575$ and $b \leftarrow -1 - 0.05(-0.5) = -0.975$. The average loss falls from $0.625$ to about $0.520$. The two examples pulled in different directions for $w$ ($-4$ and $+1$). The average is a compromise.
+
+## Is my backprop correct? Gradient checking
+
+Backprop code is easy to get subtly wrong, and wrong gradients still "run" without errors. The standard test needs no calculus. Use the idea behind the definition of the derivative: nudge a parameter up and down by a tiny $\varepsilon$ and measure the slope of the loss:
+
+$$
+\frac{\partial L}{\partial w} \approx \frac{L(w+\varepsilon) - L(w-\varepsilon)}{2\varepsilon}
+$$
+
+This is **gradient checking** with *finite differences*. It is far too slow for training (one extra pair of forward passes per parameter, the very cost backprop avoids), but it is perfect for testing. If the two numbers disagree, your backprop has a bug. Run the cell below. It also does the batch average from the table above.
+
+<CodeRunner client:visible title="Try it: batch gradients and a gradient check" code={`
+# Two training examples: the loss is the AVERAGE of the per-example losses.
+data = [(2.0, 3.0), (1.0, 0.0)]    # pairs (x, y)
+w, b = 1.5, -1.0
+
+def avg_loss(w, b):
+    return sum((w * x + b - y) ** 2 for x, y in data) / len(data)
+
+# Backprop for each example, then average the gradients
+gw = gb = 0.0
+for x, y in data:
+    e = w * x + b - y
+    gw += 2 * e * x
+    gb += 2 * e
+gw /= len(data)
+gb /= len(data)
+print(f"loss = {avg_loss(w, b):.4f}")
+print(f"backprop:     dL/dw = {gw:.4f}, dL/db = {gb:.4f}")
+
+# Gradient check: nudge each parameter both ways (central difference)
+eps = 1e-5
+num_gw = (avg_loss(w + eps, b) - avg_loss(w - eps, b)) / (2 * eps)
+num_gb = (avg_loss(w, b + eps) - avg_loss(w, b - eps)) / (2 * eps)
+print(f"finite diff:  dL/dw = {num_gw:.4f}, dL/db = {num_gb:.4f}")
+`} />
+
+Try breaking it: change `gw += 2 * e * x` to `gw += 2 * e` (forgetting the "swap") and watch the two lines disagree.
+
+<GoDeeper title="Why the two-sided (central) difference, and how close is close enough?">
+
+A one-sided difference, $(L(w+\varepsilon) - L(w))/\varepsilon$, has an error that shrinks in proportion to $\varepsilon$. The two-sided version cancels the first error term, so its error shrinks like $\varepsilon^2$. That makes it more accurate for the same $\varepsilon$.
+
+But $\varepsilon$ cannot be too small: the computer rounds numbers, and subtracting two nearly equal numbers loses digits. Values around $10^{-5}$ to $10^{-7}$ are common choices (with 64-bit floats). Compare the two gradients by **relative difference**, $|g_{\text{backprop}} - g_{\text{numeric}}| / \max(|g_{\text{backprop}}|, |g_{\text{numeric}}|)$. As a rule of thumb, tiny values (say below $10^{-6}$ with 64-bit numbers) mean "agree"; a relative difference near $1$ or even $0.1$ means a bug. Check a few parameters, not all.
+
+Gradient checking also cannot be trusted exactly at a kink such as ReLU at $z = 0$, where the true derivative is not defined.
+
+</GoDeeper>
+
+<GoDeeper title="What if a value is used in more than one place?">
+
+Then its gradient is the **sum** of the gradients from each use. Here's a quick check: take $f = x \cdot x$. The multiply rule says each input gets "the other input" times the incoming gradient of 1, so the two uses contribute $x$ and $x$. Adding them gives $2x$, which is exactly the derivative of $x^2$.
+
+This matters in real networks, where one value often feeds many later computations (a hidden unit feeds every unit in the next layer). Forgetting to add these contributions is a classic bug when writing backprop by hand. It also explains a PyTorch habit: `.grad` **accumulates** (adds) every time you call `backward()`. So you must reset the gradients to zero before each training step (`optimizer.zero_grad()`), or old gradients pile up. P2.6 shows this in detail. You'll handle the summing yourself when you build your own autograd engine in P4.9.
+
+</GoDeeper>
+
+<GoDeeper title="What changes in a real network? (a preview)">
+
+Real layers work on **vectors and matrices**, not single numbers: $\mathbf{h} = \mathbf{W}\mathbf{x} + \mathbf{b}$. The method is the same: forward, then backward in reverse, each node multiplying the gradient from above by its local derivative. The multiply rule's "swap" becomes a matrix product with a transpose, and the gradient of every weight matrix has the same shape as the matrix. The bookkeeping is more complex; the idea is not. P1.C11 covers the matrix calculus and P4.10 builds a full network this way.
+
+</GoDeeper>
+
+<Misconception>
+"Backpropagation is the learning algorithm." Backprop only computes gradients. The learning happens in the update step, usually gradient descent or a variant like Adam. They are separate pieces you can swap independently.
+</Misconception>
+
+<Misconception>
+"The gradient tells you how far to move a weight." It tells you the direction and how sensitive the loss is right now. How far to move is decided by the learning rate.
+</Misconception>
+
+<Misconception>
+"Backprop splits the blame between inputs, like sharing a pizza." It doesn't. An add node gives the full gradient to both inputs, and gradients can be negative. Each is simply "how much does the loss change if I nudge this one value".
+</Misconception>
+
+<Quiz questions={[
+  {
+    q: 'A multiply node computes $u = w \\cdot x$ with $w = 3$ and $x = 5$. The gradient arriving from above is $\\partial L / \\partial u = 2$. What is $\\partial L / \\partial w$?',
+    options: ['$6$', '$10$', '$2$', '$15$'],
+    answer: 1,
+    explain: 'Multiply nodes swap: the gradient for w is the incoming gradient times the other input, 2 × x = 2 × 5 = 10.',
+  },
+  {
+    q: 'An add node $s = a + b$ receives a gradient of $-7$ from above. What gradients do $a$ and $b$ get?',
+    options: ['$-3.5$ each', '$-7$ each', '$-7$ for $a$, $0$ for $b$', '$7$ each'],
+    answer: 1,
+    explain: 'Both local derivatives of a sum are 1, so the add node copies the full gradient, −7, to each input. It does not split it.',
+  },
+  {
+    q: 'After the backward pass, $\\partial L/\\partial w = -4$. With learning rate $0.1$, what does gradient descent do to $w$?',
+    options: ['Decreases it by 0.4', 'Increases it by 0.4', 'Increases it by 4', 'Leaves it unchanged'],
+    answer: 1,
+    explain: 'w ← w − 0.1 × (−4) = w + 0.4. A negative gradient means increasing w lowers the loss.',
+  },
+  {
+    q: 'Why is backprop much faster than nudging each weight separately to see how the loss changes?',
+    options: ['It uses a smaller learning rate', 'It gets every gradient in one backward pass, reusing shared results', 'It skips the forward pass', 'It only updates some of the weights'],
+    answer: 1,
+    explain: 'Nudging needs one extra forward pass per weight. Backprop computes each node’s gradient once and reuses it for every node that feeds into it, so one backward pass gives all the gradients. It still needs the forward pass first.',
+  },
+  {
+    q: 'A ReLU node $r = \\max(0, z)$ has input $z = -2$. The gradient arriving from above is $5$. What gradient does it pass back to $z$?',
+    options: ['$5$', '$-5$', '$0$', '$-2$'],
+    answer: 2,
+    explain: 'The local derivative of ReLU is 0 when z is negative (the output is flat at 0 there), so the gradient is 5 × 0 = 0. ReLU blocks the gradient for negative inputs.',
+  },
+]} />
+
+## Exercises
+
+1. In the widget, open "Change the numbers" and set $w = 1$, $b = 1$ (with $x = 2$, $y = 3$). Before stepping, predict the loss and both gradients. *(Answer: the prediction is exactly 3, so the loss and every gradient are 0. Nothing to learn.)*
+2. By hand, compute $\partial L/\partial w$ and $\partial L/\partial b$ for $x = 1$, $y = 0$, $w = 2$, $b = 1$. *(Answer: e = 3, so ∂L/∂b = 6 and ∂L/∂w = 6.)*
+3. In the first code cell, change the learning rate to 0.3. What happens to the loss, and why? *(Answer: the loss goes 1, 4, 16, 64, 256: it quadruples each step. The step is so large that it overshoots the minimum by more than it started away. See the learning-rate table in P1.F3.)*
+4. A sigmoid node has input $z = 0$ and receives a gradient of $3$ from above. What does it pass back? *(Answer: $\sigma(0) = 0.5$, so the local derivative is $0.5 \times 0.5 = 0.25$, and the gradient is $3 \times 0.25 = 0.75$.)*
+5. Use $f = a \cdot a + a$ at $a = 3$. Using the rule for values used more than once, find $\partial f/\partial a$. *(Answer: $a$ is used three times. The multiply node gives $a$ and $a$, which is $3 + 3 = 6$. The add node gives $1$. They sum to $7$. Check: $d(a^2 + a)/da = 2a + 1 = 7$.)*
+6. In the second code cell, change the data to a single example $(2, 3)$. What should the gradients be? *(Answer: $-4$ and $-2$, as in the widget, and finite differences should match.)*
+
+**Next:** in P4.9 you'll turn these rules into a tiny automatic-differentiation engine, about 100 lines of Python, that can run backprop on any expression.

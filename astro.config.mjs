@@ -1,0 +1,27 @@
+// @ts-check
+import { defineConfig } from 'astro/config';
+import mdx from '@astrojs/mdx';
+import svelte from '@astrojs/svelte';
+import sitemap from '@astrojs/sitemap';
+import remarkMath from 'remark-math';
+import rehypeKatex from 'rehype-katex';
+import { unified } from '@astrojs/markdown-remark';
+import { SITE } from './src/site.config.mjs';
+
+export default defineConfig({
+  site: SITE.url,
+  integrations: [mdx(), svelte(), sitemap()],
+  markdown: {
+    // The classic remark/rehype pipeline, needed for the math plugins.
+    processor: unified({
+      remarkPlugins: [remarkMath],
+      // `output: 'htmlAndMathml'` keeps MathML for screen readers.
+      rehypePlugins: [[rehypeKatex, { output: 'htmlAndMathml', strict: false }]],
+    }),
+    shikiConfig: {
+      themes: { light: 'github-light', dark: 'github-dark' },
+      wrap: false,
+    },
+  },
+  prefetch: { prefetchAll: false, defaultStrategy: 'hover' },
+});

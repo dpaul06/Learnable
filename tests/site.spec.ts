@@ -1,0 +1,152 @@
+import { test, expect, type Page } from '@playwright/test';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, relative, sep } from 'node:path';
+
+// Every lesson on disk, with its URL and whether it is a math lesson.
+function lessons() {
+  const root = 'src/content/lessons';
+  const out: { url: string; id: string }[] = [];
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir)) {
+      const p = join(dir, name);
+      if (statSync(p).isDirectory()) walk(p);
+      else if (name === 'index.mdx') {
+        const id = readFileSync(p, 'utf8').match(/^id:\s*(\S+)/m)![1];
+        out.push({ url: '/' + relative(root, dir).split(sep).join('/') + '/', id });
+      }
+    }
+  };
+  walk(root);
+  return out;
+}
+
+function watchErrors(page: Page) {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+  return errors;
+}
+
+const pages = ['/', '/curriculum/', '/progress/', '/support/', ...lessons().map((l) => l.url)];
+
+for (const url of pages) {
+  test(`${url} loads without errors and fits the screen`, async ({ page }) => {
+    const errors = watchErrors(page);
+    await page.goto(url, { waitUntil: 'networkidle' });
+    // Scroll through so every lazily-loaded widget hydrates.
+    await page.evaluate(async () => {
+      for (let y = 0; y < document.body.scrollHeight; y += 500) { window.scrollTo(0, y); await new Promise((r) => setTimeout(r, 40)); }
+    });
+    await page.waitForTimeout(300);
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    expect(overflow, 'page should not scroll sideways').toBeLessThanOrEqual(0);
+    expect(errors).toEqual([]);
+  });
+}
+
+for (const l of lessons().filter((l) => l.id.startsWith('P1.'))) {
+  test(`math lesson ${l.id} explains why it matters before any content`, async ({ page }) => {
+    await page.goto(l.url);
+    const why = page.locator('.why');
+    await expect(why).toBeVisible();
+    await expect(why.locator('li')).toHaveCount(await why.locator('li').count());
+    expect(await why.locator('li').count()).toBeGreaterThanOrEqual(2);
+    // It must come before the objectives and the lesson body.
+    const order = await page.evaluate(() => {
+      const why = document.querySelector('.why')!;
+      const firstLater = document.querySelector('.objectives, .lesson-body')!;
+      return why.compareDocumentPosition(firstLater) & Node.DOCUMENT_POSITION_FOLLOWING;
+    });
+    expect(order).toBeTruthy();
+  });
+}
+
+test('quiz scores, completion is saved, and progress moves to another device', async ({ page, browser }) => {
+  await page.goto('/math/linear-algebra/dot-product/');
+  const qs = page.locator('.quiz-q');
+  const n = await qs.count();
+  for (let i = 0; i < n; i++) {
+    const ans = Number(await qs.nth(i).getAttribute('data-answer'));
+    await qs.nth(i).locator('.quiz-opt').nth(ans).click();
+  }
+  await expect(page.locator('.quiz-score')).toHaveText(`You got ${n} of ${n}.`);
+  await page.locator('.complete-btn').click();
+  await expect(page.locator('.complete-btn')).toHaveAttribute('aria-pressed', 'true');
+
+  await page.goto('/progress/');
+  await expect(page.locator('[data-stat="done"]')).toHaveText('1');
+  await expect(page.locator('.qr svg')).toHaveCount(1);
+
+  // A second, empty browser profile opens the transfer link.
+  const other = await (await browser.newContext()).newPage();
+  await other.goto('/progress/#import=' + encodeURIComponent(`1:P1.B3+~${n}/${n}`));
+  await other.locator('[data-import-confirm]').click();
+  await expect(other.locator('[data-stat="done"]')).toHaveText('1');
+});
+
+test('gradient descent widget reports each learning-rate regime', async ({ page }) => {
+  await page.goto('/math/optimization/gradient-descent/');
+  const w = page.locator('.widget').first();
+  await w.scrollIntoViewIfNeeded();
+  const status = w.locator('.status');
+  const run = async (preset: RegExp, steps: number) => {
+    await w.getByRole('button', { name: preset }).click();
+    const step = w.getByRole('button', { name: 'Step', exact: true });
+    for (let i = 0; i < steps && !(await step.isDisabled()); i++) await step.click();
+  };
+  await run(/about right/, 70);
+  await expect(status).toContainText('Converged');
+  await run(/too big/, 6);
+  await expect(status).toContainText('Diverging');
+  await run(/too small/, 70);
+  await expect(status).toContainText('Still not there');
+});
+
+test('backprop stepper reaches the update with the right numbers', async ({ page }) => {
+  await page.goto('/neural-networks/backprop-step-by-step/');
+  const w = page.locator('.bp');
+  await w.scrollIntoViewIfNeeded();
+  for (let i = 0; i < 10; i++) await w.getByRole('button', { name: 'Next →' }).click();
+  await expect(w.locator('.explain-text')).toContainText('w ← 1.5 − 0.05 × (−4) = 1.7');
+  await expect(w.locator('.explain-text')).toContainText('the loss would be 0.25');
+});
+
+test('Lite Mode: animations wait for a tap and show their size', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('lml-lite', 'on'));
+  const videoRequests: string[] = [];
+  page.on('request', (r) => { if (/\.(mp4|webm)$/.test(r.url())) videoRequests.push(r.url()); });
+  await page.goto('/math/optimization/gradient-descent/');
+  const anim = page.locator('[data-anim]').first();
+  await anim.scrollIntoViewIfNeeded();
+  await page.waitForTimeout(800);
+  const play = anim.locator('.anim-play');
+  await expect(play).toBeVisible();
+  await expect(play).toContainText('MB');
+  expect(videoRequests, 'no video should download before the tap').toEqual([]);
+});
+
+test('Python runs in the browser', async ({ page }) => {
+  test.skip(!process.env.NETWORK_TESTS, 'Downloads ~9 MB from a CDN; set NETWORK_TESTS=1 to run.');
+  await page.goto('/math/linear-algebra/dot-product/');
+  const runner = page.locator('.runner').first();
+  await runner.scrollIntoViewIfNeeded();
+  await runner.getByRole('button', { name: /Run/ }).click();
+  await expect(runner.locator('.runner-out')).toContainText('cosine = 0.99', { timeout: 90_000 });
+});
+
+test('dot product widget distinguishes exactly, almost and not perpendicular (keyboard)', async ({ page }) => {
+  await page.goto('/math/linear-algebra/dot-product/');
+  const w = page.locator('.dot-widget');
+  await w.scrollIntoViewIfNeeded();
+  const status = w.locator('.status');
+  await w.getByRole('button', { name: 'Perpendicular', exact: true }).click();   // a = (3, 1), b = (−1, 3)
+  await expect(status).toContainText('Perpendicular (exactly 90°)');
+  await w.getByLabel('Snap to grid').uncheck();
+  const tipB = w.getByRole('button', { name: /Tip of vector b/ });
+  await tipB.focus();
+  await page.keyboard.press('ArrowUp');                                        // b = (−1, 3.1): a·b = 0.1, cos ≈ 0.0097
+  await expect(status).toContainText('Almost perpendicular');
+  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('ArrowUp');                                        // b = (−1, 3.3): a·b = 0.3, cos ≈ 0.0275
+  await expect(status).toContainText('Pointing roughly the same way');
+});
