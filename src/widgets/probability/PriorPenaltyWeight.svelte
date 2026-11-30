@@ -85,7 +85,7 @@
   <div class="readouts two" data-testid="readouts">
     <span>MLE weight = <b data-testid="z">{fmt(z, 2)}</b></span>
     <span>MAP weight = <b data-testid="w">{fmt(w, 3)}</b></span>
-    <span>penalty strength λ = <b data-testid="lam">{fmt(lam, 2)}</b></span>
+    <span>λ in ½(w − z)² + λ × penalty = <b data-testid="lam">{fmt(lam, 2)}</b></span>
     <span>kept from the data = <b data-testid="kept">{z === 0 ? '—' : fmt(100 * (w / z), 0) + '%'}</b></span>
   </div>
 </div>

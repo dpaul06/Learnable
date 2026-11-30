@@ -51,17 +51,17 @@ export function verdict(a: number, b: number, k: number, N: number): Verdict {
   if (a === 1 && b === 1 && N === 0)
     return { kind: 'warn', text: 'Flat prior and no data: every bias is equally plausible, so the posterior is flat and has no single highest point. The MAP estimate is undefined here.' };
   if (N === 0) {
-    return { kind: '', text: `No data yet, so the posterior is the prior. Its highest point (the MAP) is ${fmt(mp!, 3)} and its mean is ${fmt(mean, 3)}.` };
+    return { kind: '', text: `No data yet, so the posterior is the prior. Its highest point (the MAP) is ${fmt(mp!, 4)} and its mean is ${fmt(mean, 4)}.` };
   }
   const mle = k / N;
   if (a === 1 && b === 1) {
-    const edge = k === 0 || k === N ? ` At the edge, so this MAP still says ${k === N ? 'tails' : 'heads'} is impossible. The posterior mean ${fmt(mean, 3)} does not.` : ` The posterior mean (k + 1)/(N + 2) = ${fmt(mean, 3)} is a little different.`;
-    return { kind: k === 0 || k === N ? 'bad' : '', text: `Flat prior: the posterior has the same shape as the likelihood, so the MAP equals the MLE k/N = ${fmt(mle, 3)}.${edge}` };
+    const edge = k === 0 || k === N ? ` At the edge, so this MAP still says ${k === N ? 'tails' : 'heads'} is impossible. The posterior mean ${fmt(mean, 4)} does not.` : ` The posterior mean (k + 1)/(N + 2) = ${fmt(mean, 4)} is a little different.`;
+    return { kind: k === 0 || k === N ? 'bad' : '', text: `Flat prior: the posterior has the same shape as the likelihood, so the MAP equals the MLE k/N = ${fmt(mle, 4)}.${edge}` };
   }
   const m = a + b - 2;
   const share = m / (m + N);
   const pm = betaMode(a, b)!;
-  const weights = `The prior counts as ${m} imagined flips (${a - 1} heads, ${b - 1} tails) against ${N} real ones, so it has ${fmt(100 * share, 0)}% of the weight: MAP = (${N} × ${fmt(mle, 3)} + ${m} × ${fmt(pm, 3)}) / ${N + m} = ${fmt(mp!, 3)}.`;
+  const weights = `The prior counts as ${m} imagined flips (${a - 1} heads, ${b - 1} tails) against ${N} real ones, so it has ${fmt(100 * share, 0)}% of the weight: MAP = (${N} × ${fmt(mle, 4)} + ${m} × ${fmt(pm, 4)}) / ${N + m} = ${fmt(mp!, 4)}.`;
   if (mp === 0 || mp === 1)
     return { kind: 'bad', text: `${weights} The MAP is at the edge (${mp}): this prior adds no imagined ${mp === 0 ? 'heads' : 'tails'}, so after ${mp === 0 ? 'no heads' : 'only heads'} it still calls the other side impossible. Use a and b of at least 2 to avoid that.` };
   const who = share > 0.6 ? 'The prior dominates.' : share < 0.15 ? 'The data dominate.' : 'A compromise: both count.';

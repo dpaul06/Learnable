@@ -166,7 +166,7 @@ test('P1.D11 coin: the default, the presets and the readouts', async ({ page }) 
   // default: Beta(2, 2) prior, 8 heads in 10 flips
   await expect(w.getByTestId('post')).toHaveText('Beta(10, 4)');
   await expect(w.getByTestId('map')).toHaveText('0.75');
-  await expect(w.getByTestId('mean')).toHaveText('0.714');
+  await expect(w.getByTestId('mean')).toHaveText('0.7143');
   await expect(w.getByTestId('mle')).toHaveText('0.8');
   await expect(w.getByTestId('status')).toContainText('compromise');
   await expect(w.getByRole('button', { name: /Weak/ })).toHaveAttribute('aria-pressed', 'true');
@@ -181,14 +181,14 @@ test('P1.D11 coin: the default, the presets and the readouts', async ({ page }) 
   await w.getByRole('button', { name: /^Weak/ }).click();
   await expect(w.getByTestId('post')).toHaveText('Beta(5, 2)');
   await expect(w.getByTestId('map')).toHaveText('0.8');
-  await expect(w.getByTestId('mean')).toHaveText('0.714');
+  await expect(w.getByTestId('mean')).toHaveText('0.7143');
 
   await w.getByRole('button', { name: /^Strong fair/ }).click();
   await w.getByRole('button', { name: '8 of 10', exact: true }).click();
-  await expect(w.getByTestId('map')).toHaveText('0.563'); // 0.5625
+  await expect(w.getByTestId('map')).toHaveText('0.5625'); // 0.5625
   await expect(w.getByTestId('status')).toContainText('The prior dominates');
   await w.getByRole('button', { name: '80 of 100', exact: true }).click();
-  await expect(w.getByTestId('map')).toHaveText('0.717');
+  await expect(w.getByTestId('map')).toHaveText('0.7174');
   await expect(w.getByTestId('status')).toContainText('28% of the weight');
 
   await w.getByRole('button', { name: /^Wrong, strong/ }).click();
@@ -211,7 +211,7 @@ test('P1.D11 coin: edge cases (no data, a flat prior, an edge MAP) and the slide
   await expect(w.getByTestId('prior-mode')).toContainText('none');
 
   // a = 1, b = 3, no heads in 5 flips: the MAP is 0 and the status warns
-  await w.getByLabel('Prior tails count b').fill('3');
+  await w.getByLabel('Prior parameter b').fill('3');
   await w.getByLabel('Flips N').fill('5');
   await w.getByLabel('Heads k').fill('0');
   await expect(w.getByTestId('map')).toHaveText('0');
@@ -224,7 +224,7 @@ test('P1.D11 coin: edge cases (no data, a flat prior, an edge MAP) and the slide
   await expect(w.getByTestId('data')).toHaveText('9 heads in 9');
 
   // keyboard: arrows on the slider for a
-  await w.getByLabel('Prior heads count a').focus();
+  await w.getByLabel('Prior parameter a').focus();
   await page.keyboard.press('ArrowRight');
   await expect(w.getByTestId('post')).toHaveText(`Beta(${2 + 9}, 3)`);
 });
@@ -238,8 +238,8 @@ test('P1.D11 coin: nothing overflows or overlaps at any setting', async ({ page 
       await w.getByRole('button', { name: data, exact: true }).click();
       await checkFits(w, `${prior} ${data}`);
     }
-  await w.getByLabel('Prior heads count a').fill('40');
-  await w.getByLabel('Prior tails count b').fill('40');
+  await w.getByLabel('Prior parameter a').fill('40');
+  await w.getByLabel('Prior parameter b').fill('40');
   await w.getByLabel('Flips N').fill('200');
   await w.getByLabel('Heads k').fill('200');
   await checkFits(w, 'extreme');

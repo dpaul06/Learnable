@@ -69,8 +69,8 @@
     {/each}
   </div>
   <div class="widget-controls two">
-    <Slider label="Prior heads count a" bind:value={a} min={1} max={40} step={1} digits={0} />
-    <Slider label="Prior tails count b" bind:value={b} min={1} max={40} step={1} digits={0} />
+    <Slider label="Prior parameter a (a − 1 imagined heads)" bind:value={a} min={1} max={40} step={1} digits={0} />
+    <Slider label="Prior parameter b (b − 1 imagined tails)" bind:value={b} min={1} max={40} step={1} digits={0} />
   </div>
 
   <div class="chips" role="group" aria-label="Data presets">
@@ -125,11 +125,11 @@
   </p>
 
   <div class="readouts two" data-testid="readouts">
-    <span>prior = Beta({a}, {b}), mode <b data-testid="prior-mode">{priorMode === null ? 'none (flat)' : fmt(priorMode, 3)}</b>, mean {fmt(betaMean(a, b), 3)}</span>
-    <span>data: <b data-testid="data">{k} heads in {N}</b>, MLE <b data-testid="mle">{mle === null ? '—' : fmt(mle, 3)}</b></span>
+    <span>prior = Beta({a}, {b}), mode <b data-testid="prior-mode">{priorMode === null ? 'none (flat)' : fmt(priorMode, 4)}</b>, mean {fmt(betaMean(a, b), 4)}</span>
+    <span>data: <b data-testid="data">{k} heads in {N}</b>, MLE <b data-testid="mle">{mle === null ? '—' : fmt(mle, 4)}</b></span>
     <span>posterior = <b data-testid="post">Beta({post.A}, {post.B})</b></span>
-    <span>MAP = <b data-testid="map">{mapv === null ? 'undefined' : fmt(mapv, 3)}</b></span>
-    <span>posterior mean = <b data-testid="mean">{fmt(meanv, 3)}</b></span>
+    <span>MAP = <b data-testid="map">{mapv === null ? 'undefined' : fmt(mapv, 4)}</b></span>
+    <span>posterior mean = <b data-testid="mean">{fmt(meanv, 4)}</b></span>
     <span>posterior sd = <b data-testid="sd">{fmt(betaSd(post.A, post.B), 3)}</b></span>
   </div>
 </div>
