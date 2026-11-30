@@ -1,0 +1,590 @@
+---
+id: P1.C7
+title: Vector functions and the Jacobian
+description: A layer of a neural network turns many numbers into many numbers. Collect all its slopes into one matrix, the Jacobian, see that near a point the curved map acts like that matrix (a tiny square becomes a parallelogram), and use it for the chain rule, area scaling, and the products that backpropagation computes.
+minutes: 40
+difficulty: 2
+prerequisites: [P1.C3, P1.C5, P1.B5, P1.B6, P1.B8]
+objectives:
+  - "Write the Jacobian of a function $\\mathbf{f}:\\mathbb{R}^n\\to\\mathbb{R}^m$ as the $m\\times n$ matrix of partial derivatives $\\frac{\\partial f_i}{\\partial x_j}$, compute it for polar coordinates, a dense layer and softmax, and say what its rows and columns mean"
+  - "Use $\\mathbf{f}(\\mathbf{x}+\\boldsymbol{\\Delta})\\approx\\mathbf{f}(\\mathbf{x})+\\mathbf{J}\\boldsymbol{\\Delta}$, check that its error shrinks like $\\lVert\\boldsymbol{\\Delta}\\rVert^2$, and explain with a picture why a tiny square becomes a parallelogram whose sides are the columns of $\\mathbf{J}$"
+  - "Recognise the special cases (one output: the gradient as a row; one input: a velocity; a linear map: $\\mathbf{J}=\\mathbf{W}$; an elementwise function: a diagonal matrix) and apply the chain rule $\\mathbf{J}_{\\mathbf{f}\\circ\\mathbf{g}}=\\mathbf{J}_{\\mathbf{f}}\\mathbf{J}_{\\mathbf{g}}$"
+  - "Explain $|\\det\\mathbf{J}|$ as local area scaling, and why the backward pass of training multiplies by $\\mathbf{J}^\\top$ (a vector-Jacobian product) instead of building $\\mathbf{J}$"
+summary:
+  - "A function $\\mathbf{f}:\\mathbb{R}^n\\to\\mathbb{R}^m$ has $m\\times n$ partial derivatives. The **Jacobian** $\\mathbf{J}$ stores them with $J_{ij}=\\frac{\\partial f_i}{\\partial x_j}$: row $i$ is the gradient of output $i$ (written as a row), and column $j$ says how all the outputs respond when only input $j$ is nudged. Its shape is (outputs, inputs)."
+  - "Near a point where $\\mathbf{f}$ is differentiable, $\\mathbf{f}(\\mathbf{x}+\\boldsymbol{\\Delta})\\approx\\mathbf{f}(\\mathbf{x})+\\mathbf{J}\\boldsymbol{\\Delta}$. A tiny square becomes nearly a parallelogram with sides $h\\times$ (the columns of $\\mathbf{J}$). For polar coordinates at $(r,\\theta)=(2,30^\\circ)$ the columns are $(0.866,\\,0.5)$ and $(-1,\\,1.732)$."
+  - "Special cases: one output gives a one-row matrix, the transpose of the gradient; one input gives a velocity column; a linear map $\\mathbf{W}\\mathbf{x}+\\mathbf{b}$ has $\\mathbf{J}=\\mathbf{W}$; an elementwise function has a diagonal $\\mathbf{J}$, so a layer $\\sigma(\\mathbf{W}\\mathbf{x}+\\mathbf{b})$ has $\\mathbf{J}=\\mathrm{diag}(\\sigma'(\\mathbf{z}))\\,\\mathbf{W}$."
+  - "The chain rule for vector functions multiplies the Jacobians, $\\mathbf{J}_{\\mathbf{f}\\circ\\mathbf{g}}(\\mathbf{x})=\\mathbf{J}_{\\mathbf{f}}(\\mathbf{g}(\\mathbf{x}))\\,\\mathbf{J}_{\\mathbf{g}}(\\mathbf{x})$, which is the composition of two linear maps (P1.B6). For a deep network the Jacobian is a long product."
+  - "When $m=n$, $|\\det\\mathbf{J}|$ is the local factor by which areas are multiplied (it is $r$ for polar coordinates); a negative sign means a flip, and zero means a squash. It is the factor that a change of variables and a normalizing flow need."
+  - "Nobody builds the full $\\mathbf{J}$ of a big layer. A **Jacobian-vector product** $\\mathbf{J}\\mathbf{v}$ pushes a nudge forward (forward mode), and a **vector-Jacobian product** $\\mathbf{J}^\\top\\mathbf{g}$ pulls a gradient back (reverse mode, backpropagation). For softmax, $\\mathbf{J}=\\mathrm{diag}(\\mathbf{p})-\\mathbf{p}\\mathbf{p}^\\top$."
+whyItMatters:
+  summary: "A layer of a neural network turns many numbers into many numbers, so its slopes are a whole matrix, the Jacobian: it says how every output moves when you nudge every input. Training sends the gradient backward through each layer by multiplying with this matrix, and models that reshape probability distributions track how it stretches volume."
+  uses:
+    - text: "Backpropagation sends the gradient backward through each layer by multiplying with the transpose of that layer's Jacobian."
+      lesson: P4.8
+    - text: "Forward-mode and reverse-mode automatic differentiation are two ways of multiplying a vector with the Jacobian without writing the Jacobian out."
+      lesson: P1.C10
+    - text: "A normalizing flow chains invertible maps, and the log of the Jacobian determinant of each map tells how it stretches probability density."
+      lesson: P8.6
+    - text: "The Hessian, which tells bowls from saddles, is the Jacobian of the gradient."
+      lesson: P1.C8
+    - text: "Gradients that shrink or blow up in a deep network come from a product of many layer Jacobians."
+      lesson: P4.16
+    - text: "The matrix-calculus rules for $\\mathbf{W}\\mathbf{x}$ and softmax are Jacobians with simple shapes."
+      lesson: P1.C11
+reviewed: 2026-11-30
+---
+import TinySquare from '../../../../../widgets/calculus/TinySquare.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+A neural-network layer takes a vector in and gives a vector out. P1.C4 measured how one number responds to one nudge, and P1.C5 collected those slopes for a function with **one** output into the gradient. A layer has several outputs, and each one depends on several inputs. With 3 inputs and 2 outputs there are $2\times3=6$ slopes. Where should they go? This lesson puts them in a matrix, the **Jacobian**, and shows that the matrix does a job you know from P1.B5: close to a point, a curved function acts like a matrix.
+
+## Functions with several outputs
+
+A function $\mathbf{f}:\mathbb{R}^n\to\mathbb{R}^m$ takes $n$ numbers and returns $m$ numbers. Write the outputs as a column, $\mathbf{f}(\mathbf{x})=\bigl(f_1(\mathbf{x}),\dots,f_m(\mathbf{x})\bigr)$. Each $f_i$ is an ordinary function of $n$ inputs, so the partial derivatives of P1.C4 apply to it. Four examples:
+
+- **Polar to Cartesian** ($n=m=2$): $\mathbf{f}(r,\theta)=(r\cos\theta,\;r\sin\theta)$ turns a radius and an angle into the coordinates of a point.
+- **A dense layer** ($n$ inputs, $m$ outputs): $\mathbf{f}(\mathbf{x})=\sigma(\mathbf{W}\mathbf{x}+\mathbf{b})$, where $\mathbf{W}$ is an $m\times n$ matrix (P1.B5) and the sigmoid $\sigma$ acts on each entry separately.
+- **Softmax** ($n=m=k$): turns $k$ scores into $k$ probabilities.
+- **A loss** ($m=1$): one output. Everything in P1.C5 was this case.
+
+## The Jacobian: a matrix of partial derivatives
+
+The **Jacobian** of $\mathbf{f}$ at a point $\mathbf{x}$ is the matrix of all $m\times n$ partial derivatives, with output $i$ in row $i$ and input $j$ in column $j$:
+
+$$
+\mathbf{J}=\begin{pmatrix}
+\dfrac{\partial f_1}{\partial x_1} & \dfrac{\partial f_1}{\partial x_2} & \cdots & \dfrac{\partial f_1}{\partial x_n}\\[12pt]
+\dfrac{\partial f_2}{\partial x_1} & \dfrac{\partial f_2}{\partial x_2} & \cdots & \dfrac{\partial f_2}{\partial x_n}\\[6pt]
+\vdots & \vdots & & \vdots\\[6pt]
+\dfrac{\partial f_m}{\partial x_1} & \dfrac{\partial f_m}{\partial x_2} & \cdots & \dfrac{\partial f_m}{\partial x_n}
+\end{pmatrix}.
+$$
+
+Entry $J_{ij}=\dfrac{\partial f_i}{\partial x_j}$ is the partial derivative of output $i$ with respect to input $j$.
+
+It is written $\mathbf{J}_{\mathbf{f}}(\mathbf{x})$ when the function or the point must be named, and it is named after the mathematician Carl Jacobi. Like the gradient, it is a different matrix at each point. The matrix has two readings.
+
+- **Row $i$** holds all the partials of output $f_i$. It is the gradient of $f_i$ from P1.C5, written as a row.
+- **Column $j$** says how **all** the outputs respond when only input $x_j$ is nudged by one unit.
+
+The shape is $m\times n$: (outputs, inputs). That is the same rule as for a matrix $\mathbf{W}$ that maps $n$ numbers to $m$ numbers (P1.B5), and it is what makes products of Jacobians line up later.
+
+**Example: polar coordinates.** The four partials of $\mathbf{f}(r,\theta)=(r\cos\theta,\;r\sin\theta)$ are $\frac{\partial x}{\partial r}=\cos\theta$, $\frac{\partial x}{\partial\theta}=-r\sin\theta$, $\frac{\partial y}{\partial r}=\sin\theta$ and $\frac{\partial y}{\partial\theta}=r\cos\theta$. At $r=2$ and $\theta=30^\circ=\frac{\pi}{6}$ the point is $(1.732,\,1)$ and
+
+$$
+\begin{aligned}
+\mathbf{J}&=\begin{pmatrix}\cos\theta&-r\sin\theta\\ \sin\theta&r\cos\theta\end{pmatrix}\\
+&=\begin{pmatrix}0.866&-1\\ 0.5&1.732\end{pmatrix}.
+\end{aligned}
+$$
+
+Read the columns. Nudge $r$ by $0.01$: the point moves by $(0.00866,\,0.005)$, which is $0.01\times$ column 1, the unit step straight outward. Nudge $\theta$ by $0.01$ radians: the point moves by about $(-0.0101,\,0.0173)$, close to $0.01\times$ column 2 $=(-0.01,\,0.0173)$. Column 2 has length $r=2$: one radian of angle carries the point a distance $r$ along its circle.
+
+**Example: a dense layer.** Take the dense layer of P1.B15, $\mathbf{y}=\mathbf{W}\mathbf{x}+\mathbf{b}$ with $\mathbf{W}=\begin{pmatrix}1&2&3\\4&5&6\end{pmatrix}$, $\mathbf{b}=(10,20)$ and $\mathbf{x}=(1,0,-1)$, so $\mathbf{y}=(8,18)$. Since $y_1=x_1+2x_2+3x_3+10$ and $y_2=4x_1+5x_2+6x_3+20$, the six partials are just the entries of $\mathbf{W}$, and $\mathbf{J}=\mathbf{W}$, a $2\times3$ matrix. Check column 1 by nudging $x_1$ from $1$ to $1.001$: $\mathbf{y}$ becomes $(8.001,\,18.004)$, a change of $(0.001,\,0.004)=0.001\times(1,4)$.
+
+<KeyIdea>
+The Jacobian is the $m\times n$ matrix with $J_{ij}=\frac{\partial f_i}{\partial x_j}$. Row $i$ is the gradient of output $i$ (as a row), and column $j$ says how all outputs respond to input $j$.
+</KeyIdea>
+
+## Zooming in: a curved map looks like a matrix
+
+P1.C1 zoomed into a curve until it looked like a straight line, and P1.C5 zoomed into a surface until it looked like a tilted plane. Here we zoom into a map from the plane to the plane. Move from $\mathbf{x}$ by a small step $\boldsymbol{\Delta}$. For a function that is differentiable at $\mathbf{x}$ (continuous partial derivatives are enough),
+
+$$
+\mathbf{f}(\mathbf{x}+\boldsymbol{\Delta})\;\approx\;\mathbf{f}(\mathbf{x})+\mathbf{J}\,\boldsymbol{\Delta}.
+$$
+
+This is the **local linear approximation**. The effects of nudging each input add up (P1.C4), and the matrix product $\mathbf{J}\boldsymbol{\Delta}$ is that sum: entry $i$ is $\sum_j J_{ij}\Delta_j$. With one output it is exactly the first-order approximation $\nabla f\cdot\boldsymbol{\Delta}$ of P1.C5.
+
+Test it on polar coordinates at $(2,\,30^\circ)$, where $\mathbf{f}=(1.7321,\,1)$ and $\mathbf{J}\boldsymbol{\Delta}$ uses the matrix above. Take $\boldsymbol{\Delta}=s\,(0.2,\,0.2)$ and shrink $s$:
+
+- $s=1$, $\boldsymbol{\Delta}=(0.2,\,0.2)$: true $\mathbf{f}(\mathbf{x}+\boldsymbol{\Delta})=(1.6487,\,1.4566)$, approximation $(1.7053,\,1.4464)$, error (length of the difference) $0.05742$.
+- $s=\tfrac12$, $\boldsymbol{\Delta}=(0.1,\,0.1)$: true $(1.7047,\,1.2263)$, approximation $(1.7187,\,1.2232)$, error $0.01425$.
+- $s=\tfrac14$, $\boldsymbol{\Delta}=(0.05,\,0.05)$: true $(1.7219,\,1.1124)$, approximation $(1.7254,\,1.1116)$, error $0.00355$.
+
+Halving the step divides the error by about $4$ ($0.0574\to0.0143\to0.0035$). For smooth functions the error typically shrinks like $\lVert\boldsymbol{\Delta}\rVert^2$, the same behaviour as in P1.C5, and P1.C8 explains it with second derivatives. The approximation is only local: a big step leaves the straight-line picture far behind.
+
+### The picture: a tiny square becomes a parallelogram
+
+Take a small square with corner $\mathbf{x}$ and side $h$. Its bottom side is the step $\boldsymbol{\Delta}=(h,0)$, which the map sends to about $h\times$ **column 1** of $\mathbf{J}$. Its left side is $(0,h)$, which goes to about $h\times$ **column 2**. A linear map sends a square to the parallelogram spanned by its columns (P1.B5), so a smooth map sends a tiny square to a shape that is nearly that parallelogram. Its sides are $h$ times the columns of $\mathbf{J}$, and its area is about $|\det\mathbf{J}|\,h^2$ (P1.B8).
+
+The widget shows both. On the left is the input plane with a square whose lower-left corner is the point $p$. On the right is the **true image** of the square (blue, curved) next to the **parallelogram** of $\mathbf{J}$ (orange, straight sides). The right panel is magnified by $1/h$, so the shapes stay the same size on the screen while you shrink the square.
+
+<Figure caption="Pick a map, drag the point p (or focus it and use the arrow keys), and change the side h of the square. Left: the input plane with the square (bottom side blue, left side pink). Right: the output near f(p), magnified by 1 divided by h. The blue shape is the true image of the square. The orange dashed parallelogram is what the Jacobian predicts, with sides equal to its columns, which are drawn as arrows. The readouts give J, det J, the area of the true image divided by the area h² of the square, and the largest gap: the largest distance between a point of the square's image and the Jacobian's prediction for the same point.">
+  <TinySquare client:visible />
+</Figure>
+
+Things to try with the **tiny square**:
+
+1. Start with **polar coordinates** at $(r,\theta)=(2,\,0.524)$ and $h=0.3$. The blue image is a patch of a ring, and the orange parallelogram is its straight-edged stand-in. Press “Halve the size” twice, to $h=0.15$ and $h=0.075$: the largest gap goes $0.130\to0.0322\to0.0080$, about four times smaller each time, while the gap divided by $h^2$ stays near $1.4$.
+2. Watch the area readout on the same map: $2.15$, $2.075$ and about $2.04$ for those three sizes, closing in on $|\det\mathbf{J}|=2$. Drag $p$ to the right, where $r$ is larger: column 2 grows, and $\det\mathbf{J}$ equals $r$.
+3. Switch to the **swirl**, which rotates each point by an angle that grows with its squared distance from the origin. The shape is sheared and turned, yet the area readout stays at about $1$ and $\det\mathbf{J}=1$ at each point and size: the determinant records area, not shape.
+4. On the **wobble**, $\det\mathbf{J}=0.772$ at the start. Make the square small, then drag $p$ to about $(1.5,\,1.5)$, where $\cos x$ and $\cos y$ are close to $0$: $\mathbf{J}$ is almost the identity, and $\det\mathbf{J}\approx0.999$.
+5. The **layer** is $\sigma(\mathbf{W}\mathbf{x}+\mathbf{b})$ with $\mathbf{W}=\begin{pmatrix}2&-1\\1&2\end{pmatrix}$, the matrix of P1.B8. At $(0.5,\,0.5)$, $\det\mathbf{J}=0.231$. Drag toward the upper right: the sigmoid flattens out there, and at $(1.5,\,1)$ the determinant is down to about $0.025$. The layer barely responds to its input.
+6. The **linear map** is the contrast case. The gap is $0$ at every size, the area readout is $5=\det\mathbf{A}$ (the matrix of P1.B8), and $\mathbf{J}$ does not change when you move $p$.
+
+## Special cases
+
+Four cases come up often, and each simplifies the Jacobian.
+
+**One output.** With $m=1$ the matrix is $1\times n$, a single row: the gradient, laid on its side. For $f(x,y)=x^2+3xy$ at $(2,1)$ the gradient of P1.C5 is $(7,6)$, and the Jacobian is $\begin{pmatrix}7&6\end{pmatrix}$. This site writes the gradient as a column, in the shape of the input, and the Jacobian of a scalar function as a row, so $\nabla f=\mathbf{J}^\top$. The first-order formulas agree: $\nabla f\cdot\boldsymbol{\Delta}$ and $\mathbf{J}\boldsymbol{\Delta}$ are the same number.
+
+**One input.** With $n=1$ the matrix is $m\times1$, a single column: the velocity $\mathbf{c}'(t)$ of the curve. The curve $\mathbf{c}(t)=(\cos t,\,\sin t)$ has $\mathbf{J}=(-\sin t,\;\cos t)^\top$, which at $t=\frac{\pi}{6}$ is $(-0.5,\;0.866)$, a vector of length $1$ tangent to the circle.
+
+**A linear map.** $\mathbf{f}(\mathbf{x})=\mathbf{W}\mathbf{x}+\mathbf{b}$ has $\mathbf{J}=\mathbf{W}$ (shape $m\times n$) at every point, and the bias $\mathbf{b}$ does not appear. The local linear approximation is exact here, because the function is already linear apart from the shift. This is the contrast preset of the widget.
+
+**An elementwise function.** If output $i$ depends only on input $i$ (so $m=n$), the off-diagonal partials are $0$ and $\mathbf{J}=\mathrm{diag}\bigl(s'(x_1),\dots,s'(x_n)\bigr)$ is diagonal. For the sigmoid at $\mathbf{z}=(1,-1,2)$ the diagonal is $\sigma'(\mathbf{z})=(0.1966,\;0.1966,\;0.1050)$ (P1.C3 gave $\sigma'=\sigma(1-\sigma)$). For ReLU the diagonal holds $1$ where $z_i$ is positive and $0$ where it is negative, so at $\mathbf{z}=(2,-1,3)$ it is $\mathrm{diag}(1,0,1)$ (at the single point $z_i=0$ the slope does not exist, and libraries pick a convention, as in P1.C5).
+
+**A whole layer.** The layer $\mathbf{y}=\sigma(\mathbf{W}\mathbf{x}+\mathbf{b})$ is a linear map followed by an elementwise one. Write $\mathbf{z}=\mathbf{W}\mathbf{x}+\mathbf{b}$. The next section shows that Jacobians multiply, which gives
+
+$$
+\mathbf{J}=\mathrm{diag}\bigl(\sigma'(\mathbf{z})\bigr)\,\mathbf{W}.
+$$
+
+Multiplying by a diagonal matrix on the left scales each row of $\mathbf{W}$ by the slope of its own sigmoid. For the layer of the widget (with $\mathbf{b}=(0.5,\,-1)$) at $\mathbf{x}=(0.5,\,0.5)$, $\mathbf{z}=\mathbf{W}\mathbf{x}+\mathbf{b}=(1,\,0.5)$ and $\sigma'(\mathbf{z})=(0.1966,\,0.2350)$, so
+
+$$
+\begin{aligned}
+\mathbf{J}&=\begin{pmatrix}0.1966&0\\0&0.2350\end{pmatrix}\begin{pmatrix}2&-1\\1&2\end{pmatrix}\\
+&=\begin{pmatrix}0.393&-0.197\\0.235&0.470\end{pmatrix}.
+\end{aligned}
+$$
+
+That is the matrix the widget shows for the layer preset.
+
+## The chain rule for vector functions
+
+When one map feeds another, $\mathbf{f}\circ\mathbf{g}$ means “apply $\mathbf{g}$, then $\mathbf{f}$”. Near $\mathbf{x}$, the map $\mathbf{g}$ acts like $\mathbf{J}_{\mathbf{g}}$, and near the point $\mathbf{g}(\mathbf{x})$ the map $\mathbf{f}$ acts like $\mathbf{J}_{\mathbf{f}}$. Two linear maps in a row are the product of their matrices (P1.B6), so
+
+$$
+\mathbf{J}_{\mathbf{f}\circ\mathbf{g}}(\mathbf{x})=\mathbf{J}_{\mathbf{f}}\bigl(\mathbf{g}(\mathbf{x})\bigr)\;\mathbf{J}_{\mathbf{g}}(\mathbf{x}).
+$$
+
+Two things to watch. The outer Jacobian is evaluated at the **output** of $\mathbf{g}$, not at $\mathbf{x}$. And the order is fixed by the shapes: if $\mathbf{g}:\mathbb{R}^n\to\mathbb{R}^m$ and $\mathbf{f}:\mathbb{R}^m\to\mathbb{R}^p$, then $\mathbf{J}_{\mathbf{f}}$ is $p\times m$, $\mathbf{J}_{\mathbf{g}}$ is $m\times n$, and the product is $p\times n$. With all matrices $1\times1$ this is the rule of P1.C3, $f'(g(x))\,g'(x)$.
+
+**Check it.** Let $\mathbf{g}$ be polar coordinates at $(r,\theta)=(2,\,30^\circ)$, so $\mathbf{g}=(1.732,\,1)$ and $\mathbf{J}_{\mathbf{g}}$ is the matrix above. Let $\mathbf{f}(x,y)=(xy,\;x^2+y^2)$, with $\mathbf{J}_{\mathbf{f}}=\begin{pmatrix}y&x\\2x&2y\end{pmatrix}$. At $(1.732,\,1)$:
+
+$$
+\begin{aligned}
+\mathbf{J}_{\mathbf{f}}\mathbf{J}_{\mathbf{g}}
+&=\begin{pmatrix}1&1.732\\3.464&2\end{pmatrix}\\
+&\quad\cdot\begin{pmatrix}0.866&-1\\0.5&1.732\end{pmatrix}\\
+&=\begin{pmatrix}1.732&2\\4&0\end{pmatrix}.
+\end{aligned}
+$$
+
+Directly, $\mathbf{f}(\mathbf{g}(r,\theta))=(r^2\sin\theta\cos\theta,\;r^2)$, whose partials at $(2,\,30^\circ)$ are $\begin{pmatrix}r\sin2\theta&r^2\cos2\theta\\2r&0\end{pmatrix}=\begin{pmatrix}1.732&2\\4&0\end{pmatrix}$. The two agree, and a central-difference nudge gives the same four numbers.
+
+A network is a long composition, one layer after another, so its Jacobian is a long product $\mathbf{J}_L\cdots\mathbf{J}_2\mathbf{J}_1$. Each factor can shrink or stretch a nudge, which is the origin of vanishing and exploding gradients (P4.16). The order in which a computer multiplies these factors changes the cost but not the answer, as P1.C10 explains.
+
+## How much does the map stretch area?
+
+When $m=n$ the Jacobian is a square matrix, and its determinant has the meaning from P1.B8: a tiny square of area $h^2$ becomes a shape of area about $|\det\mathbf{J}|\,h^2$. For a linear map this factor is the same everywhere. For a curved map it changes from point to point, and $\det\mathbf{J}(\mathbf{x})$ records it at each point. A negative sign means the map flips the plane over at that point, and $\det\mathbf{J}=0$ means it squashes the square onto a line.
+
+**Polar coordinates.** Here $\det\mathbf{J}=\cos\theta\cdot r\cos\theta-(-r\sin\theta)\sin\theta=r$. The widget agrees, and the polar square can be measured exactly: the image of the square $[r,\,r+h]\times[\theta,\,\theta+h]$ is a piece of a ring with area $\tfrac12h\bigl((r+h)^2-r^2\bigr)=h^2\,(r+\tfrac h2)$. Dividing by $h^2$ gives $r+\tfrac h2$, which tends to $r=\det\mathbf{J}$ as $h$ shrinks ($2.15$, $2.075$, $2.0375$ for $r=2$ and $h=0.3$, $0.15$, $0.075$). A step in $\theta$ covers more ground far from the origin, so the factor grows with $r$.
+
+**Shape is another matter.** The swirl has $\det\mathbf{J}=1$ at each point, so it keeps areas, yet it shears shapes. The determinant is one number about area, and the full matrix says how shapes change (the Go-deeper box on stretch factors below says how).
+
+**Densities and flows.** Spreading probability over a larger area makes it thinner. In P1.B8 a map $\mathbf{z}=\mathbf{f}(\mathbf{x})$ with a constant determinant gave $p_X(\mathbf{x})=p_Z(\mathbf{f}(\mathbf{x}))\,|\det\mathbf{A}|$. For a curved map the same rule holds with the local factor,
+
+$$
+p_X(\mathbf{x})=p_Z\bigl(\mathbf{f}(\mathbf{x})\bigr)\,\bigl|\det\mathbf{J}_{\mathbf{f}}(\mathbf{x})\bigr|,
+$$
+
+and a **normalizing flow** (P8.6) builds a model by chaining many invertible maps and adding up the $\log|\det\mathbf{J}|$ of each. A small, concrete case: pick $r$ uniformly from $[0,1]$, pick the angle $\theta$ in the same way from $[0,2\pi)$, and plot the point $(r\cos\theta,\,r\sin\theta)$. The density in the $(r,\theta)$ plane is $\frac1{2\pi}$, and the density in the plane of the point at distance $\rho$ from the centre is $\frac{1}{2\pi\rho}$. Here the input of $\mathbf{f}$ is $(r,\theta)$ and the output is the point, so the rule above reads $p_{(r,\theta)}=p_{\text{point}}\cdot\rho$, that is, $p_{\text{point}}=p_{(r,\theta)}/\rho$ (divide by $\det\mathbf{J}=\rho$). Points crowd near the centre: half of them fall within $\rho<0.5$, though that disc has only a quarter of the area. To spread points evenly over a disc, take $r=\sqrt{u}$ with $u$ uniform on $[0,1]$.
+
+## Products with the Jacobian: forward and backward
+
+A layer with $4096$ inputs and $4096$ outputs has a Jacobian with $4096^2=16{,}777{,}216$ entries, and a whole network has far more. Libraries almost never build it. They compute two kinds of product with it, and each costs a small multiple of one pass through the function (P1.C10).
+
+**Jacobian-vector product (JVP).** $\mathbf{J}\mathbf{v}$ answers: if the input moves in the direction $\mathbf{v}$, how do the outputs move? By the local linear approximation, $\mathbf{f}(\mathbf{x}+t\mathbf{v})\approx\mathbf{f}(\mathbf{x})+t\,\mathbf{J}\mathbf{v}$. For polar coordinates at $(2,\,30^\circ)$ and $\mathbf{v}=(0.1,\,0.2)$,
+
+$$
+\begin{aligned}
+\mathbf{J}\mathbf{v}&=\begin{pmatrix}0.866&-1\\0.5&1.732\end{pmatrix}\begin{pmatrix}0.1\\0.2\end{pmatrix}\\
+&=\begin{pmatrix}-0.1134\\0.3964\end{pmatrix},
+\end{aligned}
+$$
+
+and a nudge of size $t=0.001$ along $\mathbf{v}$ moves the point by $(-0.000113,\,0.000396)$, which matches. Pushing a nudge forward through the graph is **forward mode** (P1.C10). With $\mathbf{v}=\mathbf{e}_j$ the product is column $j$ of $\mathbf{J}$, so $n$ products give the whole matrix.
+
+**Vector-Jacobian product (VJP).** Suppose a layer's output $\mathbf{y}=\mathbf{f}(\mathbf{x})$ feeds a loss $L$, and the gradient $\mathbf{g}=\nabla_{\mathbf{y}}L$ is already known. The loss as a function of $\mathbf{x}$ is a composition, so by the chain rule its one-row Jacobian is $\mathbf{g}^\top\mathbf{J}$, and as a column,
+
+$$
+\nabla_{\mathbf{x}}L=\mathbf{J}^\top\mathbf{g}.
+$$
+
+This is a vector-Jacobian product, and it is what the backward pass of a layer computes: **gradients are pulled back through a layer with the transpose of its Jacobian**. It is **reverse mode** (P1.C10). With $\mathbf{v}=\mathbf{e}_i$ the product $\mathbf{e}_i^\top\mathbf{J}$ is row $i$, so $m$ products give the whole matrix. For a loss, $m=1$, and one VJP gives the entire gradient. That is the reason backpropagation runs backward.
+
+Check it with the dense layer above, $\mathbf{J}=\mathbf{W}$, and the made-up loss $L=2y_1-y_2$, whose gradient at $\mathbf{y}$ is $\mathbf{g}=(2,-1)$:
+
+$$
+\begin{aligned}
+\nabla_{\mathbf{x}}L=\mathbf{W}^\top\mathbf{g}&=\begin{pmatrix}1&4\\2&5\\3&6\end{pmatrix}\begin{pmatrix}2\\-1\end{pmatrix}\\
+&=\begin{pmatrix}-2\\-1\\0\end{pmatrix}.
+\end{aligned}
+$$
+
+Raising $x_1$ by $0.001$ moved $\mathbf{y}$ by $(0.001,\,0.004)$, so $L$ changed by $2(0.001)-0.004=-0.002$, which is $-2\times0.001$: the first entry. This is the $\mathbf{W}^\top$ that P1.B10 and P1.B15 used for the backward pass. The shapes also fit: $\mathbf{g}$ has $m=2$ entries, and $\mathbf{J}^\top\mathbf{g}$ has $n=3$, the shape of the input.
+
+For the sigmoid layer, $\mathbf{J}=\mathrm{diag}(\sigma')\,\mathbf{W}$ gives $\mathbf{J}^\top\mathbf{g}=\mathbf{W}^\top\bigl(\sigma'\odot\mathbf{g}\bigr)$, where $\odot$ multiplies entry by entry: first scale the incoming gradient by the slopes, then multiply by $\mathbf{W}^\top$. At $\mathbf{x}=(0.5,\,0.5)$ with $\mathbf{g}=(1,-1)$, the scaled gradient is $(0.1966,\,-0.2350)$ and
+
+$$
+\begin{aligned}
+\mathbf{J}^\top\mathbf{g}&=\begin{pmatrix}2&1\\-1&2\end{pmatrix}\begin{pmatrix}0.1966\\-0.2350\end{pmatrix}\\
+&=\begin{pmatrix}0.158\\-0.667\end{pmatrix}.
+\end{aligned}
+$$
+
+The diagonal matrix need not be stored: it costs one entry-by-entry product. The full treatment of the shapes and gradients for $\mathbf{W}\mathbf{x}$ and softmax is P1.C11, and P4.8 runs backpropagation on a whole network with numbers.
+
+## A worked example: the softmax Jacobian
+
+Softmax maps scores $\mathbf{z}$ to probabilities $p_i=\mathrm{e}^{z_i}/\sum_j\mathrm{e}^{z_j}$. Its Jacobian has a compact form, derived in the box below:
+
+$$
+\begin{aligned}
+\mathbf{J}&=\mathrm{diag}(\mathbf{p})-\mathbf{p}\mathbf{p}^\top,\\
+J_{ij}&=p_i(\delta_{ij}-p_j),
+\end{aligned}
+$$
+
+where $\delta_{ij}$ is $1$ when $i=j$ and $0$ otherwise. For $\mathbf{z}=(1,2,3)$ the probabilities are $\mathbf{p}=(0.0900,\,0.2447,\,0.6652)$ and
+
+$$
+\mathbf{J}=\begin{pmatrix}0.082&-0.022&-0.060\\-0.022&0.185&-0.163\\-0.060&-0.163&0.223\end{pmatrix}.
+$$
+
+Four facts to read off it. The diagonal entries $p_i(1-p_i)$ are positive: raising a score raises its own probability. The off-diagonal entries are negative: raising $z_j$ lowers every other probability. The matrix is symmetric. And each row and column sums to $0$, because the probabilities add to $1$ whatever the scores are, so $\mathbf{J}\mathbf{1}=\mathbf{0}$: adding the same number to every score changes nothing. A matrix that sends a nonzero vector to $\mathbf{0}$ is singular, so $\det\mathbf{J}=0$ and its rank is $2$ (a central-difference Jacobian gives the same numbers).
+
+A VJP with this matrix gives a well-known result. For the cross-entropy loss $L=-\ln p_3$ (the third class is correct) the gradient at the probabilities is $\mathbf{g}=\bigl(0,\,0,\,-\tfrac1{p_3}\bigr)$, and
+
+$$
+\begin{aligned}
+\mathbf{J}^\top\mathbf{g}&=\mathbf{p}-\mathbf{e}_3\\
+&=(0.0900,\;0.2447,\;-0.3348),
+\end{aligned}
+$$
+
+the predicted probabilities minus the one-hot target. P3.A8 uses this simple gradient, and P1.C11 derives the matrix-calculus rules behind it.
+
+<GoDeeper title="Why the softmax Jacobian has this form">
+
+Write $S=\sum_k\mathrm{e}^{z_k}$, so $p_i=\mathrm{e}^{z_i}/S$ and $\frac{\partial S}{\partial z_j}=\mathrm{e}^{z_j}$. The quotient rule (P1.C2) gives, for $i=j$,
+
+$$
+\frac{\partial p_i}{\partial z_i}=\frac{\mathrm{e}^{z_i}S-\mathrm{e}^{z_i}\mathrm{e}^{z_i}}{S^2}=p_i(1-p_i),
+$$
+
+and for $i\neq j$ the numerator of the top term is $0$, so
+
+$$
+\frac{\partial p_i}{\partial z_j}=\frac{0\cdot S-\mathrm{e}^{z_i}\mathrm{e}^{z_j}}{S^2}=-p_ip_j.
+$$
+
+Together, $J_{ij}=p_i(\delta_{ij}-p_j)$, which in matrix form is $\mathrm{diag}(\mathbf{p})-\mathbf{p}\mathbf{p}^\top$.
+
+</GoDeeper>
+
+## Computing a Jacobian numerically
+
+P1.C4 and P1.C5 checked a gradient by nudging each input in both directions. The same check builds a Jacobian **column by column**: column $j$ is
+
+$$
+\frac{\mathbf{f}(\mathbf{x}+h\mathbf{e}_j)-\mathbf{f}(\mathbf{x}-h\mathbf{e}_j)}{2h},
+$$
+
+two evaluations of $\mathbf{f}$ per input, $2n$ in all, whatever $m$ is. With $h=10^{-6}$ the result usually agrees with a correct formula to many digits, which makes it a good test for hand-derived Jacobians and for the layers of a network you wrote yourself. A cheap extra test is a JVP: for a random direction $\mathbf{v}$, compare $\mathbf{J}\mathbf{v}$ with the nudge $\frac{\mathbf{f}(\mathbf{x}+t\mathbf{v})-\mathbf{f}(\mathbf{x}-t\mathbf{v})}{2t}$, which needs only two evaluations. Agreement is evidence, not proof.
+
+<GoDeeper title="When the Jacobian exists, and what it really claims">
+
+The honest definition of “differentiable at $\mathbf{x}$” is that a matrix $\mathbf{J}$ exists with
+
+$$
+\mathbf{f}(\mathbf{x}+\boldsymbol{\Delta})=\mathbf{f}(\mathbf{x})+\mathbf{J}\boldsymbol{\Delta}+\mathbf{e}(\boldsymbol{\Delta}),
+$$
+
+where the leftover error $\mathbf{e}(\boldsymbol{\Delta})$ is small compared with the step: $\lVert\mathbf{e}\rVert/\lVert\boldsymbol{\Delta}\rVert\to0$ as $\boldsymbol{\Delta}\to\mathbf{0}$. Then $\mathbf{J}$ must be the matrix of partials. The reverse is not true: partial derivatives can exist at a point without this holding (the example $\frac{xy}{x^2+y^2}$ of P1.C4 and P1.C5 is one), so the zoom-in picture can fail. Continuous partial derivatives near the point are enough for the picture to hold. A ReLU layer has kinks where a pre-activation is exactly $0$, so its Jacobian does not exist at those points, and software picks a convention there. At other points the Jacobian of a ReLU layer is a diagonal matrix of $0$ and $1$ times $\mathbf{W}$.
+
+</GoDeeper>
+
+<GoDeeper title="Running a map backward: the inverse Jacobian">
+
+If $\mathbf{f}$ has a differentiable inverse near $\mathbf{x}$, the Jacobian of the inverse at $\mathbf{y}=\mathbf{f}(\mathbf{x})$ is the inverse matrix, $\mathbf{J}_{\mathbf{f}^{-1}}(\mathbf{y})=\mathbf{J}_{\mathbf{f}}(\mathbf{x})^{-1}$ (P1.B9), which needs $\det\mathbf{J}_{\mathbf{f}}\neq0$. A standard theorem, the inverse function theorem, says that for continuous partial derivatives and $\det\mathbf{J}\neq0$ such an inverse exists near the point. For polar coordinates at $(2,\,30^\circ)$ the inverse map sends $(x,y)$ back to $(r,\theta)$, and
+
+$$
+\begin{aligned}
+\mathbf{J}^{-1}&=\begin{pmatrix}0.866&0.5\\-0.25&0.433\end{pmatrix},\\
+\det\mathbf{J}^{-1}&=0.5=\frac1r.
+\end{aligned}
+$$
+
+Going from the plane back to $(r,\theta)$ divides areas by $r$, the opposite of going forward. Flows rely on this: an invertible layer must have a nonzero determinant, and the determinant of the inverse is the reciprocal.
+
+</GoDeeper>
+
+<GoDeeper title="Stretch factors: the singular values of the Jacobian">
+
+The local linear map $\mathbf{J}$ has a singular value decomposition (P1.B13): it turns the tiny square into a parallelogram by rotating, stretching along perpendicular directions, and rotating again. The singular values are the local stretch factors, and their product is $|\det\mathbf{J}|$. For polar coordinates at $(2,\,30^\circ)$ the two columns are perpendicular (their dot product is $-0.866+0.866=0$) with lengths $1$ and $2$, so the singular values are $2$ and $1$, and their product is $2=r$. A step in $r$ is carried at the same length, a step in $\theta$ is stretched by $r$. When the largest stretch is much bigger than the smallest, the layer treats directions very unequally, which matters for gradients that pass through many layers (P4.16).
+
+</GoDeeper>
+
+<GoDeeper title="The Hessian is a Jacobian">
+
+The gradient is itself a function from $\mathbb{R}^n$ to $\mathbb{R}^n$: it takes a point and returns a vector. Its Jacobian is the $n\times n$ matrix of second partial derivatives, the **Hessian** of P1.C8. For $f(x,y)=x^2+3xy$ the gradient is $(2x+3y,\;3x)$, so the Jacobian of the gradient is $\begin{pmatrix}2&3\\3&0\end{pmatrix}$. Its off-diagonal entries are equal, which holds whenever the second partials are continuous. P1.C8 uses this matrix to tell bowls from saddles.
+
+</GoDeeper>
+
+## The Jacobian in three depths
+
+<Depth>
+<Tab name="Intuition">
+
+Zoom far enough into a smooth map of the plane, and the curved grid lines look straight, evenly spaced and parallel: a tiny square has become a tiny parallelogram. The Jacobian is the recipe for that parallelogram. Its two columns say where the two sides of the square go, and its determinant says how the area changes.
+
+For a layer with many inputs and outputs the picture has more dimensions, but the story is the same. The Jacobian says how a nudge to the inputs turns into a nudge to the outputs, and the transpose says how a demand on the outputs turns into a demand on the inputs, which is what training needs.
+
+</Tab>
+<Tab name="Math">
+
+$$
+\begin{aligned}
+\mathbf{J}_{\mathbf{f}}(\mathbf{x})&\in\mathbb{R}^{m\times n},\\
+J_{ij}&=\frac{\partial f_i}{\partial x_j},\\
+\mathbf{f}(\mathbf{x}+\boldsymbol{\Delta})&=\mathbf{f}(\mathbf{x})+\mathbf{J}\boldsymbol{\Delta}\\
+&\quad+o(\lVert\boldsymbol{\Delta}\rVert).
+\end{aligned}
+$$
+
+Chain rule and area factor ($m=n$):
+
+$$
+\begin{aligned}
+\mathbf{J}_{\mathbf{f}\circ\mathbf{g}}(\mathbf{x})&=\mathbf{J}_{\mathbf{f}}(\mathbf{g}(\mathbf{x}))\,\mathbf{J}_{\mathbf{g}}(\mathbf{x}),\\
+\det\mathbf{J}_{\mathbf{f}\circ\mathbf{g}}&=\det\mathbf{J}_{\mathbf{f}}\,\det\mathbf{J}_{\mathbf{g}}.
+\end{aligned}
+$$
+
+Products and special cases:
+
+$$
+\begin{aligned}
+\text{JVP:}\quad&\mathbf{J}\mathbf{v},\\
+\text{VJP:}\quad&\mathbf{J}^\top\mathbf{g}=\nabla_{\mathbf{x}}(\mathbf{g}^\top\mathbf{f}),\\
+\text{layer:}\quad&\mathbf{J}=\mathrm{diag}(\sigma')\,\mathbf{W},\\
+\text{softmax:}\quad&\mathbf{J}=\mathrm{diag}(\mathbf{p})-\mathbf{p}\mathbf{p}^\top.
+\end{aligned}
+$$
+
+</Tab>
+<Tab name="Code">
+
+```python
+import numpy as np
+
+def num_jac(f, x, h=1e-6):
+    """Central-difference Jacobian: one column per input, 2 evaluations per column."""
+    x = np.asarray(x, dtype=float)
+    cols = []
+    for j in range(x.size):
+        e = np.zeros_like(x)
+        e[j] = h
+        cols.append((f(x + e) - f(x - e)) / (2 * h))
+    return np.array(cols).T          # shape (m, n)
+```
+
+PyTorch builds the Jacobian with automatic differentiation (P1.C10), and also offers the two products. This runs in Colab or on your machine, not in the browser here:
+
+```python
+import torch
+from torch.autograd.functional import jacobian, vjp
+
+def polar(p):
+    return torch.stack([p[0] * torch.cos(p[1]), p[0] * torch.sin(p[1])])
+
+p = torch.tensor([2.0, 0.5235988])
+print(jacobian(polar, p))            # [[0.8660, -1.0000], [0.5000, 1.7321]]
+
+g = torch.tensor([1.0, 0.0])         # a gradient arriving at the two outputs
+print(vjp(polar, p, g)[1])           # J^T g, here the first row of J: [0.8660, -1.0000]
+```
+
+</Tab>
+</Depth>
+
+## Try it: Jacobians in code
+
+The first cell builds a Jacobian by nudging, compares it with the formula, tests the local approximation as the step shrinks, and checks the chain rule. The second cell computes the softmax Jacobian, its facts, and two vector-Jacobian products. Predict the output before you run.
+
+<CodeRunner client:visible title="Try it: the Jacobian by nudging, zooming in, and the chain rule" code={`
+import numpy as np
+
+def num_jac(f, x, h=1e-6):
+    x = np.asarray(x, dtype=float)
+    cols = []
+    for j in range(x.size):
+        e = np.zeros_like(x)
+        e[j] = h
+        cols.append((f(x + e) - f(x - e)) / (2 * h))
+    return np.array(cols).T
+
+def polar(p):
+    r, t = p
+    return np.array([r * np.cos(t), r * np.sin(t)])
+
+def polar_jac(p):
+    r, t = p
+    return np.array([[np.cos(t), -r * np.sin(t)],
+                     [np.sin(t),  r * np.cos(t)]])
+
+p = np.array([2.0, np.pi / 6])
+J = polar_jac(p)
+print("J by formula:")
+print(J.round(4))
+print("J by nudging:")
+print(num_jac(polar, p).round(4))
+print("det J =", round(np.linalg.det(J), 4), "and r =", p[0])
+
+# the local linear approximation: halve the step, the error drops about 4 times
+for s in [1, 0.5, 0.25, 0.125]:
+    d = s * np.array([0.2, 0.2])
+    err = np.linalg.norm(polar(p + d) - polar(p) - J @ d)
+    print("step scale", s, "error", round(err, 6))
+
+# the chain rule: f(x, y) = (x*y, x^2 + y^2) applied after polar
+def f(v):
+    x, y = v
+    return np.array([x * y, x**2 + y**2])
+
+def f_jac(v):
+    x, y = v
+    return np.array([[y, x], [2 * x, 2 * y]])
+
+q = polar(p)
+print("J_f at g(p) times J_g at p:")
+print((f_jac(q) @ J).round(4))
+print("J of f after g by nudging:")
+print(num_jac(lambda u: f(polar(u)), p).round(4))
+`} />
+
+**Challenge:** change the point to $(r,\theta)=(1,\frac{\pi}{2})$ and predict $\mathbf{J}$ and $\det\mathbf{J}$ before you run it.
+
+<CodeRunner client:visible title="Try it: the softmax Jacobian and vector-Jacobian products" code={`
+import numpy as np
+
+def softmax(z):
+    e = np.exp(z - z.max())
+    return e / e.sum()
+
+z = np.array([1.0, 2.0, 3.0])
+p = softmax(z)
+J = np.diag(p) - np.outer(p, p)
+print("p =", p.round(4))
+print("J =")
+print(J.round(3))
+print("J @ ones =", (J @ np.ones(3)).round(6))
+print("rank of J:", np.linalg.matrix_rank(J))
+
+# vector-Jacobian product with the cross-entropy loss -ln p[2]
+g = np.array([0.0, 0.0, -1 / p[2]])          # gradient of the loss with respect to p
+print("J^T g      =", (J.T @ g).round(4))
+print("p - target =", (p - np.array([0, 0, 1])).round(4))
+
+# the dense layer: the backward pass multiplies by W^T
+W = np.array([[1, 2, 3], [4, 5, 6]])
+g = np.array([2, -1])
+print("W^T g =", W.T @ g)
+`} />
+
+**Challenge:** change the scores to $(0,0,0)$ and print $\mathbf{J}$. Which entries are equal, and why?
+
+## Common mistakes
+
+<Misconception>
+“The Jacobian is the gradient.” They are the same object only for a function with one output, where the Jacobian is the gradient written as a row. A function with $m$ outputs has $m$ gradients, one per row of the Jacobian.
+</Misconception>
+
+<Misconception>
+“The Jacobian is one number, the derivative.” It is a matrix of $m\times n$ numbers, with a different matrix at each point. The single-number derivative of P1.C1 is the $1\times1$ case.
+</Misconception>
+
+<Misconception>
+“In the chain rule I can multiply the Jacobians in either order, and evaluate them all at $\mathbf{x}$.” The order is set by the shapes, outer Jacobian on the left, and the outer one is evaluated at the output of the inner function, $\mathbf{g}(\mathbf{x})$.
+</Misconception>
+
+<Misconception>
+“A curved map is linear.” It is nearly linear only in a tiny neighbourhood. The straight-line picture has an error that shrinks like the square of the step, and for a big step the curved image can differ a lot from the parallelogram (the widget at $h=0.3$ already shows a gap).
+</Misconception>
+
+<Misconception>
+“$\det\mathbf{J}=1$ means the map changes nothing.” It means areas are kept at that point. The swirl has $\det\mathbf{J}=1$ everywhere and still shears and turns shapes away from the origin. Only a non-square Jacobian has no determinant at all.
+</Misconception>
+
+<Quiz questions={[
+  {
+    q: 'Let $\\mathbf{f}(x,y)=(x^2y,\\;x+y)$. What is the Jacobian at the point $(2,3)$?',
+    options: [
+      '$\\begin{pmatrix}12&4\\\\1&1\\end{pmatrix}$',
+      '$\\begin{pmatrix}12&1\\\\4&1\\end{pmatrix}$',
+      '$\\begin{pmatrix}6&4\\\\1&1\\end{pmatrix}$',
+      '$\\begin{pmatrix}12&4\\\\1&0\\end{pmatrix}$',
+    ],
+    answer: 0,
+    explain: 'Row 1 is the gradient of $f_1=x^2y$, namely $(2xy,\\;x^2)=(12,\\,4)$ at $(2,3)$. Row 2 is the gradient of $f_2=x+y$, namely $(1,\\,1)$. The matrix with $12,1$ in its first row has the rows and columns swapped, which would put each output in a column. The matrix starting $6,4$ forgets the factor $2$ in $\\frac{\\partial f_1}{\\partial x}=2xy$ (it gives $xy$), and the matrix ending $1,0$ drops the derivative of $y$ in the second output.',
+  },
+  {
+    q: 'A function takes $5$ inputs and returns $3$ outputs. What is the shape of its Jacobian, and what does column $2$ describe?',
+    options: [
+      '$3\\times5$; how all three outputs respond to the second input',
+      '$5\\times3$; how all three outputs respond to the second input',
+      '$3\\times5$; the gradient of the second output',
+      '$3\\times3$; how the second output responds to each of the other outputs',
+    ],
+    answer: 0,
+    explain: 'The shape is (outputs, inputs) $=3\\times5$. A column belongs to one input, so column $2$ holds the three partials of the outputs with respect to $x_2$. The gradient of one output is a row, not a column. A shape of $5\\times3$ reverses the rule, and outputs do not respond to each other, only to inputs.',
+  },
+  {
+    q: 'Two maps have Jacobians $\\mathbf{J}_{\\mathbf{f}}=\\begin{pmatrix}1&2\\\\0&3\\end{pmatrix}$ (at the point where $\\mathbf{f}$ is evaluated) and $\\mathbf{J}_{\\mathbf{g}}=\\begin{pmatrix}2&0\\\\1&1\\end{pmatrix}$, and $\\mathbf{f}$ is applied after $\\mathbf{g}$. What is the Jacobian of $\\mathbf{f}\\circ\\mathbf{g}$?',
+    options: [
+      '$\\begin{pmatrix}4&2\\\\3&3\\end{pmatrix}$',
+      '$\\begin{pmatrix}2&4\\\\1&5\\end{pmatrix}$',
+      '$\\begin{pmatrix}2&0\\\\0&3\\end{pmatrix}$',
+      '$\\begin{pmatrix}3&2\\\\1&4\\end{pmatrix}$',
+    ],
+    answer: 0,
+    explain: 'The outer Jacobian goes on the left: $\\mathbf{J}_{\\mathbf{f}}\\mathbf{J}_{\\mathbf{g}}$ has first row $(1\\cdot2+2\\cdot1,\\;1\\cdot0+2\\cdot1)=(4,2)$ and second row $(0\\cdot2+3\\cdot1,\\;0\\cdot0+3\\cdot1)=(3,3)$. The product in the other order is the Jacobian of applying $\\mathbf{f}$ first. The entry-by-entry product of the two matrices is not a matrix product, and adding them is not the rule for composing maps.',
+  },
+  {
+    q: 'At a point, a map of the plane has $\\det\\mathbf{J}=-3$. A tiny square of area $0.01$ there becomes a shape with about what area, and what happened to its orientation?',
+    options: [
+      'Area about $0.03$, and the square is flipped over (a mirror image)',
+      'Area about $-0.03$, and the square is flipped over',
+      'Area about $0.003$, and the orientation is kept',
+      'Area about $0.03$, and the orientation is kept',
+    ],
+    answer: 0,
+    explain: 'The area is multiplied by $|\\det\\mathbf{J}|=3$, so it is about $0.03$, and the negative sign says the plane is flipped over. An area is never negative, so the sign belongs to the orientation, not the size. Dividing by $3$ instead of multiplying gives the wrong size, and a negative determinant does not keep the orientation.',
+  },
+  {
+    q: 'A layer $\\mathbf{y}=\\mathbf{W}\\mathbf{x}$ has $\\mathbf{W}=\\begin{pmatrix}1&0\\\\2&1\\\\0&3\\end{pmatrix}$, and the gradient arriving at $\\mathbf{y}$ is $\\mathbf{g}=(1,-1,2)$. What gradient does the backward pass send to $\\mathbf{x}$?',
+    options: ['$(-1,\\;5)$', '$(5,\\;-1)$', '$(1,\\;-2,\\;6)$', '$(-1,\\;-5)$'],
+    answer: 0,
+    explain: 'The backward pass computes $\\mathbf{J}^\\top\\mathbf{g}=\\mathbf{W}^\\top\\mathbf{g}$, with $\\mathbf{W}^\\top=\\begin{pmatrix}1&2&0\\\\0&1&3\\end{pmatrix}$: the first entry is $1-2+0=-1$ and the second is $0-1+6=5$. The result must have $2$ entries, the shape of $\\mathbf{x}$, so a vector of three entries cannot be right. The pair $(5,-1)$ swaps the entries, and $(-1,-5)$ has the wrong sign on its last entry.',
+  },
+]} />
+
+## Exercises
+
+1. Find the Jacobian of $\mathbf{f}(x,y,z)=(xy,\;y+z^2)$ at $(1,2,3)$. What is its shape? <Answer>The partials give $\begin{pmatrix}y&x&0\\0&1&2z\end{pmatrix}=\begin{pmatrix}2&1&0\\0&1&6\end{pmatrix}$. There are $2$ outputs and $3$ inputs, so the shape is $2\times3$.</Answer>
+2. Evaluate the polar Jacobian at $(r,\theta)=(1,\frac{\pi}{2})$ and find its determinant. <Answer>$\begin{pmatrix}\cos\theta&-r\sin\theta\\\sin\theta&r\cos\theta\end{pmatrix}=\begin{pmatrix}0&-1\\1&0\end{pmatrix}$, with determinant $0\cdot0-(-1)(1)=1=r$. A unit step in $r$ moves the point straight up, and a unit step in $\theta$ moves it left.</Answer>
+3. For $\mathbf{f}(x,y)=(x^2,\;xy)$ at $(1,2)$, use $\mathbf{f}(\mathbf{x}+\boldsymbol{\Delta})\approx\mathbf{f}(\mathbf{x})+\mathbf{J}\boldsymbol{\Delta}$ to estimate $\mathbf{f}(1.1,\,1.9)$, then find the true value. <Answer>$\mathbf{J}=\begin{pmatrix}2x&0\\y&x\end{pmatrix}=\begin{pmatrix}2&0\\2&1\end{pmatrix}$ and $\boldsymbol{\Delta}=(0.1,-0.1)$, so $\mathbf{J}\boldsymbol{\Delta}=(0.2,\,0.1)$ and the estimate is $(1.2,\,2.1)$. The true value is $(1.21,\,2.09)$, off by $(0.01,\,-0.01)$.</Answer>
+4. A ReLU layer has pre-activations $\mathbf{z}=(2,-1,3)$. Write its Jacobian, and find what the backward pass sends to the pre-activations when the gradient arriving at the outputs is $(5,6,7)$. <Answer>$\mathbf{J}=\mathrm{diag}(1,0,1)$. The backward pass multiplies by $\mathbf{J}^\top=\mathbf{J}$, giving $(5,\,0,\,7)$: the unit with a negative input passes no gradient.</Answer>
+5. Let $\mathbf{g}(x)=(x^2,\;3x)$ and $\mathbf{f}(u,v)=(u+v,\;uv)$. Use the chain rule to find the derivative of $\mathbf{f}(\mathbf{g}(x))$ at $x=1$, and check it by writing $\mathbf{f}(\mathbf{g}(x))$ out. <Answer>At $x=1$, $\mathbf{g}=(1,3)$, $\mathbf{J}_{\mathbf{g}}=\begin{pmatrix}2x\\3\end{pmatrix}=\begin{pmatrix}2\\3\end{pmatrix}$ and $\mathbf{J}_{\mathbf{f}}=\begin{pmatrix}1&1\\v&u\end{pmatrix}=\begin{pmatrix}1&1\\3&1\end{pmatrix}$. The product is $(5,\,9)^\top$. Directly, $\mathbf{f}(\mathbf{g}(x))=(x^2+3x,\;3x^3)$ has derivative $(2x+3,\;9x^2)=(5,\,9)$.</Answer>
+6. At a point, $\mathbf{J}=\begin{pmatrix}3&1\\1&2\end{pmatrix}$. By about what factor is the area of a tiny square multiplied, and what area does a tiny square of area $0.01$ get? <Answer>$\det\mathbf{J}=3\cdot2-1\cdot1=5$, so areas are multiplied by $5$ and the square gets area about $0.05$.</Answer>
+7. In polar coordinates at $r=3$, a tiny rectangle has $\Delta r=0.01$ and $\Delta\theta=0.02$. What is the area of its image? <Answer>About $|\det\mathbf{J}|\,\Delta r\,\Delta\theta=3\cdot0.01\cdot0.02=0.0006$.</Answer>
+8. Compute the softmax Jacobian for the scores $\mathbf{z}=(0,0)$. Why is it singular? <Answer>$\mathbf{p}=(0.5,0.5)$ and $\mathrm{diag}(\mathbf{p})-\mathbf{p}\mathbf{p}^\top=\begin{pmatrix}0.25&-0.25\\-0.25&0.25\end{pmatrix}$. Its determinant is $0$: the rows are negatives of each other, and $\mathbf{J}\mathbf{1}=\mathbf{0}$ because adding the same number to both scores changes nothing.</Answer>
+9. A layer maps $4$ inputs to $2$ outputs with a weight matrix $\mathbf{W}$ of shape $2\times4$. What shape does $\mathbf{J}^\top\mathbf{g}$ have for a gradient $\mathbf{g}$ at the outputs, and why is that the right shape? <Answer>$\mathbf{J}=\mathbf{W}$ is $2\times4$, so $\mathbf{J}^\top$ is $4\times2$ and $\mathbf{J}^\top\mathbf{g}$ has $4$ entries. A gradient has the shape of the thing it belongs to, and here that is the input, which has $4$ entries.</Answer>
+10. Find the Hessian of $f(x,y)=x^2y$ at $(1,2)$ as the Jacobian of the gradient. <Answer>The gradient is $(2xy,\;x^2)$, and its Jacobian is $\begin{pmatrix}2y&2x\\2x&0\end{pmatrix}$, which at $(1,2)$ is $\begin{pmatrix}4&2\\2&0\end{pmatrix}$.</Answer>
+
+**Next:** P1.C8 takes second derivatives, the Hessian, which is the Jacobian of the gradient, and uses them to tell bowls from saddles and to explain why the error of the straight-line picture shrinks like the square of the step. P1.C10 shows how automatic differentiation computes the products of this lesson without writing the Jacobian out, and P1.C11 collects the matrix-calculus rules for $\mathbf{W}\mathbf{x}$ and softmax.

@@ -45,8 +45,10 @@ for (const url of pages) {
       for (let y = 0; y < document.body.scrollHeight; y += 500) { window.scrollTo(0, y); await new Promise((r) => setTimeout(r, 40)); }
     });
     await page.waitForTimeout(300);
-    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-    expect(overflow, 'page should not scroll sideways').toBeLessThanOrEqual(0);
+    // Compare with the viewport set by the test, not window.innerWidth: on the phone project
+    // (isMobile) the browser zooms out to fit wide content, and innerWidth grows with it.
+    const width = await page.evaluate(() => document.documentElement.scrollWidth);
+    expect(width, 'page should not scroll sideways').toBeLessThanOrEqual(page.viewportSize()!.width);
     expect(errors).toEqual([]);
   });
 }
