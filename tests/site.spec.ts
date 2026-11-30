@@ -304,3 +304,41 @@ test('P0.4 first cells run in the browser; state is not shared between cells', a
   await expect(e.locator('.runner-out')).toContainText("name 'scors' is not defined");
   console.log('TYPO OUTPUT:\n' + (await e.locator('.runner-out').innerText()));
 });
+
+test('how-to-use-this-site: tour explains each part, depth tabs are remembered, path picker follows the goal', async ({ page }) => {
+  await page.goto('/start/how-to-use-this-site/');
+  const t = page.locator('.tour');
+  await ready(t);
+  await expect(t.getByTestId('info-name')).toHaveText('Top bar');
+  await t.getByTestId('hot-10').click();
+  await expect(t.getByTestId('info-name')).toContainText('quiz');
+  await expect(t.getByTestId('info')).toContainText('best score is kept');
+  await t.getByTestId('hot-13').focus();
+  await page.keyboard.press('Enter');
+  await expect(t.getByTestId('info')).toContainText('skips lessons that are not written yet');
+  await t.getByTestId('next-part').click();
+  await expect(t.getByTestId('info-name')).toHaveText('Top bar');
+
+  const depth = page.locator('[data-depth]').first();
+  await depth.getByRole('tab', { name: 'Math', exact: true }).click();
+  await expect(depth.locator('.tab-panel:not([hidden])')).toContainText('x_1');
+  await page.goto('/math/linear-algebra/dot-product/');
+  await expect(page.locator('[data-depth]').first().getByRole('tab', { name: 'Math', exact: true })).toHaveAttribute('aria-selected', 'true');
+
+  await page.goto('/start/how-to-use-this-site/');
+  const pp = page.locator('.widget').filter({ hasText: 'Which path fits you?' });
+  await ready(pp);
+  await expect(pp.getByTestId('path-name')).toHaveText('Deep Learning Core');
+  await pp.getByRole('radio', { name: /understand how LLMs work/ }).check();
+  await expect(pp.getByTestId('path-name')).toHaveText('Fast Track to LLMs');
+  await expect(pp.getByTestId('path-size')).toContainText('about 55');
+});
+
+test('exercise answers are hidden until the student asks', async ({ page }) => {
+  await page.goto('/math/linear-algebra/dot-product/');
+  const answer = page.locator('details.exercise-answer').first();
+  await answer.scrollIntoViewIfNeeded();
+  await expect(answer.locator('.exercise-answer-text')).toBeHidden();
+  await answer.getByText('Show answer').click();
+  await expect(answer.locator('.exercise-answer-text')).toBeVisible();
+});
