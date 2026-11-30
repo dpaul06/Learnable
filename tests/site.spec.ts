@@ -2825,3 +2825,400 @@ test('P1.B11 NumPy cells print the projection, lstsq and conditioning lines', as
   await expect(second.locator('.runner-out')).toContainText('dependent: w = [0.4 0.8]  residuals = []  rank = 1');
   await expect(second.locator('.runner-out')).toContainText('cond(A^T A)   : 8.0e+11');
 });
+
+// ---------- P1.B12 Eigenvalues and eigenvectors ----------
+
+const EV = '/math/linear-algebra/eigenvalues-and-eigenvectors/';
+
+test('P1.B12 eigen-warp widget: eigenvalues, directions and status for every preset', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(EV);
+  const w = page.locator('.ew-widget');
+  await ready(w);
+  const st = w.getByTestId('ew-status');
+  const eigs = w.getByTestId('ew-eigs');
+  // the lesson matrix: trace 4, det 3, eigenvalues 3 and 1 with directions (1, 1) and (1, -1)
+  await expect(w.getByTestId('ew-char')).toContainText('λ² − 4λ + 3 = 0');
+  await expect(eigs).toContainText('λ₁ = 3, λ₂ = 1');
+  await expect(w.getByTestId('ew-sumprod')).toContainText('trace = 4 = 3 + 1, det = 3 = 3 × 1');
+  await expect(w.getByTestId('ew-dir-1')).toContainText('(1, 1) for λ = 3');
+  await expect(w.getByTestId('ew-dir-1')).toContainText('= (3, 3) = 3 × (1, 1)');
+  await expect(w.getByTestId('ew-dir-2')).toContainText('(1, −1) for λ = 1');
+  await expect(w.getByTestId('ew-line-1')).toHaveCount(1);
+  await expect(w.getByTestId('ew-line-2')).toHaveCount(1);
+  // v = (1.5, 0.5) is on neither line: Av = (3.5, 2.5) points a different way
+  await expect(w.getByTestId('ew-v')).toContainText('(1.5, 0.5)');
+  await expect(w.getByTestId('ew-v')).toContainText('(3.5, 2.5)');
+  await expect(st).toHaveAttribute('data-state', 'off');
+  await expect(st).toContainText('not on an eigen-direction');
+  await w.getByTestId('ew-snap1').click();
+  await expect(st).toHaveAttribute('data-state', 'on');
+  await expect(st).toHaveAttribute('data-lambda', '3');
+  await expect(st).toContainText('Av = λv with λ = 3');
+  await expect(st).toContainText('stretched to 3 times its length');
+  await w.getByTestId('ew-snap2').click();
+  await expect(st).toHaveAttribute('data-lambda', '1');
+  await expect(st).toContainText('not changed at all');
+
+  await w.getByTestId('ew-diag').click();
+  await expect(eigs).toContainText('λ₁ = 2, λ₂ = 0.5');
+  await expect(w.getByTestId('ew-dir-1')).toContainText('(1, 0) for λ = 2');
+  await expect(w.getByTestId('ew-dir-2')).toContainText('(0, 1) for λ = 0.5');
+  await w.getByTestId('ew-snap2').click();
+  await expect(st).toContainText('shrunk to 0.5 times its length');
+
+  await w.getByTestId('ew-tri').click();
+  await expect(eigs).toContainText('λ₁ = 3, λ₂ = 2');
+  await expect(w.getByTestId('ew-dir-1')).toContainText('(1, 1) for λ = 3');
+  await expect(w.getByTestId('ew-dir-2')).toContainText('(1, 0) for λ = 2');
+
+  // shear: λ = 1 twice, one direction only, defective
+  await w.getByTestId('ew-shear').click();
+  await expect(eigs).toContainText('λ = 1, repeated');
+  await expect(w.getByTestId('ew-line-1')).toHaveCount(1);
+  await expect(w.getByTestId('ew-line-2')).toHaveCount(0);
+  await expect(w.getByTestId('ew-snap2')).toBeDisabled();
+  await expect(st).toContainText('not on the one eigen-direction');
+  await w.getByTestId('ew-snap1').click();
+  await expect(st).toContainText('only eigen-direction');
+  await expect(st).toContainText('not changed at all');
+
+  // rotation: no real eigen-directions
+  await w.getByTestId('ew-rot').click();
+  await expect(eigs).toContainText('complex');
+  await expect(w.getByTestId('ew-line-1')).toHaveCount(0);
+  await expect(st).toHaveAttribute('data-state', 'complex');
+  await expect(st).toContainText('No real eigen-directions: the map turns every direction');
+  await expect(w.getByTestId('ew-dir-none')).toBeVisible();
+  await expect(w.getByTestId('ew-snap1')).toBeDisabled();
+  await expect(w.getByTestId('ew-snap2')).toBeDisabled();
+
+  // projection: eigenvalues 1 and 0; the second direction is squashed to the origin
+  await w.getByTestId('ew-proj').click();
+  await expect(eigs).toContainText('λ₁ = 1, λ₂ = 0');
+  await w.getByTestId('ew-snap2').click();
+  await expect(st).toHaveAttribute('data-lambda', '0');
+  await expect(st).toContainText('squashed onto the origin');
+  await expect(w.getByTestId('ew-v')).toContainText('Av = (0, 0)');
+  await expect(w.getByTestId('ew-label-av')).toHaveText('Av = 0');
+
+  // reflection: eigenvalues 1 and -1; the second direction is flipped
+  await w.getByTestId('ew-refl').click();
+  await expect(eigs).toContainText('λ₁ = 1, λ₂ = −1');
+  await w.getByTestId('ew-snap2').click();
+  await expect(st).toHaveAttribute('data-lambda', '-1');
+  await expect(st).toContainText('flipped');
+  await expect(st).toContainText('same length');
+
+  // 2I: every direction is an eigen-direction
+  await w.getByTestId('ew-scal').click();
+  await expect(eigs).toContainText('twice');
+  await expect(st).toHaveAttribute('data-state', 'every');
+  await expect(st).toContainText('every direction is an eigen-direction');
+  await expect(w.getByTestId('ew-line-1')).toHaveCount(0);
+  await expect(w.getByTestId('ew-dir-all')).toBeVisible();
+  await expect(w.getByTestId('ew-snap1')).toBeDisabled();
+  expect(errors).toEqual([]);
+});
+
+test('P1.B12 eigen-warp widget: edge cases (zero matrix, rounding, repeated, nearly repeated, flip by negative lambda)', async ({ page }) => {
+  await page.goto(EV);
+  const w = page.locator('.ew-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const set = async (a: string, b: string, c: string, d: string) => {
+    await s.nth(0).fill(a); await s.nth(1).fill(b); await s.nth(2).fill(c); await s.nth(3).fill(d);
+  };
+  const st = w.getByTestId('ew-status');
+  const eigs = w.getByTestId('ew-eigs');
+  // the zero matrix: every direction, lambda 0
+  await set('0', '0', '0', '0');
+  await expect(st).toHaveAttribute('data-state', 'every');
+  await expect(st).toContainText('zero matrix');
+  await expect(eigs).toContainText('λ = 0, twice');
+  // singular with entries that are not exact in floating point: eigenvalues 0.5 and 0, no rounding noise
+  await set('0.3', '0.1', '0.6', '0.2');
+  await expect(eigs).toContainText('λ₁ = 0.5, λ₂ = 0');
+  await w.getByTestId('ew-snap2').click();
+  await expect(st).toContainText('squashed onto the origin');
+  // a repeated eigenvalue that is exact on paper but not in floating point: (1.2 - 0.2)^2 + 4*1*(-0.25) = 0
+  await set('1.2', '1', '-0.25', '0.2');
+  await expect(eigs).toContainText('λ = 0.7, repeated');
+  await expect(w.getByTestId('ew-line-2')).toHaveCount(0);
+  // nearly a rotation by 90 degrees: complex, not repeated
+  await set('1', '0.01', '-0.01', '1');
+  await expect(eigs).toContainText('complex');
+  await expect(w.getByTestId('ew-line-1')).toHaveCount(0);
+  // two real eigenvalues very close together are still two directions
+  await set('1', '0.1', '0.1', '1.1');
+  await expect(w.getByTestId('ew-line-2')).toHaveCount(1);
+  // a negative eigenvalue larger than 1 in size: flipped and made 2 times as long
+  await set('-2', '0', '0', '1');
+  await expect(eigs).toContainText('λ₁ = 1, λ₂ = −2');
+  await w.getByTestId('ew-snap2').click();
+  await expect(st).toContainText('flipped');
+  await expect(st).toContainText('2 times as long');
+  // a symmetric matrix keeps its two green lines perpendicular, a non-symmetric one does not
+  const dot = async () => w.evaluate((el) => {
+    const l = [...el.querySelectorAll('[data-testid^="ew-line-"]')].map((n) => {
+      const a = n as SVGLineElement;
+      const x = a.x2.baseVal.value - a.x1.baseVal.value, y = a.y2.baseVal.value - a.y1.baseVal.value;
+      const m = Math.hypot(x, y);
+      return [x / m, y / m];
+    });
+    return Math.abs(l[0][0] * l[1][0] + l[0][1] * l[1][1]);
+  });
+  await set('2', '0.5', '0.5', '1');
+  expect(await dot()).toBeLessThan(1e-6);
+  await set('2', '2', '1', '2');
+  expect(await dot()).toBeGreaterThan(0.05);
+  // the zero vector is never an eigenvector
+  await page.reload();
+  await ready(w);
+  await w.getByTestId('ew-handle-v').focus();
+  for (let i = 0; i < 6; i++) await page.keyboard.press('ArrowLeft');
+  for (let i = 0; i < 2; i++) await page.keyboard.press('ArrowDown');
+  await expect(st).toHaveAttribute('data-state', 'zero');
+  await expect(st).toContainText('zero vector is never counted as an eigenvector');
+});
+
+test('P1.B12 eigen-warp widget: v moves by keyboard and mouse, and lands exactly or almost on an eigen-direction', async ({ page }) => {
+  await page.goto(EV);
+  const w = page.locator('.ew-widget');
+  await ready(w);
+  const st = w.getByTestId('ew-status');
+  await w.getByTestId('ew-handle-v').focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(w.getByTestId('ew-handle-v')).toHaveAttribute('aria-label', /\(1\.75, 0\.5\)/);
+  // back to (1, 1) on the grid: exactly on eigen-direction 1
+  for (let i = 0; i < 3; i++) await page.keyboard.press('ArrowLeft');
+  for (let i = 0; i < 2; i++) await page.keyboard.press('ArrowUp');
+  await expect(w.getByTestId('ew-v')).toContainText('(1, 1)');
+  await expect(st).toHaveAttribute('data-state', 'on');
+  await expect(st).toContainText('Av = λv with λ = 3');
+  // without snapping, one small step off the line is "almost"
+  await w.getByTestId('ew-snapgrid').uncheck();
+  await w.getByTestId('ew-handle-v').focus();
+  await page.keyboard.press('ArrowUp');
+  await expect(st).toHaveAttribute('data-state', 'almost');
+  await expect(st).toContainText('almost λv');
+  for (let i = 0; i < 12; i++) await page.keyboard.press('ArrowDown');
+  await expect(st).toHaveAttribute('data-state', 'off');
+  // mouse drag moves v
+  await w.getByTestId('ew-snapgrid').check();
+  const before = await w.getByTestId('ew-v').textContent();
+  await w.getByTestId('ew-handle-v').scrollIntoViewIfNeeded();
+  const box = (await w.getByTestId('ew-handle-v').boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2 + 50, box.y + box.height / 2 - 50, { steps: 6 });
+  await page.mouse.up();
+  expect(await w.getByTestId('ew-v').textContent()).not.toEqual(before);
+});
+
+test('P1.B12 eigen-warp widget: the key picture is visible at every preset (green lines long, v and Av apart)', async ({ page }) => {
+  await page.goto(EV);
+  const w = page.locator('.ew-widget');
+  await ready(w);
+  const geometry = () => w.evaluate((el) => {
+    const svg = el.querySelector('svg')!.getBoundingClientRect();
+    const lines = [...el.querySelectorAll('[data-testid^="ew-line-"]')].map((n) => {
+      const r = n.getBoundingClientRect();
+      return Math.hypot(r.width, r.height);
+    });
+    const h = el.querySelector('[data-testid="ew-handle-v"] .handle-ring')!.getBoundingClientRect();
+    const d = el.querySelector('[data-testid="ew-av-dot"]')!.getBoundingClientRect();
+    return { svgW: svg.width, lines, apart: Math.hypot(h.x + h.width / 2 - (d.x + d.width / 2), h.y + h.height / 2 - (d.y + d.height / 2)) };
+  });
+  for (const [k, n] of [['sym', 2], ['diag', 2], ['tri', 2], ['shear', 1], ['rot', 0], ['proj', 2], ['refl', 2], ['scal', 0]] as [string, number][]) {
+    await w.getByTestId(`ew-${k}`).click();
+    const g = await geometry();
+    expect(g.lines.length, k).toBe(n);
+    for (const l of g.lines) expect(l, `${k} line length`).toBeGreaterThan(g.svgW * 0.6);
+    expect(g.apart, `${k}: v and Av apart`).toBeGreaterThan(12);
+  }
+});
+
+test('P1.B12 eigen-warp widget: labels stay inside the plot, Av is clipped, no NaN, page not wider than the screen', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(EV);
+  const w = page.locator('.ew-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const check = async (what: string) => {
+    expect(await badLabels(w), what).toEqual([]);
+    expect(await w.evaluate((el) => /NaN|Infinity/.test(el.textContent ?? '')), `${what}: NaN`).toBe(false);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth), `${what}: width`).toBeLessThanOrEqual(0);
+    const inside = await w.evaluate((el) => {
+      const svg = el.querySelector('svg')!.getBoundingClientRect();
+      const d = el.querySelector('[data-testid="ew-av-dot"]')!.getBoundingClientRect();
+      return d.left >= svg.left && d.right <= svg.right && d.top >= svg.top && d.bottom <= svg.bottom;
+    });
+    expect(inside, `${what}: Av dot inside the plot`).toBe(true);
+  };
+  const sets: [string, string, string, string][] = [['3', '3', '3', '3'], ['-3', '0', '0', '3'], ['0', '0', '0', '0'], ['0.05', '0', '0', '0.05'], ['3', '-3', '-3', '-3'], ['1', '2', '3', '-1'], ['3', '3', '-3', '3'], ['2', '1', '1', '2'], ['0.01', '3', '0.01', '3'], ['-3', '3', '3', '-3']];
+  for (const [a, b, c, d] of sets) {
+    await s.nth(0).fill(a); await s.nth(1).fill(b); await s.nth(2).fill(c); await s.nth(3).fill(d);
+    await check(`A=(${a},${b};${c},${d})`);
+  }
+  for (const k of ['sym', 'diag', 'tri', 'shear', 'rot', 'proj', 'refl', 'scal']) {
+    await w.getByTestId(`ew-${k}`).click();
+    await check(k);
+    for (const b of ['ew-snap1', 'ew-snap2']) {
+      if (await w.getByTestId(b).isEnabled()) { await w.getByTestId(b).click(); await check(`${k} ${b}`); }
+    }
+  }
+  await w.getByTestId('ew-sym').click();
+  await w.getByTestId('ew-handle-v').focus();
+  for (const key of ['ArrowRight', 'ArrowUp', 'ArrowLeft', 'ArrowDown']) {
+    for (let i = 0; i < 20; i++) await page.keyboard.press(key);
+    await check(`v ${key}`);
+  }
+  expect(errors).toEqual([]);
+});
+
+test('P1.B12 power-steps widget: A^k x for the lesson matrix, presets and the status for each case', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(EV);
+  const w = page.locator('.ps-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const st = w.getByTestId('ps-status');
+  const eigs = w.getByTestId('ps-eigs');
+  // the lesson example: A = [[2,1],[1,2]], x = (1, 0); after 3 steps (14, 13)
+  await expect(eigs).toContainText('λ₁ = 3, λ₂ = 1');
+  await expect(w.getByTestId('ps-xk')).toContainText('A²x = (5, 4)');
+  await s.nth(4).fill('3');
+  await expect(w.getByTestId('ps-xk')).toContainText('A³x = (14, 13)');
+  await expect(st).toHaveAttribute('data-state', 'mix');
+  await expect(st).toContainText('swings toward the solid green line');
+  await s.nth(4).fill('1');
+  await expect(w.getByTestId('ps-xk')).toContainText('Ax = (2, 1)');
+  await s.nth(4).fill('2');
+  await expect(w.getByTestId('ps-xk')).toContainText('A²x = (5, 4)');
+  await s.nth(4).fill('6');
+  await expect(w.getByTestId('ps-xk')).toContainText('A⁶x = (365, 364)');
+  await expect(w.getByTestId('ps-ratio')).toContainText('A⁶x ÷ length of A⁵x');
+  await expect(w.getByTestId('ps-angle')).toContainText('angle between A⁶x and the solid green line');
+  await s.nth(4).fill('0');
+  await expect(w.getByTestId('ps-ratio')).toContainText('take at least one step');
+  // growing, shrinking, flipping
+  await w.getByTestId('ps-grow').click();
+  await expect(eigs).toContainText('λ₁ = 1.2, λ₂ = 0.5');
+  await s.nth(4).fill('10');
+  await expect(st).toContainText('so it grows');
+  await w.getByTestId('ps-shrink').click();
+  await expect(eigs).toContainText('λ₁ = 0.75, λ₂ = 0.25');
+  await expect(st).toContainText('shrinks toward the origin');
+  await w.getByTestId('ps-flip').click();
+  await expect(eigs).toContainText('λ₁ = 0.5, λ₂ = −1.2');
+  await expect(st).toContainText('flips to the other side of the origin');
+  // reflection: two eigenvalues of the same size
+  await w.getByTestId('ps-refl').click();
+  await expect(st).toHaveAttribute('data-state', 'tie');
+  // spiral: complex, size 0.9 per step
+  await w.getByTestId('ps-spiral').click();
+  await expect(st).toHaveAttribute('data-state', 'complex');
+  await expect(st).toContainText('No real eigen-directions');
+  await expect(st).toContainText('about 30° per step');
+  await expect(w.getByTestId('ps-ratio')).toContainText('= 0.9');
+  await expect(w.getByTestId('ps-line-1')).toHaveCount(0);
+  // shear: x = (1, 0) is on the one eigen-direction; moved off it, the length keeps growing
+  await w.getByTestId('ps-shear').click();
+  await expect(st).toHaveAttribute('data-state', 'repeated');
+  await expect(st).toContainText('x is on the one eigen-direction');
+  await w.getByTestId('ps-handle-x').focus();
+  for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowUp');
+  await expect(st).toContainText('Even though |λ| = 1 the length keeps growing');
+  await expect(w.getByTestId('ps-xk')).toContainText('A¹⁰x = (11, 1)');
+  expect(errors).toEqual([]);
+});
+
+test('P1.B12 power-steps widget: x on an eigen-direction never swings; zero x; scalar; zero eigenvalue', async ({ page }) => {
+  await page.goto(EV);
+  const w = page.locator('.ps-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const st = w.getByTestId('ps-status');
+  await w.getByTestId('ps-handle-x').focus();
+  for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowUp');
+  await expect(w.getByTestId('ps-x')).toContainText('(1, 1)');
+  await expect(st).toHaveAttribute('data-state', 'onfirst');
+  for (let i = 0; i < 8; i++) await page.keyboard.press('ArrowDown');
+  await expect(w.getByTestId('ps-x')).toContainText('(1, −1)');
+  await expect(st).toHaveAttribute('data-state', 'onsecond');
+  await expect(st).toContainText('never swings toward');
+  for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowLeft');
+  for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowUp');
+  await expect(w.getByTestId('ps-x')).toContainText('(0, 0)');
+  await expect(st).toHaveAttribute('data-state', 'zero');
+  // a multiple of the identity: the direction never changes
+  await s.nth(0).fill('2'); await s.nth(1).fill('0'); await s.nth(2).fill('0'); await s.nth(3).fill('-2');
+  await w.getByTestId('ps-handle-x').focus();
+  await page.keyboard.press('ArrowRight');
+  await s.nth(3).fill('2');
+  await expect(st).toHaveAttribute('data-state', 'scalar');
+  await expect(st).toContainText('The direction never changes');
+  // zero eigenvalue twice with one direction: A^2 = 0
+  await s.nth(0).fill('0'); await s.nth(1).fill('1'); await s.nth(2).fill('0'); await s.nth(3).fill('0');
+  await expect(st).toContainText('A² is the zero matrix');
+});
+
+test('P1.B12 power-steps widget: huge lengths, direction-only mode, labels inside the plot, no NaN', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto(EV);
+  const w = page.locator('.ps-widget');
+  await ready(w);
+  const s = w.getByRole('slider');
+  const check = async (what: string) => {
+    expect(await badLabels(w), what).toEqual([]);
+    expect(await w.evaluate((el) => /NaN|Infinity/.test(el.textContent ?? '')), `${what}: NaN`).toBe(false);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth), `${what}: width`).toBeLessThanOrEqual(0);
+  };
+  await s.nth(4).fill('10');
+  await check('lesson k=10');
+  await expect(w.getByTestId('ps-xk')).toContainText('A¹⁰x = (29525, 29524)');
+  for (const [a, b, c, d] of [['3', '3', '3', '3'], ['-3', '3', '3', '-3'], ['3', '0', '0', '3'], ['0.01', '0', '0', '0.01'], ['1', '2', '3', '-1']]) {
+    await s.nth(0).fill(a); await s.nth(1).fill(b); await s.nth(2).fill(c); await s.nth(3).fill(d);
+    await check(`A=(${a},${b};${c},${d})`);
+    await s.nth(4).fill('3');
+    await check(`A=(${a},${b};${c},${d}) k=3`);
+    await s.nth(4).fill('10');
+  }
+  await w.getByTestId('ps-unit').check();
+  await check('direction only');
+  await w.getByTestId('ps-lesson').click();
+  await check('direction only, lesson');
+  await expect(w.getByTestId('ps-xk')).toContainText('A¹⁰x = (29525, 29524)');
+  await w.getByTestId('ps-unit').uncheck();
+  for (const k of ['lesson', 'grow', 'shrink', 'flip', 'shear', 'spiral', 'refl']) {
+    await w.getByTestId(`ps-${k}`).click();
+    await check(k);
+  }
+  await w.getByTestId('ps-handle-x').focus();
+  for (const key of ['ArrowRight', 'ArrowUp', 'ArrowLeft', 'ArrowDown']) {
+    for (let i = 0; i < 16; i++) await page.keyboard.press(key);
+    await check(`x ${key}`);
+  }
+  expect(errors).toEqual([]);
+});
+
+test('P1.B12 lesson: NumPy cells print the eigenvalues, the checks and the awkward cases', async ({ page }) => {
+  test.skip(!process.env.NETWORK_TESTS, 'Downloads ~9 MB from a CDN; set NETWORK_TESTS=1 to run.');
+  await page.goto(EV);
+  const runners = page.locator('.runner');
+  const first = runners.filter({ hasText: 'eig and eigh' });
+  await ready(first);
+  await first.getByRole('button', { name: /Run/ }).click();
+  await expect(first.locator('.runner-out')).toContainText('trace, sum of eigenvalues: 4.0 4.0', { timeout: 90_000 });
+  await expect(first.locator('.runner-out')).toContainText('Q^T Q = I      : True');
+  const second = runners.filter({ hasText: 'rotation and shear' });
+  await ready(second);
+  await second.getByRole('button', { name: /Run/ }).click();
+  await expect(second.locator('.runner-out')).toContainText('columns almost parallel (det ~ 0): True', { timeout: 90_000 });
+  await page.getByText('Power iteration: finding the biggest eigenvalue').click();
+  const power = runners.filter({ hasText: 'power iteration' });
+  await ready(power);
+  await power.getByRole('button', { name: /Run/ }).click();
+  await expect(power.locator('.runner-out')).toContainText('1 [0.8944 0.4472] 2.8', { timeout: 90_000 });
+});

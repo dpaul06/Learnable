@@ -4,7 +4,8 @@ import type { Scales } from '../kit/Plot.svelte';
 import { niceTicks } from '../kit/math';
 
 export type Rect = { l: number; t: number; r: number; b: number };
-export type LabelIn = { text: string; x: number; y: number; ang: number; size?: number };
+export type Anchor = { x: number; y: number; ang: number };
+export type LabelIn = { text: string; x: number; y: number; ang: number; size?: number; /** other anchors to try, in order, when nothing is free at the main one */ alt?: Anchor[] };
 export type LabelOut = { text: string; x: number; y: number; rect: Rect };
 
 const hit = (p: Rect, q: Rect, pad = 0) => p.l < q.r + pad && p.r > q.l - pad && p.t < q.b + pad && p.b > q.t - pad;
@@ -40,19 +41,22 @@ export function placeLabels(items: LabelIn[], s: Scales, avoid: Rect[], soft: Re
     const size = it.size ?? 16;
     const w = it.text.length * size * 0.62 + 4;
     const h = size + 3;
-    const make = (ang: number, dist: number): LabelOut => {
+    const make = (an: Anchor, ang: number, dist: number): LabelOut => {
       const ux = Math.cos(ang), uy = Math.sin(ang);
-      const cx = it.x + ux * dist + (ux * w) / 2;
-      const cy = it.y + uy * dist + (uy * h) / 2;
+      const cx = an.x + ux * dist + (ux * w) / 2;
+      const cy = an.y + uy * dist + (uy * h) / 2;
       return { text: it.text, x: cx, y: cy + size * 0.35, rect: { l: cx - w / 2, r: cx + w / 2, t: cy - h / 2, b: cy + h / 2 } };
     };
     const offsets = [0, 40, -40, 80, -80, 120, -120, 160, 180].map((d) => (d * Math.PI) / 180);
     let pick: LabelOut | undefined;
-    for (const useSoft of soft.length ? [true, false] : [false]) {
-      for (const dist of [14, 24, 36]) {
-        for (const o of offsets) {
-          const c = make(it.ang + o, dist);
-          if (inside(c.rect) && !avoid.some((r) => hit(c.rect, r, 2)) && !(useSoft && soft.some((r) => hit(c.rect, r, 2))) && !placed.some((p) => hit(c.rect, p.rect, 2))) { pick = c; break; }
+    for (const an of [{ x: it.x, y: it.y, ang: it.ang }, ...(it.alt ?? [])]) {
+      for (const useSoft of soft.length ? [true, false] : [false]) {
+        for (const dist of [14, 24, 36]) {
+          for (const o of offsets) {
+            const c = make(an, an.ang + o, dist);
+            if (inside(c.rect) && !avoid.some((r) => hit(c.rect, r, 2)) && !(useSoft && soft.some((r) => hit(c.rect, r, 2))) && !placed.some((p) => hit(c.rect, p.rect, 2))) { pick = c; break; }
+          }
+          if (pick) break;
         }
         if (pick) break;
       }
@@ -60,7 +64,7 @@ export function placeLabels(items: LabelIn[], s: Scales, avoid: Rect[], soft: Re
     }
     if (!pick) {
       // Nothing is free: keep it inside the plot at least.
-      const c = make(it.ang, 14);
+      const c = make({ x: it.x, y: it.y, ang: it.ang }, it.ang, 14);
       const dx = Math.max(0, s.box.left + inset - c.rect.l) - Math.max(0, c.rect.r - (s.box.right - inset));
       const dy = Math.max(0, s.box.top + inset - c.rect.t) - Math.max(0, c.rect.b - (s.box.bottom - inset));
       pick = { ...c, x: c.x + dx, y: c.y + dy, rect: { l: c.rect.l + dx, r: c.rect.r + dx, t: c.rect.t + dy, b: c.rect.b + dy } };
