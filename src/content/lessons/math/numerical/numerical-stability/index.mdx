@@ -1,0 +1,451 @@
+---
+id: P1.G2
+title: Numerical stability
+description: Computers store numbers with a largest and a smallest size. Softmax, log-probabilities and sigmoids can fall outside that range even when the maths is fine. The cure is a shift of the scores and a few rewritten formulas, such as log-sum-exp, log1p and softplus.
+minutes: 35
+difficulty: 2
+prerequisites: [P1.A2, P1.A5, P1.G1]
+whyItMatters:
+  summary: "Training a network means running the same few formulas billions of times. If one of them returns inf or NaN (not a number) even once, the loss becomes NaN and the run is wasted. Numerically stable versions of softmax, cross-entropy and sigmoid are what stop that from happening."
+  uses:
+    - text: "Softmax regression and every classifier with a softmax output turn scores into probabilities. Computing the loss from the scores (log-sum-exp) is what keeps a large score from producing NaN."
+      lesson: P3.A8
+    - text: "Cross-entropy is the standard classification loss, and software computes it from the raw scores (logits) with the stable formula of this lesson."
+      lesson: P1.E3
+    - text: "Attention applies a softmax to many scores per token. Dividing the scores by a square root keeps them moderate, and implementations also subtract the largest score before the exponential."
+      lesson: P7.4
+    - text: "In low-precision training the 16-bit range is small, so overflow, underflow and loss scaling are everyday concerns."
+      lesson: P10.B5
+    - text: "Maximum likelihood multiplies the probabilities of every data point. Working with their logarithms keeps the product from underflowing to zero."
+      lesson: P1.D10
+objectives:
+  - Explain overflow, underflow, inf and NaN, and say why one NaN spreads through a whole calculation
+  - Show that softmax does not change when the same number is added to every score, and use that to write a stable softmax
+  - Compute log-sum-exp and log-softmax by hand and in code, and say why the loss is computed from logits
+  - Choose the stable form for the sigmoid, log-sigmoid, softplus, log(1 + x) and exp(x) − 1, and say why products of probabilities are replaced by sums of logs
+  - Name the usual signs of a numerical problem (inf, NaN, loss that jumps to NaN) and the first checks
+summary:
+  - "A float has a largest and a smallest size. In 64-bit numbers, exp(x) overflows to inf above about 709.78 and underflows to 0 below about −745. In 32-bit numbers the overflow limit is about 88.72, and in 16-bit numbers about 11.09 (P1.G1)."
+  - "inf − inf and inf / inf are NaN, and 0 / 0 is NaN. A NaN stays NaN through every later calculation and compares unequal to everything, itself included. The naive softmax of (1000, 1001, 1002) is (NaN, NaN, NaN); so is the naive softmax of (−1000, −1001, −1002)."
+  - "Softmax does not change if every score gets the same constant added, so subtract the largest score first. The largest exponent becomes 0, every exponential is at most 1, and the sum is at least 1: no overflow, and no division by zero. The result for (1000, 1001, 1002) is (0.0900, 0.2447, 0.6652), the same as for (1, 2, 3)."
+  - "Log-sum-exp: LSE(z) = m + ln Σ exp(z − m) with m the largest score. It lies between m and m + ln n, and the log-softmax is z − LSE(z). The cross-entropy loss of the true class c is LSE(z) minus the score of class c, computed from logits and never from a softmax followed by a log."
+  - "Rewrite instead of clipping: softplus(x) = max(x, 0) + log1p(exp(−|x|)), a sigmoid that picks the form by the sign of z, log1p(x) and expm1(x) for small x, and log-probabilities in place of products of probabilities (1100 factors of 0.5 give exactly 0.0, their logs sum to −762.46)."
+  - "When a run shows NaN or inf, look for the first operation that produced it: exp of a large number, log of 0, a division by 0 or by a sum that underflowed. Mixed-precision training adds loss scaling and gradient clipping for the same family of problems (P4.16, P10.B5)."
+reviewed: 2026-12-01
+---
+import StableSoftmaxShift from '../../../../../widgets/numerical/StableSoftmaxShift.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+A classifier outputs three scores for one image: $1000$, $1001$ and $1002$. The softmax (P3.A8) turns scores into probabilities, and by the formula the answer is $(0.0900,\,0.2447,\,0.6652)$. Run the formula as it is written in a textbook and the computer answers $(\text{NaN},\text{NaN},\text{NaN})$. The maths is correct. The computer just cannot hold the numbers in the middle of the calculation.
+
+This lesson is about that gap: which calculations break, why, and the small rewrites that fix them. They are not exotic. Deep-learning libraries use them, and a training run that skips them can end in a loss of NaN.
+
+## Numbers have a size limit
+
+A computer stores a number with a fixed number of bits (P1.G1). A 64-bit float, which is NumPy's default, can reach about $1.8\times10^{308}$. The smallest positive size it can keep is about $5\times10^{-324}$. Beyond the top it gives up and stores **inf** (infinity). Below the bottom it stores $0$.
+
+- **Overflow**: the true result is too large, so the computer stores `inf`. In 64-bit numbers `np.exp(709.78)` still works and `np.exp(709.79)` gives `inf`, because $\ln(1.8\times10^{308})\approx709.78$. NumPy prints a `RuntimeWarning: overflow encountered in exp`.
+- **Underflow**: the true result is positive but too small, so the computer stores `0.0`. `np.exp(-745)` is still the smallest positive number, $5\times10^{-324}$, and `np.exp(-746)` is exactly $0.0$. No warning appears by default.
+
+The exponential makes this easy to hit, because it grows so fast. The limits depend on the format.
+
+| Format | Largest number | $\exp(x)$ overflows above |
+|---|---|---|
+| 64-bit (fp64) | $1.8\times10^{308}$ | about $709.78$ |
+| 32-bit (fp32) | $3.4\times10^{38}$ | about $88.72$ |
+| 16-bit (fp16) | $65504$ | about $11.09$ |
+
+The smallest positive numbers are about $5\times10^{-324}$ (64-bit), $1.4\times10^{-45}$ (32-bit) and $6\times10^{-8}$ (16-bit).
+
+Scores of $1000$ are not realistic for a trained model's final layer, but scores of $12$ or $90$ are possible, and the 16-bit and 32-bit rows show that they are enough to break the naive formula. (The 16-bit format, fp16, is covered in P1.G1. The bf16 format has about the same range as fp32, so it overflows at about $88.7$ too.)
+
+Subnormal numbers soften the bottom edge a little. Just above the smallest positive number, floats lose digits of precision gradually instead of jumping to zero. So `exp(-745)` is a number with almost no accurate digits. It is better to think of the bottom limit as the point where a number stops being usable.
+
+### inf and NaN spread
+
+Once `inf` exists, arithmetic with it does not recover.
+
+- $\infty+1=\infty$ and $1/\infty=0$ are well defined.
+- $\infty-\infty$, $\infty/\infty$, $0/0$ and $0\cdot\infty$ have no meaningful value. The result is **NaN**, "not a number".
+- NaN poisons everything it touches: $\text{NaN}+1$ is NaN, a sum containing a NaN is NaN, and a comparison with NaN is false. `np.nan == np.nan` is `False`; use `np.isnan` to test.
+
+So one overflow in the middle of a network does not stay local. The forward pass returns NaN, the loss is NaN, the gradients are NaN, and the weights become NaN after the first update.
+
+## The naive softmax breaks
+
+The **softmax** of scores $\mathbf z=(z_1,\dots,z_n)$ is
+
+$$
+\mathrm{softmax}(\mathbf z)_i=\frac{\mathrm{e}^{z_i}}{\sum_{j}\mathrm{e}^{z_j}} .
+$$
+
+The direct translation is `e = np.exp(z); e / e.sum()`. For $\mathbf z=(1,2,3)$ it works: $(0.0900,0.2447,0.6652)$. Now take $(1000,1001,1002)$. All three exponentials overflow to `inf`, the sum is `inf`, and every entry is $\infty/\infty=$ NaN.
+
+The opposite problem appears for very negative scores. For $(-1000,-1001,-1002)$ every exponential underflows to $0$, the sum is $0$, and every entry is $0/0=$ NaN. Large scores break one end of the number range, very negative scores break the other.
+
+The widget keeps the scores $(1,2,3)$ and adds one constant $c$ to all of them. This does not change the true probabilities. It does change what the computer can hold.
+
+<Figure caption="Logits 1, 2, 3 plus a constant c. The naive column is e^z divided by the sum of the e^z. The stable column subtracts the largest logit first. Choose a number format and slide c, or press a preset: c = 0 is fine in every format, c = 10 breaks the 16-bit format, c = 100 breaks 32-bit, c = 1000 and c = −1000 break all three. The stable column stays at 0.09003, 0.2447, 0.6652 throughout.">
+  <StableSoftmaxShift client:visible />
+</Figure>
+
+Things to try, all checked against the widget's code:
+
+- **64-bit, $c=0$.** Naive and stable agree. Slide $c$ up: the naive column is fine up to $c=706$ and turns bad at $c=707$ (the largest score is then $710$, above $709.78$), and at $c=1000$ it is NaN.
+- **32-bit.** The break is at $c=86$: the exponential of $89$ is above $3.4\times10^{38}$.
+- **16-bit.** The break is early. At $c=8$ every exponential fits, but their sum, about $90000$, is more than $65504$, so the naive probabilities are all $0$. At $c=9$ they are $(0,0,\text{NaN})$.
+- **Negative $c$.** At $c=-1000$ every format underflows to $0/0$. In 16-bit numbers underflow starts at $c=-19$.
+
+The widget models only the limits of each format (the largest and the smallest positive number), not the rounding of digits.
+
+## The fix: subtract the largest score
+
+The fix rests on one fact: adding the same number to every score does not change the softmax.
+
+**Shift invariance.** For any constant $c$,
+
+$$
+\frac{\mathrm{e}^{z_i+c}}{\sum_j\mathrm{e}^{z_j+c}}
+=\frac{\mathrm{e}^{c}\,\mathrm{e}^{z_i}}{\mathrm{e}^{c}\sum_j\mathrm{e}^{z_j}}
+=\frac{\mathrm{e}^{z_i}}{\sum_j\mathrm{e}^{z_j}} .
+$$
+
+The common factor $\mathrm{e}^{c}$ cancels (it is the rule $\mathrm{e}^{a+b}=\mathrm{e}^{a}\mathrm{e}^{b}$ from P1.A2). So $\mathrm{softmax}(\mathbf z)=\mathrm{softmax}(\mathbf z-c)$ for every $c$, and we are free to pick the $c$ that is best for the computer. The best choice is the largest score, $c=m=\max_j z_j$:
+
+- The largest shifted score is exactly $0$, so its exponential is exactly $1$. Every other exponential is at most $1$. **No overflow.**
+- The sum contains the term $1$, so it is at least $1$. **No division by zero.** The other terms may underflow to $0$, which is harmless: they were negligible anyway.
+
+For $(1000,1001,1002)$ we have $m=1002$, the shifted scores are $(-2,-1,0)$, and
+
+$$
+\begin{aligned}
+\mathrm{e}^{-2}&=0.1353,\quad \mathrm{e}^{-1}=0.3679,\\
+\mathrm{e}^{0}&=1,\quad\text{sum}=1.5032 .
+\end{aligned}
+$$
+
+Dividing gives $(0.0900,\,0.2447,\,0.6652)$, the same as for $(1,2,3)$, as it must be since the three scores differ by the same gaps.
+
+<KeyIdea>
+Softmax depends only on the gaps between the scores, never on their size. Subtracting the largest score keeps every exponential between $0$ and $1$ and the sum between $1$ and $n$, which is a range the computer handles well.
+</KeyIdea>
+
+<CodeRunner client:visible title="Try it: the naive softmax breaks, the stable one does not" code={`
+import numpy as np
+np.set_printoptions(precision=4)
+
+def softmax_naive(z):
+    e = np.exp(z)
+    return e / e.sum()
+
+def softmax_stable(z):
+    e = np.exp(z - z.max())      # the largest exponent is now 0, so every e is at most 1
+    return e / e.sum()
+
+for z in ([1.0, 2.0, 3.0], [1000.0, 1001.0, 1002.0], [-1000.0, -1001.0, -1002.0]):
+    z = np.array(z)
+    print("logits", z)
+    print("  naive :", softmax_naive(z))
+    print("  stable:", softmax_stable(z))
+`} />
+
+To see a 32-bit failure, replace the loop's list by the single logits $(80, 90)$ and write `z = np.array(z, dtype=np.float32)`: the naive softmax gives $(0,\text{NaN})$ and the stable one gives $(4.5\times10^{-5},\,0.99995)$.
+
+### Many rows at once
+
+Real code applies the softmax to a whole array, one row per example (or one row per token in attention, P7.4). The maximum, the sum and the division must all work **along the last axis**, and `keepdims=True` keeps the result a column so that it broadcasts back across each row (P1.B3):
+
+```python
+def softmax_rows(S):
+    S = S - S.max(axis=-1, keepdims=True)   # shape (rows, 1), subtracted from every column
+    e = np.exp(S)
+    return e / e.sum(axis=-1, keepdims=True)
+```
+
+For the two rows $(1,2,3)$ and $(1000,1001,1002)$ both rows of the result are $(0.0900,0.2447,0.6652)$. Without `keepdims=True`, an array with 2 rows and 3 columns raises a shape error, and a square array runs but subtracts and divides by the wrong numbers.
+
+## Log-sum-exp
+
+Many formulas need the **logarithm** of the sum, not the sum. The **log-sum-exp** of $\mathbf z$ is
+
+$$
+\mathrm{LSE}(\mathbf z)=\ln\sum_{j}\mathrm{e}^{z_j}.
+$$
+
+Computed directly it overflows exactly like the softmax. The same shift fixes it. Write $m=\max_j z_j$ and factor $\mathrm{e}^{m}$ out of the sum:
+
+$$
+\begin{aligned}
+\ln\sum_j\mathrm{e}^{z_j}&=\ln\Bigl(\mathrm{e}^{m}\sum_j\mathrm{e}^{z_j-m}\Bigr)\\
+&=m+\ln\sum_j\mathrm{e}^{z_j-m}.
+\end{aligned}
+$$
+
+That is the **log-sum-exp trick**: add the largest score back after taking the log of the shifted sum. For $(1000,1001,1002)$ the shifted sum is $1.5032$, $\ln1.5032=0.4076$, and so $\mathrm{LSE}=1002+0.4076=1002.4076$. Two checks: the value is at least the largest score, and it is at most $m+\ln n=1002+\ln3=1003.0986$. The general rule is
+
+$$
+\max_j z_j\;\le\;\mathrm{LSE}(\mathbf z)\;\le\;\max_j z_j+\ln n .
+$$
+
+The left side holds because the sum contains the term $\mathrm{e}^{m}$. The right side holds because every term is at most $\mathrm{e}^{m}$ and there are $n$ of them. So LSE is a **smooth maximum**: close to the largest score when one score dominates, and $\ln n$ above it when all scores are equal ($\mathrm{LSE}(0,0,0,0)=\ln4=1.3863$).
+
+### Log-softmax and the loss from logits
+
+Take the logarithm of the softmax:
+
+$$
+\begin{aligned}
+\ln\mathrm{softmax}(\mathbf z)_i&=z_i-\ln\sum_j\mathrm{e}^{z_j}\\
+&=z_i-\mathrm{LSE}(\mathbf z).
+\end{aligned}
+$$
+
+This is the **log-softmax**, and it needs no division and no exponential of anything large. For our scores it is $(-2.4076,-1.4076,-0.4076)$: each score minus $1002.4076$. Applying the exponential to these gives back the probabilities.
+
+The cross-entropy loss of the true class $c$ (P1.E3) is $-\ln q_c$, the negative log of the softmax probability. In terms of the scores:
+
+$$
+L=-\bigl(z_c-\mathrm{LSE}(\mathbf z)\bigr)=\mathrm{LSE}(\mathbf z)-z_c .
+$$
+
+For the true class $0$ in our example, $L=1002.4076-1000=2.4076$. P1.E3 found $0.4076$ for the scores $(1,2,3)$ when the third class is true. That is the same number as $\ln1.5032$ here: in both cases the true class has the largest score, so its shifted score is $0$ and the loss is the log of the shifted sum.
+
+Why not compute the softmax first and take the log afterwards? Because the softmax step can lose information that the log cannot get back. Take the scores $(0,-800)$. The softmax is $(1,0)$, since $\mathrm{e}^{-800}$ underflows to $0$. Then $\ln0=-\infty$ and the loss for class $1$ is $+\infty$. The log-softmax is $(0,-800)$: the true answer, a perfectly ordinary number. For this reason libraries offer a loss that takes the **logits** and does the whole calculation in one stable step. PyTorch's documentation describes the input of `F.cross_entropy` as "unnormalized logits", and `torch.logsumexp` as "numerically stabilized". The loss for binary classification from a logit, `BCEWithLogitsLoss`, says in its documentation that it uses the log-sum-exp trick and is more stable than a sigmoid followed by a separate loss. When you use these, **do not apply a softmax or a sigmoid first**: that would apply the function twice and give the wrong loss.
+
+<CodeRunner client:visible title="Try it: log-sum-exp, log-softmax and the loss from logits" code={`
+import numpy as np
+np.set_printoptions(precision=4)
+
+def logsumexp(z):
+    m = z.max()
+    return m + np.log(np.exp(z - m).sum())
+
+z = np.array([1000.0, 1001.0, 1002.0])
+print("log-sum-exp:", logsumexp(z))
+log_p = z - logsumexp(z)
+print("log-softmax:", log_p)
+print("probabilities:", np.exp(log_p))
+print("loss if class 0 is true:", -log_p[0])
+
+z2 = np.array([0.0, -800.0])
+p = np.exp(z2 - z2.max())
+p = p / p.sum()
+print("log of the stable softmax:", np.log(p))
+print("log-softmax              :", z2 - logsumexp(z2))
+`} />
+
+<GoDeeper title="The gradient of log-sum-exp is the softmax">
+
+Differentiate $\mathrm{LSE}(\mathbf z)=\ln\sum_j\mathrm{e}^{z_j}$ with respect to $z_i$. The chain rule (P1.C3) gives $\frac{\mathrm{e}^{z_i}}{\sum_j\mathrm{e}^{z_j}}$, which is exactly $\mathrm{softmax}(\mathbf z)_i$. So $\nabla\,\mathrm{LSE}=\mathrm{softmax}$, and the softmax is the gradient of the smooth maximum. It also explains the gradient of the loss $L=\mathrm{LSE}(\mathbf z)-z_c$: it is $\mathrm{softmax}(\mathbf z)-\mathbf e_c$, the predicted probabilities minus the one-hot target, the formula of P1.E3. A numerical check with scores $(1,2,3)$ gives $(0.0900,0.2447,0.6652)$ for the slope of $\mathrm{LSE}$ in each coordinate.
+
+The stable version has the same gradient, since the shift does not change the function.
+
+</GoDeeper>
+
+## The sigmoid, log-sigmoid and softplus
+
+The sigmoid $\sigma(z)=1/(1+\mathrm{e}^{-z})$ (P1.A5) has the same problem on one side. For $z=-1000$, $\mathrm{e}^{-z}=\mathrm{e}^{1000}$ overflows. The result happens to come out as $1/\infty=0$, which is correct, but NumPy still prints an overflow warning, and the same overflow can corrupt the next step. A stable version picks the form by the sign of $z$:
+
+$$
+\sigma(z)=\begin{cases}
+\dfrac{1}{1+\mathrm{e}^{-z}} & z\ge0,\\[2ex]
+\dfrac{\mathrm{e}^{z}}{1+\mathrm{e}^{z}} & z<0 .
+\end{cases}
+$$
+
+The two forms are algebraically equal (multiply top and bottom of the first by $\mathrm{e}^{z}$). In each case the exponent is not positive, so the exponential is at most $1$.
+
+The sigmoid is a two-class softmax: $\sigma(z)=\mathrm{softmax}(z,0)_1$. So the log-sum-exp of the pair $(z,0)$ gives the next function, the **softplus**:
+
+$$
+\begin{aligned}
+\mathrm{softplus}(x)&=\ln\bigl(1+\mathrm{e}^{x}\bigr)\\
+&=\mathrm{LSE}(x,0).
+\end{aligned}
+$$
+
+The shift trick with $m=\max(x,0)$ gives the stable form
+
+$$
+\begin{aligned}
+\mathrm{softplus}(x)&=\max(x,0)\\
+&\quad+\ln\bigl(1+\mathrm{e}^{-|x|}\bigr).
+\end{aligned}
+$$
+
+The naive $\ln(1+\mathrm{e}^{x})$ gives $\infty$ at $x=1000$ and the stable form gives $1000$. At the other end, $x=-40$: $\mathrm{e}^{-40}=4.2\times10^{-18}$ is so small that $1+\mathrm{e}^{-40}$ rounds to exactly $1$, and the naive result is $0$, while the true value is $4.25\times10^{-18}$. The fix for this is the next idea: use `log1p`.
+
+The **log-sigmoid** is $\ln\sigma(z)=-\mathrm{softplus}(-z)$. This is what the binary cross-entropy needs (P3.A7). For $z=-1000$ the naive $\ln(\sigma(z))=\ln0=-\infty$, while $-\mathrm{softplus}(1000)=-1000$. A frequent mistake is "fixing" the $\ln0$ by adding a tiny constant such as $10^{-8}$ to the probability. That removes the infinity but also hides the truth: the loss is capped near $18.4$ ($=-\ln10^{-8}$) instead of $1000$, and it changes the gradient. The stable log-sigmoid needs no such patch.
+
+## Small numbers: log1p and expm1
+
+There is another trap that has nothing to do with overflow. Near $1$ a float has gaps of about $2.2\times10^{-16}$ in 64-bit numbers (and $1.2\times10^{-7}$ in 32-bit, P1.G1). So $1+10^{-16}$ rounds to exactly $1$, and all the information in the small number is lost *before* the log is taken.
+
+- $\ln(1+10^{-10})$ computed as `np.log(1 + 1e-10)` gives $1.00000008269\times10^{-10}$. The true value is $9.9999999995\times10^{-11}$, so only about 7 digits are right.
+- At $x=10^{-16}$ it gives exactly $0$, while the answer is $10^{-16}$.
+
+`np.log1p(x)` computes $\ln(1+x)$ without ever forming $1+x$, so it stays accurate for small $x$. In the same way `np.expm1(x)` computes $\mathrm{e}^{x}-1$ accurately for small $x$, where `np.exp(x) - 1` suffers the same loss. (Use the plain forms when $x$ is not small.)
+
+This is an example of **catastrophic cancellation**: subtracting two nearly equal numbers wipes out the leading digits they share and leaves mostly rounding noise. The same thing wrecks the textbook variance formula $\mathrm{E}[x^2]-\mathrm{E}[x]^2$ (P1.D4) for values such as $10^{8}+1,\,10^{8}+2,\,10^{8}+3$: the true variance is $0.667$, and the formula gives $0.0$ in 64-bit numbers. Subtracting the mean first, as `np.var` does, avoids it. The trick is the same as before: rewrite the formula so the dangerous subtraction never happens.
+
+The binary cross-entropy shows how these pieces fit together. For a logit $z$ and a label $y\in\{0,1\}$, the loss is $\max(z,0)-zy+\ln(1+\mathrm{e}^{-|z|})$. This is the form frameworks use. For $z=-1000$ and $y=1$ it gives $1000$, and a sigmoid followed by a log gives infinity. For $z=3$, $y=1$ it gives $0.0486$, the same as $-\ln\sigma(3)$.
+
+<CodeRunner client:visible title="Try it: log1p, expm1, softplus and a product that underflows" code={`
+import numpy as np
+
+x = 1e-10
+print("log(1 + x):", np.log(1 + x))
+print("log1p(x)  :", np.log1p(x))
+print("exp(x) - 1:", np.exp(x) - 1)
+print("expm1(x)  :", np.expm1(x))
+
+def softplus(x):
+    return np.maximum(x, 0) + np.log1p(np.exp(-np.abs(x)))
+
+for x in (-40.0, 1000.0):
+    print(x, "naive:", np.log(1 + np.exp(x)), " stable:", softplus(x))
+
+p = np.full(1100, 0.5)
+print("product of 1100 halves:", p.prod())
+print("sum of their logs     :", np.log(p).sum())
+`} />
+
+## Products of probabilities: work with logs
+
+The probability of a long sequence is a product of many factors below $1$ (P1.D10, P1.E1). Multiply $1000$ factors of $0.5$ and the answer is $9.3\times10^{-302}$, which still fits. The smallest positive size is about $5\times10^{-324}$, and $0.5^{1074}$ is that size. At $1100$ factors the product is exactly $0.0$. Factors of $0.1$ reach $0.0$ at $324$ of them. A model that scores a text of a thousand tokens with probability $0.1$ each, as in P1.E1, has a true probability of $10^{-1000}$, which no 64-bit float can hold.
+
+The log of a product is the sum of the logs (P1.A2): $\ln\prod_i p_i=\sum_i\ln p_i$. For $1100$ halves the sum is $-762.46$, an ordinary number, and for $1000$ factors of $0.1$ it is $-2302.585$. So training code adds log-probabilities in place of multiplying probabilities. This is also why the loss of a language model is an average of negative log-probabilities (P1.E3).
+
+When probabilities must be *added* inside the log, as in $\ln(p_1+p_2)$ for a mixture or a sum over hidden states, the log-sum-exp trick is the tool: $\ln(\mathrm{e}^{a}+\mathrm{e}^{b})=\mathrm{LSE}(a,b)$ with $a,b$ the log-probabilities. NumPy has it as `np.logaddexp`, and SciPy has `scipy.special.logsumexp` for a whole array.
+
+<Misconception>
+“Just add a tiny number like $10^{-8}$ before the log, or clip the probabilities.” This hides the infinity at the cost of a wrong loss and a wrong gradient, and the right number is not hard to compute. Rewriting the formula (log-softmax, log-sigmoid, softplus) gives a result that is accurate across the whole range. Clipping is a last resort for inputs that are really probabilities, and even then the epsilon has to be chosen for the number format.
+</Misconception>
+
+<Misconception>
+“Subtracting the maximum changes the answer.” It changes the intermediate numbers and nothing else. Softmax is unchanged exactly (the factor $\mathrm{e}^{c}$ cancels), and log-softmax is unchanged because the largest score is added back inside the log-sum-exp.
+</Misconception>
+
+<Misconception>
+“Numerical problems only affect huge models or rare inputs.” A 16-bit softmax over scores of $12$ already overflows. Mild numbers in a small format are enough, and long sequences of probabilities underflow in 64-bit numbers too.
+</Misconception>
+
+<Depth>
+<Tab name="Intuition">
+
+Think of the scores as the heights of mountain peaks. The softmax cares only about how much higher one peak is than another. Heights measured from sea level may be huge numbers, so measure from the highest peak instead: that peak is at $0$ and the others are at small negative numbers. Nothing about the comparison is lost. Where the analogy breaks: on a real mountain the choice of zero level never changes anything, while on a computer it decides whether the numbers fit.
+
+</Tab>
+<Tab name="Math">
+
+- Shift invariance: $\mathrm{softmax}(\mathbf z+c\mathbf 1)=\mathrm{softmax}(\mathbf z)$.
+- $\mathrm{LSE}(\mathbf z+c\mathbf 1)=\mathrm{LSE}(\mathbf z)+c$, which is why the largest score can be pulled out.
+- $\max_j z_j\le\mathrm{LSE}(\mathbf z)\le\max_j z_j+\ln n$, and $\nabla\mathrm{LSE}=\mathrm{softmax}$.
+- $\ln\mathrm{softmax}(\mathbf z)=\mathbf z-\mathrm{LSE}(\mathbf z)$, loss $=\mathrm{LSE}(\mathbf z)-z_c$.
+- $\mathrm{softplus}(x)=\mathrm{LSE}(x,0)$, $\ln\sigma(z)=-\mathrm{softplus}(-z)$, and $\sigma(z)=\mathrm{softmax}(z,0)_1$.
+
+</Tab>
+<Tab name="Code">
+
+```python
+import numpy as np
+from scipy.special import logsumexp, log_softmax   # SciPy: stable versions
+
+z = np.array([1000.0, 1001.0, 1002.0])
+logsumexp(z)        # 1002.4076...
+log_softmax(z)      # [-2.4076, -1.4076, -0.4076]
+np.logaddexp(0, z)  # softplus, element-wise, stable
+```
+
+In PyTorch, `F.cross_entropy(logits, target)` and `torch.logsumexp(z, dim)` do the same thing on tensors. Pass raw logits to the loss, not probabilities.
+
+</Tab>
+</Depth>
+
+## More ways a computation goes wrong
+
+These shorter topics round out the picture. All of them are conditions to watch for, not rules that always apply.
+
+### Masks and all-minus-infinity rows
+
+Attention masks (P7.8) often set the blocked scores to $-\infty$, so that their softmax weight is exactly $0$. This works while at least one score in the row is finite: with scores $(1,-\infty,-\infty)$ the result is $(1,0,0)$. If **every** score in a row is $-\infty$, the shift gives $-\infty-(-\infty)=\text{NaN}$ and the row is NaN. Some code uses a large finite negative number such as $-10^{9}$ instead of $-\infty$, which turns an all-blocked row into a uniform one, $(\tfrac13,\tfrac13,\tfrac13)$, silently. Neither is "right": the lesson is to know which one your code does.
+
+### Why scale the attention scores
+
+Dot products of two random $d$-dimensional vectors with unit-size entries have a spread of about $\sqrt d$. For $d=64$ the spread is about $8$ (checked by simulation). Scores that large make the softmax nearly one-hot. Dividing by $\sqrt d$ brings the spread back to about $1$ (P7.4). One main reason is the shape of the softmax and its gradient, which P7.4 shows; smaller scores also help keep 16-bit calculations inside their range.
+
+### Relative error and conditioning
+
+The error of a number is described two ways. The **absolute error** is $\lvert\text{computed}-\text{true}\rvert$. The **relative error** divides that by the true size, and floats keep a roughly constant relative error (about $10^{-16}$ in 64-bit numbers, $10^{-7}$ in 32-bit). The **condition number** of a calculation says how much a tiny relative error in the input is magnified in the output. For $\mathrm{e}^{x}$ it is $\lvert x\rvert$: at $x=100$ a relative change of $10^{-10}$ in $x$ changes $\mathrm{e}^{x}$ by about $10^{-8}$. For $\ln x$ near $1$ it is $1/\lvert\ln x\rvert$, which is about $10^{7}$ at $x=1.0000001$. A badly conditioned step cannot be rescued by any algorithm, but a stable algorithm does not add error on top (a fast way to see the difference: the naive $\ln(1+x)$ at $x=10^{-10}$ is off by $8\times10^{-8}$ in relative size, and `log1p` is not).
+
+### Finding the first NaN
+
+When a loss turns NaN, look for the **first** operation that produced a non-finite value, because everything after it is a consequence. Useful checks: `np.isfinite(a).all()` on the inputs, activations and gradients; printing the maximum and minimum of scores before an exponential; and in PyTorch, anomaly detection (`set_detect_anomaly(True)` in `torch.autograd`), which reports the operation that created a NaN in the backward pass (it is slow, so use it only to debug). Typical causes: $\mathrm{e}^{\text{large}}$, $\ln0$, a division by a sum that underflowed, a learning rate that is too large so the weights explode (P1.F3), and $0\cdot\ln0$ in a hand-written entropy (define it as $0$).
+
+### Previews: gradients, loss scaling, clipping
+
+The same two failures appear in training in other clothes. Gradients that explode toward `inf` are tamed by **gradient clipping**, which rescales a gradient whose norm is too large (P4.16, P10.B7). In 16-bit training gradients can be so small that they underflow to $0$; **loss scaling** multiplies the loss by a constant before the backward pass and divides the gradients afterwards, and some parts of the calculation are commonly kept in 32-bit numbers (P10.B5). Both ideas serve the same aim as this lesson: keep every number inside the range of the format.
+
+<GoDeeper title="Why 64-bit numbers do not make the problem go away">
+
+A bigger format only moves the limits. The 64-bit overflow point is $709.78$, which is far above $88.72$, yet a score of $1000$ still passes it, and a product of $1100$ probabilities of $0.5$ still underflows. Deep-learning work uses 32-bit and smaller formats for speed and memory (P1.G1), so the safe habit is to use the stable form by default, even when the unstable one happens to work in 64-bit numbers on today's test data.
+
+</GoDeeper>
+
+<GoDeeper title="Subnormal numbers, in short">
+
+Below the smallest normal number ($2.2\times10^{-308}$ in 64-bit numbers) there are **subnormal** numbers that fill the gap down to $5\times10^{-324}$ with fewer and fewer accurate digits. They delay underflow to zero, so `np.exp(-745)` is still positive, but arithmetic on them can be slower on some hardware, and a result that is subnormal has only a few correct digits. Details of the bit layout are in P1.G1.
+
+</GoDeeper>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'In 64-bit numbers, which is the main reason `np.exp(z) / np.exp(z).sum()` returns NaN for $\\mathbf z=(1000,1001,1002)$?',
+    options: ['Each exponential overflows to inf, and inf / inf is NaN', 'The scores are too close together, so the division is by zero', 'Softmax is only defined for scores between 0 and 1', 'NumPy cannot add three numbers that are above 1000'],
+    answer: 0,
+    explain: 'All three exponentials are above the largest 64-bit number (about 1.8e308), so they are inf, the sum is inf, and each entry is inf / inf, which is NaN. The softmax is defined for any real scores, the gaps between the scores do not matter, and adding large numbers is not a problem for NumPy.',
+  },
+  {
+    q: 'Scores $(5,3,1)$ and $(1005,1003,1001)$. Which statement about their softmax is correct?',
+    options: ['They are equal, because every score differs by the same constant 1000', 'The second is more peaked, because its scores are larger', 'The second is uniform, because the gaps shrink relative to the scores', 'They differ only in the last digits'],
+    answer: 0,
+    explain: 'Adding a constant to every score multiplies the numerator and denominator by the same factor e^1000, so the probabilities are identical. The softmax depends on the gaps (2 and 2 in both), not on the size of the scores, and the gaps do not change when a constant is added.',
+  },
+  {
+    q: 'Why is the loss computed from logits as $\\mathrm{LSE}(\\mathbf z)-z_c$ rather than as the log of the softmax output?',
+    options: ['The softmax can underflow a small probability to exactly 0, whose log is minus infinity, while the log-sum-exp form stays an ordinary number', 'The log of the softmax is a different quantity from the cross-entropy', 'It makes the loss smaller, so training is faster', 'The softmax is not differentiable'],
+    answer: 0,
+    explain: 'For scores (0, −800) the softmax gives (1, 0), and ln 0 is minus infinity, but the log-sum-exp minus the score of the true class is 800 for the second class. The two formulas are equal as maths; the log-of-softmax route loses accuracy on a computer. The value is the same, not smaller, and the softmax is differentiable.',
+  },
+  {
+    q: 'For the scores $(2,2,2,2)$, what is $\\mathrm{LSE}$?',
+    options: ['$2+\\ln4\\approx3.386$', '$8$', '$2$', '$4\\mathrm{e}^{2}\\approx29.6$'],
+    answer: 0,
+    explain: 'The shifted scores are all 0, so the sum is 4 and LSE = 2 + ln 4 = 3.386, which is the largest score plus ln n, the upper bound of the range. Adding the scores gives 8, which is not the log of anything here, LSE is above the largest score when others are close to it, and 29.6 is the sum without the log.',
+  },
+  {
+    q: 'A model gives a 1000-token text a probability of 0.1 per token. In 64-bit numbers, what happens to the product of the probabilities, and what is the fix?',
+    options: ['It underflows to 0.0, and the fix is to add the logarithms, which sum to −2302.585', 'It overflows to inf, and the fix is to subtract the largest probability', 'It stays accurate, because 64-bit numbers are enough for any product', 'It becomes NaN, and the fix is to round the probabilities to 0.1'],
+    answer: 0,
+    explain: 'The true product is 1e−1000, far below the smallest positive 64-bit number (about 5e−324), so it is stored as 0.0. The sum of the natural logs, 1000 · ln 0.1 = −2302.585, is an ordinary number. Products of numbers below 1 shrink and cannot overflow, no format holds every product, and 0.0 is not NaN.',
+  },
+  {
+    q: 'You compute `np.log(1 + x)` for $x=10^{-16}$ and get exactly $0$. Which function gives the right answer, about $10^{-16}$?',
+    options: ['`np.log1p(x)`, which never forms 1 + x', '`np.exp(x)`, which is the inverse of the log', '`np.log(1 + x)` in 32-bit numbers', '`np.log(x)`, because it avoids the addition'],
+    answer: 0,
+    explain: 'In 64-bit numbers 1 + 1e−16 rounds to exactly 1, so the information in x is lost before the log is applied. log1p works with x directly. 32-bit numbers are even coarser, exp is not a log, and log(x) at this x is about −36.8, which is a different quantity.',
+  },
+]} />
+
+## Exercises
+
+1. Compute the stable softmax of $(2000,2000)$ by hand. <Answer>The largest score is $2000$ and the shifted scores are $(0,0)$, so both exponentials are $1$, the sum is $2$, and the result is $(0.5,0.5)$. The naive formula would overflow, since $\mathrm{e}^{2000}$ is far above $1.8\times10^{308}$.</Answer>
+2. Compute $\mathrm{LSE}(-5,-6)$ by hand. <Answer>The largest score is $-5$, the shifted scores are $(0,-1)$, the sum is $1+\mathrm{e}^{-1}=1.3679$, and $\ln1.3679=0.3133$. So $\mathrm{LSE}=-5+0.3133=-4.6867$. This lies between $m=-5$ and $m+\ln2=-4.307$.</Answer>
+3. For the scores $(0,-800)$, what are the log-softmax values, and what does "softmax first, then log" give? <Answer>$\mathrm{LSE}=0+\ln(1+\mathrm{e}^{-800})=0$ in 64-bit numbers, so the log-softmax is $(0,-800)$. The softmax gives $(1,0)$ because $\mathrm{e}^{-800}$ underflows, and its log is $(0,-\infty)$.</Answer>
+4. In 32-bit numbers, for which $z$ does $\mathrm{e}^{z}$ overflow, and what does the naive softmax of $(80,90)$ give? <Answer>It overflows above about $88.72$ (the log of $3.4\times10^{38}$). $\mathrm{e}^{80}=5.5\times10^{34}$ fits and $\mathrm{e}^{90}$ does not, so the naive result is $(0,\text{NaN})$. The stable softmax is $(4.5\times10^{-5},0.99995)$.</Answer>
+5. A model multiplies $200$ probabilities of $0.01$. What does a 64-bit float give, and what is the sum of logs? <Answer>The true product is $10^{-400}$, below the smallest positive 64-bit number, so it is $0.0$. The sum of the natural logs is $200\ln0.01=-921.03$.</Answer>
+6. Write the stable form of $\ln(1+\mathrm{e}^{x})$ and use it for $x=-40$. <Answer>$\max(x,0)+\ln(1+\mathrm{e}^{-|x|})$ computed with `log1p`. At $x=-40$ it is $0+\mathrm{log1p}(\mathrm{e}^{-40})=4.25\times10^{-18}$, while `np.log(1 + np.exp(-40))` gives $0$.</Answer>
+7. A softmax row has every score equal to $-\infty$ (a fully masked row). What does the stable formula return, and why? <Answer>NaN. The maximum is $-\infty$ and $-\infty-(-\infty)$ is NaN, so every shifted score is NaN. Code has to handle that case on purpose, for instance by checking for it or by using a large finite negative number, which gives a uniform row instead.</Answer>
+8. Code: use `np.isfinite` to find which entries of `np.array([1.0, np.nan, np.inf, -np.inf])` are usable. <Answer>`np.isfinite(a)` returns `[True, False, False, False]`; `np.isnan(a)` is true only for the NaN. A comparison such as `a == np.nan` does not work, because NaN is not equal to anything.</Answer>
