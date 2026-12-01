@@ -131,6 +131,6 @@ test('P3.B4 Python cells run in the browser', async ({ page }) => {
   await ready(runners.nth(1));
   await runners.nth(1).getByRole('button', { name: /Run/ }).click();
   const o1 = runners.nth(1).locator('.runner-out');
-  await expect(o1).toContainText('rho = 0.41', { timeout: 120_000 });
+  await expect(o1).toContainText('16 0.0018 0.0467', { timeout: 120_000 });
   await expect(o1).toContainText('-> [0.98 2.   2.  ]');
 });
