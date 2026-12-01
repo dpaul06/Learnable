@@ -336,3 +336,22 @@ test('P1.F6: an update stays under 300 ms with the CPU slowed down 4 times', asy
   console.log('P1.F6 update times at 4x throttle (ms):', times.map((x) => Math.round(x)).join(', '));
   for (const x of times) expect(x).toBeLessThan(300);
 });
+
+test('P1.F6: the error chart has no text inside the plot, and its axis titles touch no line or marker', async ({ page }) => {
+  const w = await open(page);
+  for (const [fn, start] of [['exp', '0'], ['quad', '4'], ['valleys', '0.5'], ['cycle', '0'], ['atan', '2'], ['exp', '-3.4']]) {
+    await t(w, `nd-fn-${fn}`).click();
+    await START(w).fill(start);
+    const r = await w.evaluate((el) => {
+      const svg = el.querySelectorAll('.plot svg')[1];
+      const s = svg.getBoundingClientRect();
+      const marks = [...svg.querySelectorAll('.d-g, .d-n, polyline.trail-g, polyline.trail-n')].map((m) => m.getBoundingClientRect());
+      const titles = ['nd-ytitle', 'nd-xtitle'].map((id) => el.querySelector(`[data-testid="${id}"]`)!.getBoundingClientRect());
+      const hit = titles.some((b) => marks.some((m) => b.left < m.right && m.left < b.right && b.top < m.bottom && m.top < b.bottom));
+      return { hit, axisLabelsInSvg: svg.querySelectorAll('.axis-label').length, below: titles[1].top >= s.bottom - 1, above: titles[0].bottom <= s.top + 1 };
+    });
+    expect(r.axisLabelsInSvg, `${fn} ${start}`).toBe(0);
+    expect(r.hit, `${fn} ${start}`).toBe(false);
+    expect(r.below && r.above, `${fn} ${start}`).toBe(true);
+  }
+});

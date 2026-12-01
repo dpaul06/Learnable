@@ -275,8 +275,8 @@
     <Slider label="Step shown" bind:value={t} min={0} max={N_STEPS} step={1} digits={0} oninput={() => clearInterval(timer)} />
   </div>
 
-  <p class="chart-title">Distance to the minimum, |x − x*|, on a log scale (lower is better)</p>
-  <Plot x={[0, N_STEPS]} y={[-16.5, 2]} aspect={0.5} minHeight={150} maxHeight={220} xLabel="step" yLabel="log₁₀ |error|" label={ariaChart}
+  <p class="chart-title" data-testid="nd-ytitle">Vertical axis: log₁₀ |x − x*|, the distance to the minimum on a log scale (lower is better)</p>
+  <Plot x={[0, N_STEPS]} y={[-16.5, 2]} aspect={0.5} minHeight={150} maxHeight={220} label={ariaChart}
     pad={{ top: 14, right: 14, bottom: 30, left: 34 }}>
     {#snippet children(s)}
       <polyline class="trail-g" data-testid="nd-chart-g" points={gd.xs.slice(0, tg + 1).map((v, i) => `${s.sx(i)},${s.sy(clamp(logErr(v), -16.5, 2))}`).join(' ')} />
@@ -285,6 +285,7 @@
       {#each nw.xs.slice(0, tn + 1) as v, i (i)}<rect class="d-n" x={s.sx(i) - 3} y={s.sy(clamp(logErr(v), -16.5, 2)) - 3} width="6" height="6" />{/each}
     {/snippet}
   </Plot>
+  <p class="xtitle" data-testid="nd-xtitle">step</p>
   <p class="widget-hint">Values below 10⁻¹⁶ are drawn on the bottom line. Where a path stops (it left the range of the chart), its line ends.</p>
 
   <div class="table-wrap">
@@ -336,6 +337,7 @@
   .opts { gap: 0.4rem 1.2rem; }
   .chk { display: inline-flex; align-items: center; gap: 0.45rem; font-size: 0.9rem; min-height: 44px; }
   .chk input { width: 20px; height: 20px; accent-color: var(--accent); }
+  .xtitle { margin: 0 0.25rem 0; text-align: right; font-size: 0.8rem; font-style: italic; color: var(--text-muted); }
   .chart-title { margin: 0.8rem 0.25rem 0.2rem; font-size: 0.85rem; color: var(--text-muted); }
   .table-wrap { margin-top: 0.6rem; }
   table.steps { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 0.74rem; font-variant-numeric: tabular-nums; font-family: var(--font-mono); }
