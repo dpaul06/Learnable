@@ -40,6 +40,7 @@ export function parseSpec(raw: string): Parsed {
     out = letters.filter((c) => count[c] === 1).sort();
   } else {
     out = rhs.split('').filter((c) => c !== '');
+    if (/[^a-z]/.test(rhs)) return { ok: false, error: 'Only letters may follow ->. Remove the comma or other symbol after the arrow (inputs are separated by commas before the arrow).' };
     for (let k = 0; k < out.length; k++) {
       if (!letters.includes(out[k])) return { ok: false, error: `The output letter "${out[k]}" never appears in an input, so it has no size. Every letter after -> must be named on the left.` };
       if (out.indexOf(out[k]) !== k) return { ok: false, error: `The output letter "${out[k]}" appears twice after ->. Each letter can be kept only once.` };

@@ -62,7 +62,8 @@ test('P2.3: the spec parser follows NumPy and rejects what it cannot show', () =
   expect(bad('i,,j')).toMatch(/Input 2 has no letters/);
   expect(bad('ij->->i')).toMatch(/Only one/);
   expect(bad('ij>i')).toMatch(/on its own/);
-  expect(bad('ijk,ijk->ijk,')).not.toBe('OK');
+  expect(bad('ik,kj->ij,')).toMatch(/Only letters may follow/);
+  expect(bad('ij->i j,')).toMatch(/Only letters may follow/);
 });
 
 // ---- the widget ----
@@ -147,6 +148,7 @@ test('P2.3: invalid specs show a clear message and no arrays; fixing the spec br
     ['i,j,k,l', /at most 3 inputs/],
     ['ijkl', /at most 3 per array/],
     ['IJ', /not allowed/],
+    ['ik,kj->ij,', /Only letters may follow/],
   ];
   for (const [spec, msg] of cases) {
     await typeSpec(w, spec);
