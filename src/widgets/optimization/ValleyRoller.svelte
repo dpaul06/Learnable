@@ -92,7 +92,7 @@
   }
   function searchChord() {
     const w = worstPair(fn);
-    if (!w) { found = 'No failing pair found among 60 × 60 pairs of points: every chord lies on or above the curve.'; return; }
+    if (!w) { found = 'No failing pair found among about 1,600 pairs of points (a grid of 61 points): every chord lies on or above the curve.'; return; }
     ca = r4(w.a); cb = r4(w.b);
     found = `Found one: the chord from ${fmt(w.a, 2)} to ${fmt(w.b, 2)} is crossed by the curve.`;
   }
@@ -114,13 +114,14 @@
     const nm = `${n} step${n === 1 ? '' : 's'}`;
     if (outcome === 'stayed') {
       if (endCrit?.kind === 'min') return { cls: 'good', text: `The ball starts exactly at a minimum, where the slope is 0, so it does not move (0 steps).` };
-      return { cls: 'warn', text: `The ball starts exactly on a ${kindWord(endCrit)}, where the slope is 0. The step is slope × η = 0, so the ball stays put (0 steps) even though this is not a minimum. Move the start by 0.01 and it rolls away.` };
+      return { cls: 'warn', text: `The ball starts exactly on a ${kindWord(endCrit)}, where the slope is 0. The step is slope × η = 0, so the ball stays put (0 steps) even though this is not a minimum. ${endCrit?.kind === 'inflection' ? 'Start a little to the right of the bend and the ball creeps slowly back toward it; start a little to the left and it slowly leaves toward the minimum.' : 'Move the start by 0.01 and it rolls away.'}` };
     }
     if (outcome === 'diverged') return { cls: 'bad', text: `The step size η = ${fmt(eta, 2)} is too big here: each step overshoots, the ball flies off the picture after ${nm}. Lower η.` };
     if (outcome === 'wandering') return { cls: 'bad', text: `After ${MAX_STEPS} steps the ball has not settled: with η = ${fmt(eta, 2)} it keeps hopping between valleys. Lower η.` };
+    if (outcome === 'unfinished') return { cls: 'warn', text: `After ${MAX_STEPS} steps the ball is not finished: it is at ${where} and still moving downhill, but in tiny steps (η = ${fmt(eta, 2)} is small, so the slope-times-η steps are small). More steps or a larger η would get it there.` };
     if (outcome === 'crawling' && endCrit?.kind === 'min') return { cls: 'bad', text: `After ${MAX_STEPS} steps the ball is still bouncing from side to side around the minimum at ${where}: η = ${fmt(eta, 2)} is too big for this valley, so each step overshoots by as much as it corrects. Lower η.` };
     if (outcome === 'crawling') {
-      return { cls: 'warn', text: `After ${MAX_STEPS} steps the ball is still creeping toward the ${kindWord(endCrit)} at ${is2d ? 'the pass' : `x = ${fmt(endCrit?.x ?? 0, 0)}`}, now at ${where}. The slope shrinks to 0 there, so the steps shrink too. It will not get past, and it is not a minimum.` };
+      return { cls: 'warn', text: `After ${MAX_STEPS} steps the ball is still creeping toward the ${kindWord(endCrit)} at ${is2d ? 'the pass' : `x = ${fmt(endCrit?.x ?? 0, 0)}`}, now at ${where}. The slope shrinks to 0 there, so the steps shrink too. ${endCrit?.kind === 'inflection' ? 'It will not get past, and it is not a minimum.' : 'The ground is nearly flat here, so progress is very slow.'}` };
     }
     if (endCrit?.kind === 'min') {
       if (endCrit.global) {
@@ -134,7 +135,7 @@
   const whichWord = $derived(
     basin === 'global' ? (nGlobal > 1 ? 'global minimum (tied)' : 'global minimum')
       : basin === 'local' ? 'local minimum, not the lowest'
-        : outcome === 'stayed' ? 'did not move' : outcome === 'settled' ? 'flat point, not a minimum' : outcome === 'crawling' ? 'creeping to a flat bend' : 'no minimum reached',
+        : outcome === 'stayed' ? 'did not move' : outcome === 'settled' ? 'flat point, not a minimum' : outcome === 'crawling' ? 'creeping to a flat point' : outcome === 'unfinished' ? 'not finished: still moving' : 'no minimum reached',
   );
   const curv = $derived(is2d ? null : fn.d2f(endXY[0]));
 
@@ -205,6 +206,10 @@
         <rect width="7" height="7" style="fill: color-mix(in srgb, var(--c-bad) 14%, var(--bg-elev))" />
         <line x1="0" y1="0" x2="0" y2="7" stroke="var(--c-bad)" stroke-width="2.6" />
       </pattern>
+      <pattern id="vr-p-slow" width="8" height="8" patternUnits="userSpaceOnUse">
+        <rect width="8" height="8" style="fill: color-mix(in srgb, var(--c-value) 12%, var(--bg-elev))" />
+        <line x1="0" y1="4" x2="8" y2="4" stroke="var(--c-value)" stroke-width="1.6" />
+      </pattern>
       <pattern id="vr-p-none" width="6" height="6" patternUnits="userSpaceOnUse">
         <rect width="6" height="6" style="fill: color-mix(in srgb, var(--c-neutral) 16%, var(--bg-elev))" />
         <circle cx="3" cy="3" r="1.4" fill="var(--c-neutral)" />
@@ -228,7 +233,7 @@
           {#each strip as b, i (i)}
             {@const w = (s.box.right - s.box.left) / strip.length}
             <rect x={s.box.left + i * w} y={s.box.bottom - 12} width={w + 0.6} height="12"
-              style={b === 'global' ? 'fill: color-mix(in srgb, var(--c-good) 55%, var(--bg-elev))' : b === 'local' ? 'fill: url(#vr-p-local)' : 'fill: url(#vr-p-none)'} data-basin={b} />
+              style={b === 'global' ? 'fill: color-mix(in srgb, var(--c-good) 55%, var(--bg-elev))' : b === 'local' ? 'fill: url(#vr-p-local)' : b === 'slow' ? 'fill: url(#vr-p-slow)' : 'fill: url(#vr-p-none)'} data-basin={b} />
           {/each}
         </g>
         <rect class="tap" x={s.box.left} y={s.box.top} width={s.box.right - s.box.left} height={s.box.bottom - s.box.top - 12} fill="transparent" role="presentation" data-testid="vr-tap"
@@ -292,7 +297,7 @@
               {@const cw = (XR2[1] - XR2[0]) / MAP_NX}
               {@const chh = (YR2[1] - YR2[0]) / MAP_NY}
               <rect x={S2.sx(XR2[0] + cx * cw)} y={S2.sy(YR2[0] + (cy + 1) * chh)} width={cw * kk + 0.8} height={chh * kk + 0.8} data-basin={b}
-                style={b === 'global' ? 'fill: color-mix(in srgb, var(--c-good) 40%, var(--bg-elev))' : b === 'local' ? 'fill: url(#vr-p-local)' : 'fill: url(#vr-p-none)'} />
+                style={b === 'global' ? 'fill: color-mix(in srgb, var(--c-good) 40%, var(--bg-elev))' : b === 'local' ? 'fill: url(#vr-p-local)' : b === 'slow' ? 'fill: url(#vr-p-slow)' : 'fill: url(#vr-p-none)'} />
             {/each}
           </g>
           <g transform={`translate(${S2.sx(0)} ${S2.sy(0)}) scale(${kk} ${-kk})`}>
@@ -324,6 +329,7 @@
     <span class="sw"><svg width="22" height="14"><rect width="22" height="14" style="fill: color-mix(in srgb, var(--c-good) 55%, var(--bg-elev))" /></svg> ends at the global minimum</span>
     <span class="sw"><svg width="22" height="14"><rect width="22" height="14" fill="url(#vr-p-local)" /></svg> ends at a worse (local) minimum</span>
     <span class="sw"><svg width="22" height="14"><rect width="22" height="14" fill="url(#vr-p-none)" /></svg> does not end at a minimum</span>
+    <span class="sw"><svg width="22" height="14"><rect width="22" height="14" fill="url(#vr-p-slow)" /></svg> not finished after {MAX_STEPS} steps (still moving)</span>
   </div>
   <p class="widget-hint">The {is2d ? 'colours on the map show' : 'strip along the bottom shows'} where the ball would end if it started there, for η = {fmt(eta, 2)}.
     Markers: G global minimum, L local minimum, H hilltop (maximum), B flat bend, S saddle (the pass). The ring is the start, the dot is the ball.</p>

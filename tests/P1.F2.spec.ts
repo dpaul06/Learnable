@@ -175,3 +175,39 @@ test('P1.F2: the lesson text has no unrendered math', async ({ page }) => {
   expect(body).not.toMatch(/\$[^$\n]{1,40}\$/);
   expect(await page.locator('.katex-error').count()).toBe(0);
 });
+
+test('P1.F2: review fixes: double well strip is all green, a small step size does not hide minima', async ({ page }) => {
+  const w = await open(page);
+  await t(w, 'vr-preset-well').click();
+  expect(await t(w, 'vr-strip').locator('rect[data-basin="global"]').count()).toBe(170);
+  // the 2-D map at eta = 0.01: the cells must still be coloured by the minimum they reach, not "not finished"
+  await t(w, 'vr-preset-map').click();
+  await range(w, 2).fill('0.01');
+  const g = await t(w, 'vr-cells').locator('rect[data-basin="global"]').count();
+  const l = await t(w, 'vr-cells').locator('rect[data-basin="local"]').count();
+  expect(g).toBeGreaterThan(400);
+  expect(l).toBeGreaterThan(400);
+  expect(g + l).toBeGreaterThan(36 * 30 * 0.9);
+  // 1-D strip at eta = 0.01 on the Two valleys slice and on the Plateau curve
+  await t(w, 'vr-preset-tilted').click();
+  await range(w, 1).fill('0.01');
+  expect(await t(w, 'vr-strip').locator('rect[data-basin="none"]').count()).toBe(0);
+  await t(w, 'vr-preset-plateau').click();
+  await range(w, 1).fill('0.01');
+  expect(await t(w, 'vr-strip').locator('rect[data-basin="global"]').count()).toBeGreaterThan(40);
+  expect(await t(w, 'vr-strip').locator('rect[data-basin="slow"]').count()).toBeGreaterThan(0);
+});
+
+test('P1.F2: review fixes: the stay-put message depends on the kind of point, and the search message is honest', async ({ page }) => {
+  const w = await open(page);
+  await t(w, 'vr-preset-plateau').click();
+  await t(w, 'vr-go-flat-0').click();
+  await expect(t(w, 'vr-status')).toContainText('creeps slowly back');
+  await expect(t(w, 'vr-status')).not.toContainText('rolls away');
+  await t(w, 'vr-preset-well').click();
+  await t(w, 'vr-go-flat-0').click();
+  await expect(t(w, 'vr-status')).toContainText('rolls away');
+  await t(w, 'vr-preset-bowl').click();
+  await t(w, 'vr-search').click();
+  await expect(t(w, 'vr-found')).toContainText('about 1,600 pairs');
+});

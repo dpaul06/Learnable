@@ -58,10 +58,11 @@ export const FNS1: Fn1[] = [
 ];
 
 // ---------------------------------------------------------------- one-dimensional runs
-export type Outcome = 'stayed' | 'settled' | 'crawling' | 'wandering' | 'diverged';
+export type Outcome = 'stayed' | 'settled' | 'crawling' | 'unfinished' | 'wandering' | 'diverged';
 export type Run1 = { path: number[]; steps: number; end: number; outcome: Outcome; crit?: Crit };
 export const MAX_STEPS = 3000;
 export const SLOPE_TOL = 1e-6;     // stop when the slope is smaller than this
+export const CLOSE = 0.1;          // "close to" a flat point that is not a minimum (for the creeping test)
 export const NEAR = 0.02;          // "at" a flat point means within this distance
 
 export function nearest1(fn: Fn1, x: number): Crit | undefined {
@@ -82,12 +83,27 @@ export function run1(fn: Fn1, x0: number, eta: number): Run1 {
     if (!Number.isFinite(x) || Math.abs(x) > 1e3) return { path, steps: n + 1, end: x, outcome: 'diverged' };
   }
   const c = nearest1(fn, x);
-  return { path, steps: MAX_STEPS, end: x, outcome: c ? 'crawling' : 'wandering', crit: c };
+  const flat = fn.crit.find((q) => q.kind !== 'min' && Math.abs(q.x - x) <= CLOSE);
+  const then = path[path.length - 101];
+  const outcome = afterCap(flat, flat ? Math.abs(x - flat.x) : 0, flat ? Math.abs(then - flat.x) : 0, Math.abs(x - path[path.length - 2]));
+  return { path, steps: MAX_STEPS, end: x, outcome, crit: outcome === 'crawling' ? flat : c };
+}
+
+/**
+ * What a run that used up all its steps is doing:
+ * 'crawling' = approaching a flat point that is not a minimum (it will not get past), 'unfinished' = still moving, but only in tiny steps
+ * (a small step size, so more steps would get it there), 'wandering' = taking big steps without settling.
+ */
+function afterCap(flat: Crit | undefined, dNow: number, dThen: number, lastStep: number): Outcome {
+  if (flat && dNow <= dThen) return 'crawling';
+  if (lastStep < 1e-3) return 'unfinished';
+  return 'wandering';
 }
 
 /** What a run ends at: the global minimum, a worse (local) minimum, or neither. */
-export type Basin = 'global' | 'local' | 'none';
+export type Basin = 'global' | 'local' | 'none' | 'slow';
 export function basinOf(c: Crit | undefined, outcome: Outcome): Basin {
+  if (outcome === 'unfinished') return 'slow';
   if (!c || c.kind !== 'min' || outcome === 'diverged' || outcome === 'wandering' || outcome === 'crawling') return 'none';
   return c.global ? 'global' : 'local';
 }
@@ -121,7 +137,7 @@ export function chordTest(fn: Fn1, a: number, b: number): ChordResult {
 }
 /** Look for the pair of points whose chord is crossed by the curve the most. */
 export function worstPair(fn: Fn1): { a: number; b: number; gap: number } | null {
-  const n = 60;
+  const n = 60; // a grid of 61 points; every pair at least 4 steps apart is tried (1653 pairs)
   let best: { a: number; b: number; gap: number } | null = null;
   for (let i = 0; i <= n; i++) for (let j = i + 4; j <= n; j++) {
     const a = fn.xr[0] + ((fn.xr[1] - fn.xr[0]) * i) / n;
@@ -161,7 +177,14 @@ export function run2(x0: number, y0: number, eta: number, cap = MAX_STEPS, keepP
     if (!Number.isFinite(x) || !Number.isFinite(y) || Math.abs(x) > 1e3 || Math.abs(y) > 1e3) return { path, steps: n + 1, end: [x, y], outcome: 'diverged' };
   }
   const c = nearest2(x, y);
-  return { path, steps: cap, end: [x, y], outcome: c ? 'crawling' : 'wandering', crit: c };
+  const flat = CRIT2.find((q) => q.kind !== 'min' && Math.hypot(q.x - x, (q.y ?? 0) - y) <= CLOSE);
+  const prev = path.length > 101 ? path[path.length - 101] : [x0, y0];
+  const last = path.length > 1 ? path[path.length - 2] : [x0, y0];
+  const dist = (p: number[]) => (flat ? Math.hypot(p[0] - flat.x, p[1] - (flat.y ?? 0)) : 0);
+  const outcome = keepPath
+    ? afterCap(flat, dist([x, y]), dist(prev), Math.hypot(x - last[0], y - last[1]))
+    : afterCap(flat, 0, 1, Math.hypot(eta * G2(x, y)[0], eta * G2(x, y)[1]));
+  return { path, steps: cap, end: [x, y], outcome, crit: outcome === 'crawling' ? flat : c };
 }
 export const MAP_NX = 36;
 export const MAP_NY = 30;
@@ -169,7 +192,7 @@ export function basinMap2(eta: number): Basin[] {
   const out: Basin[] = [];
   const cw = (XR2[1] - XR2[0]) / MAP_NX, ch = (YR2[1] - YR2[0]) / MAP_NY;
   for (let j = 0; j < MAP_NY; j++) for (let i = 0; i < MAP_NX; i++) {
-    const r = run2(XR2[0] + (i + 0.5) * cw, YR2[0] + (j + 0.5) * ch, eta, 600, false);
+    const r = run2(XR2[0] + (i + 0.5) * cw, YR2[0] + (j + 0.5) * ch, eta, MAX_STEPS, false);
     // the pass counts as "none": it is a flat point, not a minimum
     out.push(basinOf(r.crit, r.outcome));
   }
