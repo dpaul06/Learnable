@@ -1,0 +1,573 @@
+---
+id: P3.B1
+title: k-Nearest Neighbors
+description: Predict by looking up the k most similar stored examples and letting them vote or average. See how k sets the flexibility of the model, why feature scale and distance choice decide who the neighbors are, what it costs to search, and why neighbors stop being near in many dimensions.
+minutes: 40
+difficulty: 2
+prerequisites: [P3.A1, P3.A3, P3.A4, P1.B4]
+whyItMatters:
+  summary: "k-nearest neighbors is the simplest model that learns from examples: it stores them and answers a new question from the most similar ones. It makes the ideas of distance, flexibility and the cost of a prediction concrete, and the same nearest-neighbor search runs inside modern retrieval systems."
+  uses:
+    - text: "Retrieval for language models looks up the stored text vectors nearest to a query vector, which is nearest-neighbor search at a much larger scale."
+      lesson: P10.E5
+    - text: "The number k is the first flexibility knob you can see: a small k overfits, a large k underfits, and validation picks the value. The trade-off is analysed as bias and variance."
+      lesson: P3.A5
+    - text: "A feature measured in big units dominates every distance, so distance-based methods need scaled features. Scaling gets its own lesson."
+      lesson: P3.A11
+    - text: "k-means clustering uses the same distance to the nearest point, with cluster centres in place of stored examples."
+      lesson: P3.C1
+objectives:
+  - Predict a class by majority vote, or a number by averaging, among the k nearest stored points, and handle ties and distance weights
+  - Explain why k = 1 has zero training error, why k equal to the number of points predicts the majority class, and choose k on held-out data
+  - Show with numbers how an unscaled feature takes over a distance, and choose between Euclidean, Manhattan and cosine distance
+  - State the cost of brute-force search (about n times d operations per query), name the faster options, and explain why distances lose meaning in high dimensions
+summary:
+  - "k-NN stores the training set. To predict, it finds the k stored points nearest to the query, then takes a majority vote (classification) or an average (regression)."
+  - "k is the flexibility knob. k = 1 copies the single nearest point, has zero training error and a jagged boundary. A very large k smooths everything, and k equal to the number of points predicts the majority class everywhere. Choose k on validation data, never on training accuracy."
+  - "The distance is part of the model. A feature with large numbers dominates the distance unless the features are put on comparable scales, with the scaling constants taken from the training rows only."
+  - "There is no training step, but every prediction compares the query with all n stored points: about n times d operations by brute force. Trees and approximate search speed this up, and trees lose their edge as the dimension grows."
+  - "In many dimensions the nearest and farthest points are almost equally far away, and useless features swamp the useful ones. k-NN works best with few, informative, scaled features."
+reviewed: 2026-12-02
+---
+import KnnRegions from '../../../../../widgets/ml/KnnRegions.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+You want to know whether a new house will sell for a high price. One reasonable move is to look up the five most similar houses that sold recently and see what they went for. You did not fit a formula. You used the examples directly.
+
+That is the whole idea of **k-nearest neighbors** (k-NN). It was a classic method long before neural networks became popular, and it is still a good first baseline. It is also the cleanest way to see three ideas that every model in this course shares: the choice of a flexibility knob, the need for honest held-out data, and the fact that *similar* has to be defined by a measurement.
+
+This lesson uses the supervised-learning setup of P3.A1: examples with features $\mathbf{x}$ and a label $y$, the label being a class (classification) or a number (regression). All data here is made up, and the lesson says so wherever it matters.
+
+## The algorithm in one paragraph
+
+1. **Store** every training example $(\mathbf{x}_i, y_i)$. That is the whole "training".
+2. For a new point $\mathbf{x}$ (the **query**), compute its distance to every stored point.
+3. Take the $k$ stored points with the smallest distances: the **neighbors**.
+4. **Classification:** the predicted class is the one with the most votes among the neighbors. **Regression:** the prediction is the average of the neighbors' $y$ values.
+
+The number $k$ is chosen by you before predicting. It is a **hyperparameter**, a setting that is not learned from the data by the fitting step (P3.A4).
+
+## A hand-worked example
+
+Eight stored points with two features, in two classes, A and B. The query is $\mathbf{x}=(3,3)$.
+
+| Point | Class | Squared distance to $(3,3)$ |
+|---|---|---|
+| $(3,4)$ | B | $0+1=1$ |
+| $(2,2)$ | A | $1+1=2$ |
+| $(1,3)$ | A | $4+0=4$ |
+| $(5,2)$ | B | $4+1=5$ |
+| $(1,1)$ | A | $4+4=8$ |
+| $(3,0)$ | A | $0+9=9$ |
+| $(6,4)$ | B | $9+1=10$ |
+| $(7,1)$ | B | $16+4=20$ |
+
+The table is sorted nearest first. (Ranking by the squared distance gives the same order as ranking by the distance, so we skip the square root.) Now read off the vote for different $k$:
+
+- $k=1$: the nearest point is B, so the prediction is **B**.
+- $k=3$: neighbors B, A, A. Two votes for A, one for B, so **A**.
+- $k=5$: B, A, A, B, A gives A three votes to two, so **A**.
+- $k=7$: A has four votes, B three, so **A**.
+- $k=8$ (all points): four votes each, a tie. The nearest point is a B, so this lesson's rule (explained below) gives **B**; a library with a different rule could say A.
+
+The prediction changed from B to A as $k$ grew. The single nearest point is a B that happens to sit very close; a wider look says the area belongs to A. Which answer is right depends on whether that nearest B is a real signal or a lucky accident (noise). That question, "how far should I look?", is the whole subject of the middle of this lesson.
+
+<CodeRunner client:visible title="Try it: the eight points, by code" code={`
+import numpy as np
+
+# Eight labelled points (A = 0, B = 1) and one query
+X = np.array([[1, 1], [1, 3], [2, 2], [3, 0], [3, 4], [5, 2], [6, 4], [7, 1]], float)
+y = np.array([0, 0, 0, 0, 1, 1, 1, 1])
+q = np.array([3.0, 3.0])
+
+d2 = ((X - q) ** 2).sum(axis=1)               # squared distances to the query
+order = np.argsort(d2, kind="stable")         # nearest first
+print("nearest first (point, class, squared distance):")
+for i in order:
+    print(" ", X[i], "AB"[y[i]], d2[i])
+
+def vote(order, y, k):
+    """Majority class among the k nearest. A tie goes to the class of the nearest tied neighbour."""
+    labels = y[order[:k]]
+    counts = np.bincount(labels, minlength=2)
+    for c in labels:                           # nearest first
+        if counts[c] == counts.max():
+            return c
+
+for k in [1, 3, 5, 7, 8]:
+    labels = y[order[:k]]
+    print(f"k={k}: votes A={np.sum(labels == 0)} B={np.sum(labels == 1)} -> {'AB'[vote(order, y, k)]}")
+`} />
+
+## See it: decision regions for every spot of the plane
+
+Doing this for one query is easy. A **decision region** shows the answer for *every* possible query at once: the plane is shaded by what k-NN would predict at each spot. The widget below uses made-up points of up to three classes. Filled marks are training points; hollow marks are held-out test points that never vote.
+
+<Figure caption="k-NN decision regions. Shaded areas show the predicted class at every spot. Pick a data set, move the k slider (odd values), switch the distance, and tap the plane to add points of the chosen class (or switch to cursor mode and tap to see one query's neighbors joined by dashed lines). By keyboard: focus the plane, move the cursor with the arrow keys, press Enter to add a point. The readouts show accuracy on the training points and on the hollow test points.">
+  <KnnRegions client:visible />
+</Figure>
+
+Things to try (the data sets are fixed, so these numbers repeat):
+
+1. **Two blobs**, $k=1$. Training accuracy is 100% and test accuracy is 74% (37 of 50). The regions have small islands around single points. Raise $k$ to 15: training accuracy falls to 90% and test accuracy rises to 84%. The boundary is smooth and the model generalizes better. Test accuracy on 50 points moves a lot by chance (its standard error is about 0.06, P1.D13), so read this as a trend, not as a precise gain.
+2. **Blobs with 10% wrong labels**, $k=1$. Every wrong label carves a small island of the wrong class around itself, and test accuracy is 78%. At $k=5$ the islands vanish and test accuracy is 88%. Noisy labels are what a small $k$ memorizes.
+3. Press **k = all points**. The whole plane takes the class with the most training points: on **Two blobs** that is 58% training accuracy and 50% test accuracy.
+4. **Two moons**: $k=3$ gives 94% training and 98% test accuracy, while $k=1$ gives 100% and 94%.
+5. **Empty**. Add a few points of two classes by hand and place a lone point of one class deep inside the other. Then raise $k$ and watch the lone point's island disappear.
+6. Switch between **L2** and **L1**. The shapes of the boundaries change (L1 gives more boxy, axis-aligned corners), though on these data sets the accuracy differences are within chance.
+
+The status line under the plane explains what the current $k$ does, and the rules the widget uses (ties, equal distances, training accuracy) are stated under it.
+
+## Votes, ties and weights
+
+**Odd $k$ for two classes.** With two classes and an odd $k$, the votes cannot tie. That is why the slider moves in odd steps. With three or more classes a tie is still possible even for odd $k$ (a 1-1-1 vote at $k=3$), and with an even $k$ it happens in two classes too (the $k=8$ line above).
+
+**Tie rules.** There is no single standard. This lesson's widget and cells use "the class of the nearest of the tied points wins", which is a sensible rule because it uses the extra information in the distances. Libraries choose their own. In the checks made for this lesson, scikit-learn 1.8 returned the class with the **lowest label** in each tie it was given, whichever neighbor was closest. Do not rely on a tie rule; avoid ties by choice of $k$, or break them with weights.
+
+**Distance-weighted voting.** Counting every neighbor equally means a neighbor at distance 5 counts as much as one at distance 0.1. A common alternative gives neighbor $i$ the weight $w_i=1/d_i$ (closer counts more), and each class gets the sum of its neighbors' weights. This also removes most ties. Weighted voting does not remove the need for a good $k$, but it makes the result less sensitive to it, because far neighbors count little.
+
+If a query lands exactly on a stored point, $d_i=0$ and $1/d_i$ cannot be computed; implementations handle that case separately (scikit-learn gives the exact-match point all the weight).
+
+## k-NN for regression
+
+The recipe is the same with an average instead of a vote. Take stored points at $x=1,2,3,4,5,6$ with targets $y$ equal to $1.0$, $2.5$, $2.0$, $4.0$, $3.5$ and $6.0$, and predict at $x=3.4$. The three nearest points are $x=3$ (distance 0.4, $y=2.0$), $x=4$ (0.6, $y=4.0$) and $x=2$ (1.4, $y=2.5$).
+
+- $k=1$: the prediction is $2.0$.
+- $k=3$, plain average of $2.0$, $4.0$ and $2.5$: $2.833$.
+- $k=3$, weighted by $1/d$: the weights are $2.5$, $1.667$ and $0.714$. The weighted sum is $5.0+6.667+1.786=13.452$ and the weights add to $4.881$, so the prediction is $13.452/4.881=2.756$.
+
+The prediction is a **step-like curve**: constant until the set of neighbors changes. Two properties are worth remembering. First, k-NN regression cannot extrapolate: outside the range of the stored $x$ values it just returns the average of the nearest few targets, so it never leaves the range of the training $y$ values. P3.A3's degree-9 polynomial predicted about 5,700 at $x=1.2$; k-NN would predict a plain number near the edge targets. Second, $k=n$ predicts the overall mean of $y$ everywhere, the regression counterpart of "predict the majority class".
+
+## Which distance, and why scaling decides everything
+
+k-NN is only as good as its idea of "near". The usual choices (P1.B4):
+
+- **Euclidean (L2):** $\sqrt{\sum_j (x_j-x'_j)^2}$. The default. One big difference in one feature counts a lot because it is squared.
+- **Manhattan (L1):** $\sum_j |x_j-x'_j|$. Differences add up without squaring, so one large difference is less dominant.
+- **Cosine:** compares the **direction** of two vectors, ignoring their length (P1.B3). It suits text or embedding vectors, where how long the vector is matters less than where it points. For vectors scaled to length 1, ranking by cosine similarity and ranking by Euclidean distance agree (P1.B3), so you can use whichever is faster.
+
+The algorithm runs the same with any of them, but the answer can change, as P1.B4 showed with one query and five points whose nearest member differs under L1, L2 and L∞.
+
+**The scaling trap.** Distances add up differences in every feature, so a feature measured in big numbers takes over. P1.B4's three people: Alice is $(25,\,50\,000)$ (age, income), Bob $(60,\,50\,500)$, Carol $(26,\,60\,000)$. Alice's distance to Bob is 501.2 and to Carol is 10 000.0, so Bob is "nearer", though he is 35 years older. After rescaling both features to similar ranges (using the ranges assumed in P1.B4) the distances become 0.700 and 0.102, and Carol is the neighbor. With $k=1$ the prediction for Alice would flip from Bob's label to Carol's.
+
+The same effect on a whole data set, in the next cell. The made-up data has a class that depends on age only; income is noise on a scale thousands of times larger. Before scaling, k-NN's test accuracy is 49.8%, no better than always guessing the larger class (50.8%). After **standardizing** each feature, $z=(x-\text{mean})/\text{std}$, with the mean and standard deviation taken from the training rows only, it reaches 86.6%. (The best possible here is about 90%, because 10% of the labels were flipped.)
+
+<CodeRunner client:visible title="Try it: scaling, and the pairwise-distance trick" code={`
+import numpy as np
+
+def pairwise_sq(Q, P):
+    """Squared Euclidean distance from every row of Q to every row of P (the expansion trick of P2.3)."""
+    d2 = (Q**2).sum(1)[:, None] + (P**2).sum(1)[None, :] - 2 * Q @ P.T
+    return np.maximum(d2, 0)                    # rounding can leave tiny negatives
+
+def knn_predict(X_train, y_train, X_new, k):
+    order = np.argsort(pairwise_sq(X_new, X_train), axis=1, kind="stable")[:, :k]
+    return (2 * y_train[order].sum(axis=1) > k).astype(int)    # two classes, k odd
+
+# Part 1: Alice, Bob and Carol from P1.B4 (age in years, income in dollars)
+alice = np.array([25, 50000.0])
+people = np.array([[60, 50500.0], [26, 60000.0]])             # Bob, Carol
+print("raw distances to Alice  :", np.sqrt(((people - alice) ** 2).sum(1)).round(1))
+lo, span = np.array([20, 20000.0]), np.array([50, 100000.0])  # assumed ranges
+print("scaled distances        :", np.sqrt((((people - lo) / span - (alice - lo) / span) ** 2).sum(1)).round(3))
+
+# Part 2: made-up data. The class depends on age only; income is noise. 10% of labels are flipped.
+def make(n, rng):
+    age = rng.uniform(20, 70, n)
+    income = rng.uniform(20000, 120000, n)
+    y = (age > 45).astype(int)
+    y = np.where(rng.random(n) < 0.10, 1 - y, y)
+    return np.c_[age, income], y
+
+rng = np.random.default_rng(0)
+X_train, y_train = make(200, rng)
+X_test, y_test = make(500, rng)
+mean, std = X_train.mean(axis=0), X_train.std(axis=0)           # from the TRAINING rows only
+
+raw = np.mean(knn_predict(X_train, y_train, X_test, 5) == y_test)
+scaled = np.mean(knn_predict((X_train - mean) / std, y_train, (X_test - mean) / std, 5) == y_test)
+print("test accuracy, raw features   :", raw)
+print("test accuracy, standardized   :", scaled)
+print("share of the larger class     :", max(y_test.mean(), 1 - y_test.mean()))
+`} />
+
+Two details. The cell computes all the distances at once with the expansion
+
+$$
+\lVert\mathbf{a}-\mathbf{b}\rVert^2=\lVert\mathbf{a}\rVert^2+\lVert\mathbf{b}\rVert^2-2\,\mathbf{a}\cdot\mathbf{b}
+$$
+
+(P2.3), including the `np.maximum(…, 0)` that guards against tiny negative values from rounding. And the scaling numbers come from the *training* rows only: computing them on all the data would let the test rows influence the model (the leak of P3.A4; P3.A11 gives the full list of such traps).
+
+Other points about features:
+
+- **Categorical features** (colour, country) do not have a natural distance. Turning them into 0/1 columns works only with care, because a 0/1 column then has a very different scale from a standardized one. P3.A11 covers encodings.
+- **Missing values** must be filled before computing distances (P2.5).
+- **Which features count** matters as much as their scale: see the curse of dimensionality below.
+
+## k is the flexibility knob
+
+P3.A3 called the flexibility of a model its **capacity**, and said that for k-NN a small $k$ means high capacity. Now you can see why.
+
+- **$k=1$** copies the nearest point. Each training point is its own nearest neighbor (distance 0), so the **training error is zero**, unless two stored points have the same features but different labels. The boundary follows every point, noise included, and is jagged. This is overfitting in the sense of P3.A3: zero training error, worse test error.
+- **Large $k$** averages over many points. The boundary becomes smooth, the model reacts less to single points, and eventually it is too stiff to follow the real pattern (underfitting).
+- **$k=n$**: every stored point votes for every query. The prediction is the majority class of the whole training set, everywhere (with the tie rule used here deciding exactly balanced cases). That is the most rigid model there is.
+
+So $k$ runs from "memorize" to "ignore the features". The U-shaped test curve of P3.A3 appears again here, with $k$ in place of the degree but reversed (small $k$ on the high-capacity side). P3.A5 explains the U-shape as bias and variance.
+
+<GoDeeper title="Two classical facts about nearest neighbors">
+
+*A small $k$ is more flexible than its size suggests.* For k-NN regression the degrees of freedom (a measure of effective flexibility) work out as about $n/k$, because each training point carries weight $1/k$ in its own prediction. At $k=1$ that is $n$, as many as there are points, like the interpolating polynomial of P3.A3. Larger $k$ gives fewer effective parameters.
+
+*What happens with unlimited data.* Cover and Hart (1967) showed that for two classes, under mild conditions on the data, the error of the 1-nearest-neighbor rule approaches a limit of at most $2R^*(1-R^*)$ as the number of stored points grows without bound, where $R^*$ is the smallest error any rule can reach (the Bayes error). They summarized this as saying that half of the classification information in an infinite sample is contained in the nearest neighbor. Later work showed that if $k$ also grows, but more slowly than $n$, k-NN approaches the best possible error. These are statements about unlimited data; with finite data and many features, what matters is the next sections.
+
+</GoDeeper>
+
+## Choosing k
+
+Never choose $k$ by **training** accuracy: $k=1$ always wins that contest at 100%. Choose it on held-out data (P3.A4): validation accuracy, or cross-validation when data is scarce.
+
+The cell below uses made-up data (two interleaved half-circles plus noise, 401 points, seeded), split 201 for training, 100 for validation and 100 for test. It prints the accuracy for several $k$, chooses $k$ on validation, evaluates once on the test set, and repeats the choice with 5-fold cross-validation on the 301 non-test rows.
+
+<CodeRunner client:visible title="Try it: choosing k with validation and cross-validation" code={`
+import numpy as np
+
+def make_data(n, seed, noise=0.5):
+    """Two interleaved half-circles plus noise (made up). Returns features and 0/1 labels."""
+    rng = np.random.default_rng(seed)
+    n1 = n // 2
+    t1 = rng.uniform(0, np.pi, n1)
+    t2 = rng.uniform(0, np.pi, n - n1)
+    top = np.c_[np.cos(t1), np.sin(t1)]
+    bottom = np.c_[1 - np.cos(t2), 0.5 - np.sin(t2)]
+    X = np.vstack([top, bottom]) + rng.normal(0, noise, (n, 2))
+    y = np.r_[np.zeros(n1, int), np.ones(n - n1, int)]
+    p = rng.permutation(n)
+    return X[p], y[p]
+
+def neighbour_order(X_train, X_new):
+    """For each new point, the training points sorted nearest first (squared L2)."""
+    d2 = ((X_new[:, None, :] - X_train[None, :, :]) ** 2).sum(axis=2)
+    return np.argsort(d2, axis=1, kind="stable")
+
+def accuracy(order, y_train, y_new, k):
+    votes = y_train[order[:, :k]].sum(axis=1)         # neighbours voting for class 1
+    return np.mean((2 * votes > k).astype(int) == y_new)
+
+X, y = make_data(401, seed=0)
+X_tr, y_tr = X[:201], y[:201]               # train
+X_va, y_va = X[201:301], y[201:301]         # validation
+X_te, y_te = X[301:], y[301:]               # test: look at it once, at the end
+
+order_tr = neighbour_order(X_tr, X_tr)      # a training point's nearest neighbour is itself
+order_va = neighbour_order(X_tr, X_va)
+print("  k  train  valid")
+for k in [1, 3, 5, 9, 15, 25, 41, 61, 101, 201]:
+    print(f"{k:3d}  {accuracy(order_tr, y_tr, y_tr, k):.3f}  {accuracy(order_va, y_tr, y_va, k):.3f}")
+
+ks = list(range(1, 202, 2))
+valid = np.array([accuracy(order_va, y_tr, y_va, k) for k in ks])
+best = ks[int(np.argmax(valid))]
+print("best k on validation:", best, " accuracy", valid.max())
+print("test accuracy at that k:", accuracy(neighbour_order(X_tr, X_te), y_tr, y_te, best))
+
+# 5-fold cross-validation on train + validation (301 rows)
+X_a, y_a = X[:301], y[:301]
+folds = np.array_split(np.arange(301), 5)
+cv_ks = list(range(1, 100, 2))
+scores = np.zeros((len(cv_ks), 5))
+for f, idx in enumerate(folds):
+    keep = np.ones(301, bool)
+    keep[idx] = False
+    order = neighbour_order(X_a[keep], X_a[idx])
+    for j, k in enumerate(cv_ks):
+        scores[j, f] = accuracy(order, y_a[keep], y_a[idx], k)
+cv = scores.mean(axis=1)
+print("cross-validation: k=1", cv[0].round(3), " k=9", cv[4].round(3), " best k", cv_ks[int(np.argmax(cv))], cv.max().round(3))
+`} />
+
+What the numbers show (this is the output of the cell):
+
+- $k=1$: training accuracy 1.000, validation 0.740. The memorizing model is clearly worse on new data.
+- $k=3$ to $k=101$: for every value printed, validation accuracy is between 0.83 and 0.87, a long **plateau**. Training accuracy falls slowly from 0.87 to 0.80 across it.
+- $k=201$ (all training points): both fall to about chance, 0.512 on training and 0.450 on validation, because the model now predicts the larger class everywhere.
+- Validation picks $k=9$ (0.870), and the test accuracy at $k=9$ is 0.85. Cross-validation picks $k=25$ (0.837) with its own noisy estimate. Those are two different answers from two noisy measurements of a flat curve.
+
+The honest lesson is that on a plateau many $k$ values are equally good, and the exact winner depends on the split. Pick a value in the middle of the plateau rather than a lucky spike, and prefer the simpler (larger-$k$, smoother) choice when scores tie within their noise (the standard error of a 100-point validation accuracy is about 0.035). Then refit on all the non-test data and report the test accuracy once. A common rule of thumb is to try odd values from 1 up to about $\sqrt{n}$; treat it as a starting range, not a theorem.
+
+## Lazy learning, and what a prediction costs
+
+Most models do their work in **training** and then predict cheaply: a fitted line is just two numbers. k-NN is the opposite. Its "training" is storing the data, so it is called a **lazy** learner, and the work happens at prediction time.
+
+For $n$ stored points with $d$ features, one query by brute force costs about $n\cdot d$ subtract-and-square steps, plus finding the $k$ smallest (P1.G4). Memory holds the whole training set. A million points with 100 features is about $10^8$ steps for *one* prediction. The next cell times one query for three sizes of $n$ (the times depend on your machine and change from run to run, but they grow roughly in proportion to $n$).
+
+<CodeRunner client:visible title="Try it: the cost of one brute-force query" code={`
+import time
+import numpy as np
+
+rng = np.random.default_rng(0)
+q = rng.random(8)
+print("brute force: time for ONE query against n stored points with 8 features")
+for n in [2_000, 20_000, 200_000]:
+    X = rng.random((n, 8))
+    t0 = time.perf_counter()
+    for _ in range(20):
+        d2 = ((X - q) ** 2).sum(axis=1)             # n * 8 subtractions and squares
+        nearest5 = np.argpartition(d2, 4)[:5]        # the 5 smallest, without sorting everything
+    ms = (time.perf_counter() - t0) / 20 * 1000
+    print(f"n = {n:7,d}: {ms:7.3f} ms   ({ms / n * 1e6:.1f} ns per stored point)")
+print("Times change from run to run. Each 10x in n costs about 10x in time.")
+`} />
+
+Ways to go faster:
+
+- **Vectorize** (P2.2, P2.3): compute all distances in one array expression, as in the cells above. This does not change the $n\cdot d$ work, only how fast each step runs.
+- **KD-trees and ball trees** organize the stored points so that whole groups can be skipped. They return the *exact* neighbors. They work well when the dimension is small and stop helping as it grows (see the next section; the block below shows it).
+- **Approximate nearest-neighbor search** (for example graph-based indexes such as HNSW) returns neighbors that are *almost always* the true ones, in much less time. This is what large vector databases use.
+
+That last point is the bridge to modern AI. A retrieval system for a language model turns every text chunk into an embedding vector, stores millions of them, and answers a query by finding the stored vectors nearest to the query's vector, usually by cosine similarity. That is k-NN with $k$ equal to a handful, with the query timing problem solved by approximate search (P10.E4 builds the search, P10.E5 the full retrieval system).
+
+## The curse of dimensionality
+
+**Distances lose their meaning.** The numbers from P1.B4's high-dimensional box, reproduced here: draw 1000 random points and a random query in the unit cube of $d$ dimensions, and compare the farthest and the nearest distance by $(\text{farthest}-\text{nearest})/\text{nearest}$. The ratio is 113.1 for $d=2$, 3.28 for $d=10$, 0.49 for $d=100$ and 0.12 for $d=1000$ (P1.B4 also ran $d=10000$: 0.04). When the ratio is near zero, the "nearest" neighbor is hardly nearer than the farthest one, so which points count as "the nearest $k$" is easily changed by small noise, and the vote becomes unreliable. This is a statement about *random* data. Real data usually has structure (a few directions that matter), so k-NN can work in high dimensions, but the effect is a reason to be careful.
+
+**Neighborhoods are not local.** If the data fills the unit cube evenly, to capture 10% of the data you need a sub-cube with edge $0.1^{1/d}$: 0.316 for $d=2$, 0.794 for $d=10$ and 0.977 for $d=100$, which is 98% of the range. In 100 dimensions a "local" neighborhood that holds a tenth of the data spans that much along every axis. Local averaging only works if the neighbors are local.
+
+**Useless features swamp useful ones.** The cell's last part builds two informative features and adds $m$ columns of pure noise. With $k=5$, 200 training points and 1000 test points (mean of 20 runs), test accuracy falls from 0.911 with no extra columns to 0.891 with 8, 0.844 with 32, 0.748 with 128 and 0.638 with 512. A few noise columns cost little (8 of them: 0.911 to 0.891), but many noise columns add so much random distance that the two useful columns cannot overcome it.
+
+<CodeRunner client:visible title="Try it: distances bunch together, and noise features hurt" code={`
+import numpy as np
+
+# 1. Distances to a query bunch together as the dimension d grows (random points in a unit cube)
+print("d      (farthest - nearest) / nearest")
+for d in [2, 10, 100, 1000]:
+    rng = np.random.default_rng(1)
+    X = rng.random((1000, d)); q = rng.random(d)
+    dist = np.linalg.norm(X - q, axis=1)
+    print(f"{d:5d}  {(dist.max() - dist.min()) / dist.min():8.3f}")
+
+# 2. A neighbourhood that holds 10% of a unit cube must reach out this far along every axis
+for d in [1, 2, 10, 100]:
+    print(f"d={d:3d}: edge of a sub-cube with 10% of the volume = {0.1 ** (1 / d):.3f}")
+
+# 3. Useless extra features hurt k-NN. Two informative features (class centres at +1 and -1 on both),
+#    plus m features of pure noise. k = 5, 200 training points, 1000 test points, mean of 20 runs.
+def make(n, m, rng):
+    y = rng.integers(0, 2, n)
+    signal = rng.normal(0, 1, (n, 2)) + np.where(y[:, None] == 1, 1.0, -1.0)
+    return np.hstack([signal, rng.normal(0, 1, (n, m))]), y
+
+def knn_predict(X_train, y_train, X_new, k):
+    d2 = (X_new**2).sum(1)[:, None] + (X_train**2).sum(1)[None, :] - 2 * X_new @ X_train.T
+    order = np.argsort(d2, axis=1, kind="stable")[:, :k]
+    return (2 * y_train[order].sum(axis=1) > k).astype(int)
+
+print("useless features -> test accuracy")
+for m in [0, 2, 8, 32, 128, 512]:
+    accs = []
+    for s in range(20):
+        rng = np.random.default_rng(100 + s)
+        X_tr, y_tr = make(200, m, rng)
+        X_te, y_te = make(1000, m, rng)
+        accs.append(np.mean(knn_predict(X_tr, y_tr, X_te, 5) == y_te))
+    print(f"{m:4d} -> {np.mean(accs):.3f}")
+`} />
+
+What helps: fewer, better features (feature selection, P3.A11); reducing the dimension first (PCA, P3.C3); more data; and a distance learned from data, as in embeddings from neural networks, where the vectors are trained so that nearness means similarity (P10.E4). Scaling alone does not cure noise columns.
+
+<GoDeeper title="Other distances: Hamming and Mahalanobis">
+
+For binary or categorical vectors, the **Hamming distance** counts the positions that differ. The **Mahalanobis distance** uses the covariance of the data (P1.D7) so that correlated or unequal-spread features are accounted for; with an identity covariance it is the Euclidean distance. Both are available as options in scikit-learn's neighbors classes. Standardizing features is the simplest special case of choosing the metric by the data.
+
+</GoDeeper>
+
+## k-NN in scikit-learn
+
+scikit-learn is not available in the browser, so this block is shown, not run. It was run locally (scikit-learn 1.8.0) on the same age and income data as the cell above. The scaler sits inside a `Pipeline`, so cross-validation fits it on each training part only (P3.A4).
+
+```python
+import numpy as np
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.model_selection import GridSearchCV
+
+# X_train, y_train, X_test, y_test: the age/income data of the cell above
+plain = KNeighborsClassifier(n_neighbors=5).fit(X_train, y_train)
+print("no scaling :", plain.score(X_test, y_test))
+
+pipe = make_pipeline(StandardScaler(), KNeighborsClassifier(n_neighbors=5))
+pipe.fit(X_train, y_train)
+print("scaled     :", pipe.score(X_test, y_test))
+
+grid = {"kneighborsclassifier__n_neighbors": [1, 3, 5, 9, 15, 25]}
+search = GridSearchCV(pipe, grid, cv=5).fit(X_train, y_train)
+print("best k     :", search.best_params_["kneighborsclassifier__n_neighbors"],
+      " CV accuracy", round(search.best_score_, 3))
+print("test, once :", search.score(X_test, y_test))
+print(np.round(search.cv_results_["mean_test_score"], 3))
+```
+
+```text
+no scaling : 0.498
+scaled     : 0.866
+best k     : 25  CV accuracy 0.935
+test, once : 0.846
+[0.87  0.905 0.925 0.92  0.925 0.935]
+```
+
+The first two lines match the NumPy cell (0.498 and 0.866). On these data the cross-validation curve rises from 0.87 at $k=1$ to a plateau around 0.92 to 0.94. The cross-validation score of the winner (0.935) is above the best accuracy possible on these data (about 0.90, because 10% of the labels are flipped), a reminder that the best of six noisy scores is optimistic (P3.A4). The test accuracy, 0.846, is the honest number.
+
+The tree versus brute-force comparison, from the same machine (50,000 stored points, 500 queries, uniformly random features; absolute times depend on the machine, and only the pattern matters):
+
+```python
+for algorithm in ["brute", "kd_tree"]:
+    model = KNeighborsClassifier(n_neighbors=5, algorithm=algorithm).fit(X, y)
+    model.predict(queries)
+```
+
+```text
+d =  2: brute 0.200 s, kd_tree 0.002 s
+d = 10: brute 0.019 s, kd_tree 0.112 s
+d = 50: brute 0.029 s, kd_tree 3.539 s
+```
+
+In two dimensions the tree is roughly a hundred times faster. By ten dimensions it is slower than brute force, and by fifty it is far slower. By default, scikit-learn's `algorithm="auto"` chooses between these for you.
+
+## Regression: one more cell
+
+<CodeRunner client:visible title="Try it: k-NN regression by hand and on noisy data" code={`
+import numpy as np
+
+# Part 1: by hand. Six points (x, y); predict at x = 3.4
+x = np.array([1, 2, 3, 4, 5, 6.0])
+y = np.array([1.0, 2.5, 2.0, 4.0, 3.5, 6.0])
+q = 3.4
+dist = np.abs(x - q)
+order = np.argsort(dist, kind="stable")
+print("nearest x values:", x[order][:3], " their y:", y[order][:3], " distances:", dist[order][:3])
+for k in [1, 3]:
+    nn = order[:k]
+    plain = y[nn].mean()
+    weighted = (y[nn] / dist[nn]).sum() / (1 / dist[nn]).sum()      # weights 1 / distance
+    print(f"k={k}: mean {plain:.3f}   distance-weighted mean {weighted:.3f}")
+
+# Part 2: made-up curve y = sin(2 pi x) + noise (sd 0.3), 40 training points, 1000 test points
+def data(n, rng):
+    x = rng.uniform(0, 1, n)
+    return x, np.sin(2 * np.pi * x) + 0.3 * rng.normal(size=n)
+
+def knn_regress(x_train, y_train, x_new, k):
+    d = np.abs(x_new[:, None] - x_train[None, :])
+    nn = np.argsort(d, axis=1, kind="stable")[:, :k]
+    return y_train[nn].mean(axis=1)
+
+rng = np.random.default_rng(3)
+x_tr, y_tr = data(40, rng)
+x_te, y_te = data(1000, rng)
+print("  k  train MSE  test MSE")
+for k in [1, 3, 5, 9, 15, 40]:
+    tr = np.mean((knn_regress(x_tr, y_tr, x_tr, k) - y_tr) ** 2)
+    te = np.mean((knn_regress(x_tr, y_tr, x_te, k) - y_te) ** 2)
+    print(f"{k:3d}  {tr:9.3f}  {te:8.3f}")
+
+far = knn_regress(x_tr, y_tr, np.array([1.5, 3.0]), 5)
+print("predictions at x = 1.5 and 3.0 (outside the data):", far.round(3))
+print("largest training x:", x_tr.max().round(3))
+print("mean of the 5 largest-x targets:", y_tr[np.argsort(x_tr)[-5:]].mean().round(3))
+`} />
+
+The first part reproduces the numbers above (2.000, 2.833 and 2.756). The second part draws 40 training points from a noisy sine (made up, noise sd 0.3), where the best possible mean squared error is $0.3^2=0.09$. Training error is $0$ at $k=1$ and rises with $k$. Test error is 0.178 at $k=1$, lowest at $k=5$ (0.111), then rises, and at $k=40$ (all points) both errors are 0.598, close to the variance of $y$ (about 0.59 for this curve). The last two lines show that outside the data the prediction is flat, the mean of the five rightmost targets.
+
+## Strengths, weaknesses, and when to use it
+
+Strengths: nothing to train, which makes it easy to try; it adapts to any boundary shape if there is enough data; new examples can be added by appending them. Weaknesses: slow, memory-hungry prediction; sensitive to the scale and choice of features; weak in high dimensions or with many irrelevant features; it needs a distance that fits the data; and with imbalanced classes the majority class tends to win the vote (P3.A10). It is a strong baseline for small, low-dimensional, well-scaled data, and the standard method behind similarity search at any scale.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Asking the neighbors: to guess how a new restaurant will be rated, you look at the restaurants in the same area with the same price and type. One close neighbor could be a fluke, so you check several. If you ask everyone in the whole city, the answer is just the city average. The analogy breaks when "area" is judged in many dimensions at once: with a hundred measurements per restaurant, everyone is far from everyone, and the closest restaurant in the list may be no more similar than a random one.
+
+</Tab>
+<Tab name="Math">
+
+Let $N_k(\mathbf{x})$ be the indices of the $k$ training points nearest to $\mathbf{x}$ under a distance $d$. Classification: $\hat{y}(\mathbf{x})=\arg\max_c \sum_{i\in N_k(\mathbf{x})}\mathbf{1}[y_i=c]$. Regression: $\hat{y}(\mathbf{x})=\frac1k\sum_{i\in N_k(\mathbf{x})}y_i$. With weights $w_i=1/d(\mathbf{x},\mathbf{x}_i)$: $\hat{y}=\sum_{i\in N_k} w_iy_i\big/\sum_{i\in N_k}w_i$ and, for classes, $\arg\max_c\sum_{i\in N_k}w_i\mathbf{1}[y_i=c]$.
+
+Cost: $n$ distances of $d$ features each, $O(nd)$ per query, plus selecting $k$ smallest ($O(n)$ with a partial selection). Standardizing: $z_j=(x_j-\mu_j)/s_j$ with $\mu_j,s_j$ from the training rows. Cross-validation estimate: the mean of the $K$ fold accuracies (P3.A4).
+
+</Tab>
+<Tab name="Code">
+
+```python
+import numpy as np
+
+def knn_predict(X_train, y_train, X_new, k):
+    # squared distances, shape (n_new, n_train); broadcasting as in P2.3
+    d2 = ((X_new[:, None, :] - X_train[None, :, :]) ** 2).sum(axis=2)
+    nearest = np.argsort(d2, axis=1, kind="stable")[:, :k]   # indices, nearest first
+    votes = y_train[nearest].sum(axis=1)                       # classes 0/1: count of 1s
+    return (2 * votes > k).astype(int)                         # strict majority (odd k)
+```
+
+The scikit-learn version is the `KNeighborsClassifier` class: its `fit` stores the data and its `predict` finds the neighbors. Put a `StandardScaler` before it in a pipeline.
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that k-NN is "free" because it has no training step. The work moves to prediction: every query compares with all $n$ stored points, and the whole data set has to be kept and shipped with the model.
+</Misconception>
+
+<Misconception>
+It is tempting to think that k-NN makes no assumptions because it has no formula. It assumes that points that are near under *your chosen distance and scaling* have similar labels. A different scaling gives different neighbors (Alice's nearest neighbor flipped from Bob to Carol), so these choices are the model.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A 1-nearest-neighbor classifier is scored on its own training data. Apart from two stored points with identical features but different labels, what accuracy does it get, and why?',
+    options: ['100%, because each training point is its own nearest neighbor, at distance 0', 'About 50%, because with k = 1 the vote has only one member', 'It depends on the noise in the labels, as the model must fit them', 'Below 100%, because the model has not learned the boundary yet'],
+    answer: 0,
+    explain: 'The query is a stored point, so the nearest neighbor is that very point and the vote returns its label. Noise does not matter, because the model memorizes labels (which is why the score says nothing about new data). The number of voters, one, does not limit accuracy on the stored points, and there is no learning step that could be unfinished.'
+  },
+  {
+    q: 'Each person has an age in years and an income in dollars. You run k-NN on the raw numbers. What happens, and what fixes it?',
+    options: ['Income decides almost every distance; standardize each feature with the mean and standard deviation of the training rows', 'Age decides almost every distance; standardize the labels', 'Nothing, because k-NN divides by the feature ranges automatically', 'The distances are undefined; use only one of the two features'],
+    answer: 0,
+    explain: 'Income differences are thousands and age differences are tens, so squared differences in income swamp those in age. Standardizing puts both on a comparable scale, using training rows only so that test rows do not influence the constants. Age is not the dominant one, standard k-NN does not rescale by itself, and the distances are perfectly defined.'
+  },
+  {
+    q: 'You must choose k for a classifier. Which procedure is sound?',
+    options: ['Compare validation or cross-validation accuracy for several k, then check the test set once for the chosen k', 'Pick the k with the highest training accuracy', 'Pick the k with the highest test accuracy, because the test set is the real target', 'Always use k = 1, since it needs the fewest assumptions'],
+    answer: 0,
+    explain: 'Held-out data other than the test set measures what the model does on new points, so choosing there is fair, and the test set stays clean for one final number. Training accuracy always prefers k = 1. Choosing on the test set turns it into a second validation set and makes its score optimistic. k = 1 is the most flexible setting, not the least assuming one.'
+  },
+  {
+    q: 'A brute-force k-NN classifier stores 1,000,000 examples with 100 features each. About how much work does one prediction take?',
+    options: ['About 10^8 arithmetic steps, since each of the n stored points is compared across all d features', 'About 100 steps, since only the k nearest points matter', 'About 10^6 steps, since features are compared together', 'None, because the training step already did the work'],
+    answer: 0,
+    explain: 'Finding the nearest points requires measuring the distance to every stored point, which costs about n times d, here 10^6 times 100. The number k only affects the selection at the end. There is no earlier computation to reuse, because storing the data is the whole training step.'
+  },
+  {
+    q: 'Two useful features are joined by 500 columns of random noise, and k-NN accuracy falls from 0.91 to about 0.64. What is the best explanation?',
+    options: ['The noise columns add random distance that swamps the two useful columns, so the nearest points are no longer similar in the useful ones', 'k-NN cannot use more than a few features', 'With more columns, k must be even to avoid ties', 'The noise columns carry class information that confuses the vote'],
+    answer: 0,
+    explain: 'Every extra column adds random differences to every distance, so near points in the two useful features are no longer near overall. k-NN accepts any number of features, tie handling is unrelated to the number of columns, and the noise columns by construction carry no class information.'
+  },
+]} />
+
+## Exercises
+
+1. Use the eight points of the worked example and the query $(2,4)$. Find the votes at $k=1,3,5,7$ (use squared distances). <Answer>Sorted by squared distance: $(3,4)$ B 1, $(1,3)$ A 2, $(2,2)$ A 4, $(1,1)$ A 10, $(5,2)$ B 13, $(6,4)$ B 16, $(3,0)$ A 17, $(7,1)$ B 34. So $k=1$: B; $k=3$: A 2, B 1, so A; $k=5$: A 3, B 2, so A; $k=7$: A 4, B 3, so A.</Answer>
+2. With three classes and $k=3$, the neighbors (nearest first) have classes 2, 0, 1. What does this lesson's tie rule predict? Why might another library give a different answer? <Answer>Class 2, the class of the nearest of the tied points. Another library may break ties differently: scikit-learn 1.8 returned the lowest label (0) in this case.</Answer>
+3. A query person is $(30,\ 40\,000)$ (age, income). B is $(32,\ 60\,000)$ and C is $(50,\ 45\,000)$. Which is nearer by raw Euclidean distance? Then divide the differences by the ranges 50 years and 100 000 dollars and decide again. <Answer>Raw: B is at $\approx 20\,000$ and C at $\approx 5\,000$, so C is nearer. Scaled: B is $\sqrt{0.04^2+0.2^2}=0.204$ and C is $\sqrt{0.4^2+0.05^2}=0.403$, so B is nearer. The income gap decided the raw answer; after scaling the 20-year age gap counts for more.</Answer>
+4. A search service stores 2,000,000 vectors with 128 features. How many subtract-and-square steps does a brute-force query take? Name one way to speed it up while keeping exact answers, and one that gives up exactness. <Answer>About $2\times10^6\times128=2.56\times10^8$. Exact: vectorize or batch the brute force (a tree rarely helps at 128 dimensions; see the timings above). Not exact: approximate search such as HNSW, which accepts occasionally missing a true neighbor.</Answer>
+5. What edge length must a sub-cube have to hold 1% of the volume of the unit cube in $d=10$? Is that "local"? <Answer>$0.01^{1/10}=0.631$. It covers 63% of the range along every axis, which is not local.</Answer>
+6. For the six points of the regression example, predict at $x=5.2$ with $k=2$, with a plain average and with weights $1/d$. <Answer>The two nearest are $x=5$ ($d=0.2$, $y=3.5$) and $x=6$ ($d=0.8$, $y=6.0$). Plain: $(3.5+6.0)/2=4.75$. Weighted: weights 5 and 1.25, so $(5\cdot3.5+1.25\cdot6.0)/6.25=4.0$.</Answer>
+
+**Next:** P3.B2 turns to a method that classifies by probabilities, naive Bayes. P3.B3 and P3.B4 build decision trees and forests, which handle irrelevant features better than k-NN does. P3.A5 explains the trade-off in $k$ as bias and variance, P3.A11 returns to scaling and encodings, and P3.C1 uses nearest-point distances without labels.

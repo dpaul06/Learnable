@@ -1,0 +1,541 @@
+---
+id: P3.A8
+title: Softmax regression
+description: Classify into many classes with one linear score per class. Turn the scores (logits) into probabilities with the softmax, see why only the differences between logits matter, find the linear decision regions, and train the model with the cross-entropy loss and its simple gradient p − y.
+minutes: 40
+difficulty: 2
+prerequisites: [P3.A7, P1.E3, P1.C11]
+whyItMatters:
+  summary: "Most classifiers must choose between more than two classes. Softmax regression is the basic way to do it: one linear score per class, turned into probabilities that add to 1, trained by the cross-entropy loss. Its pieces (logits, softmax, the gradient p − y) are reused almost unchanged by deep networks."
+  uses:
+    - text: "The last layer of a neural-network classifier is exactly this model, applied to learned features instead of raw ones. Backpropagation starts from the gradient p − y that this lesson derives."
+      lesson: P4.8
+    - text: "A language model chooses the next token with a softmax over its whole vocabulary, and the temperature that divides the logits sets how adventurous the choice is."
+      lesson: P10.A5
+    - text: "Attention turns a row of scores into weights that add to 1 with a softmax, and scaling the scores controls how sharp the weights are."
+      lesson: P7.4
+    - text: "A softmax output of 0.9 is not guaranteed to be right nine times in ten. Checking that is calibration."
+      lesson: P3.A10
+objectives:
+  - Compute the logits z = Wx + b, the softmax probabilities and the predicted class for a small example by hand
+  - Explain why adding the same number to every logit changes nothing, show that two classes reduce to logistic regression, and say why one class can serve as the reference
+  - Show that the boundary between two classes is a straight line (or flat surface), and read the decision regions of a trained model
+  - Derive the gradient p − y of the cross-entropy loss with respect to the logits, extend it to W and b, check it with finite differences, and train a model with gradient descent
+summary:
+  - "Softmax regression gives each of the K classes its own weight vector and bias: the logits are z = Wx + b, with W of shape (K, d). Softmax exponentiates every logit and divides by the sum of the exponentials, so the probabilities are positive, add to 1 and keep the order of the logits."
+  - "Only the differences between logits matter: adding the same number to every logit changes nothing, and the difference of two logits is the log of the ratio of their probabilities. So K weight vectors are one too many: fixing one class as the reference (its weights set to zero) loses nothing, and with K = 2 the model is logistic regression with weight w₁ − w₂."
+  - "The prediction is the class with the largest logit. The boundary between two classes is where their logits tie, which is a linear equation in x: a straight line in 2-D. The decision regions are convex pieces cut by straight lines."
+  - "The loss for the true class is the negative log of its probability, which equals LSE(z) minus the true class's logit, computed from the logits. For z = (1, 2, 3) and the third class true it is 0.4076; for z = (1000, 0, 0) it is 0 or 1000, never NaN."
+  - "The gradient of the loss with respect to the logits is p − y (y is the one-hot label). With respect to the weights it is (p − y)xᵀ, and averaged over a data set (1/N)(P − Y)ᵀX. Gradient descent with these formulas trained the 24-point toy model from loss 1.0986 (= ln 3) to 0.2751 in 200 steps."
+  - "Dividing the logits by a temperature T before the softmax keeps the order but changes the confidence. One-vs-rest builds K separate binary models whose scores need not add to 1; softmax regression is one model with a single coupled loss."
+reviewed: 2026-12-02
+---
+import SoftmaxLogitBars from '../../../../../widgets/ml/SoftmaxLogitBars.svelte';
+import SoftmaxRegionsMap from '../../../../../widgets/ml/SoftmaxRegionsMap.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+A photo goes into a model, and three scores come out: $2$ for cat, $1$ for dog and $0.1$ for bird. Scores are not yet probabilities. They can be negative, they do not add to $1$, and nobody can say what "$2$" means. One short formula turns them into $(0.659,\,0.242,\,0.099)$: positive numbers that add to $1$, with the biggest score getting the biggest share. That formula is the **softmax**, and a linear model that ends with it is **softmax regression**.
+
+This lesson builds the model from logistic regression (P3.A7) and the cross-entropy loss (P1.E3). The same few pieces sit at the end of almost every neural-network classifier, so it is worth taking them slowly.
+
+## One score per class
+
+Logistic regression has one weight vector and answers a yes/no question. With $K$ classes, give **every class its own weight vector and bias**. For an input $\mathbf{x}$ with $d$ features, the score of class $k$ is
+
+$$
+z_k=\mathbf{w}_k\cdot\mathbf{x}+b_k .
+$$
+
+Stack the $K$ weight vectors as the rows of a matrix $\mathbf{W}$ of shape $(K,d)$ and the biases into a vector $\mathbf{b}$, and all scores are computed together:
+
+$$
+\mathbf{z}=\mathbf{W}\mathbf{x}+\mathbf{b}.
+$$
+
+The vector $\mathbf{z}$ has $K$ entries and is called the **logits**. The model has $K(d+1)$ numbers to learn. A tiny example with made-up weights, $d=2$ features and $K=3$ classes (cat, dog, bird):
+
+$$
+\mathbf{W}=\begin{pmatrix}1&0\\0&1\\0.05&0\end{pmatrix},\quad
+\mathbf{x}=\begin{pmatrix}2\\1\end{pmatrix}
+$$
+
+With all three biases equal to $0$:
+
+$$
+\mathbf{z}=\mathbf{W}\mathbf{x}+\mathbf{b}=\begin{pmatrix}2\\1\\0.1\end{pmatrix}.
+$$
+
+The cat row scores $1\cdot2+0\cdot1=2$, the dog row $0\cdot2+1\cdot1=1$, and the bird row $0.05\cdot2+0=0.1$. These are the scores from the start of the lesson.
+
+Why not give the classes the numbers $1,2,3$ and fit one regression to the number? Because that would say that dog is "between" cat and bird, and that cat is as far from dog as dog is from bird. Class labels have no order. One score per class (and a one-hot label, a vector with a $1$ at the true class and $0$ elsewhere) treats every class alike.
+
+## Softmax: scores to probabilities
+
+The **softmax** exponentiates every logit and divides by the sum:
+
+$$
+p_k=\mathrm{softmax}(\mathbf{z})_k=\frac{\mathrm{e}^{z_k}}{\sum_{m=1}^{K}\mathrm{e}^{z_m}} .
+$$
+
+(A note on names. P1.E3 called the model's probabilities $\mathbf{q}$ and the truth $\mathbf{p}$. From here on $\mathbf{p}$ is the model's output and $\mathbf{y}$ is the one-hot truth, the names used in P1.C7 and P1.C11.)
+
+For $\mathbf{z}=(2,1,0.1)$ the exponentials are $\mathrm{e}^{2}=7.389$, $\mathrm{e}^{1}=2.718$ and $\mathrm{e}^{0.1}=1.105$, and their sum is $11.21$. Dividing gives
+
+$$
+\mathbf{p}=(0.659,\ 0.242,\ 0.099).
+$$
+
+Four properties, each easy to check:
+
+- **Positive.** An exponential is never $0$ or negative, so every probability is above $0$. (In exact arithmetic a softmax never says "impossible".)
+- **Adds to 1.** All the numerators share one denominator, which is their sum.
+- **Same order as the logits.** $\mathrm{e}^{x}$ grows with $x$, so the largest logit has the largest probability. The predicted class is therefore $\arg\max_k z_k$, and the softmax is not needed just to predict.
+- **Logit differences are log-odds.** The ratio of two probabilities is $p_k/p_m=\mathrm{e}^{z_k-z_m}$, so $z_k-z_m=\ln(p_k/p_m)$. Here the cat is $\mathrm{e}^{1}=2.718$ times as probable as the dog, because their logits differ by $1$. For two classes $z_1-z_2$ is exactly the log-odds that logistic regression models, which is where the name **logits** comes from.
+
+<KeyIdea>
+Softmax regression is $K$ linear scores followed by a softmax. The probabilities depend only on the differences between the logits: $z_k-z_m=\ln(p_k/p_m)$.
+</KeyIdea>
+
+<Figure caption="Logit sliders to probability bars. Drag the logits of 3 or 4 classes: the bars show the softmax probabilities, which always add to 1. Pick the true class to see the cross-entropy loss (LSE minus the true logit) and the gradient p minus y, which is orange. The shift slider adds c to every logit and nothing changes; the temperature slider divides the logits by T.">
+  <SoftmaxLogitBars client:visible />
+</Figure>
+
+**Try this.** Start from the preset $(2,1,0.1)$ and check the three bars against the numbers above. Raise one logit and watch the other bars shrink (they must, because the total is $1$). Pick the true class (A) to read the loss $0.4170$ and the gradient $(-0.341,\,0.242,\,0.099)$ (the widget shows more digits). Drag the shift slider to $+1000$ and see that nothing moves and nothing breaks.
+
+## Only differences matter
+
+Add the same number $c$ to every logit. Each numerator gets a factor $\mathrm{e}^{c}$ and so does the denominator, and the factor cancels:
+
+$$
+\frac{\mathrm{e}^{z_k+c}}{\sum_m\mathrm{e}^{z_m+c}}=\frac{\mathrm{e}^{c}\,\mathrm{e}^{z_k}}{\mathrm{e}^{c}\sum_m\mathrm{e}^{z_m}}=p_k .
+$$
+
+So $(2,1,0.1)$ and $(12,11,10.1)$ give the same probabilities. This is the **shift invariance** that makes the stable softmax possible: subtract the largest logit first, so that no exponential can overflow (P1.G2 shows the failure and the fix). The widget and all the code on this page do that.
+
+**Scaling is different.** Multiplying every logit by $2$ turns $(2,1,0.1)$ into $(4,2,0.2)$ and the probabilities into $(0.864,\,0.117,\,0.019)$: same order, much more confident. Dividing by $2$ gives $(0.502,\,0.304,\,0.194)$: much less confident. The gaps matter, not the level.
+
+**A batch of examples.** With $N$ examples as the rows of $\mathbf{X}$ (shape $(N,d)$), the logits are the matrix $\mathbf{Z}=\mathbf{X}\mathbf{W}^\top+\mathbf{b}$ of shape $(N,K)$, and the softmax is applied to each row. In NumPy the maximum and the sum run along the last axis with `keepdims=True`, so the $(N,1)$ results broadcast back across the $K$ columns (P1.B14). The first code cell below does this.
+
+## Two classes: back to logistic regression
+
+With $K=2$ the softmax of the first class is
+
+$$
+\begin{aligned}
+p_1&=\frac{\mathrm{e}^{z_1}}{\mathrm{e}^{z_1}+\mathrm{e}^{z_2}}\\
+&=\frac{1}{1+\mathrm{e}^{-(z_1-z_2)}}\\
+&=\sigma(z_1-z_2),
+\end{aligned}
+$$
+
+the sigmoid of the difference of the logits (P1.A5). Check with $\mathbf{z}=(2,0.5)$: $p_1=0.8176=\sigma(1.5)$. And
+
+$$
+z_1-z_2=(\mathbf{w}_1-\mathbf{w}_2)\cdot\mathbf{x}+(b_1-b_2),
+$$
+
+so softmax regression with two classes is logistic regression (P3.A7) with weight vector $\mathbf{w}=\mathbf{w}_1-\mathbf{w}_2$ and bias $b=b_1-b_2$.
+
+The next part is the one idea in this lesson that surprises most people: $K$ weight vectors are one too many.
+
+This shows something general. Many different $(\mathbf{W},\mathbf{b})$ give the identical model: add the same vector $\mathbf{v}$ to every $\mathbf{w}_k$ and the same number $c$ to every $b_k$, and every logit grows by $\mathbf{v}\cdot\mathbf{x}+c$, which is a shift that changes nothing. The model is **over-parameterized**: of the $K(d+1)$ numbers, only $(K-1)(d+1)$ matter. Two ways out:
+
+- **Pick a reference class.** Set $\mathbf{w}_K=\mathbf{0}$ and $b_K=0$. Then $p_k=\mathrm{e}^{z_k}/(1+\sum_{m<K}\mathrm{e}^{z_m})$, and for $K=2$ this is exactly the logistic regression formula. Statistics texts usually use this form (the multinomial logit model).
+- **Keep all $K$ rows and live with it.** Most machine-learning code does, and a penalty on the weights (P3.A6) removes the ambiguity by preferring the smallest weights.
+
+For the model trained below, subtracting the third row from every row (and the third bias from every bias) gives the reference form: the weight vectors $(-2.08,-2.04)$, $(2.27,-1.13)$ and $(0,0)$, and the biases $(-1.67,-1.46,0)$. Its probabilities equal the original ones to $10^{-15}$.
+
+## Decision regions
+
+The prediction is $\hat{y}=\arg\max_k z_k$. (If two logits tie exactly, NumPy's `argmax` returns the first; exact ties are rare with real-valued features.) Class $k$ beats class $m$ where $z_k>z_m$, and the boundary is where they tie:
+
+$$
+(\mathbf{w}_k-\mathbf{w}_m)\cdot\mathbf{x}+(b_k-b_m)=0 .
+$$
+
+That is a straight line in 2-D (a flat plane in 3-D, a hyperplane in general), with normal vector $\mathbf{w}_k-\mathbf{w}_m$. It is the same boundary as in logistic regression, with the difference of the two weight vectors playing the role of the single one. The region of class $k$ is where it beats **every** other class, which is the intersection of $K-1$ half-planes. So each region is **convex**, and the regions meet along straight edges. With three classes in 2-D, the three boundary lines all pass through one point (unless the lines are parallel), because if $z_1=z_2$ and $z_1=z_3$ then $z_2=z_3$. Only the parts of the lines where the two tied classes are the top two are real boundaries.
+
+So softmax regression cannot draw curved boundaries, or a class made of two separate islands. For those you change the features or use a network (P4.3).
+
+The map below uses the trained model of the next sections, on the 24 made-up points. It is the signature picture of the lesson: the shading is the predicted class, and a stronger color means the model is more sure.
+
+<Figure caption="Decision regions of the trained 3-class softmax model on the 24 made-up training points (circles: class A, squares: class B, triangles: class C). The boundaries are straight lines. Move the query point with the sliders or by tapping the map, and read its logits and probabilities. Near a boundary two probabilities are close.">
+  <SoftmaxRegionsMap client:visible />
+</Figure>
+
+For this model the boundaries are $-4.35x_1-0.91x_2-0.20=0$ between A and B, $-2.08x_1-2.04x_2-1.67=0$ between A and C, and $2.27x_1-1.13x_2-1.46=0$ between B and C. They meet at the point $(0.16,-0.98)$, where all three probabilities are $\tfrac13$.
+
+## The loss: cross-entropy from the logits
+
+For one example whose true class is $c$, the model should give $p_c$ a high value. The loss is the negative log of that probability, the **cross-entropy** of P1.E3 with a one-hot truth (and, by P1.D10, the negative log-likelihood of the label):
+
+$$
+L=-\ln p_c=-\sum_{k}y_k\ln p_k .
+$$
+
+For $\mathbf{p}=(0.659,0.242,0.099)$ and the cat as the true class, $L=-\ln0.659=0.4170$. Substituting the softmax and simplifying (P1.E3, P1.G2) gives the form that software actually computes:
+
+$$
+\begin{aligned}
+L&=\mathrm{LSE}(\mathbf{z})-z_c,\\
+\mathrm{LSE}(\mathbf{z})&=\ln\sum_m\mathrm{e}^{z_m}.
+\end{aligned}
+$$
+
+For $\mathbf{z}=(1,2,3)$ with the third class true, $\mathbf{p}=(0.0900,0.2447,0.6652)$ and $L=0.4076$ nats. For $\mathbf{z}=(1000,0,0)$ the naive softmax gives `NaN`, but $\mathrm{LSE}=1000$ and the loss is $0$ if the first class is true and $1000$ if the second class is true. The loss is computed from the logits, never from a softmax followed by a log. That is why PyTorch's `nn.CrossEntropyLoss` expects **logits** and applies the softmax inside (P2.7); giving it probabilities by mistake trains badly.
+
+Over a data set of $N$ examples the training loss is the average, $\mathcal{L}=\frac1N\sum_{n=1}^{N}L_n$. For a model that knows nothing ($\mathbf{W}=\mathbf{0}$, all probabilities $\tfrac1K$) it is $\ln K$: $\ln3=1.0986$ for three classes.
+
+## The gradient: p minus y
+
+Gradient descent (P1.F3) needs the gradient of $L$. Start with the logits. The derivation is short, and the result is among the most useful in the course (P1.C7 and P1.C11 derive it with Jacobians and matrix calculus):
+
+$$
+\frac{\partial L}{\partial \mathbf{z}}=\mathbf{p}-\mathbf{y}.
+$$
+
+For the cat example, $\mathbf{p}-\mathbf{y}=(0.659-1,\ 0.242,\ 0.099)=(-0.341,\ 0.2424,\ 0.0986)$. The true class has a negative entry (raise its logit), each wrong class has a positive entry equal to its own probability (lower it), the entries add to $0$, and the vector is $\mathbf{0}$ only when $\mathbf{p}=\mathbf{y}$.
+
+<GoDeeper title="Why the gradient is p minus y">
+
+Write $L=\mathrm{LSE}(\mathbf{z})-z_c$. The derivative of $-z_c$ with respect to $z_k$ is $-1$ if $k=c$ and $0$ otherwise, which is $-y_k$. The derivative of $\mathrm{LSE}$ with respect to $z_k$ is, by the chain rule on the logarithm, $\mathrm{e}^{z_k}/\sum_m\mathrm{e}^{z_m}=p_k$. Adding the two gives $p_k-y_k$.
+
+Because $\mathbf{z}=\mathbf{W}\mathbf{x}+\mathbf{b}$, the chain rule continues: $z_k$ depends on $W_{kj}$ only through $W_{kj}x_j$, so $\partial z_k/\partial W_{kj}=x_j$, and $\partial z_k/\partial b_k=1$. Hence
+
+$$
+\begin{aligned}
+\frac{\partial L}{\partial W_{kj}}&=(p_k-y_k)\,x_j,\\
+\frac{\partial L}{\partial b_k}&=p_k-y_k .
+\end{aligned}
+$$
+
+</GoDeeper>
+
+Stacking these entries gives matrices and vectors: for one example, $\nabla_{\mathbf{W}}L=(\mathbf{p}-\mathbf{y})\,\mathbf{x}^\top$ (an outer product, shape $(K,d)$, the same shape as $\mathbf{W}$) and $\nabla_{\mathbf{b}}L=\mathbf{p}-\mathbf{y}$. For the cat example with $\mathbf{x}=(2,1)$:
+
+$$
+\nabla_{\mathbf{W}}L=\begin{pmatrix}-0.682&-0.341\\0.485&0.242\\0.197&0.099\end{pmatrix}.
+$$
+
+For a data set, stack the probabilities and one-hot labels into $\mathbf{P}$ and $\mathbf{Y}$ (both $(N,K)$) and average:
+
+$$
+\begin{aligned}
+\nabla_{\mathbf{W}}\mathcal{L}&=\frac1N(\mathbf{P}-\mathbf{Y})^\top\mathbf{X},\\
+\nabla_{\mathbf{b}}\mathcal{L}&=\frac1N\sum_n(\mathbf{p}_n-\mathbf{y}_n).
+\end{aligned}
+$$
+
+The first has shape $(K,d)$, like $\mathbf{W}$.
+
+**One gradient step.** With learning rate $\eta=0.5$ (P1.F3), the update is $\mathbf{W}\leftarrow\mathbf{W}-\eta\,\nabla_{\mathbf{W}}L$ and $\mathbf{b}\leftarrow\mathbf{b}-\eta\,\nabla_{\mathbf{b}}L$. On the cat example, the weight rows become $(1.341,0.171)$, $(-0.242,0.879)$ and $(-0.049,-0.049)$ and the biases $(0.171,-0.121,-0.049)$. The new logits for the same input are $(3.023,0.273,-0.196)$, the new probabilities $(0.906,0.058,0.036)$, and the loss falls from $0.4170$ to $0.0989$.
+
+**Check a gradient numerically.** A formula this neat is easy to get wrong by a transpose or a missing $\frac1N$. The second code cell nudges every entry of $\mathbf{W}$ and $\mathbf{b}$ by $\pm10^{-6}$ and compares the loss change with the formula (P1.C11 describes the habit). On the 24-point data set with random weights the two agree to about $10^{-10}$.
+
+## Training on a small data set
+
+The data set is **made up for this lesson**: 24 points in 2-D, 8 per class, drawn around three centres with a fixed seed and rounded to one decimal, so every number here can be reproduced. The three groups overlap a little, so no straight lines separate them perfectly. Training starts from $\mathbf{W}=\mathbf{0}$ and $\mathbf{b}=\mathbf{0}$ and uses full-batch gradient descent with $\eta=0.5$.
+
+At the start every probability is $\tfrac13$, the loss is $\ln3=1.0986$, and the gradient for $\mathbf{W}$ is
+
+$$
+\nabla_{\mathbf{W}}\mathcal{L}=\begin{pmatrix}0.578&0.372\\-0.635&0.231\\0.057&-0.603\end{pmatrix}.
+$$
+
+The step moves $\mathbf{w}_A$ in the direction $(-0.58,-0.37)$ (by half that, since $\eta=0.5$), toward the lower left where the class-A points are, and $\mathbf{w}_B$ toward the right. The results of the run:
+
+- Step $1$: loss $0.6272$, accuracy $21$ of $24$ ($0.875$).
+- Step $10$: loss $0.3545$.
+- Step $50$: loss $0.2993$, accuracy $22$ of $24$ ($0.917$).
+- Step $200$: loss $0.2751$, accuracy $0.917$.
+
+The loss falls quickly and then slowly. The lowest the loss can go on these points, found by a library solver without a penalty, is $0.2695$. The two points that stay wrong are one class-A point near the upper left, at $(-2.5,2.7)$, which sits among class C, and one class-C point at $(-1.1,-0.2)$, in the middle of the picture, where the model gives class A $0.73$ and the true class $0.26$.
+
+After 200 steps the weight vectors are $(-2.14,-0.98)$, $(2.21,-0.07)$ and $(-0.06,1.05)$, and the biases are $(-0.62,-0.42,1.04)$. The three weight vectors add up to $\mathbf{0}$, and so do the three biases. That is not a coincidence: the gradient columns add to $0$ (since $\sum_k(p_k-y_k)=0$), so with plain gradient descent started at zero, the sum of the weight vectors never moves from zero. The code confirms it. It is the same freedom as above: gradient descent never pushes in the direction that would change only the over-parameterized part.
+
+<GoDeeper title="The loss is convex, but its minimum is not a single point">
+
+The loss $\mathrm{LSE}(\mathbf{z})-z_c$ is a convex function of $\mathbf{z}$ (the log-sum-exp is convex, P1.F2), and $\mathbf{z}$ is a linear function of $(\mathbf{W},\mathbf{b})$, so the training loss is convex in the parameters. Gradient descent with a small enough step cannot get stuck in a bad local minimum. But the loss is flat along the shift directions of the last section, so the minimizer is a whole flat family of parameter settings ($d+1$ free directions), not one point, unless a penalty or a reference class removes the freedom. A minimizer exists only for data that cannot be separated; see the next box.
+
+</GoDeeper>
+
+<GoDeeper title="When the classes can be separated, the weights never stop growing">
+
+Suppose some $(\mathbf{W},\mathbf{b})$ gives every training point a true-class logit strictly larger than every other logit. Multiply the parameters by a factor $t>1$: every gap grows by $t$, so every $p_c$ rises and the loss falls. It keeps falling as $t$ grows and approaches $0$ without reaching it. So the best parameters are infinitely large, and gradient descent makes the weights grow without end (more and more slowly), with probabilities that get closer and closer to $0$ and $1$ on the training data. Over-confident outputs are the result. The usual cure is a penalty on the weight size (L2, P3.A6), which gives a finite answer. scikit-learn applies one by default, as described below. The toy data set above overlaps on purpose, so its minimum is finite.
+
+</GoDeeper>
+
+## Temperature: a preview
+
+Before the softmax, divide the logits by a number $T>0$, the **temperature**: $\mathrm{softmax}(\mathbf{z}/T)$. For $\mathbf{z}=(2,1,0)$:
+
+| $T$ | Probabilities |
+|---|---|
+| $0.5$ | $0.867,\ 0.117,\ 0.016$ |
+| $1$ | $0.665,\ 0.245,\ 0.090$ |
+| $2$ | $0.506,\ 0.307,\ 0.186$ |
+| $100$ | $0.337,\ 0.333,\ 0.330$ |
+
+A low $T$ sharpens the distribution toward $1$ for the largest logit; a high $T$ flattens it toward $\tfrac1K$. The order never changes (for $T>0$), so the predicted class does not either. Dividing by $T$ is the same as scaling the logits by $1/T$, as in the section "Only differences matter". Language models use $T$ when they sample the next token (P10.A5), and the entropy changes this way in P1.E2. Try it with the temperature slider in the first widget.
+
+## One-vs-rest versus softmax
+
+Another way to handle $K$ classes is **one-vs-rest**: train $K$ separate binary logistic regressions (P3.A7), the $k$-th answering "class $k$ or not?", and predict the class whose model gives the highest score. It reuses binary tools, but the $K$ models are trained independently, and their outputs need not add to $1$. On the 24 points, a nearly unregularized one-vs-rest fit gives the scores $(0.035,0.043,0.244)$ at the origin (sum $0.32$) and $(0.001,0.973,0.081)$ at $(2,-1)$ (sum $1.06$). Normalizing them afterwards gives probabilities, but they are not what any loss trained.
+
+Softmax regression is **one model**: the $K$ scores compete inside one softmax, and one cross-entropy loss trains all of the weights together. Its outputs are a probability distribution by construction. The two methods minimize different losses, so their predictions can differ.
+
+## Two previews
+
+**Label smoothing (P4.17).** Training with one-hot targets keeps pushing $p_c$ toward $1$, which rewards ever larger logit gaps. Label smoothing replaces the one-hot target by $(1-\varepsilon)\mathbf{y}+\varepsilon/K$. For $K=3$ and $\varepsilon=0.1$, $(1,0,0)$ becomes $(0.933,0.033,0.033)$, and the gradient is still $\mathbf{p}$ minus the target.
+
+**Calibration (P3.A10).** Whether a softmax output of $0.9$ is right nine times in ten is a separate question, taken up in P3.A10.
+
+<Misconception>
+It is tempting to think that “a softmax output of $0.99$ means the model is right $99\%$ of the time.” The softmax only forces the numbers to be positive and to add to $1$. A model can put $0.99$ on a wrong class. Whether the probabilities are trustworthy is a separate question, checked on held-out data (P3.A10).
+</Misconception>
+
+<Misconception>
+It is tempting to think that “because the softmax keeps the order of the logits, only the order matters.” The predicted class depends only on the order, but the probabilities, and therefore the loss and the gradient, depend on the size of the gaps. Doubling the logits $(2,1,0.1)$ keeps the prediction and moves the cat from $0.659$ to $0.864$.
+</Misconception>
+
+<Depth>
+<Tab name="Intuition">
+
+Each class has a "detector": a weight vector that measures how much the input looks like that class. The softmax lets the detectors compete for one unit of belief. Adding the same amount to every detector does not change who wins or by how much, because only the gaps decide how belief is shared. Training raises the detector of the true class and lowers the others, in proportion to how much belief each one currently holds.
+
+</Tab>
+<Tab name="Math">
+
+Model: $\mathbf{z}=\mathbf{W}\mathbf{x}+\mathbf{b}$, $\mathbf{p}=\mathrm{softmax}(\mathbf{z})$, $p_k=\mathrm{e}^{z_k}/\sum_m\mathrm{e}^{z_m}$.
+
+Loss: $L=-\sum_ky_k\ln p_k=\mathrm{LSE}(\mathbf{z})-\mathbf{y}^\top\mathbf{z}$.
+
+Gradients: $\partial L/\partial\mathbf{z}=\mathbf{p}-\mathbf{y}$, $\nabla_{\mathbf{W}}L=(\mathbf{p}-\mathbf{y})\mathbf{x}^\top$, $\nabla_{\mathbf{b}}L=\mathbf{p}-\mathbf{y}$. For a batch, $\nabla_{\mathbf{W}}\mathcal{L}=\frac1N(\mathbf{P}-\mathbf{Y})^\top\mathbf{X}$.
+
+Invariances: $\mathrm{softmax}(\mathbf{z}+c\mathbf{1})=\mathrm{softmax}(\mathbf{z})$; $K=2$ gives $p_1=\sigma(z_1-z_2)$; boundary between classes $k$ and $m$: $(\mathbf{w}_k-\mathbf{w}_m)\cdot\mathbf{x}+b_k-b_m=0$.
+
+</Tab>
+<Tab name="Code">
+
+The NumPy version is in the Try it cells below. With scikit-learn, one call fits the multinomial model. (These blocks are static: scikit-learn and PyTorch are not available in the in-browser runner, and the output shown comes from running them locally with scikit-learn 1.8 on the 24-point data set of this lesson, `X` and `y`.)
+
+```python
+import numpy as np
+from sklearn.linear_model import LogisticRegression
+
+clf = LogisticRegression(C=np.inf, max_iter=1000)
+clf.fit(X, y)
+print(clf.coef_.shape, clf.intercept_.shape)
+print(clf.coef_)
+print(clf.intercept_)
+print(clf.score(X, y))
+print(clf.predict_proba([[0.0, 0.0]]))
+```
+
+```text
+(3, 2) (3,)
+[[-2.872 -1.226]
+ [ 2.944  0.007]
+ [-0.072  1.219]]
+[-0.946 -0.665  1.611]
+0.9166666666666666
+[[0.066 0.087 0.847]]
+```
+
+Facts about scikit-learn 1.8 that matter here. For three or more classes, `LogisticRegression` minimizes the **multinomial** (softmax) loss with every solver except `liblinear`, which raises an error for multi-class data; there is no `multi_class` argument any more. `coef_` has shape `(K, d)` (for two classes it has shape `(1, d)`, the single logistic-regression weight vector). And **regularization is on by default**: an L2 penalty with `C=1.0`. On these 24 points `LogisticRegression()` gives smaller weights and an accuracy of $0.875$ (21 of 24), against $0.917$ with `C=np.inf` (no penalty). (scikit-learn 1.8 prints a harmless warning about `C` and `penalty` for `C=np.inf`; `C=1e10` gives the same fit, to three decimals, without it.) The values above are the converged solution. The 200-step NumPy run is still on its way there (its loss is $0.2751$ against $0.2695$).
+
+In PyTorch, `F.cross_entropy` takes logits and class indices, and does the log-sum-exp inside:
+
+```python
+import torch
+import torch.nn.functional as F
+
+z = torch.tensor([[1.0, 2.0, 3.0], [1000.0, 0.0, 0.0]])
+y = torch.tensor([2, 1])
+print(F.cross_entropy(z, y, reduction="none"))
+```
+
+```text
+tensor([4.0761e-01, 1.0000e+03])
+```
+
+</Tab>
+</Depth>
+
+## Try it
+
+Three cells, NumPy only; each runs in the browser. Cell 1 checks the softmax properties, the two-class case and the batch form. Cell 2 compares the gradient formula with finite differences on the 24-point data set. Cell 3 trains the model and prints the numbers quoted in this lesson. Then change something: set `eta` to $5$ and see what the loss does, or change the seed.
+
+<CodeRunner client:visible title="Try it: softmax properties, two classes, a batch" code={`
+import numpy as np
+np.set_printoptions(precision=4, suppress=True)
+
+def softmax(Z):                       # one vector, or one row per example
+    Z = Z - Z.max(axis=-1, keepdims=True)
+    E = np.exp(Z)
+    return E / E.sum(axis=-1, keepdims=True)
+
+z = np.array([2.0, 1.0, 0.1])         # cat, dog, bird
+p = softmax(z)
+print("p        :", p, " sum =", p.sum())
+print("z + 10   :", softmax(z + 10))
+print("2 * z    :", softmax(2 * z))
+print("z / 2    :", softmax(z / 2))
+print("1000,0,0 :", softmax(np.array([1000.0, 0.0, 0.0])))
+
+# two classes: softmax is a sigmoid of the difference
+z2 = np.array([2.0, 0.5])
+print("2 classes:", softmax(z2)[0], 1 / (1 + np.exp(-(z2[0] - z2[1]))))
+
+# a batch: one softmax per row (keepdims makes the division work)
+Z = np.array([[2.0, 1.0, 0.1],
+              [1.0, 2.0, 3.0]])
+P = softmax(Z)
+print(P)
+print("row sums:", P.sum(axis=1))
+`} />
+
+<CodeRunner client:visible title="Try it: check the gradient with finite differences" code={`
+import numpy as np
+np.set_printoptions(precision=4, suppress=True)
+
+X = np.array([[0.7, -3.8], [-1.0, -1.6], [-2.0, -1.2], [-3.7, -1.3],
+              [-2.5, 2.7], [-1.3, -1.4], [-1.8, -1.7], [-2.7, -1.4],
+              [2.0, -1.3], [2.6, -1.2], [1.5, 0.7], [2.1, -1.6],
+              [1.3, -0.4], [3.6, -1.3], [1.2, 0.1], [0.5, -1.3],
+              [1.0, 2.2], [0.1, 2.3], [-3.1, 2.7], [-1.1, -0.2],
+              [0.3, 2.4], [-0.5, 0.4], [0.0, 1.5], [1.5, 2.4]])
+y = np.array([0] * 8 + [1] * 8 + [2] * 8)      # class of each point
+N, d = X.shape
+K = 3
+
+def softmax(Z):
+    Z = Z - Z.max(axis=-1, keepdims=True)
+    E = np.exp(Z)
+    return E / E.sum(axis=-1, keepdims=True)
+
+def loss(W, b):                                # LSE - z_true, averaged
+    Z = X @ W.T + b
+    m = Z.max(axis=1, keepdims=True)
+    lse = (m + np.log(np.exp(Z - m).sum(axis=1, keepdims=True)))[:, 0]
+    return (lse - Z[np.arange(N), y]).mean()
+
+def gradient(W, b):
+    G = softmax(X @ W.T + b)
+    G[np.arange(N), y] -= 1                    # P - Y
+    return G.T @ X / N, G.mean(axis=0)         # shapes (K, d) and (K,)
+
+rng = np.random.default_rng(0)
+W = rng.normal(0, 0.5, (K, d))
+b = rng.normal(0, 0.5, K)
+gW, gb = gradient(W, b)
+h = 1e-6
+nW, nb = np.zeros_like(W), np.zeros_like(b)
+for k in range(K):
+    for j in range(d):
+        Wp, Wm = W.copy(), W.copy()
+        Wp[k, j] += h
+        Wm[k, j] -= h
+        nW[k, j] = (loss(Wp, b) - loss(Wm, b)) / (2 * h)
+    bp, bm = b.copy(), b.copy()
+    bp[k] += h
+    bm[k] -= h
+    nb[k] = (loss(W, bp) - loss(W, bm)) / (2 * h)
+print("formula gW:")
+print(gW)
+print("numeric gW:")
+print(nW)
+print("largest difference:", max(abs(gW - nW).max(), abs(gb - nb).max()))
+`} />
+
+<CodeRunner client:visible title="Try it: train softmax regression on 24 points" code={`
+import numpy as np
+np.set_printoptions(precision=4, suppress=True)
+
+X = np.array([[0.7, -3.8], [-1.0, -1.6], [-2.0, -1.2], [-3.7, -1.3],
+              [-2.5, 2.7], [-1.3, -1.4], [-1.8, -1.7], [-2.7, -1.4],
+              [2.0, -1.3], [2.6, -1.2], [1.5, 0.7], [2.1, -1.6],
+              [1.3, -0.4], [3.6, -1.3], [1.2, 0.1], [0.5, -1.3],
+              [1.0, 2.2], [0.1, 2.3], [-3.1, 2.7], [-1.1, -0.2],
+              [0.3, 2.4], [-0.5, 0.4], [0.0, 1.5], [1.5, 2.4]])
+y = np.array([0] * 8 + [1] * 8 + [2] * 8)
+N, d = X.shape
+K = 3
+
+def softmax(Z):
+    Z = Z - Z.max(axis=-1, keepdims=True)
+    E = np.exp(Z)
+    return E / E.sum(axis=-1, keepdims=True)
+
+def loss(W, b):
+    Z = X @ W.T + b
+    m = Z.max(axis=1, keepdims=True)
+    lse = (m + np.log(np.exp(Z - m).sum(axis=1, keepdims=True)))[:, 0]
+    return (lse - Z[np.arange(N), y]).mean()
+
+W, b, eta = np.zeros((K, d)), np.zeros(K), 0.5
+print("step   0: loss", round(loss(W, b), 4), "= ln 3 =", round(np.log(3), 4))
+for step in range(1, 201):
+    G = softmax(X @ W.T + b)
+    G[np.arange(N), y] -= 1                    # P - Y
+    W -= eta * (G.T @ X / N)
+    b -= eta * G.mean(axis=0)
+    if step in (1, 10, 50, 200):
+        acc = (np.argmax(X @ W.T + b, axis=1) == y).mean()
+        print(f"step {step:3d}: loss {loss(W, b):.4f}, accuracy {acc:.3f}")
+
+print("W =")
+print(W)
+print("b =", b)
+print("weight vectors add to 0:", np.allclose(W.sum(axis=0), 0))
+print("biases add to 0:", np.isclose(b.sum(), 0))
+
+# temperature: divide the logits by T before the softmax
+z = np.array([2.0, 1.0, 0.0])
+for T in (0.5, 1, 2, 100):
+    print("T =", T, softmax(z / T))
+`} />
+
+<Quiz questions={[
+  {
+    q: 'The logits $(2,1,0.1)$ give the cat the probability $0.659$. Add $100$ to every logit. What is the cat\'s probability now?',
+    options: ['Still $0.659$: only the differences between logits matter', 'Almost $1$, because every logit is much larger', 'About $0.333$, because the logits are now almost equal in relative size', '$0.659$ multiplied by $\\mathrm{e}^{100}$'],
+    answer: 0,
+    explain: 'The factor $\\mathrm{e}^{100}$ appears in every numerator and in the denominator and cancels, so the probabilities do not change. The cat does not move toward $1$, since the gaps between the logits are the same as before. The relative size of the logits plays no role: the gaps do. A probability can never exceed $1$, so a product with $\\mathrm{e}^{100}$ is impossible.',
+  },
+  {
+    q: 'A two-class softmax regression has $\\mathbf{w}_1=(3,0)$, $\\mathbf{w}_2=(1,2)$ and both biases $0$. Which logistic regression gives the same probability for class $1$?',
+    options: ['Weights $(2,-2)$, bias $0$', 'Weights $(4,2)$, bias $0$', 'Weights $(3,0)$, bias $0$', 'Weights $(1,2)$, bias $0$'],
+    answer: 0,
+    explain: 'The probability of class $1$ is $\\sigma(z_1-z_2)$, and $z_1-z_2=(3-1)x_1+(0-2)x_2=2x_1-2x_2$. The sum $(4,2)$ adds the two weight vectors, which is not what a difference of logits does. The vectors $(3,0)$ and $(1,2)$ alone are each only one of the two scores.',
+  },
+  {
+    q: 'The probabilities are $\\mathbf{p}=(0.2,0.5,0.3)$ and the true class is the third. What is the gradient of the cross-entropy loss with respect to the logits?',
+    options: ['$(0.2,\\ 0.5,\\ -0.7)$', '$(-0.2,\\ -0.5,\\ 0.7)$', '$(0.2,\\ 0.5,\\ 0.3)$', '$(0,\\ 0,\\ -0.7)$'],
+    answer: 0,
+    explain: 'The gradient is $\\mathbf{p}-\\mathbf{y}$ with $\\mathbf{y}=(0,0,1)$, so the third entry is $0.3-1=-0.7$ and the others keep their probabilities. The gradient with all signs flipped would push the wrong way: gradient descent subtracts it, so the true logit must have a negative entry. The unchanged vector $\\mathbf{p}$ ignores the label. A vector with zeros for the wrong classes forgets that their logits must be lowered.',
+  },
+  {
+    q: 'In softmax regression with three classes and two features, what is the boundary between class $1$ and class $2$?',
+    options: ['The straight line where $z_1=z_2$', 'A curve, because the softmax is not linear', 'The line where $p_1=0.5$', 'The line where $z_1=0$'],
+    answer: 0,
+    explain: 'The softmax keeps the order of the logits, so class $1$ beats class $2$ exactly where $z_1>z_2$, and the boundary is where they tie. That equation is linear in $\\mathbf{x}$, so it is a straight line. The softmax is nonlinear, but the comparison of two logits does not need it. The level $p_1=0.5$ is not a boundary when a third class takes some of the probability. The line $z_1=0$ has no special meaning, since adding a constant to all logits would move it.',
+  },
+  {
+    q: 'The logits are $(1000,0,0)$ and the true class is the second. Computed from the logits as $\\mathrm{LSE}(\\mathbf{z})-z_c$, what is the loss?',
+    options: ['$1000$', '$0$', 'NaN, because $\\mathrm{e}^{1000}$ overflows', '$\\ln3=1.0986$'],
+    answer: 0,
+    explain: 'The log-sum-exp is $1000$ to many decimals, and the true logit is $0$, so the loss is $1000$: the model was sure about the wrong class. The value $0$ would be the loss if the first class were true. The naive route (softmax, then log) does give NaN, which is why the loss is computed from the logits. The value $\\ln3$ is the loss of a model with equal probabilities.',
+  },
+]} />
+
+## Exercises
+
+1. Compute the softmax of $(0,0,\ln2)$ by hand. <Answer>The exponentials are $1,1,2$ and their sum is $4$, so $\mathbf{p}=(0.25,0.25,0.5)$.</Answer>
+2. Two classes with logits $(1,-1)$. Find $p_1$ using the sigmoid. <Answer>$p_1=\sigma(1-(-1))=\sigma(2)=0.8808$. Directly: $\mathrm{e}^{1}/(\mathrm{e}^{1}+\mathrm{e}^{-1})=2.718/3.086=0.8808$.</Answer>
+3. A model gives $\mathbf{p}=(0.1,0.7,0.2)$ for $\mathbf{x}=(2,-1)$, and the true class is the second. Write $\partial L/\partial\mathbf{z}$, $\nabla_{\mathbf{W}}L$ and $\nabla_{\mathbf{b}}L$. <Answer>$\mathbf{p}-\mathbf{y}=(0.1,-0.3,0.2)$, and $\nabla_{\mathbf{b}}L$ is the same vector. $\nabla_{\mathbf{W}}L=(\mathbf{p}-\mathbf{y})\mathbf{x}^\top=\begin{pmatrix}0.2&-0.1\\-0.6&0.3\\0.4&-0.2\end{pmatrix}$.</Answer>
+4. Take $\mathbf{w}_1=(1,0)$, $\mathbf{w}_2=(0,1)$, $\mathbf{w}_3=(-1,-1)$ and zero biases. Which class is predicted at $(1,2)$, and what is the boundary between classes $1$ and $2$? <Answer>The logits are $(1,2,-3)$, so class $2$ is predicted. The boundary between classes $1$ and $2$ is $z_1=z_2$, that is $x_1=x_2$, a straight line.</Answer>
+5. Compute the softmax of $(2,1,0)$ at $T=0.5$ and show that it equals the softmax of $(4,2,0)$. <Answer>Dividing by $0.5$ doubles the logits to $(4,2,0)$. The exponentials are $54.60,\ 7.389,\ 1$ with sum $62.99$, so $\mathbf{p}=(0.867,0.117,0.016)$.</Answer>
+6. A classifier takes $d=784$ features and has $K=10$ classes. How many numbers does the model have, and how many of them matter after removing the shift freedom? <Answer>$K(d+1)=10\times785=7850$ numbers, and $(K-1)(d+1)=9\times785=7065$ matter.</Answer>
+
+**Next:** P3.A9 measures how well a classifier does with the confusion matrix, precision, recall and ROC curves, and P3.A10 asks whether its probabilities can be trusted. P4.8 uses the gradient $\mathbf{p}-\mathbf{y}$ to start backpropagation through a whole network, P4.6 compares the cross-entropy with other losses, and P10.A5 returns to temperature when a language model picks the next token.
