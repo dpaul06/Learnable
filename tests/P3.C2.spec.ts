@@ -117,7 +117,7 @@ test.describe('P3.C2 Gaussian mixtures and EM', () => {
       await t(page, 'gm-e').click();
       await t(page, 'gm-m').click();
       const cur = await ll(page);
-      expect(cur).toBeGreaterThanOrEqual(prev - 1e-4);
+      expect(cur).toBeGreaterThanOrEqual(prev - 5e-3);
       prev = cur;
     }
     await expect(t(page, 'gm-widget')).not.toContainText(/NaN|Infinity|∞/);

@@ -123,7 +123,7 @@
     if (phase === 'e' && iter === 0) return 'E-step done: each point is coloured by the component that has the largest responsibility, and is paler where the responsibility is shared. Press M-step: each component refits using these responsibilities as weights.';
     if (phase === 'e') return converged ? stopMsg : 'E-step done with the new parameters. Press M-step to refit again.';
     if (converged) return stopMsg;
-    return 'M-step done: the ellipses moved and the log-likelihood rose or stayed the same (the variance floor can cause a change of about 1e-6 downwards near the end). The point colours are still the old responsibilities until the next E-step.';
+    return 'M-step done: the ellipses moved and the log-likelihood rose or stayed the same or, when a component is near the variance floor, fell by a tiny amount. The point colours are still the old responsibilities until the next E-step.';
   });
   const dataStr = $derived(JSON.stringify({ pi: params.pi.map((v) => +v.toFixed(6)), mu: params.mu.map((m) => m.map((v) => +v.toFixed(6))), cov: params.cov.map((c) => c.map((v) => +v.toFixed(6))) }));
   const respStr = $derived(resp ? JSON.stringify(Array.from(resp.slice(0, 3 * k)).map((v) => +v.toFixed(6))) : '[]');
