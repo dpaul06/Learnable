@@ -26,7 +26,7 @@
     if (flat && nz === FACES) return 'All 6 faces are equally likely, so H = log₂ 6 = 2.585 bits and the perplexity is exactly 6, the largest possible for six faces.';
     if (flat) return `${FACES - nz} face${FACES - nz === 1 ? ' has' : 's have'} probability 0 and add${FACES - nz === 1 ? 's' : ''} nothing (0 × log 0 is taken as 0). The other ${nz} are equally likely, so the perplexity is exactly ${nz}, as for a fair ${nz}-sided die.`;
     const z = nz < FACES ? `${FACES - nz} face${FACES - nz === 1 ? ' has' : 's have'} probability 0. ` : '';
-    return `${z}This die is about as unpredictable as a fair die with ${fmtN(PP, 2)} faces. A perplexity below ${nz} means some faces are much more likely than others.`;
+    return `${z}This die is about as unpredictable as a fair die with ${fmtN(PP, 2)} faces. A perplexity below ${nz} means the faces are not equally likely.`;
   });
   const mstatus = $derived.by(() => {
     if (qHole) return 'The model gives probability 0 to a face that can happen, so its cross-entropy and its perplexity are infinite: one such token makes the average infinite.';
