@@ -1,6 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 
-const URL = '/math/numerical/numerical-stability/';
+const URL = '/math/numerical-computing/numerical-stability/';
 
 async function ready(w: Locator) {
   await w.scrollIntoViewIfNeeded();
