@@ -1,0 +1,500 @@
+---
+id: P3.B3
+title: Decision trees
+description: How a decision tree predicts with a chain of yes/no questions, how it is grown one greedy split at a time using Gini impurity or entropy, why an unlimited tree memorizes its training data, and what trees are good and bad at.
+minutes: 40
+difficulty: 2
+prerequisites: [P3.A1, P3.A3, P1.E2]
+whyItMatters:
+  summary: "A decision tree is the simplest model that makes a prediction by a chain of readable if/else questions, and it is the building block of the strongest methods for tables of data."
+  uses:
+    - text: "A random forest averages many trees, each grown on a different resample of the data, to remove the instability that a single tree has."
+      lesson: P3.B4
+    - text: "Gradient boosting, the idea behind XGBoost and LightGBM, adds many small trees one after another, each correcting the errors of the ones before."
+      lesson: P3.B5
+    - text: "A tree's maximum depth is a capacity knob: it moves a model from underfitting to overfitting, like the degree of a polynomial."
+      lesson: P3.A5
+    - text: "Trees compare a feature with a threshold, so they need no feature scaling, unlike distance-based and gradient-trained models."
+      lesson: P3.A11
+objectives:
+  - Trace a prediction through a decision tree and say why its decision regions are rectangles
+  - Compute the Gini impurity, the entropy and the gain of a candidate split by hand, and choose the best threshold for a numeric feature
+  - Describe how a tree is grown greedily, how a regression tree differs, and how depth, a minimum leaf size and pruning control its size
+  - Explain why an unlimited tree overfits and is unstable, why greedy is not optimal, and name what trees are good and bad at
+summary:
+  - "A decision tree predicts with nested yes/no questions about one feature at a time. Each question is a vertical or horizontal cut, so the leaves are rectangles. A leaf predicts the majority class (classification) or the mean (regression) of its training points."
+  - "Impurity measures how mixed a node is: Gini is $1-\\sum p^2$ and entropy is $-\\sum p\\log_2 p$. Both are $0$ for a pure node. The gain of a split is the parent's impurity minus the size-weighted impurity of the two children. A tree is grown top-down by taking, at every node, the split with the largest gain, trying midpoints between sorted values for a numeric feature."
+  - "A regression tree uses the variance (the mean squared error around the node mean) as its impurity. For the lesson's six points the best split cuts the sum of squared errors from $58$ to $4$."
+  - "An unlimited tree reaches zero training error when no two identical inputs have different labels. In the lesson's example, training accuracy rises from $0.73$ to $1.00$ with depth while accuracy on $3000$ fresh points peaks at $0.78$ (depth $3$) and falls to $0.70$. Maximum depth, a minimum leaf size and cost-complexity pruning limit the size."
+  - "Greedy growth is fast but not optimal: a split with zero gain can still be needed (XOR), and finding the best possible tree is NP-hard. Trees are easy to read, need no scaling and mix feature types, but they are unstable (resampling the data moved the root cut from $x_2\\le6.02$ to $x_2\\le2.33$ in one of five tries) and cut diagonals into staircases."
+  - "Impurity-based feature importance is quick but biased: on training data, a column of pure random noise got an importance of $0.255$ in an unlimited tree."
+reviewed: 2026-12-02
+---
+import TreeCutsRectangles from '../../../../../widgets/ml/TreeCutsRectangles.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+Suppose you must guess whether a Titanic passenger survived, and you may ask only two yes/no questions. Ask first: is the passenger female? If not, ask: was he at most $9.5$ years old? If so, ask: was she in first or second class? The answers sort the passengers into four groups. Predicting the most common outcome in each group gets $80.5\%$ of $262$ held-out passengers right (the split from P2.5). Always guessing “did not survive” gets $63.4\%$.
+
+That set of questions is a **decision tree** of depth 2. This lesson shows how to read one, how a computer picks the questions, and why a tree that is allowed to ask too many questions stops being useful. A tree is not trained by gradient descent (P1.F1). It has no smooth weights to nudge. It is built by trying many possible questions and keeping the best one.
+
+## A tree is a chain of questions
+
+Written as code, the Titanic tree is a pair of nested `if` statements:
+
+```python
+def survives(is_female, age, pclass):
+    if is_female == 0:
+        return age <= 9.5
+    return pclass <= 2.5
+```
+
+The words for the parts of a tree:
+
+- A **node** is one place in the tree. The **root** is the first question. An **internal node** asks a question about one feature, such as “is $x_2\le4.9$?”. The two answers lead to two child nodes. The question’s number (here $4.9$) is its **threshold**.
+- A **leaf** has no question. It holds the training points that reached it and gives the prediction.
+- The **depth** of a tree is the number of questions on its longest path. A single leaf has depth $0$. A tree of depth $d$ has at most $2^d$ leaves.
+
+To predict, start at the root and follow the answers down to a leaf. For **classification** the leaf predicts the most common class among the training points that landed there (the **majority class**). The shares of the classes in the leaf can serve as probabilities, but a leaf with few points gives rough ones (calibration is P3.A10). A tie is broken by a fixed rule.
+
+Because each question compares **one feature** with a threshold, each question is a straight cut parallel to an axis. Two features give vertical and horizontal lines on a plane. The leaves are therefore **rectangles** (boxes, in more dimensions), and the prediction is constant inside each one. The signature widget below shows this: the plane is cut into rectangles one split at a time.
+
+## How mixed is a group? Gini and entropy
+
+To choose a good question, we need a number for how **mixed** the classes in a node are. A node with only one class is **pure** and should score $0$. A node with an even mix is as uncertain as it can be. Let $p_k$ be the share of class $k$ among the points in the node. Two common scores are used:
+
+$$
+\text{Gini}=1-\sum_k p_k^2
+$$
+
+$$
+\text{entropy}=-\sum_k p_k\log_2 p_k
+$$
+
+The **Gini impurity** is the chance that two points drawn at random from the node, with replacement, belong to different classes. The **entropy** is the average surprise of a label in bits, as in P1.E2. For two classes, Gini equals $2p(1-p)$. Both measures are $0$ for a pure node and largest for a half-and-half node:
+
+| Share of class A | Gini | Entropy (bits) |
+|---|---|---|
+| $1.0$ (pure) | $0$ | $0$ |
+| $0.9$ | $0.18$ | $0.469$ |
+| $0.8$ | $0.32$ | $0.722$ |
+| $0.5$ (even mix) | $0.5$ | $1$ |
+
+A question splits a node into a left and a right child. The **gain** of the split is how much the impurity drops:
+
+$$
+\begin{aligned}
+\text{gain}&=I(\text{parent})\\
+&\quad-\frac{n_L}{n}\,I(\text{left})-\frac{n_R}{n}\,I(\text{right}),
+\end{aligned}
+$$
+
+where $I$ is Gini or entropy, $n_L$ and $n_R$ are the numbers of points sent left and right, and $n=n_L+n_R$. The children’s impurities are averaged with weights equal to their shares of the points, because a point is more likely to land in a big child. With entropy, the gain is the **information gain**, the mutual information between the answer to the question and the label (P1.E5).
+
+## Choosing the best question: a hand-worked example
+
+Take $10$ emails, $5$ spam and $5$ not spam. The parent node has Gini $1-0.5^2-0.5^2=0.5$ and entropy $1$ bit. Four yes/no questions are candidates. The counts are written as (spam, not spam).
+
+- **Contains “free”.** Yes: $(4,1)$. No: $(1,4)$.
+- **Has an attachment.** Yes: $(3,3)$. No: $(2,2)$.
+- **Is long.** Yes: $(3,1)$. No: $(2,4)$.
+- **Contains a link.** Yes: $(5,2)$. No: $(0,3)$.
+
+Work out “free”. Each group has shares $(0.8,0.2)$, so its Gini is $1-0.64-0.04=0.32$ and its entropy is $H(0.8)=0.722$ bits. Both groups hold $5$ of the $10$ emails, so the weighted averages are $0.32$ and $0.722$. The gains are $0.5-0.32=0.18$ for Gini and $1-0.722=0.278$ bits for entropy. These are the numbers from P1.E2 and P1.E5.
+
+Now “contains a link”. The yes group has shares $(5/7,2/7)$, so its Gini is $1-(25+4)/49=0.408$. The no group is pure, with impurity $0$. The weighted Gini is $\frac{7}{10}\times0.408+\frac{3}{10}\times0=0.286$, and the gain is $0.5-0.286=0.214$. Running the same arithmetic for all four questions:
+
+| Question | Gini gain | Entropy gain (bits) |
+|---|---|---|
+| Contains a link | $0.214$ | $0.396$ |
+| Contains “free” | $0.180$ | $0.278$ |
+| Is long | $0.083$ | $0.125$ |
+| Has an attachment | $0.000$ | $0.000$ |
+
+“Contains a link” wins under both measures, so it becomes the root question. “Has an attachment” tells us nothing: both groups are as mixed as the parent. Notice that the winner is not the question that splits the emails most evenly. It is the one that produces the purest groups, weighted by size. The two measures agree here, and they usually choose similar splits. In the widget below they pick the same seven splits.
+
+## Questions about a number: try the midpoints
+
+A numeric feature has no short list of yes/no questions, so the builder invents one: “is $x\le t$?” for a threshold $t$. Moving $t$ between two neighbouring sorted values does not change which points go left, so only one $t$ per gap matters. The standard choice is the **midpoint** of each gap. A feature with $m$ distinct values has $m-1$ candidates.
+
+Take $8$ students: hours studied $1,2,\dots,8$, and a result of fail ($0$) or pass ($1$): $0,0,1,0,1,1,1,1$. The parent has $3$ fails and $5$ passes, so its Gini is $1-(3/8)^2-(5/8)^2=0.469$. The seven candidate thresholds, with the (fail, pass) counts on each side:
+
+| Question | Left | Right | Weighted Gini |
+|---|---|---|---|
+| $x\le1.5$ | $(1,0)$ | $(2,5)$ | $0.357$ |
+| $x\le2.5$ | $(2,0)$ | $(1,5)$ | $0.208$ |
+| $x\le3.5$ | $(2,1)$ | $(1,4)$ | $0.367$ |
+| $x\le4.5$ | $(3,1)$ | $(0,4)$ | $0.188$ |
+| $x\le5.5$ | $(3,2)$ | $(0,3)$ | $0.300$ |
+| $x\le6.5$ | $(3,3)$ | $(0,2)$ | $0.375$ |
+| $x\le7.5$ | $(3,4)$ | $(0,1)$ | $0.429$ |
+
+The best is $x\le4.5$ with weighted Gini $0.1875$, a gain of $0.469-0.1875=0.281$. Its right side is pure: everyone with $5$ or more hours passed. The left side, students $1$ to $4$ with results $0,0,1,0$, is still mixed, so the same procedure runs on it alone. Its best question is $x\le2.5$ (weighted Gini $0.25$, against $0.333$ for the other two), and a last question $x\le3.5$ separates student $3$ from student $4$. The finished tree has four leaves. Its last two questions exist only to separate the student with $3$ hours, who passed, from the one with $4$, who failed. That is a first sign of memorizing noise.
+
+## Growing the whole tree
+
+The same step repeats on every node. The procedure is called **recursive binary splitting**, and it is **greedy**: it takes the best split for the current node and never looks ahead.
+
+1. Put all the training points in the root.
+2. For the current node, if it is pure or a **stopping rule** applies, make it a leaf.
+3. Otherwise, for every feature and every candidate threshold, compute the gain. Keep the split with the largest gain.
+4. Send each point to the left or right child, and repeat from step 2 on each child on its own.
+
+Stopping rules limit the size of the tree. The usual ones are a **maximum depth**, a **minimum number of points in a leaf**, a **minimum number of points needed to split** and a **minimum gain**. Without any rule, growth stops only when every leaf is pure, or when no split is possible because identical inputs remain together.
+
+Two practical notes. A category such as “port of embarkation” has no order, so a threshold means little. Some libraries split the set of categories into two groups. scikit-learn’s trees expect numbers (they raised a `ValueError` on a text column in version 1.8), so categories are encoded first (P3.A11). Missing values are handled in different ways by different libraries (scikit-learn 1.8 accepted `NaN` in a tree).
+
+## Watch a tree cut the plane
+
+The widget grows a tree on $40$ made-up points of two classes. Press **Play** or **Step**: each step adds the best split for the next node, level by level, so a lower maximum depth gives the first part of the same sequence. The line drawn is the question, the rectangles are shaded by the class the tree predicts, and the tree diagram grows with it. Points with a ring are classified wrongly by the tree as it stands.
+
+<Figure caption="A decision tree growing on 40 made-up points: class A (blue circles) and class B (pink triangles), mostly separated by a diagonal line, with two labels flipped at random. Each step adds one split. The shaded rectangles show the prediction, the tree is drawn sideways beside (or below) the plane, and the readouts give the impurity and the training accuracy.">
+<TreeCutsRectangles client:visible />
+</Figure>
+
+Things to try, with what the widget shows on the machine used for this lesson (Gini, maximum depth 4):
+
+- **Step through.** Before any split the single leaf predicts class B and gets $23$ of $40$ points right ($0.575$). The first split, $x_2\le4.90$, takes the Gini impurity from $0.489$ to a weighted $0.320$ (a gain of $0.169$) and lifts the accuracy to $0.800$.
+- **Accuracy can stall while impurity falls.** After split $2$ the accuracy is $0.875$ and the weighted Gini is $0.200$. Split $3$ leaves the accuracy at $0.875$ but lowers the weighted Gini to $0.158$. A split can make the groups purer without changing any majority vote, and the builder still counts that as progress. The same happens between splits $4$ and $5$ ($0.95$ both times).
+- **The staircase.** The true boundary is diagonal, but every cut is axis-parallel. The tree approximates the diagonal with steps, and more steps are needed for a closer fit.
+- **Depth.** Depth $1$, $2$, $3$ and $4$ give training accuracies $0.800$, $0.875$, $0.950$ and $1.000$, using $1$, $3$, $5$ and $7$ splits. Depth $5$ changes nothing, because every leaf is already pure. The last two cuts each carve out a single class A point that depth $3$ got wrong: $(0.4, 8.1)$ and $(9.1, 7.5)$. The tree is now fitting the particular points it was given, noise included.
+- **Entropy.** Switch the measure to entropy. The root impurity becomes $0.984$ bits and the first split is the same, with weighted impurity $0.722$ and gain $0.262$. All seven splits are the same as with Gini.
+
+## Trees that predict a number
+
+A **regression tree** predicts a number. Only two things change. A leaf predicts the **mean** of the training targets that reached it. And the impurity of a node is the **mean squared error around its own mean**, which is the variance of its targets. A split is scored by how much it lowers the size-weighted variance, which is the same as lowering the **sum of squared errors** (SSE) of the leaves.
+
+Take $x=1,\dots,6$ with targets $y=2,4,3,9,10,8$. One leaf holding everything predicts the mean $6$, with SSE $58$ and mean squared error $9.67$. The five midpoints give:
+
+| Question | Leaf means | Total SSE |
+|---|---|---|
+| $x\le1.5$ | $2$, $6.8$ | $38.8$ |
+| $x\le2.5$ | $3$, $7.5$ | $31.0$ |
+| $x\le3.5$ | $3$, $9$ | $4.0$ |
+| $x\le4.5$ | $4.5$, $9$ | $31.0$ |
+| $x\le5.5$ | $5.6$, $8$ | $53.2$ |
+
+The best split is $x\le3.5$: the SSE falls from $58$ to $4$, and the mean squared error from $9.67$ to $0.67$. The fitted function is a **staircase**: $3$ for $x\le3.5$ and $9$ above. A regression tree cannot extrapolate. Its prediction at $x=100$ is the mean of the last leaf, here $9$, however far outside the training range $x$ is.
+
+## How deep? Overfitting and stopping
+
+With no stopping rule, a tree keeps splitting until every leaf is pure. Then every training point is classified correctly, unless two points have **identical inputs but different labels**, which no question can separate. That is the memorizing of the degree-9 polynomial in P3.A3, in a different form. The number of leaves is the tree’s capacity: more leaves, more flexibility.
+
+The cell below builds a tree from scratch with NumPy. The data are made up: points in $[0,10]^2$ with label $1$ when $x_1+x_2>10$, except that each label is flipped with probability $0.15$ (the rule itself scores $0.849$ on the test points, so no model can be expected to beat about $0.85$ on them). The training set has $150$ points and the test set $3000$ fresh ones. Because greedy growth decides each node independently, a tree of depth $d$ is just the top $d$ levels of the unlimited tree, so the cell grows one tree and truncates it. The second half repeats a depth-2 tree on five resamples of the training rows, which the weaknesses section uses.
+
+<CodeRunner client:visible title="Try it: a tree from scratch, depth against accuracy" code={`
+import numpy as np
+
+def make(n, seed):
+    rng = np.random.default_rng(seed)
+    X = rng.uniform(0, 10, (n, 2))
+    y = (X[:, 0] + X[:, 1] > 10).astype(int)       # a diagonal boundary
+    flip = rng.random(n) < 0.15                    # 15% of the labels are wrong
+    return X, np.where(flip, 1 - y, y)
+
+def gini(y):                                       # 1 - sum of squared class shares
+    p = np.bincount(y, minlength=2) / len(y)
+    return 1 - float(np.sum(p ** 2))
+
+def grow(X, y, min_leaf=1, max_depth=99, depth=0):
+    # a node is (majority class, feature, threshold, left, right); a leaf has feature None
+    node = (int(y.mean() > 0.5), None, None, None, None)
+    if gini(y) == 0 or depth == max_depth:
+        return node
+    best = None
+    for f in range(X.shape[1]):
+        v = np.unique(X[:, f])
+        for t in (v[:-1] + v[1:]) / 2:             # midpoints between neighbouring values
+            go = X[:, f] <= t
+            if go.sum() < min_leaf or (~go).sum() < min_leaf:
+                continue
+            w = (go.sum() * gini(y[go]) + (~go).sum() * gini(y[~go])) / len(y)
+            if best is None or w < best[0] - 1e-12:
+                best = (w, f, t)
+    if best is None:
+        return node
+    _, f, t = best
+    go = X[:, f] <= t
+    return (node[0], f, t, grow(X[go], y[go], min_leaf, max_depth, depth + 1),
+            grow(X[~go], y[~go], min_leaf, max_depth, depth + 1))
+
+def predict(node, X, max_depth, depth=0):          # nodes at max_depth act as leaves
+    maj, f, t, left, right = node
+    if f is None or depth == max_depth:
+        return np.full(len(X), maj)
+    out = np.empty(len(X), dtype=int)
+    go = X[:, f] <= t
+    out[go] = predict(left, X[go], max_depth, depth + 1)
+    out[~go] = predict(right, X[~go], max_depth, depth + 1)
+    return out
+
+Xtr, ytr = make(150, 1)                            # 150 training points
+Xte, yte = make(3000, 101)                         # 3000 fresh points from the same source
+tree = grow(Xtr, ytr)                              # no depth limit: grow until every leaf is pure
+
+def count_leaves(node, max_depth, depth=0):
+    if node[1] is None or depth == max_depth:
+        return 1
+    return count_leaves(node[3], max_depth, depth + 1) + count_leaves(node[4], max_depth, depth + 1)
+
+print("max_depth  leaves  train  test")
+for d in [1, 2, 3, 4, 5, 6, 8, 30]:
+    a = np.mean(predict(tree, Xtr, d) == ytr)
+    b = np.mean(predict(tree, Xte, d) == yte)
+    print(f"{d:9d} {count_leaves(tree, d):7d} {a:6.2f} {b:5.2f}")
+
+small = grow(Xtr, ytr, min_leaf=10)                # every leaf must hold at least 10 points
+print("min_leaf=10: %d leaves, train %.2f, test %.2f" % (count_leaves(small, 99),
+      np.mean(predict(small, Xtr, 99) == ytr), np.mean(predict(small, Xte, 99) == yte)))
+
+print()
+print("root, left and right question:")
+def show(node):                                    # the question asked at a node
+    return "leaf" if node[1] is None else "x%d<=%.2f" % (node[1] + 1, node[2])
+def top(t):
+    return show(t) + " " + show(t[3]) + " " + show(t[4])
+print("all rows", top(grow(Xtr, ytr, max_depth=2)))
+for k in range(5):                                 # five resamples: draw 150 rows with replacement
+    i = np.random.default_rng(k).integers(0, 150, 150)
+    print("resample", k, top(grow(Xtr[i], ytr[i], max_depth=2)))
+`} />
+
+Running the cell prints this (the printed outputs in this lesson come from the machine used to write it):
+
+```text
+max_depth  leaves  train  test
+        1       2   0.73  0.66
+        2       4   0.78  0.71
+        3       8   0.86  0.78
+        4      14   0.89  0.74
+        5      23   0.92  0.73
+        6      28   0.95  0.72
+        8      35   0.97  0.70
+       30      42   1.00  0.70
+min_leaf=10: 11 leaves, train 0.81, test 0.74
+```
+
+Read the two accuracy columns. The **training** accuracy rises with every extra level and reaches $1.00$ with $42$ leaves for $150$ points. The **test** accuracy rises to $0.78$ at depth $3$ and then falls to $0.70$: the deeper levels fit the flipped labels, and a flipped label teaches nothing about new points. This is the same overfitting story as the polynomial in P3.A3, with depth in place of the degree, and the depth should be chosen on validation data or by cross-validation (P3.A4), never on the training accuracy. Requiring every leaf to hold at least $10$ points did nearly as well as the best depth ($0.74$ test) with only $11$ leaves. The resampling lines at the end of the cell are used in the weaknesses section.
+
+**Pruning** is the other way to control size. Instead of stopping early, grow a large tree and then cut branches that earn little. **Cost-complexity pruning**, from the CART method, scores a tree as its training error plus a price $\alpha$ for each leaf and keeps the subtree with the best score. A larger $\alpha$ gives a smaller tree. In scikit-learn the price is the argument `ccp_alpha`; the Code tab shows it shrinking the Titanic tree. Pre-stopping (depth, leaf size) is simpler and is what most people use first, and the pruning price is also chosen on validation data.
+
+## Greedy is not the best possible tree
+
+At each node the builder takes the best question *now*. That is fast, but it can miss a pair of questions that work together. The classic case is **XOR**: four points at $(0,0)$ and $(1,1)$ of class A, and $(0,1)$ and $(1,0)$ of class B. The parent Gini is $0.5$. Any single question, such as $x_1\le0.5$, leaves each side with one A and one B, so both children have Gini $0.5$ and the gain is $0$. A one-question tree is right on only $2$ of the $4$ points. Yet two questions in a row, one on each feature, classify all four correctly, and scikit-learn’s tree does build that depth-2 tree. A greedy rule that stopped whenever the gain was $0$ would have missed it.
+
+How far from the best tree can greedy be? Finding the best possible tree is **NP-hard** (Hyafil and Rivest, 1976, showed that constructing an optimal binary decision tree, for example one with the smallest expected number of questions, is NP-complete). So practical methods do not search for the best tree. They take the best split at each node and accept that the whole tree may not be the best one.
+
+## Strengths and weaknesses
+
+**Strengths.**
+
+- **Readable.** The tree is a set of rules a person can follow, and the path to a prediction is its explanation.
+- **No scaling needed.** A question compares one feature with a threshold, so only the order of the values matters. Multiplying a feature by $1000$, or taking its logarithm, changes the thresholds but not which points go where. On the Titanic training rows, standardizing the features or taking the logarithm of the fare gave the same training predictions for an unlimited tree (P3.A11 covers scaling for other models).
+- **Mixed features.** Counts, prices and yes/no flags can sit side by side, whatever their units, once categories are encoded.
+- **Interactions.** A question under another question depends on the answer above it, so a tree can represent “young *and* in third class” without being told to. A single linear classifier on the raw features cannot represent XOR at all.
+
+**Weaknesses.**
+
+- **High variance (instability).** A small change in the training data can change an early question, and every question below it. The cell above grew a depth-2 tree on the $150$ points and then on five resamples of those rows. The root cut moved from $x_2\le6.02$ to $5.07$, $5.07$, $5.38$ and $6.03$, and in one resample to $x_2\le2.33$, and the second-level questions changed with it. A model whose shape depends this much on the sample overfits easily (P3.A5 names this variance). Averaging many trees fixes much of it: that is **bagging** and **random forests** (P3.B4).
+- **Axis-aligned boundaries.** A diagonal boundary needs a staircase of many cuts, as in the widget. A single linear model draws that boundary with one line.
+- **Piecewise-constant predictions.** A regression tree cannot extrapolate and is not smooth.
+- **Overfitting when unlimited.** The remedy is the size control above.
+- **Greedy, not optimal**, as in the previous section.
+
+One more option removes the “one tree is weak” problem from the other side: **boosting** builds many small trees, each fitted to the mistakes of the previous ones (P3.B5). Together, forests and boosted trees are among the strongest methods for tables of data.
+
+## Which features matter?
+
+A fitted tree gives a quick **feature importance**. For each feature, add up the impurity reduction (weighted by the share of points reaching the node) of all splits that use it, and divide by the total over all features. The numbers sum to $1$. For the depth-2 Titanic tree below, the importances are $0.758$ for sex, $0.189$ for passenger class and $0.053$ for age.
+
+Impurity-based importance has a known weakness: it is computed on the **training** data, and features with many distinct values offer many candidate thresholds, so they have more chances to look useful. The lesson’s Titanic training rows plus one column of random numbers show it.
+
+<GoDeeper title="A pure-noise column gets a high importance">
+Take the $1047$ Titanic training rows with the seven features of P2.5 and add a column of uniform random numbers that has nothing to do with survival. An unlimited tree gives the noise column an importance of $0.255$, close to the $0.279$ of the sex feature and above those of passenger class ($0.099$) and fare ($0.149$). A tree limited to depth $3$ gives the noise column $0.000$. The unlimited tree is splitting its small, deep nodes on whichever feature happens to separate the few points left, and a random column with a different value for every row is always available. Importance computed on held-out data (permutation importance) is less open to this, and importance says what the *tree* used, not what *causes* survival.
+</GoDeeper>
+
+## A tree on the Titanic data
+
+The scikit-learn code below uses the same split as P2.5 (`random_state=2`, $1047$ training and $262$ test rows) and three features. scikit-learn is not available in the browser on this site, so the block is static, with the output of a real local run (scikit-learn 1.8). The training rows give the fill value for the missing ages.
+
+```python
+import pandas as pd
+from sklearn.tree import DecisionTreeClassifier, export_text
+
+df = pd.read_csv("titanic.csv")
+train = df.sample(frac=0.8, random_state=2)
+test = df.drop(train.index)
+age_fill = train["age"].median()          # from the training rows only
+
+def features(part):
+    return pd.DataFrame({
+        "pclass": part["pclass"],
+        "is_female": (part["sex"] == "female").astype(int),
+        "age": part["age"].fillna(age_fill),
+    })
+
+X_train, y_train = features(train), train["survived"]
+X_test, y_test = features(test), test["survived"]
+
+tree = DecisionTreeClassifier(max_depth=2, random_state=0).fit(X_train, y_train)
+print(export_text(tree, feature_names=list(X_train.columns)))
+print("always 'died': test accuracy %.3f" % (1 - y_test.mean()))
+print("depth  leaves  train   test")
+for depth in [1, 2, 3, None]:
+    t = DecisionTreeClassifier(max_depth=depth, random_state=0).fit(X_train, y_train)
+    print(f"{str(depth):>5} {t.get_n_leaves():7d} {t.score(X_train, y_train):7.3f} {t.score(X_test, y_test):6.3f}")
+```
+
+```text
+|--- is_female <= 0.50
+|   |--- age <= 9.50
+|   |   |--- class: 1
+|   |--- age >  9.50
+|   |   |--- class: 0
+|--- is_female >  0.50
+|   |--- pclass <= 2.50
+|   |   |--- class: 1
+|   |--- pclass >  2.50
+|   |   |--- class: 0
+
+always 'died': test accuracy 0.634
+depth  leaves  train   test
+    1       2   0.778  0.786
+    2       4   0.784  0.805
+    3       8   0.797  0.802
+ None     172   0.852  0.798
+```
+
+The scikit-learn tree uses the same arithmetic as the hand examples. At the root, $1047$ passengers ($643$ died, $404$ survived) have Gini $0.474$. The best of all candidate questions is the sex question (“is\_female $\le0.5$”), which splits them into $667$ men ($539$ died, $128$ survived, Gini $0.310$) and $380$ women ($104$ died, $276$ survived, Gini $0.398$). The weighted Gini is $0.342$, a gain of $0.132$. The best question about class, “$\le2.5$”, has a gain of only $0.037$, and the best question on age, “$\le15.5$”, only $0.009$. The four leaves are:
+
+- Men aged at most $9.5$: $34$ passengers, $19$ survived. The leaf predicts survival.
+- Men older than $9.5$: $633$ passengers, $109$ survived. It predicts death.
+- Women in first or second class: $206$ passengers, $190$ survived. It predicts survival.
+- Women in third class: $174$ passengers, $86$ survived and $88$ died. It predicts death, but this is nearly a coin flip.
+
+The depth-2 tree scores $0.805$ on the test rows ($211$ of $262$); the sex question alone scores $0.786$. Deeper trees add leaves and raise the training accuracy but not the test accuracy. The unlimited tree has $172$ leaves and a training accuracy of $0.852$, not $1.0$, because many passengers share the same class, sex and age but not the same outcome ($578$ of the $1047$ training rows share all three values with a passenger who had the other outcome), and no question can separate identical inputs. The test accuracies differ by under half a point between depths $2$ and $3$ on $262$ passengers, which is within the noise of such a small test set (P3.A4).
+
+<Misconception>
+It is tempting to think that “a deeper tree is a better tree because it gets more of the training data right.” Training accuracy never falls as the tree grows, so it cannot tell you when to stop. In the cell above, training accuracy went from $0.73$ to $1.00$ while test accuracy peaked at depth $3$ and then fell. Choose the size on held-out data.
+</Misconception>
+
+<Misconception>
+It is tempting to think that “the tree’s importance numbers say which features cause the outcome.” Importance says how much the fitted tree used a feature to cut impurity on its training data. It reflects the data and the tree’s greedy choices, not a cause, and two correlated features can split the credit between them.
+</Misconception>
+
+<Depth>
+<Tab name="Intuition">
+A decision tree is a game of twenty questions played to be as informative as possible. Each question is chosen so that the answer leaves the groups as clear as it can: the leftover guessing is the impurity. The comparison breaks in one way: in twenty questions you can choose the next question after hearing the answer, and a tree does that too, but it is also fixed in advance. Once the tree is built, every passenger gets the same questions in the same order, and the whole tree has been tuned to the training data.
+</Tab>
+<Tab name="Math">
+For a node with class shares $p_k$, **Gini** $=1-\sum_k p_k^2$ and **entropy** $=-\sum_k p_k\log_2p_k$. For a split of a node of $n$ points into $n_L$ and $n_R$,
+
+$$
+\begin{aligned}
+\Delta&=I(\text{parent})\\
+&\quad-\frac{n_L}{n}I(\text{left})-\frac{n_R}{n}I(\text{right}),
+\end{aligned}
+$$
+
+and the builder picks the feature $j$ and threshold $t$ that maximize $\Delta$ over all midpoints. For regression, replace $I$ by the node variance $\frac1n\sum_i(y_i-\bar y)^2$, so that maximizing $\Delta$ minimizes the total squared error of the two leaves.
+
+Cost-complexity pruning minimizes $R(T)+\alpha\lvert T\rvert$, where $R(T)$ is the training error (or impurity) of the tree $T$, $\lvert T\rvert$ is its number of leaves and $\alpha\ge0$ is the price per leaf. Impurity-based importance of feature $j$ is $\sum_{\text{nodes using }j}\frac{n_{\text{node}}}{n}\Delta_{\text{node}}$, divided by the sum over all features.
+</Tab>
+<Tab name="Code">
+The scikit-learn names of the controls from this lesson (scikit-learn 1.8, run locally; the in-browser cells use NumPy only). `criterion` picks the impurity, `max_depth`, `min_samples_leaf` and `ccp_alpha` limit the size. Here they are on the Titanic features of the previous section, with the number of leaves each setting leaves:
+
+```python
+settings = {"default": {}, "ccp_alpha=0.001": dict(ccp_alpha=0.001),
+            "ccp_alpha=0.005": dict(ccp_alpha=0.005), "ccp_alpha=0.02": dict(ccp_alpha=0.02),
+            "min_samples_leaf=20": dict(min_samples_leaf=20),
+            "criterion=entropy": dict(criterion="entropy")}
+print("setting              leaves  test")
+for name, kw in settings.items():
+    t = DecisionTreeClassifier(random_state=0, **kw).fit(X_train, y_train)
+    print(f"{name:20s} {t.get_n_leaves():6d} {t.score(X_test, y_test):6.3f}")
+```
+
+```text
+setting              leaves  test
+default                 172  0.798
+ccp_alpha=0.001          27  0.809
+ccp_alpha=0.005           6  0.805
+ccp_alpha=0.02            3  0.794
+min_samples_leaf=20      32  0.771
+criterion=entropy       172  0.798
+```
+
+A regression tree is `DecisionTreeRegressor`. On the six points of the regression example it finds the cut at $3.5$ and predicts the leaf means, also far outside the training range:
+
+```python
+import numpy as np
+from sklearn.tree import DecisionTreeRegressor, export_text
+
+x = np.arange(1, 7).reshape(-1, 1)
+y = np.array([2, 4, 3, 9, 10, 8.0])
+reg = DecisionTreeRegressor(max_depth=1, random_state=0).fit(x, y)
+print(export_text(reg, feature_names=["x"]))
+print("at x = 3 and 100:", reg.predict([[3], [100]]))
+```
+
+```text
+|--- x <= 3.50
+|   |--- value: [3.00]
+|--- x >  3.50
+|   |--- value: [9.00]
+
+at x = 3 and 100: [3. 9.]
+```
+</Tab>
+</Depth>
+
+## Try it
+
+1. In the widget, set the depth to $3$ and press **Step** until the end. Which points are still ringed, and which later cuts remove the rings? Then raise the depth to $4$ and check the two single points.
+2. In the cell, change `make(150, 1)` to `make(150, 2)` and `make(150, 3)`. Does the test accuracy still peak around depth $3$? How does the best depth move?
+3. In the cell, change `min_leaf=10` to $2$, $5$, $20$ and $40$. At which value does the test accuracy stop improving, and what happens to the number of leaves?
+
+## Check yourself
+
+<Quiz questions={[
+  {
+    q: 'A node has $8$ points: $6$ of class A and $2$ of class B. What is its Gini impurity?',
+    options: ['$0.375$', '$0.25$', '$0.75$', '$0.5$'],
+    answer: 0,
+    explain: 'The shares are $0.75$ and $0.25$, so the Gini impurity is $1-0.75^2-0.25^2=1-0.5625-0.0625=0.375$. The value $0.25$ is just the share of the minority class. The value $0.5$ is the Gini of an even $50/50$ mix, which this node is not. The value $0.75$ is the share of the majority class, not an impurity.'
+  },
+  {
+    q: 'A node of $10$ points, $5$ of each class, is split into a left group of $6$ points with $5$ of class A and $1$ of class B, and a right group of $4$ points, all of class B. What is the weighted Gini of the children, and is the split better than one whose weighted Gini is $0.32$?',
+    options: ['About $0.167$, so it is better, because lower is better', 'About $0.167$, so it is worse, because it is below $0.32$', 'About $0.278$, so it is better, because that is the Gini of the left group', 'About $0.32$, so it is just as good'],
+    answer: 0,
+    explain: 'The left group has Gini $1-(5/6)^2-(1/6)^2=0.278$. The right group is pure, with Gini $0$. The weighted average is $\\frac{6}{10}\\times0.278+\\frac{4}{10}\\times0=0.167$. A lower weighted impurity means purer groups and a larger gain, so $0.167$ beats $0.32$. The value $0.278$ is only one child, and the average must include the pure child. The value $0.32$ is the other split’s score.'
+  },
+  {
+    q: 'A tree is grown with no limit on depth on training data in which no two identical inputs have different labels. What is true of it?',
+    options: ['It classifies every training point correctly, and it is likely to overfit', 'It classifies every new point correctly, because it has seen all the questions', 'Its training accuracy is lower than that of a shallower tree, because it has more leaves', 'It is the best possible tree, because it used every split'],
+    answer: 0,
+    explain: 'Growth continues until every leaf is pure, so every training point is classified correctly. That does not carry over to new points: the deep splits fit noise, and test accuracy often falls. Training accuracy never falls as a tree grows. Using every split gives the biggest tree, not the best one, and greedy growth does not search for the best tree.'
+  },
+  {
+    q: 'You multiply one feature by $1000$ before training a decision tree. What happens?',
+    options: ['The tree makes the same groupings, with its threshold for that feature multiplied by $1000$', 'The tree now splits on that feature much more often, because its values are larger', 'The tree must be retrained with a smaller maximum depth to stay accurate', 'The Gini gain of every split on that feature is multiplied by $1000$'],
+    answer: 0,
+    explain: 'A split only asks which side of a threshold a value falls on, so the order of the values is all that matters. Scaling by a positive number keeps the order, so the same points go left and right, and only the threshold changes. The size of a feature does not make it more attractive, and the gain depends on class counts, not on feature values.'
+  },
+  {
+    q: 'You grow depth-2 trees on several resamples of the same training data, and the root question differs between resamples. What does this show?',
+    options: ['A single tree has high variance: small changes to the data can change its structure', 'The data set must contain errors, because a correct tree would be the same each time', 'The greedy algorithm is random, so it cannot be trusted at all', 'Depth $2$ is too shallow, and a deeper tree would always give the same root'],
+    answer: 0,
+    explain: 'The best root question can change when a few points are added or removed, because several thresholds have nearly equal gain. This sensitivity to the sample is variance, which random forests reduce by averaging many trees. It does not mean the data are wrong. The greedy rule is deterministic given the data. A deeper tree does not stabilize the root.'
+  },
+]} />
+
+## Exercises
+
+1. A node holds $6$ points of class A and $2$ of class B. Find its entropy in bits. <Answer>The shares are $0.75$ and $0.25$. Entropy is $-0.75\log_2 0.75-0.25\log_2 0.25=0.311+0.5=0.811$ bits. Its Gini is $0.375$.</Answer>
+2. A node has $12$ points, $6$ of each class. A question sends $(5,1)$ left and $(1,5)$ right, with the counts as (class A, class B). Find the Gini gain and the entropy gain. <Answer>Each child has $6$ points. Its Gini is $1-(5/6)^2-(1/6)^2=0.278$ and its entropy is $0.650$ bits. The parent has Gini $0.5$ and entropy $1$ bit. The Gini gain is $0.5-0.278=0.222$ and the entropy gain is $1-0.650=0.350$ bits.</Answer>
+3. A regression has $x=1,2,3,4$ and $y=1,3,8,10$. Which threshold does the best first split use, and by how much does it cut the sum of squared errors? <Answer>One leaf with the mean $5.5$ has SSE $53$. The three midpoints give a total SSE of $26$ at $1.5$, $4$ at $2.5$ and $26$ at $3.5$. The best is $x\le2.5$ (leaf means $2$ and $9$), which cuts the SSE from $53$ to $4$, a reduction of $49$.</Answer>
+4. A regression tree is trained on $x$ between $0$ and $10$. What does it predict at $x=50$, and why can this be a problem for a trend that keeps rising? <Answer>It predicts the mean of the training targets in the right-most leaf, the same value as for the largest training $x$. A tree makes constant predictions inside each leaf, so it cannot continue a trend outside the range it saw.</Answer>
+5. How many leaves can a tree of depth $5$ have at most? A training set has $1000$ points: can an unlimited tree have more than $1000$ leaves? <Answer>At most $2^5=32$ leaves. An unlimited tree cannot have more than $1000$ leaves, because every leaf holds at least one training point and a point is in only one leaf.</Answer>
+6. Why does a greedy tree sometimes make a split whose gain is $0$, and why would it be a mistake to forbid it? <Answer>Some problems need two questions together, with no single question helping alone, such as XOR. A split with zero gain can make the children easier to split next. Forbidding all zero-gain splits would stop the tree at the root for XOR and leave $2$ of $4$ points wrong.</Answer>
+
+**Next:** P3.B4 averages many trees, grown on resampled data, to cut the variance seen here (bagging and random forests). P3.B5 builds trees one after another, each correcting the errors of the others (boosting, XGBoost and LightGBM). P3.A5 gives the bias and variance names to what depth does, and P3.A11 returns to feature scaling and the encoding of categories.
