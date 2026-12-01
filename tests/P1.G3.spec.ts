@@ -72,6 +72,8 @@ test('P1.G3: a bad seed is refused with a message, and Clear empties the list (k
   const w = await open(page);
   await t(w, 'sr-seed').fill('-3');
   await expect(t(w, 'sr-warn')).toBeVisible();
+  await expect(t(w, 'sr-warn')).toHaveAttribute('role', 'alert');
+  await expect(t(w, 'sr-status')).toContainText('whole number from 0 to 99999');
   await t(w, 'sr-run').focus();
   await page.keyboard.press('Enter');
   await expect(t(w, 'sr-row')).toHaveCount(0);

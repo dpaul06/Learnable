@@ -21,6 +21,7 @@
   const twin = $derived(runs.map((r, i) => runs.findIndex((q, k) => k < i && same(q, r)) + 1));
   const total = $derived(runs.length);
   const summary = $derived.by(() => {
+    if (seeded && !seedOk) return 'The seed must be a whole number from 0 to 99999. Nothing was run.';
     if (total === 0) return 'No runs yet. Press Run the program.';
     const dup = twin.filter((t) => t > 0).length;
     return `${total} run${total === 1 ? '' : 's'} shown; ${dup} of them repeat${dup === 1 ? 's' : ''} an earlier run exactly.`;
@@ -45,7 +46,7 @@
       <span>Draw one extra number first</span>
     </label>
   </div>
-  {#if seeded && !seedOk}<p class="widget-hint warn" data-testid="sr-warn">Use a whole number from 0 to 99999.</p>{/if}
+  {#if seeded && !seedOk}<p class="widget-hint warn" data-testid="sr-warn" role="alert">Use a whole number from 0 to 99999.</p>{/if}
 
   <div class="chips">
     <button type="button" class="btn btn-small" data-testid="sr-run" onclick={run}>Run the program</button>
