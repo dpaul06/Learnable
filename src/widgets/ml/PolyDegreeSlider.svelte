@@ -50,6 +50,9 @@
     if (cur.k === best.k) {
       return `Lowest test error of all degrees on this sample (${fmtErr(cur.te)}). The training error is ${fmtErr(cur.tr)}. The noise level is about ${fmt(noise, 2)}, the best any model can do on noisy points.`;
     }
+    if (cur.k < best.k && cur.te <= 1.15 * best.te) {
+      return `Close to the best degree (${best.k}): test error ${fmtErr(cur.te)} against ${fmtErr(best.te)}. The difference is within sampling noise.`;
+    }
     if (cur.k < best.k) {
       return `Underfitting: the curve is too simple for this pattern. Both errors (training ${fmtErr(cur.tr)}, test ${fmtErr(cur.te)}) are above what degree ${best.k} reaches on the test points (${fmtErr(best.te)}).`;
     }

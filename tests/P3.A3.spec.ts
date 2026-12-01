@@ -174,3 +174,16 @@ test('P3.A3: one update takes well under 300 ms', async ({ page }) => {
   expect(ms).toBeLessThan(300);
   await expect(w).toBeVisible();
 });
+
+test('P3.A3: a degree within sampling noise of the best is not called underfitting (40 points: best 5, degrees 3 and 4 are close)', async ({ page }) => {
+  const w = await open(page);
+  await t(w, 'pf-many').click();
+  await expect(t(w, 'pf-best')).toHaveText('5');
+  for (const d of [3, 4]) {
+    await setDegree(w, d);
+    await expect(t(w, 'pf-status')).toContainText('Close to the best degree (5)');
+    await expect(t(w, 'pf-status')).not.toContainText('Underfitting');
+  }
+  await setDegree(w, 1);
+  await expect(t(w, 'pf-status')).toContainText('Underfitting');
+});
