@@ -144,7 +144,7 @@
     {:else}
       <pre class="res-text" data-testid="ae-result">{reduceText(rd)}</pre>
       <p class="line"><b>shape</b> <span class="mono" data-testid="ae-shape">{shapeText(rd.shape)}</span></p>
-      <p class="widget-hint" data-testid="ae-note">{axisNote}{rd.winners.length ? ' A star marks the winning cell of each group.' : ''}{fn === 'mean' ? ' Means are rounded to 2 decimals here.' : ''}</p>
+      <p class="widget-hint" data-testid="ae-note">{axisNote}{rd.winners.length ? ' A star marks the winning cell of each group. If there is a tie, the first cell wins (as in argmax).' : ''}{fn === 'mean' ? ' Means are rounded to 2 decimals here.' : ''}</p>
     {/if}
     <span class="sr-only" data-testid="ae-status">{status}</span>
   </div>
