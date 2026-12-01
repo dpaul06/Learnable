@@ -1,0 +1,526 @@
+---
+id: P3.C1
+title: k-Means Clustering
+description: Find groups in data that has no labels. Alternate between assigning each point to its nearest centre and moving each centre to the mean of its points, see why this never makes the objective worse, why the start matters, how k-means++ and restarts help, and how to choose the number of clusters.
+minutes: 40
+difficulty: 2
+prerequisites: [P3.B1, P1.B4, P2.3]
+whyItMatters:
+  summary: "k-means is the simplest way to find groups in data that has no labels. It is also a clean example of a pattern used all over machine learning: alternate between two easy steps, each of which cannot make a loss worse."
+  uses:
+    - text: "Gaussian mixtures soften k-means: each point belongs to every cluster a little, and the same two-step loop becomes expectation-maximization."
+      lesson: P3.C2
+    - text: "The number of clusters k is a hyperparameter that cannot be tuned on labels, so choosing it is a good test of how well you understand what a hyperparameter is."
+      lesson: P3.A4
+    - text: "Clusters of arbitrary shape, which k-means cannot find, are the job of density-based clustering."
+      lesson: P3.C6
+    - text: "Like k-nearest neighbors, k-means is built on distances, so a feature measured in big units takes over unless the features are scaled."
+      lesson: P3.A11
+objectives:
+  - Explain what a cluster is, why clustering has no single correct answer, and write the k-means objective (within-cluster sum of squares, also called inertia)
+  - Run the assign and update steps by hand, and prove that neither step can increase the objective, so the loop stops
+  - Explain why the result depends on the starting centres, and how k-means++ seeding and restarts reduce bad outcomes
+  - Choose k with the elbow plot and the silhouette score, say why both can be ambiguous, and name the cases where k-means fails
+summary:
+  - "Clustering groups unlabelled points. There is no single right answer: the groups depend on the distance, the scale of the features and the number of clusters k."
+  - "k-means chooses k centres to make the sum of squared distances from each point to its nearest centre (WCSS, inertia) small. Lloyd's algorithm alternates two steps: assign every point to its nearest centre, then move every centre to the mean of its points."
+  - "Each step can only lower or keep the WCSS: the assign step picks the best groups for the current centres, and the mean is the best centre for a given group. There are finitely many ways to group the points, so the loop stops, but only at a local minimum."
+  - "The result depends on the start. k-means++ spreads the starting centres out by choosing far-away points with higher probability, and running several starts and keeping the lowest WCSS is standard practice."
+  - "WCSS always falls as k grows, so choose k with the elbow, the silhouette score and what the groups are for. k-means works best on roughly round, similar-sized clusters of scaled features, and fails on shapes such as two moons."
+reviewed: 2026-12-02
+---
+import KmeansStepper from '../../../../../widgets/ml/KmeansStepper.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+A shop has thousands of customers and a record of what each bought. It wants a few groups of similar customers, so that each group can get a suitable offer. Nobody has labelled the customers with a "right" group. The data itself has to suggest the groups.
+
+That is **clustering**: split the examples into groups of similar ones, using no labels. It is the first method in the unsupervised family of P0.3. Supervised methods such as k-NN (P3.B1) are trained against labels. Here there is no $y$, so the loss has to be computed from the data alone.
+
+**k-means** is the best-known clustering method. Its idea fits in one sentence: assign each point to the nearest centre, then move each centre to the mean of its group, and repeat. This lesson explains why that works, where it fails, and how to choose the number of groups. All data here is made up, and the lesson says so wherever it matters.
+
+## What is a cluster, and why is it ill-posed?
+
+A **cluster** is a group of points that are more similar to each other than to the rest. That is an idea, not a definition, and different definitions give different answers. Look at the customers: you could split them into 2 groups (big spenders and small), into 5 (by product type), or into 50 (one per shop district). None of these is wrong. A classifier can be scored against known labels; a clustering has no answer sheet.
+
+So a clustering result is always a combination of choices you made:
+
+- the **distance** between points (here, ordinary straight-line distance, P1.B4);
+- the **scale** of every feature, since distance adds up all features;
+- the **number of groups** $k$, which k-means needs before it starts.
+
+Keep this in mind for the whole lesson: k-means finds the best grouping for *one precise definition of best*, and whether that definition suits your data is up to you.
+
+## The objective: sum of squared distances to the centre
+
+k-means describes each cluster by a single point, its **centre** (also called centroid), $\boldsymbol{\mu}_j$ for cluster $j=1,\dots,k$. Each point $\mathbf{x}_i$ belongs to exactly one cluster; write $c_i$ for the number of the cluster of point $i$. How good is a choice of centres and groups? Add up the squared distance from every point to the centre of its own cluster:
+
+$$J=\sum_{i=1}^{N}\lVert\mathbf{x}_i-\boldsymbol{\mu}_{c_i}\rVert^2 .$$
+
+This is the **within-cluster sum of squares** (WCSS). Scikit-learn calls it **inertia**. Small $J$ means every point is close to its centre, so the clusters are tight. Dividing by $N$ gives the average loss of P0.3: each point's loss is its squared distance to the nearest centre, and the parameters $\boldsymbol{\theta}$ are the centres. This lesson uses the sum, which is what the libraries report.
+
+The goal is to choose the groups and the centres to make $J$ as small as possible. Trying every possible grouping is hopeless: there are up to $k^N$ of them. The next section gives a fast shortcut.
+
+## Lloyd's algorithm: two easy steps, repeated
+
+1. **Start:** choose $k$ starting centres (how to choose them well comes later).
+2. **Assign:** give every point to its nearest centre.
+3. **Update:** move every centre to the **mean** of the points assigned to it.
+4. Repeat steps 2 and 3 until an Assign step changes no point's group.
+
+This is called **Lloyd's algorithm**, and people usually mean it when they say "k-means".
+
+### A hand-worked example
+
+Six made-up points on a line: $1,\ 2,\ 4,\ 8,\ 10,\ 11$. Take $k=2$ and start with the centres $1$ and $4$.
+
+- **Assign 1.** Points $1$ and $2$ are nearer to centre $1$ (distances $0$ and $1$; to centre $4$ they are $3$ and $2$). Points $4,8,10,11$ are nearer to centre $4$. The WCSS is the sum of the squared distances to the assigned centre:
+
+  $$0+1+0+16+36+49=102 .$$
+
+- **Update 1.** Centre 1 moves to the mean of $\{1,2\}$, which is $1.5$. Centre 2 moves to the mean of $\{4,8,10,11\}$, which is $8.25$. The first group adds $0.5^2+0.5^2=0.5$. The four squared distances of the second group are $18.0625$, $0.0625$, $3.0625$ and $7.5625$, which add to $28.75$. The WCSS is $0.5+28.75=29.25$.
+- **Assign 2.** Point $4$ is now nearer to $1.5$ (distance $2.5$) than to $8.25$ (distance $4.25$). It switches group. Groups: $\{1,2,4\}$ and $\{8,10,11\}$. WCSS with the old centres: $17.4375$.
+- **Update 2.** The centres become $7/3\approx2.333$ and $29/3\approx9.667$. WCSS: $9.333$.
+- **Assign 3.** No point changes group, so the algorithm stops.
+
+The WCSS went from $102$ to $29.25$, then $17.4375$, then $9.333$: it fell at every step. The next section shows that this is no accident.
+
+<CodeRunner client:visible title="Try it: the six points, by code" code={`
+import numpy as np
+
+x = np.array([1, 2, 4, 8, 10, 11], float)
+c = np.array([1.0, 4.0])                      # starting centres
+
+for it in range(1, 5):
+    d2 = (x[:, None] - c[None, :]) ** 2       # squared distance of every point to every centre
+    a = d2.argmin(axis=1)                     # ASSIGN: nearest centre
+    print(f"Assign {it}: groups {a}, WCSS {d2[np.arange(6), a].sum():.4f}")
+    new = np.array([x[a == j].mean() for j in range(2)])
+    if np.allclose(new, c):
+        print("  no centre moves: converged")
+        break
+    c = new                                   # UPDATE: mean of each group
+    print(f"Update {it}: centres {c.round(3)}, WCSS {((x - c[a]) ** 2).sum():.4f}")
+`} />
+
+## See it: step through the algorithm
+
+The widget runs the same two steps on 2-D made-up points. Before the first Assign the points are grey and the large marks are the starting centres. **Assign** colours every point by its nearest centre. **Update** moves each centre to the mean of its colour, and a dashed trail shows where each centre has been. Marks differ in shape as well as colour. The readout shows the WCSS after every step.
+
+<Figure caption="k-means step by step. Choose a data set and k, press Assign and Update in turn (or Play), and watch the centres move and the WCSS fall. Choose how the starting centres are picked (k random points or k-means++), and press New start to try one of 12 fixed starts. Run to the end finishes the loop at once, and in Lite Mode Play does that too. The chart under the plane shows the WCSS after each step; it never goes up.">
+  <KmeansStepper client:visible />
+</Figure>
+
+Things to try (the data and the starts are fixed, so these numbers repeat):
+
+1. **Well-separated blobs**, $k=3$, random start 1. Press Assign, Update and so on: the loop stops after 4 Assign steps, with all three blobs found (25 points each) and a WCSS of 82.24.
+2. Same data, still $k=3$, random start 6. The loop also stops after 4 Assign steps, but at a WCSS of 362.10, with clusters of 10, 50 and 15 points. Two centres started in the top blob and none in the lower left one, so one centre has to cover two blobs. The algorithm cannot see that this is worse, because no single Assign or Update helps. Switch to **k-means++** with the same start number: it takes 2 Assign steps and ends at 82.24.
+3. **Unequal sizes**, $k=3$. The lowest WCSS the starts reach is 164.89 (for example random start 2), and some starts end at 229.38 (random start 5). The clusters of the best result have 18, 40 and 16 points although the data were drawn as groups of 50, 10 and 14: k-means follows distances, not the way the data was made.
+4. **Two moons**, $k=2$. Whatever the start, the result has a WCSS of 198.84: a straight cut that slices both moons. The method cannot bend around a moon. A short section below returns to this.
+5. Raise $k$ to 6 on any data set. The WCSS keeps falling, but the extra clusters just cut up groups that were fine.
+
+## Why each step cannot make things worse
+
+The two steps each solve a small problem exactly. Think of $J$ as a function of two things: the **assignment** (which cluster each point is in) and the **centres**.
+
+**The assign step is the best assignment for fixed centres.** With the centres held fixed, $J$ is a sum of one term per point, $\lVert\mathbf{x}_i-\boldsymbol{\mu}_{c_i}\rVert^2$, and each point chooses its cluster separately. The smallest term for point $i$ comes from choosing the nearest centre. So the Assign step minimizes $J$ over all assignments, and the new $J$ is less than or equal to the old one.
+
+**The update step is the best centre for a fixed group.** With the assignment held fixed, $J$ splits into one sum per cluster, and each centre only affects its own sum. Take a group $S$ of points with mean $\boldsymbol{\mu}$ (their sum divided by $|S|$), and let $T(\mathbf{m})$ be the group's total squared distance to a centre placed at the point $\mathbf{m}$. Then
+
+$$T(\mathbf{m})=T(\boldsymbol{\mu})+|S|\,\lVert\boldsymbol{\mu}-\mathbf{m}\rVert^2 .$$
+
+(Here $T(\mathbf{m})$ is the sum of $\lVert\mathbf{x}_i-\mathbf{m}\rVert^2$ over the points of $S$. Write $\mathbf{x}_i-\mathbf{m}$ as the sum of $\mathbf{x}_i-\boldsymbol{\mu}$ and $\boldsymbol{\mu}-\mathbf{m}$ and expand the square. The cross term contains $\sum_i(\mathbf{x}_i-\boldsymbol{\mu})$, which is zero by the definition of the mean.) The last term is never negative and is zero only for $\mathbf{m}=\boldsymbol{\mu}$. So the **mean is the one best centre** for the group, and moving a centre there lowers $J$ or leaves it unchanged. That is why the algorithm uses the mean (and not, say, the median).
+
+**So the loop stops.** $J$ never increases, and it does not change at all once an Assign step changes no group. There are only finitely many ways to split $N$ points into $k$ groups, and every pass that changes the grouping lowers $J$ strictly, so no grouping can be visited twice. The loop therefore reaches a grouping that the Assign step no longer changes, in a finite number of steps. (Exact ties are rare with real-valued data. The argument assumes that a point keeps its group unless another centre is strictly nearer.) In practice the loop usually needs a few to a few dozen iterations.
+
+What the argument does **not** say: it does not say the final grouping has the smallest possible $J$ over all groupings. It only says that no single step can improve it.
+
+## Local minima: the start matters
+
+The stopping point is a **local minimum**: no Assign or Update can improve it, yet a better grouping may exist. Which minimum you reach depends on the starting centres. You saw that in the widget (WCSS 82.24 versus 362.10 on the same blobs). The cell below runs the algorithm on made-up data with four round blobs, and uses the same code for two random starts, then for 200 starts of each kind of seeding.
+
+<CodeRunner client:visible title="Try it: Lloyd's algorithm with different starts" code={`
+import numpy as np
+
+def make_data(seed=5, sd=0.8):
+    """Made-up data: four round blobs of 40, 40, 40 and 20 points."""
+    rng = np.random.default_rng(seed)
+    centres = np.array([[2.0, 2.0], [7.0, 3.0], [4.5, 7.5], [8.5, 8.0]])
+    sizes = [40, 40, 40, 20]
+    return np.vstack([rng.normal(c, sd, size=(n, 2)) for c, n in zip(centres, sizes)])
+
+def sq_dists(X, C):
+    """Squared distance from every point to every centre, shape (n, k) (broadcasting, P2.3)."""
+    return ((X[:, None, :] - C[None, :, :]) ** 2).sum(axis=2)
+
+def lloyd(X, C):
+    C = C.copy()
+    labels = None
+    for it in range(1, 101):
+        new = sq_dists(X, C).argmin(axis=1)          # assign
+        if labels is not None and np.array_equal(new, labels):
+            break                                    # no point changed group: done
+        labels = new
+        for j in range(len(C)):                      # update (an empty cluster keeps its centre)
+            if np.any(labels == j):
+                C[j] = X[labels == j].mean(axis=0)
+    wcss = sq_dists(X, C)[np.arange(len(X)), labels].sum()
+    return labels, C, wcss, it
+
+def init_random(X, k, rng):
+    return X[rng.choice(len(X), size=k, replace=False)]
+
+def init_pp(X, k, rng):
+    """k-means++: next centre drawn with probability proportional to squared distance to the nearest chosen one."""
+    C = [X[rng.integers(len(X))]]
+    for _ in range(k - 1):
+        d2 = sq_dists(X, np.array(C)).min(axis=1)
+        C.append(X[rng.choice(len(X), p=d2 / d2.sum())])
+    return np.array(C)
+
+X = make_data()
+rng = np.random.default_rng(2)
+print("two random starts, k = 4:")
+for s in range(2):
+    labels, C, wcss, it = lloyd(X, init_random(X, 4, rng))
+    print(f"  start {s}: WCSS {wcss:6.1f}, {it} iterations, sizes {np.bincount(labels)}")
+
+def many(init, n=200, seed=1):
+    rng = np.random.default_rng(seed)
+    return np.array([lloyd(X, init(X, 4, rng))[2] for _ in range(n)])
+
+best = many(init_random).min()
+print("200 starts each:")
+for name, init in [("random", init_random), ("k-means++", init_pp)]:
+    w = many(init)
+    print(f"  {name:9s} worst {w.max():5.1f}, within 1% of best {np.mean(w < 1.01 * best):.2f}")
+`} />
+
+Two random starts, seeded so that the result repeats, reach WCSS 351.6 and 159.7. The worse one merges two real blobs into one cluster (sizes 40, 60, 18, 22: the 60 is two blobs, and a blob of 40 has been cut in two parts). Finding the grouping with the lowest possible $J$ is a hard problem in general, so no method is guaranteed to find it on every data set. The standard defences are two cheap habits.
+
+**Seed with k-means++.** The simplest start, k random data points as centres, can put two centres into one blob. **k-means++** (Arthur and Vassilvitskii, 2007) spreads the centres out:
+
+1. Choose the first centre uniformly at random from the data points.
+2. For each point, find $D(\mathbf{x})^2$, the squared distance to the nearest centre chosen so far.
+3. Choose the next centre from the data points with probability proportional to $D(\mathbf{x})^2$: far-away points are the most likely, and points already chosen can never be chosen again, since their $D^2$ is zero.
+4. Repeat steps 2 and 3 until there are $k$ centres, then run Lloyd's algorithm as usual.
+
+The authors proved that this seeding alone gives an expected WCSS within a factor of order $\log k$ of the best possible. In the cell, the random starts end within 1% of the best result in 66% of the 200 runs and k-means++ in 88%. The worst runs of both are bad (670.0 and 666.6), so a lucky start is not guaranteed.
+
+**Restart and keep the best.** Run the whole algorithm several times from different starts, and keep the run with the lowest WCSS. In scikit-learn this is the parameter `n_init`. Restarts cost several times the running time, but the quality of a single run is hard to judge by eye.
+
+## Empty clusters
+
+If a centre ends up with no points, the update step is undefined, since the mean of nothing does not exist. Implementations pick a rule. The widget leaves the centre where it is. Scikit-learn moves the empty centre onto a point that is far from its own centre (it uses the points with the largest distance to their current centre). Empty clusters are uncommon with good seeding, and can be a sign that $k$ is too large for the data.
+
+## Choosing k
+
+$k$ is a **hyperparameter** (P3.A4), and there is no labelled validation set to choose it. A tempting idea, the lowest WCSS, fails: $J$ **always falls as $k$ grows**, and it is zero at $k=N$ (every point is its own cluster). Three tools help.
+
+**The elbow plot.** Plot the best WCSS against $k$, and look for the bend where adding a cluster stops paying off. The cell below does this for two made-up data sets: four tight blobs and the same four blobs spread out much more. For the tight blobs, the drop from $k=3$ to $k=4$ is large (366.5 to 159.7) and the drop to $k=5$ is small (138.3), so $k=4$ is the elbow. For the loose blobs the WCSS falls in a smooth curve, 1400 to 909 to 632 to 520, and no bend is clear. The elbow is a visual rule, and many data sets look like the second one.
+
+**The silhouette score.** This asks, for each point, whether it is nearer to its own cluster than to the next one. For point $i$ let
+
+- $a(i)$ be its mean distance to the *other* points of its own cluster;
+- $b(i)$ be the smallest, over the other clusters, of its mean distance to the points of that cluster.
+
+Then $$s(i)=\dfrac{b(i)-a(i)}{\max\{a(i),b(i)\}},$$ which lies between $-1$ and $1$ (and is $0$ by convention for a cluster of one point). Close to $1$ means the point is well inside its cluster; near $0$ means it sits on the border; negative means it is probably in the wrong cluster. The **silhouette score** is the mean of $s(i)$ over all points; choose the $k$ with the highest one.
+
+By hand, on the final grouping of the six points above, $\{1,2,4\}$ and $\{8,10,11\}$: for the point $1$, $a=(1+3)/2=2$ and $b=(7+9+10)/3=8.667$, so $s=0.769$. For the point $4$, $a=(3+2)/2=2.5$ and $b=(4+6+7)/3=5.667$, so $s=0.559$. All six values are 0.769, 0.804, 0.559, 0.559, 0.804 and 0.769 and the mean is $0.711$ (scikit-learn gives the same). The point $4$ has the lowest value because it sits nearest to the other cluster.
+
+<CodeRunner client:visible title="Try it: elbow and silhouette for k = 1 to 8" code={`
+import numpy as np
+
+def make_data(seed=5, sd=0.8):
+    rng = np.random.default_rng(seed)
+    centres = np.array([[2.0, 2.0], [7.0, 3.0], [4.5, 7.5], [8.5, 8.0]])
+    sizes = [40, 40, 40, 20]
+    return np.vstack([rng.normal(c, sd, size=(n, 2)) for c, n in zip(centres, sizes)])
+
+def sq_dists(X, C):
+    return ((X[:, None, :] - C[None, :, :]) ** 2).sum(axis=2)
+
+def lloyd(X, C):
+    C = C.copy()
+    labels = None
+    for it in range(100):
+        new = sq_dists(X, C).argmin(axis=1)
+        if labels is not None and np.array_equal(new, labels):
+            break
+        labels = new
+        for j in range(len(C)):
+            if np.any(labels == j):
+                C[j] = X[labels == j].mean(axis=0)
+    return labels, C, sq_dists(X, C)[np.arange(len(X)), labels].sum()
+
+def kmeans(X, k, n_init=10, seed=0):
+    """k-means++ seeding, n_init restarts, keep the run with the lowest WCSS."""
+    rng = np.random.default_rng(seed)
+    best = None
+    for _ in range(n_init):
+        C = [X[rng.integers(len(X))]]
+        for _ in range(k - 1):
+            d2 = sq_dists(X, np.array(C)).min(axis=1)
+            C.append(X[rng.choice(len(X), p=d2 / d2.sum())])
+        run = lloyd(X, np.array(C))
+        if best is None or run[2] < best[2]:
+            best = run
+    return best
+
+def silhouette(X, labels):
+    D = np.sqrt(sq_dists(X, X))                    # all pairwise distances
+    s = np.zeros(len(X))
+    for i in range(len(X)):
+        own = labels == labels[i]
+        if own.sum() == 1:
+            continue                               # a lone point gets s = 0
+        a = D[i, own].sum() / (own.sum() - 1)      # mean distance to the other points of its cluster
+        b = min(D[i, labels == c].mean() for c in np.unique(labels) if c != labels[i])
+        s[i] = (b - a) / max(a, b)
+    return s.mean()
+
+print("      tight blobs      loose blobs")
+print(" k    WCSS    sil     WCSS    sil")
+data = [make_data(sd=0.8), make_data(sd=1.8)]
+for k in range(1, 9):
+    row = f"{k:2d}"
+    for X in data:
+        labels, C, wcss = kmeans(X, k)
+        sil = f"{silhouette(X, labels):6.3f}" if k > 1 else "    --"
+        row += f" {wcss:7.1f} {sil}"
+    print(row)
+`} />
+
+For the tight blobs the silhouette peaks at $k=4$ (0.685), in line with the elbow. For the loose blobs it is almost flat at 0.428, 0.416, 0.419 for $k=2,3,4$: the data does not say clearly how many groups it has. Computing the score needs all pairwise distances, so its cost grows with $N^2$.
+
+**What the groups are for.** The most useful rule is often outside the data. A marketing team that can run four campaigns wants $k=4$; a colour palette of 16 colours means $k=16$. Also check that the clusters are **stable**: if re-running with different starts or on half the data gives very different groups, the structure is weak. In the end, the number is a decision backed by evidence, not a measurement.
+
+## Assumptions and failure modes
+
+Minimizing the sum of squared distances to centres implicitly assumes clusters that are **round, of similar size and similar spread**. Three ways it breaks, all in the cell below.
+
+- **Scale.** Distances add up all features, so a feature in large units decides everything (the same issue as in k-NN, P3.A11). In the cell, two groups differ clearly in one feature, and a second, useless feature is measured in thousands. On the raw numbers, k-means recovers the true groups for only 51% of the points (about chance); after standardizing both features (P3.A11, using the mean and standard deviation of the data), it recovers 100%.
+- **Shape.** The boundary between two clusters is a straight line, the set of points equally close to both centres. Two interleaved half-circles ("moons") cannot be separated by a straight line, and k-means gets only 76% of the points right on made-up moons. Gaussian mixtures (P3.C2) give each cluster its own elliptical shape, and density-based clustering (P3.C6) follows curved clusters.
+- **Size.** A blob of 150 points and a smaller one of 15 points four units apart: k-means cuts the big blob (clusters of 142 and 23 points), because that lowers the sum of squares more than keeping the small blob apart.
+
+Also, because every centre is a mean, a few far-away outliers drag centres towards them. Remove obvious outliers first, or use a variant based on medians or real data points (named below).
+
+<CodeRunner client:visible title="Try it: scale, shape and size failures" code={`
+import numpy as np
+
+def make_data(seed=5, sd=0.8):
+    rng = np.random.default_rng(seed)
+    centres = np.array([[2.0, 2.0], [7.0, 3.0], [4.5, 7.5], [8.5, 8.0]])
+    sizes = [40, 40, 40, 20]
+    return np.vstack([rng.normal(c, sd, size=(n, 2)) for c, n in zip(centres, sizes)])
+
+def sq_dists(X, C):
+    return ((X[:, None, :] - C[None, :, :]) ** 2).sum(axis=2)
+
+def lloyd(X, C):
+    C = C.copy()
+    labels = None
+    for it in range(100):
+        new = sq_dists(X, C).argmin(axis=1)
+        if labels is not None and np.array_equal(new, labels):
+            break
+        labels = new
+        for j in range(len(C)):
+            if np.any(labels == j):
+                C[j] = X[labels == j].mean(axis=0)
+    return labels, C, sq_dists(X, C)[np.arange(len(X)), labels].sum()
+
+def kmeans(X, k, n_init=10, seed=0):
+    """k-means++ seeding, n_init restarts, keep the run with the lowest WCSS."""
+    rng = np.random.default_rng(seed)
+    best = None
+    for _ in range(n_init):
+        C = [X[rng.integers(len(X))]]
+        for _ in range(k - 1):
+            d2 = sq_dists(X, np.array(C)).min(axis=1)
+            C.append(X[rng.choice(len(X), p=d2 / d2.sum())])
+        run = lloyd(X, np.array(C))
+        if best is None or run[2] < best[2]:
+            best = run
+    return best
+
+def agreement(labels, truth):
+    m = np.mean(labels == truth)
+    return max(m, 1 - m)                           # the two cluster names may be swapped
+
+# 1) Scale: the groups differ in x (0 or 3); y is a noisy feature in "dollars", no group signal
+rng = np.random.default_rng(7)
+truth = np.repeat([0, 1], 100)
+x = np.where(truth == 0, 0.0, 3.0) + 0.5 * rng.normal(size=200)
+y = 1000 * rng.normal(size=200)
+raw = np.c_[x, y]
+std = (raw - raw.mean(axis=0)) / raw.std(axis=0)
+print("scale: raw", round(agreement(kmeans(raw, 2)[0], truth), 2),
+      " standardized", round(agreement(kmeans(std, 2)[0], truth), 2))
+
+# 2) Shape: two interleaved half-circles ("moons")
+rng = np.random.default_rng(3)
+t = np.pi * rng.uniform(size=100)
+moons = np.vstack([np.c_[np.cos(t), np.sin(t)], np.c_[1 - np.cos(t), 0.5 - np.sin(t)]])
+moons += 0.08 * rng.normal(size=(200, 2))
+labels, C, wcss = kmeans(moons, 2)
+print("moons: agreement with the true moons", round(agreement(labels, truth), 2))
+
+# 3) Size: a big blob of 150 points and a small one of 15, 4 apart
+rng = np.random.default_rng(1)
+Z = np.vstack([rng.normal([0, 0], 1.0, size=(150, 2)), rng.normal([4, 0], 0.4, size=(15, 2))])
+labels, C, wcss = kmeans(Z, 2)
+print("sizes: true [150, 15], k-means", np.bincount(labels).tolist())
+`} />
+
+## What a run costs
+
+Each iteration computes the distance from every one of $N$ points to every one of $k$ centres, in $d$ dimensions, so one Assign step costs about $N\cdot k\cdot d$ operations. The update costs about $N\cdot d$, which is smaller. The total is about $N\,k\,d$ times the number of iterations (P1.G4 counts operations this way). In NumPy the Assign step is the pairwise-distance table of P2.3, built by broadcasting, which takes memory for an $N\times k$ array. For $N=10^6$ points, $k=100$ and $d=50$, one iteration is about $5\times10^9$ steps. Large data sets use **mini-batch k-means**, which updates the centres from small random batches instead of all the points.
+
+<GoDeeper title="Compressing colours: vector quantization">
+
+Take an image with 24 bits per pixel (8 bits each for red, green and blue). Treat every pixel as a point in 3-D colour space and run k-means with $k=16$. Now store, for every pixel, only the number of its nearest centre (4 bits, since $2^4=16$), plus a table of the 16 centre colours. The picture needs about $4/24=1/6$ of the memory, six times smaller, plus 16 colours of 24 bits each for the table, and the colours are the means of the groups, so the squared colour error is as small as the algorithm can make it. This is **vector quantization**: replace each vector by the nearest vector of a small code book. The same idea compresses collections of feature vectors.
+
+</GoDeeper>
+
+<GoDeeper title="Variants and neighbours of k-means">
+
+**k-medoids** uses real data points as centres and can use any distance, which makes it more robust to outliers but slower. **Mini-batch k-means** (above) trades a little quality for speed. k-means is also a "hard" form of the expectation-maximization algorithm for Gaussian mixtures: there every point is shared among the clusters with probabilities, and the two steps become "compute the shares" and "re-estimate the centres and spreads" (P3.C2). Finally, the stopping rule in libraries is often "centres moved less than a tolerance" and not "no point changed group", plus a cap on iterations.
+
+</GoDeeper>
+
+## k-means in scikit-learn
+
+Scikit-learn is not available in the browser, so this block is shown, not run. It was run locally (scikit-learn 1.8.0) on the same four-blob data as the cells above (`make_data()` with seed 5).
+
+```python
+from sklearn.cluster import KMeans
+from sklearn.metrics import silhouette_score
+
+km = KMeans(n_clusters=4, random_state=0).fit(X)   # k-means++ seeding, n_init="auto"
+print("inertia    :", round(km.inertia_, 1))
+print("iterations :", km.n_iter_)
+print("sizes      :", np.bincount(km.labels_))
+print("centres    :", km.cluster_centers_.round(2).tolist())
+print("silhouette :", round(silhouette_score(X, km.labels_), 3))
+for k in range(2, 7):
+    m = KMeans(n_clusters=k, random_state=0).fit(X)
+    print(k, round(m.inertia_, 1), round(silhouette_score(X, m.labels_), 3))
+```
+
+```text
+inertia    : 159.7
+iterations : 3
+sizes      : [40 39 40 21]
+centres    : [[6.99, 2.93], [4.46, 7.63], [1.98, 1.75], [8.31, 8.2]]
+silhouette : 0.685
+2 896.0 0.516
+3 366.5 0.634
+4 159.7 0.685
+5 137.7 0.607
+6 122.0 0.488
+```
+
+The inertia (159.7) and silhouette (0.685) match the NumPy cells. Things to know about the defaults:
+
+- **`n_init`.** Since scikit-learn 1.4 the default is `"auto"`: one run when the seeding is `"k-means++"` (the default) and ten runs when it is `"random"`. Older code and tutorials that rely on 10 runs behave differently.
+- Scikit-learn's k-means++ is a *greedy* version: for each new centre it tries a few candidates and keeps the best one. For $k=5$ and $k=6$ its inertia is slightly lower than the table of the cell (137.7 against 138.3, and 122.0 against 123.4), because the algorithms and random draws differ.
+- It stops when the centres move less than a small tolerance, or after `max_iter=300` iterations, and relocates empty clusters as described above.
+- `inertia_` is the WCSS, `labels_` the assignments and `cluster_centers_` the centres. `MiniBatchKMeans` is the mini-batch variant.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Imagine opening $k$ post offices in a town. Every house goes to its nearest office (Assign). Then each office moves to the middle of the houses it serves, to cut the total walking (Update). Houses may now be nearer to a different office, so repeat. Each move cannot increase the total walking distance squared, and eventually nothing moves. The analogy breaks when the real areas are not round or the walking is not straight-line: k-means draws straight borders and treats every direction the same.
+
+</Tab>
+<Tab name="Math">
+
+Objective:
+
+$$J(c,\boldsymbol{\mu})=\sum_{i=1}^{N}\lVert\mathbf{x}_i-\boldsymbol{\mu}_{c_i}\rVert^2 .$$
+
+Assign:
+
+$$c_i\leftarrow\arg\min_j\lVert\mathbf{x}_i-\boldsymbol{\mu}_j\rVert^2 .$$
+
+Update, with $S_j=\{i:c_i=j\}$:
+
+$$\boldsymbol{\mu}_j\leftarrow\frac{1}{|S_j|}\sum_{i\in S_j}\mathbf{x}_i .$$
+
+Neither step increases $J$, so the sequence of values $J_0\ge J_1\ge\dots\ge0$ converges, and with finitely many assignments the loop ends. Cost: $O(Nkd)$ per iteration. Silhouette: $s(i)=\frac{b(i)-a(i)}{\max\{a(i),b(i)\}}$.
+
+</Tab>
+<Tab name="Code">
+
+```python
+import numpy as np
+
+def kmeans_step(X, C):
+    d2 = ((X[:, None, :] - C[None, :, :]) ** 2).sum(axis=2)   # (N, k), as in P2.3
+    labels = d2.argmin(axis=1)                                 # assign
+    C_new = np.array([X[labels == j].mean(axis=0) if np.any(labels == j) else C[j]
+                      for j in range(len(C))])                 # update
+    return labels, C_new
+```
+
+Repeat `kmeans_step` until `labels` stops changing. In scikit-learn, use `KMeans(n_clusters=k).fit(X)`.
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that k-means finds *the* best grouping of the data. It finds a local minimum of one particular objective, and which one depends on the start. A different seed can give a very different grouping with a much higher WCSS, and even the lowest WCSS is the best only for round, similar-sized clusters of the features as scaled.
+</Misconception>
+
+<Misconception>
+It is tempting to think that the elbow or the silhouette score *measures* the true number of clusters. They are hints: on loose data the elbow is absent and the silhouette is almost flat, and the number you need often comes from what the groups will be used for.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'Why can an Update step never increase the WCSS?',
+    options: ['For a fixed group, the mean is the point with the smallest total squared distance to the group, so moving the centre there lowers or keeps the total', 'The new centre is the data point nearest to the group, and nearest points have zero distance', 'The Update step also reassigns every point to its best cluster', 'The WCSS is divided by the number of points after every step'],
+    answer: 0,
+    explain: 'The total squared distance to a centre equals the total squared distance to the mean plus the group size times the squared distance between the centre and the mean, so no centre beats the mean. The new centre is a mean, which is usually not a data point at all. Reassigning is the other step. Dividing by the number of points does not change which centre is best.'
+  },
+  {
+    q: 'Two runs of k-means on the same data with different random starting centres end with different WCSS values. What is the best explanation?',
+    options: ['Each run stops at a local minimum, and which one it reaches depends on the starting centres', 'One of the runs has a bug, since the algorithm is deterministic and must give one answer', 'The runs used different values of k, which is not visible in the result', 'The WCSS is only defined up to a constant for each run'],
+    answer: 0,
+    explain: 'Neither step can improve a point where the grouping is stable, but that point need not be the best one. The algorithm is deterministic given its start, so different starts can give different answers without any bug. The value of k is fixed in the question, and WCSS is a plain number with no free constant.'
+  },
+  {
+    q: 'Two features describe each customer: age in years (about 20 to 70) and yearly spending in dollars (about 100 to 50,000). You run k-means on the raw numbers. What happens?',
+    options: ['Spending decides almost every distance, so the clusters are really groups of spending; standardize the features first', 'Age decides almost every distance, because it has the smaller numbers', 'Nothing, because k-means rescales every feature on its own', 'The algorithm fails to start because the units differ'],
+    answer: 0,
+    explain: 'Squared differences in dollars are far larger than squared differences in years, so the dollar feature swamps the sum. Standard k-means does no rescaling by itself, and it runs without complaint, which is why the problem goes unnoticed. Age is not the dominant feature, since small numbers contribute little to the distance.'
+  },
+  {
+    q: 'You plot the best WCSS against k for k = 1 to 10 and the curve falls smoothly with no bend. What should you conclude?',
+    options: ['The elbow does not choose k here; use other evidence such as the silhouette score, stability, and what the clusters are for', 'k = 10 is best, since it has the lowest WCSS', 'The data has no structure, so k-means has a bug', 'k = 1 is best, since it is the simplest'],
+    answer: 0,
+    explain: 'The WCSS falls as k grows for any data, so a smooth curve gives no preferred k, and other evidence has to decide. The lowest WCSS is at the largest k, and at k = N it reaches zero, so it favours the useless answer. A smooth curve is normal for loose data and not a sign of a bug. k = 1 gives the highest WCSS, so it only wins if there is truly one group.'
+  },
+  {
+    q: 'k-means with k = 2 is run on two interleaved half-circles (moons). What is the main reason it does not separate them?',
+    options: ['The boundary between two k-means clusters is a straight line, which cannot follow the curved moons', 'k-means needs labels to find curved shapes', 'The moons have different numbers of points, and k-means needs equal sizes', 'Two clusters is not enough; k-means needs at least three'],
+    answer: 0,
+    explain: 'Every point goes to its nearest centre, so the points equally near two centres form a straight line and each cluster is a convex region. Two moons need a curved boundary. k-means uses no labels in the first place. Even moons of equal size fail, and k = 2 is the right number here, so neither a size difference nor the number of clusters is the cause.'
+  },
+]} />
+
+## Exercises
+
+1. Points $0,\ 2,\ 6,\ 8,\ 9$ on a line, $k=2$, starting centres $0$ and $9$. Run the algorithm and give the WCSS after each step. <Answer>Assign 1: $0,2$ go to centre $0$, and $6,8,9$ to centre $9$ (the point $6$ is $3$ from $9$ and $6$ from $0$). The squared distances are $0, 4, 9, 1, 0$, so the WCSS is $14$. Update: centres $1$ and $7.667$, The two groups add $2$ and $4.667$, so the WCSS is $6.667$. Assign 2 changes nothing, so the algorithm stops with WCSS $6.667$.</Answer>
+2. For the grouping $\{0,2\}$ and $\{6,8,9\}$ of exercise 1, compute the silhouette value of the point $2$. <Answer>$a=2$, the distance to the point $0$. $b=(4+6+7)/3=5.667$, the mean distance to $6,8,9$. So $s=(5.667-2)/5.667=0.647$.</Answer>
+3. Points $0,\ 1,\ 10$ on a line. k-means++ has chosen the point $0$ as its first centre. What is the probability of each point being the second centre? <Answer>The squared distances are $0,1,100$, which add up to $101$. The probabilities are $0$, $1/101\approx0.0099$ and $100/101\approx0.9901$. The point $0$ cannot be chosen again.</Answer>
+4. Roughly how many multiply-and-add steps does one Assign step cost for $N=10^6$ points, $k=100$ centres and $d=50$ features? <Answer>About $N\,k\,d$, which is $5\times10^9$.</Answer>
+5. What is the WCSS at $k=N$, and why is it useless for choosing $k$? <Answer>Zero: every point is its own cluster and its own centre, so every distance is zero. The WCSS never rises as $k$ grows, so it always favours the largest $k$, and it says nothing about whether the groups are meaningful.</Answer>
+
+**Next:** P3.C2 softens k-means: Gaussian mixtures give every point a probability of belonging to each cluster, and fit with expectation-maximization. P3.C3 turns to principal component analysis, which reduces the number of features; P3.C6 covers density-based clustering for shapes k-means cannot follow. P3.A11 returns to scaling, which every distance-based method needs.
