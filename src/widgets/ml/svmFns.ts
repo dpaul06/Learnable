@@ -121,3 +121,22 @@ export const PRESETS: Record<string, { label: string; pts: SvmPt[] }> = {
     pts: [P(0, 0, -1), P(1, 3, -1), P(2, 1, -1), P(4, 0, 1), P(4, 4, 1), P(5, 2, 1), P(3.5, 3, -1), P(2.5, 1.5, 1)],
   },
 };
+
+/** The street {p : -1 <= w.p + b <= 1} clipped to the rectangle [x0,x1] x [y0,y1], as polygon corners (Sutherland-Hodgman, so it never twists). */
+export function streetPolygon(w: [number, number], b: number, x0: number, x1: number, y0: number, y1: number): [number, number][] {
+  let poly: [number, number][] = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+  // keep side g(p) >= 0 for g = s*(w.p + b) + 1, with s = +1 (above the lower edge) and s = -1 (below the upper edge)
+  for (const s of [1, -1]) {
+    const g = (p: [number, number]) => s * (w[0] * p[0] + w[1] * p[1] + b) + 1;
+    const out: [number, number][] = [];
+    for (let i = 0; i < poly.length; i++) {
+      const a = poly[i], c = poly[(i + 1) % poly.length];
+      const ga = g(a), gc = g(c);
+      if (ga >= 0) out.push(a);
+      if ((ga >= 0) !== (gc >= 0)) { const t = ga / (ga - gc); out.push([a[0] + t * (c[0] - a[0]), a[1] + t * (c[1] - a[1])]); }
+    }
+    poly = out;
+    if (poly.length === 0) break;
+  }
+  return poly;
+}

@@ -1,6 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
-import { fitSvm, PRESETS } from '../src/widgets/ml/svmFns';
+import { fitSvm, streetPolygon, PRESETS } from '../src/widgets/ml/svmFns';
 
 const URL = '/ml/classic-algorithms/support-vector-machines/';
 const C_LIST = [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 100, 1e6];
@@ -145,4 +145,22 @@ test('P3.B6: solver time for 14 points over all C is small', () => {
   const t0 = performance.now();
   for (const C of C_LIST) fitSvm(pts, C);
   expect(performance.now() - t0).toBeLessThan(500);
+});
+
+test('P3.B6: the street polygon is the clipped strip, also at steep angles and when it leaves the plot', () => {
+  const area = (q: [number, number][]) => Math.abs(q.reduce((s, p, i) => s + p[0] * q[(i + 1) % q.length][1] - q[(i + 1) % q.length][0] * p[1], 0)) / 2;
+  const cases: [[number, number], number][] = [[[1, 0], -3], [[0.1, 2], -5], [[-3, 0.2], 4], [[2, 2], -6], [[0.01, 0.01], 0.3], [[5, 0], -100]];
+  for (const [w, b] of cases) {
+    const [x0, x1, y0, y1] = [-0.5, 6.5, -1, 5.5];
+    const poly = streetPolygon(w, b, x0, x1, y0, y1);
+    // area against a fine grid count of the strip inside the rectangle
+    let inside = 0; const N = 700;
+    for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
+      const x = x0 + ((i + 0.5) / N) * (x1 - x0), y = y0 + ((j + 0.5) / N) * (y1 - y0);
+      if (Math.abs(w[0] * x + w[1] * y + b) <= 1) inside++;
+    }
+    const expected = (inside / (N * N)) * (x1 - x0) * (y1 - y0);
+    expect(area(poly)).toBeCloseTo(expected, 0);
+    for (const p of poly) expect(Math.abs(w[0] * p[0] + w[1] * p[1] + b)).toBeLessThanOrEqual(1 + 1e-9);
+  }
 });

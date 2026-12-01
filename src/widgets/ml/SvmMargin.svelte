@@ -4,7 +4,7 @@
   import Slider from '../kit/Slider.svelte';
   import { draggable } from '../kit/drag';
   import { clamp, fmt, snap } from '../kit/math';
-  import { fitSvm, PRESETS, HARD_C, type SvmPt } from './svmFns';
+  import { fitSvm, streetPolygon, PRESETS, HARD_C, type SvmPt } from './svmFns';
 
   const XR: [number, number] = [-0.5, 6.5];
   const YR: [number, number] = [-1, 5.5];
@@ -87,9 +87,9 @@
           {@const lo = lineEnds(-1, x0, x1, y0, y1)}
           {@const hi = lineEnds(1, x0, x1, y0, y1)}
           {@const mid = lineEnds(0, x0, x1, y0, y1)}
-          {#if lo && hi}
-            <!-- the street: the polygon between the two margin lines and the plot edges is approximated by a thick translucent stroke -->
-            <polygon class="street" data-testid="svm-street" points={`${s.sx(lo[0])},${s.sy(lo[1])} ${s.sx(lo[2])},${s.sy(lo[3])} ${s.sx(hi[2])},${s.sy(hi[3])} ${s.sx(hi[0])},${s.sy(hi[1])}`} />
+          {@const poly = streetPolygon(fit.w, fit.b, x0, x1, y0, y1)}
+          {#if poly.length >= 3}
+            <polygon class="street" data-testid="svm-street" points={poly.map((q) => `${s.sx(q[0])},${s.sy(q[1])}`).join(' ')} />
           {/if}
           {#if lo}<line class="edge" x1={s.sx(lo[0])} y1={s.sy(lo[1])} x2={s.sx(lo[2])} y2={s.sy(lo[3])} />{/if}
           {#if hi}<line class="edge" x1={s.sx(hi[0])} y1={s.sy(hi[1])} x2={s.sx(hi[2])} y2={s.sy(hi[3])} />{/if}
