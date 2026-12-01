@@ -1,0 +1,794 @@
+---
+id: P2.2
+title: "NumPy: arrays and vectorization"
+description: What a NumPy array is, why one array operation beats a Python loop, and the everyday toolkit of dtypes, slicing, views and copies, reshaping, axis reductions, masks, stacking and sorting, with the bugs that catch beginners.
+minutes: 45
+difficulty: 1
+prerequisites: [P0.4, P2.1, P1.B14]
+whyItMatters:
+  summary: "Almost all data in machine learning is stored in arrays, and training only finishes in a reasonable time when whole-array operations replace Python loops. NumPy is where you learn both habits, and PyTorch tensors copy its way of working."
+  uses:
+    - text: "A training set is a 2D array with one row per example and one column per feature, and a mini-batch is a slice of its rows."
+      lesson: P1.F4
+    - text: "A layer processes a whole batch with one matrix product, X @ W.T + b, instead of a loop over examples."
+      lesson: P4.5
+    - text: "The predicted class for a batch of scores is argmax along one axis, and the loss and its gradients are array expressions."
+      lesson: P4.10
+    - text: "k-nearest neighbors measures the distance from a query to every training point; written as one array expression it runs far faster than a Python loop."
+      lesson: P3.B1
+objectives:
+  - Describe an ndarray by its shape, dtype and memory, and create arrays with array, zeros, ones, full, arange, linspace, eye and a random generator
+  - Explain why a vectorized NumPy expression is much faster than the same Python loop, and rewrite a simple loop as an array expression
+  - Say whether an indexing expression returns a view or a copy, and avoid the bug where changing a slice changes the original
+  - Predict the shape and values of slicing, reshaping, axis reductions (with and without keepdims), boolean masks and np.where
+  - Avoid the common pitfalls of dtypes, integer overflow, integer division, shape (n,) against (n,1) and in-place operations
+summary:
+  - "An ndarray is a block of numbers of one dtype with a shape. Its size is the product of the shape, nbytes is size times itemsize, and a float64 takes 8 bytes per number."
+  - "A Python loop spends time on every element (looking up the type, calling the operation, creating a number object). A NumPy call runs one compiled loop over numbers stored side by side. The Big-O is the same, the constant is much smaller: measure it with a timer on your own machine."
+  - "A basic slice such as A[0:2, 1:3] is a view that shares memory with A. Integer-array indexing, boolean masks and .copy() give independent copies, but assigning through them (A[mask] = 0) writes into A. np.shares_memory tells you which you have."
+  - "In a reduction, the axis you name is the one that disappears: A.sum(axis=0) adds down the columns, A.sum(axis=1) adds along the rows, and keepdims=True keeps the collapsed axis with size 1."
+  - "reshape keeps the reading order, a (n,) array is not a (n,1) array, and ravel can return a view while flatten always copies."
+  - "Watch the dtype: int8 wraps around silently, an int array truncates a float you assign into it, / gives floats while // floors, and == on floats needs np.isclose or np.allclose."
+  - "@ is the matrix product and * is elementwise. np.where, boolean masks, np.stack, np.concatenate, np.sort and np.argsort are the everyday tools around them."
+reviewed: 2026-12-01
+---
+import ArrayExplorer from '../../../../widgets/tools/ArrayExplorer.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+You have one million numbers and want the sum of their squares. In plain Python you write a loop: take a number, square it, add it to a running total, a million times. In NumPy you write `(x * x).sum()`. Both give the same answer. On the laptop that wrote this lesson the loop needed about 16 milliseconds and the NumPy line about a millisecond or less. The timer cell below measures both on *your* machine, so you can see it for yourself.
+
+A single sum does not matter much. But training a model repeats this kind of work billions of times. A habit of writing whole-array expressions instead of loops is the difference between code that finishes and code that does not. This lesson teaches that habit, and the everyday NumPy tools that go with it.
+
+You met your first NumPy cell in P0.4. This lesson is the full tour. P1.B14 explained shapes, axes and the broadcasting rule as *ideas*; here we use them as *code* and link back instead of repeating the rules. P2.3 goes deeper on broadcasting and `einsum`.
+
+## What an array is
+
+A NumPy array (type name `ndarray`, "n-dimensional array") is a grid of numbers with three properties:
+
+- **One dtype.** Every entry has the same type, for example `float64` (a 64-bit float, 8 bytes) or `int64` (a 64-bit integer, 8 bytes). A Python list can mix a number, a word and another list. An array cannot, and that restriction is what makes it fast.
+- **A shape.** A tuple with the length of each axis. A table of 3 rows and 4 columns has shape `(3, 4)`. A plain list of 5 numbers has shape `(5,)`.
+- **Packed memory.** The numbers sit next to each other in one block of memory, not as separate objects scattered around.
+
+Some useful attributes: `shape`, `ndim` (the number of axes), `size` (the number of entries, the product of the shape), `dtype`, `itemsize` (bytes per entry) and `nbytes` (bytes in all, which equals `size * itemsize`).
+
+In machine learning the shape has a meaning. The rows of a data array are usually the **examples** and the columns are the **features**: an array of shape `(N, d)` holds $N$ examples with $d$ features each (P1.B5, P1.B14). A batch of $B$ examples is a slice of $B$ rows.
+
+### Creating arrays
+
+| You want | Write |
+|---|---|
+| From a list | `np.array([[3, 1], [4, 1]])`, shape `(2, 2)` |
+| Zeros, ones, one value | `np.zeros((2, 3))`, `np.ones(3)`, `np.full((2, 2), 7.5)` |
+| The identity matrix | `np.eye(3)`: 1 on the diagonal, 0 elsewhere |
+| Evenly spaced by a **step** | `np.arange(2, 11, 3)` gives `[2 5 8]` (stop **excluded**) |
+| Evenly spaced by a **count** | `np.linspace(0, 1, 5)` gives `[0. 0.25 0.5 0.75 1.]` (end **included**) |
+| Same shape as another | `np.zeros_like(A)` |
+| Random numbers | `rng = np.random.default_rng(0)`, then `rng.random((4, 3))`: uniform on [0, 1) |
+
+The random generator `default_rng` and its seed are explained in P1.G3. Use one generator, give it a seed, and call its methods (`rng.random`, `rng.normal`, `rng.integers`, `rng.permutation`).
+
+`arange` and `linspace` look alike but behave differently. With a **float step** `arange` can surprise you, because the length is computed with rounding error: `np.arange(1, 1.3, 0.1)` has four entries and the "excluded" stop `1.3` is the last one. When the step is a float, use `linspace` and say how many points you want.
+
+The cell below shows the attributes, the constructors and the `arange` trap. Run it and compare each line with the table.
+
+<CodeRunner client:visible title="Try it: attributes and ways to make an array" code={`
+import numpy as np
+
+A = np.array([[3, 1, 4, 1],
+              [5, 9, 2, 6],
+              [8, 3, 7, 0]], dtype=np.int64)
+print("shape:   ", A.shape)
+print("ndim:    ", A.ndim)
+print("size:    ", A.size)
+print("dtype:   ", A.dtype)
+print("itemsize:", A.itemsize, "bytes per number")
+print("nbytes:  ", A.nbytes, "bytes in all")
+
+print(np.zeros((2, 3)))
+print(np.ones(3, dtype=np.int64))
+print(np.full((2, 2), 7.5))
+print(np.eye(3, dtype=np.int64))
+print(np.arange(2, 11, 3))
+print(np.linspace(0, 1, 5))
+print(np.arange(1, 1.3, 0.1))          # float step: the stop 1.3 sneaks in
+print(np.linspace(1, 1.3, 3))          # linspace: you choose the count, the end is included
+rng = np.random.default_rng(0)
+R = rng.random((4, 3))
+print("random shape:", R.shape, "| in [0, 1):", bool((R >= 0).all() and (R < 1).all()))
+print("ints and floats mixed:", np.array([1, 2.5, 3]).dtype)
+`} />
+
+```
+shape:    (3, 4)
+ndim:     2
+size:     12
+dtype:    int64
+itemsize: 8 bytes per number
+nbytes:   96 bytes in all
+[[0. 0. 0.]
+ [0. 0. 0.]]
+[1 1 1]
+[[7.5 7.5]
+ [7.5 7.5]]
+[[1 0 0]
+ [0 1 0]
+ [0 0 1]]
+[2 5 8]
+[0.   0.25 0.5  0.75 1.  ]
+[1.  1.1 1.2 1.3]
+[1.   1.15 1.3 ]
+random shape: (4, 3) | in [0, 1): True
+ints and floats mixed: float64
+```
+
+The cell sets `dtype=np.int64` for the integer arrays on purpose. If you leave it out, NumPy picks a default integer type, and which one depends on your platform and NumPy version (usually 64-bit on a laptop). Floats default to `float64` everywhere.
+
+<GoDeeper title="Memory layout: strides and why a transpose is free">
+
+An array is a flat block of bytes plus a description of how to walk through it. The **strides** are the number of bytes to jump to reach the next entry along each axis. For the `int64` array `A` of shape `(3, 4)`, `A.strides` is `(32, 8)`: the next column is 8 bytes away, the next row is 32 bytes away (4 entries of 8 bytes). This is the usual **row-major** layout (also called C order): a row is contiguous.
+
+Because the description is separate from the bytes, many operations only change the description. The transpose `A.T` has strides `(8, 32)` and the same bytes. A slice `A[:, ::2]` has strides `(32, 16)`: it skips every other entry. These results are **views** (more below). One consequence: `A.T` is not contiguous, and an operation that needs a contiguous block may have to make a copy.
+
+You almost never touch strides yourself. They explain why some operations are instant (a view only builds a new description) and why others copy data.
+
+</GoDeeper>
+
+## Why loops are slow, and what vectorization does
+
+**Vectorization** means writing an operation on a whole array at once, `x * x`, instead of a Python loop over the entries. Here is where the time goes in the loop `for v in xs: total += v * v`:
+
+1. **The interpreter does work for every element.** Python reads each step of your loop, finds the type of `v`, looks up what `*` means for that type, calls it, creates a new number object for the result, and repeats for `+=`. This bookkeeping is small, but here it is paid once per element.
+2. **Numbers are objects.** A Python list stores a *pointer* to each number, and each Python float is its own small object. On a typical 64-bit CPython a float object takes 24 bytes and its pointer 8 more, about 32 bytes per number. A NumPy `float64` array stores 8 bytes per number, side by side. Less memory means more numbers fit in the fast memory close to the processor.
+3. **NumPy loops in compiled code.** `x * x` is one call. NumPy checks the dtypes and shapes once, then runs a loop written in a compiled language over the packed numbers. Compiled loops can also use processor instructions that handle several numbers at once (often called SIMD), which a Python loop cannot.
+
+This does not change the **Big-O** (P1.G4): both versions do about $n$ multiplications and $n$ additions. It changes the **constant**, and the constant can be large. How large depends on your machine, your NumPy build and the array size: measure, don't assume.
+
+### Signature cell: the timer
+
+The first cell times the sum of squares with a Python loop and with NumPy at four sizes. It prints "on this machine", because the numbers differ from computer to computer and from run to run.
+
+<CodeRunner client:visible title="Timer: loop vs. vectorized (sum of squares)" code={`
+import time
+import numpy as np
+
+def best_time(fn, repeats=3):
+    """Seconds per call: repeat a fast call until the clock can measure it."""
+    best = float("inf")
+    for _ in range(repeats):
+        k = 1
+        while True:
+            t0 = time.perf_counter()
+            for _ in range(k):
+                fn()
+            dt = time.perf_counter() - t0
+            if dt > 0.01 or k >= 100_000:
+                break
+            k *= 10
+        best = min(best, dt / k)
+    return max(best, 1e-9)
+
+print("sum of squares, on this machine (best of 3):")
+print(f"{'n':>9} {'loop':>9} {'NumPy':>11} {'ratio':>5}")
+for n in [1_000, 10_000, 100_000, 1_000_000]:
+    xs = [float(i % 10) for i in range(n)]      # a Python list
+    arr = np.array(xs)                          # the same numbers as an array
+
+    def loop():
+        total = 0.0
+        for v in xs:
+            total += v * v
+        return total
+
+    def vec():
+        return float((arr * arr).sum())
+
+    assert loop() == vec()                      # same answer
+    t_loop, t_np = best_time(loop), best_time(vec)
+    print(f"{n:>9,} {t_loop*1000:>6.3f} ms {t_np*1000:>7.3f} ms {t_loop / t_np:>4.0f}x")
+print("Numbers change from run to run.")
+`} />
+
+On the machine that wrote this lesson (a laptop, running ordinary Python rather than the browser version) one run looked like this. Yours will differ, and the in-browser version will give other numbers:
+
+```
+sum of squares, on this machine (best of 3):
+        n      loop       NumPy ratio
+    1,000  0.017 ms   0.002 ms    9x
+   10,000  0.170 ms   0.005 ms   33x
+  100,000  1.669 ms   0.038 ms   44x
+1,000,000 16.727 ms   0.789 ms   21x
+Numbers change from run to run.
+```
+
+Two things to notice. The loop time grows in proportion to $n$ (ten times more numbers, about ten times longer), and so does the NumPy time, once the array is big enough: the same Big-O. And the ratio is small for tiny arrays, because every NumPy call has a fixed cost of its own to start up. Vectorization pays when the arrays are not tiny.
+
+### Where vectorization does *not* help
+
+The second cell compares three ways to compute the distance from one query point to each of 20,000 points with 8 features (this is what k-nearest neighbors does, P3.B1). The middle one is a trap: it still runs a Python loop, with a NumPy call inside.
+
+<CodeRunner client:visible title="Try it: three ways to compute 20,000 distances" code={`
+import time
+import numpy as np
+
+def best_time(fn, repeats=3):
+    """Seconds per call: repeat a fast call until the clock can measure it."""
+    best = float("inf")
+    for _ in range(repeats):
+        k = 1
+        while True:
+            t0 = time.perf_counter()
+            for _ in range(k):
+                fn()
+            dt = time.perf_counter() - t0
+            if dt > 0.01 or k >= 100_000:
+                break
+            k *= 10
+        best = min(best, dt / k)
+    return max(best, 1e-9)
+
+# Distance from one query point to each of 20,000 points with 8 features.
+rng = np.random.default_rng(0)
+X = rng.random((20_000, 8))
+q = rng.random(8)
+X_list = X.tolist()
+q_list = q.tolist()
+
+def loop_everything():
+    out = []
+    for row in X_list:
+        s = 0.0
+        for a, b in zip(row, q_list):
+            s += (a - b) ** 2
+        out.append(s ** 0.5)
+    return out
+
+def loop_rows():                         # one NumPy call per row: still a Python loop
+    return [np.sqrt(((row - q) ** 2).sum()) for row in X]
+
+def vectorized():
+    return np.sqrt(((X - q) ** 2).sum(axis=1))
+
+same = np.allclose(loop_everything(), vectorized()) and np.allclose(loop_rows(), vectorized())
+print("same answers:", same)
+t1, t2, t3 = best_time(loop_everything), best_time(loop_rows), best_time(vectorized)
+print("on this machine (best of 3):")
+print(f"  two Python loops:     {t1*1000:7.2f} ms")
+print(f"  NumPy call per row:   {t2*1000:7.2f} ms")
+print(f"  one expression:       {t3*1000:7.2f} ms")
+print(f"  NumPy-per-row / one expression = {t2 / t3:.0f}x")
+
+# Looping over a NumPy array element by element is often slower than looping over a list.
+arr = np.arange(200_000, dtype=np.float64)
+lst = arr.tolist()
+def sum_list():
+    s = 0.0
+    for v in lst:
+        s += v
+    return s
+def sum_array():
+    s = 0.0
+    for v in arr:
+        s += v
+    return s
+print("summing 200,000 numbers:")
+print(f"  loop over a list:   {best_time(sum_list)*1000:8.2f} ms")
+print(f"  loop over an array: {best_time(sum_array)*1000:8.2f} ms")
+print(f"  arr.sum():          {best_time(arr.sum)*1000:8.3f} ms")
+`} />
+
+On the lesson writer's laptop (again, yours will differ) one run printed:
+
+```
+same answers: True
+on this machine (best of 3):
+  two Python loops:       14.62 ms
+  NumPy call per row:     54.39 ms
+  one expression:          0.54 ms
+  NumPy-per-row / one expression = 101x
+summing 200,000 numbers:
+  loop over a list:       2.94 ms
+  loop over an array:    14.39 ms
+  arr.sum():             0.033 ms
+```
+
+Three lessons from one run:
+
+- **A NumPy call inside a Python loop is not vectorized.** Here it was even *slower* than the plain Python loops, because each of the 20,000 tiny NumPy calls pays its start-up cost. The speed comes from one call on the whole array.
+- **Looping over a NumPy array element by element is slow**, often slower than looping over a list, because each step has to wrap one packed number into a Python object. Convert the loop into an array expression, or if you must loop, think about `tolist()`.
+- `X - q` subtracts a vector of 8 numbers from every one of the 20,000 rows. That uses the broadcasting rule from P1.B14 and P2.3. For now, read it as "subtract `q` from each row".
+
+<KeyIdea>
+Vectorization changes the constant, not the Big-O. Replace a Python loop over entries by one expression on whole arrays, and NumPy does the loop for you, in compiled code, over packed numbers.
+</KeyIdea>
+
+<GoDeeper title="What vectorization costs, and what np.vectorize is">
+
+A whole-array expression builds its intermediate results as arrays. In `((X - q) ** 2).sum(axis=1)`, the part `X - q` makes a full temporary array of the same size as `X`, and so does the squaring. For very large data that means extra memory, and a lot of reading and writing of memory. Programs that are limited by memory speed rather than arithmetic speed (P1.G4) see smaller gains. The in-place forms (`np.multiply(a, b, out=a)`) and processing the data in chunks reduce the temporaries.
+
+`np.vectorize` does **not** make a function fast. Its own documentation says it is provided mainly for convenience and is implemented as a loop. It makes a Python function accept arrays, and the Python function still runs once per element. For speed you need an expression built from NumPy's own functions.
+
+</GoDeeper>
+
+## Elementwise operations and ufuncs
+
+Arithmetic on arrays of the same shape works entry by entry: `a + b`, `a - b`, `a * b`, `a / b`, `a ** 2`. A function that applies to every entry independently is called a **universal function**, or **ufunc**: `np.sqrt`, `np.exp`, `np.log`, `np.abs`, `np.sin`, `np.maximum`. Comparisons are ufuncs too: `a > 0` gives an array of `True` and `False`.
+
+Two operations that beginners mix up:
+
+- `*` is **elementwise**. `np.array([1, 2, 3]) * np.array([10, 20, 30])` is `[10 40 90]`.
+- `@` is the **matrix product** (P1.B6). For two 1D arrays it is the dot product, `[1 2 3] @ [10 20 30]` is `140`.
+
+An array of one shape and an array of another shape can still combine when they are compatible: `W * x` below multiplies every row of `W` by `x`. The rule behind that is broadcasting (P1.B14, P2.3).
+
+Two small tools: `np.maximum(s, 0)` is ReLU applied to a whole array (P4.4), and `np.exp(s)` is $e^{s_i}$ for every entry.
+
+## Indexing and slicing
+
+Indexing an array uses the same ideas as lists, with one comma-separated index per axis. The shape rules (an integer drops an axis, a slice keeps it) are in P1.B14. In short, for `A` of shape `(3, 4)`:
+
+- `A[1, 2]`: one entry, a single number.
+- `A[1]` or `A[1, :]`: row 1, shape `(4,)`.
+- `A[:, 2]`: column 2, shape `(3,)`.
+- `A[0:2, 1:3]`: rows 0 and 1, columns 1 and 2, shape `(2, 2)`.
+- `A[:, ::2]`: every other column, starting at column 0, shape `(3, 2)`.
+- `A[-1, -2:]`: last row, last two columns, shape `(2,)`.
+
+A slice is `start:stop:step`. The start is included, the stop is **excluded**, a negative number counts from the end, and `::-1` reverses. Try it in the widget before the next section: change the two boxes or press an example, and see which cells light up.
+
+<Figure caption="A 3 by 4 array A. In Slice mode, type an index or a slice for the rows and for the columns (such as 0:2, ::2, -1, ::-1) and the selected cells are outlined and filled, with the result and its shape below. In Reduce mode, choose sum, mean, max, min or argmax and an axis: an arrow shows which way the axis collapses, the result sits at the end of each row or column, and a star marks the winning cell for max, min and argmax. Means are rounded to 2 decimals. keepdims keeps the collapsed axis with size 1.">
+<ArrayExplorer client:visible />
+</Figure>
+
+Things to try in the widget:
+
+- Press `A[1]` and then `A[1:2]`. Both pick the same cells. Look at the shape: `(4,)` against `(1, 4)`. An integer drops the axis, a slice keeps it.
+- Press `A[::-1, ::-1]`: the array reversed along both axes.
+- Type `0:10` in the rows box. A slice that runs past the end is cut off silently, but the integer `5` is an error, because there is no row 5.
+- Switch to Reduce and press `axis=0`, then `axis=1`. In both cases the axis you name is the one that disappears. Then switch on `keepdims`.
+
+### Views and copies: the classic bug
+
+A **view** shares memory with the array it came from. A **copy** has its own memory. This decides whether changing one changes the other.
+
+- A **basic slice** (`A[0, :]`, `A[0:2, 1:3]`, `A[:, ::2]`) is a **view**. This is different from Python lists, where a slice is a copy.
+- **Integer-array (fancy) indexing**, such as `A[[0, 2]]`, and **boolean masks**, such as `A[A > 8]`, return **copies**.
+- `.copy()` always makes a copy.
+- But *assigning* through any index writes into the original: `A[A > 8] = 0` changes `A`.
+
+`np.shares_memory(a, b)` says whether two arrays overlap in memory. The cell below shows all four cases.
+
+<CodeRunner client:visible title="Try it: views, copies and the aliasing bug" code={`
+import numpy as np
+
+A = np.arange(12).reshape(3, 4).astype(np.int64)
+print(A)
+print("A[1, 2]     =", A[1, 2])
+print("A[1]        =", A[1])
+print("A[:, 2]     =", A[:, 2])
+print("A[0:2, 1:3] =")
+print(A[0:2, 1:3])
+print("A[:, ::2]   =")
+print(A[:, ::2])
+print("A[-1, -1]   =", A[-1, -1])
+
+s = A[0, :]            # a slice: a VIEW
+s[0] = 100
+print("slice  : A[0, 0] is now", A[0, 0], "| shared:", np.shares_memory(A, s))
+
+c = A[0, :].copy()     # an explicit copy
+c[1] = -5
+print("copy   : A[0, 1] is now", A[0, 1], "| shared:", np.shares_memory(A, c))
+
+f = A[[0, 2]]          # fancy indexing: a COPY
+f[0, 1] = -1
+print("fancy  : A[0, 1] is now", A[0, 1], "| shared:", np.shares_memory(A, f))
+
+m = A[A > 8]           # boolean mask: a COPY
+print("mask   : A[A > 8] =", m, "| shared:", np.shares_memory(A, m))
+
+A[A > 8] = 0           # but assigning through a mask writes into A
+print("after A[A > 8] = 0:")
+print(A)
+`} />
+
+```
+[[ 0  1  2  3]
+ [ 4  5  6  7]
+ [ 8  9 10 11]]
+A[1, 2]     = 6
+A[1]        = [4 5 6 7]
+A[:, 2]     = [ 2  6 10]
+A[0:2, 1:3] =
+[[1 2]
+ [5 6]]
+A[:, ::2]   =
+[[ 0  2]
+ [ 4  6]
+ [ 8 10]]
+A[-1, -1]   = 11
+slice  : A[0, 0] is now 100 | shared: True
+copy   : A[0, 1] is now 1 | shared: False
+fancy  : A[0, 1] is now 1 | shared: False
+mask   : A[A > 8] = [100   9  10  11] | shared: False
+after A[A > 8] = 0:
+[[0 1 2 3]
+ [4 5 6 7]
+ [8 0 0 0]]
+```
+
+<Misconception>
+"`b = a[1:3]` gives me my own array to play with." It gives a *window* onto `a`. Writing `b[0] = 99` also changes `a[1]`. This is the most common NumPy bug: you modify a slice of the training data and quietly change the data. When you want an independent array, write `b = a[1:3].copy()`. Plain assignment `b = a` does not copy at all: both names refer to the same array.
+</Misconception>
+
+## Dtypes and conversion
+
+The dtype fixes how many bytes each number takes and how it behaves (P1.G1 explains the bit layouts). Convert with `astype`, which returns a **new** array: `x.astype(np.float32)`. The dtype matters in four ways.
+
+**Memory.** `float32` takes 4 bytes per number and `float64` takes 8, so one million numbers take 4,000,000 bytes or 8,000,000 bytes. Deep learning usually uses `float32` or smaller (P1.G1, P10.B4). NumPy's own default for floats is `float64`.
+
+**Integers wrap around.** Fixed-width integers do not grow. An `int8` holds $-128$ to $127$, and `127 + 1` wraps to `-128`, as explained in P1.G1. NumPy arrays do this silently; a single NumPy scalar can print an overflow warning, but you should not count on a warning.
+
+**Mixed types are promoted.** `np.array([1, 2, 3]) + 1.5` gives floats. A list that mixes ints and floats becomes a `float64` array.
+
+**Assigning a float into an int array truncates silently.** After `x[0] = 2.9`, an integer array holds `2`. And the in-place `x += 0.5` on an integer array raises an error, because the result cannot be stored back as integers without losing information.
+
+Two Python habits that change meaning here. `/` always gives floats, `//` is floor division, and the mean of an integer array is a float. The cell shows each.
+
+<CodeRunner client:visible title="Try it: dtype surprises" code={`
+import numpy as np
+
+a = np.array([100, 120, 127], dtype=np.int8)
+print("int8 + 1:        ", a + np.int8(1))
+print("as int64, + 1:   ", a.astype(np.int64) + 1)
+
+x = np.array([1, 2, 3], dtype=np.int64)
+print("int / 2:         ", x / 2, "  dtype:", (x / 2).dtype)
+print("int // 2:        ", x // 2)
+x[0] = 2.9
+print("after x[0] = 2.9:", x)
+try:
+    x += 0.5
+except Exception as e:
+    print("x += 0.5 fails with", type(e).__name__)
+
+f64 = np.array([0.1, 0.2, 0.3], dtype=np.float64)
+f32 = f64.astype(np.float32)
+print("float64 bytes:", f64.nbytes, "| float32 bytes:", f32.nbytes)
+print("0.1 + 0.2 == 0.3          :", 0.1 + 0.2 == 0.3)
+print("np.isclose(0.1 + 0.2, 0.3):", np.isclose(0.1 + 0.2, 0.3))
+print("mean of int array [1, 2, 4]:", np.array([1, 2, 4], dtype=np.int64).mean())
+`} />
+
+```
+int8 + 1:         [ 101  121 -128]
+as int64, + 1:    [101 121 128]
+int / 2:          [0.5 1.  1.5]   dtype: float64
+int // 2:         [0 1 1]
+after x[0] = 2.9: [2 2 3]
+x += 0.5 fails with UFuncTypeError
+float64 bytes: 24 | float32 bytes: 12
+0.1 + 0.2 == 0.3          : False
+np.isclose(0.1 + 0.2, 0.3): True
+mean of int array [1, 2, 4]: 2.3333333333333335
+```
+
+### Comparing floats
+
+Floating-point numbers are rounded (P1.G1, P1.G2), so `0.1 + 0.2 == 0.3` is `False`. Compare floats with **`np.isclose(a, b)`**, or `np.allclose(a, b)` for a whole array (one `True` or `False`). By default two numbers count as close when $|a-b|\le \text{atol}+\text{rtol}\cdot|b|$, with `rtol=1e-05` and `atol=1e-08`. The test is not symmetric: `b` is the reference. Near zero only the absolute part helps, so for numbers that are naturally tiny set `atol` yourself. To compare two integer arrays exactly, use `np.array_equal(a, b)`. And remember that `a == b` on arrays gives an array of `True` and `False`, so `if a == b:` raises an error ("truth value of an array is ambiguous").
+
+## Reshaping
+
+`A.reshape(r, c)` gives the same entries, in the same reading order (row by row), cut into a new shape. The total size must stay equal, and one size may be `-1`, which means "work it out": `np.arange(6).reshape(3, -1)` has shape `(3, 2)`. The full rules and the difference between a reshape and a transpose are in P1.B14.
+
+| Write | Result |
+|---|---|
+| `v.reshape(-1, 1)` or `v[:, None]` | a column, `(n, 1)` |
+| `v[None, :]` or `v.reshape(1, -1)` | a row, `(1, n)` |
+| `A.T` | transpose: rows become columns |
+| `A.ravel()` | flat `(size,)`; a view when possible |
+| `A.flatten()` | flat `(size,)`; always a copy |
+| `np.newaxis` | same as `None`, adds an axis of size 1 |
+
+**A `(n,)` array is not a `(n, 1)` array.** A 1D array of 6 numbers has one axis. Subtract it from a column `(6, 1)` and NumPy builds a full `(6, 6)` table (P1.B14 shows the same trap with the mean squared error). When a result has an unexpected shape, print `.shape` first.
+
+`reshape` and `ravel` return views when the memory layout allows it, and copies when it does not (for example `A.T.ravel()` has to copy). Do not rely on it either way: if you need your own data, call `.copy()`.
+
+## Axis operations
+
+A **reduction** takes many numbers and returns fewer: `sum`, `mean`, `max`, `min`, `std`, `prod`, `any`, `all`, and `argmax`/`argmin` (the *position* of the largest or smallest). With no `axis`, a reduction combines every entry into one number. With `axis=k` it combines along axis `k`, and **that axis disappears** from the shape.
+
+For `A` of shape `(3, 4)`:
+
+- `A.sum(axis=0)` adds down each column and gives shape `(4,)`: the row axis (axis 0) collapsed.
+- `A.sum(axis=1)` adds along each row and gives shape `(3,)`: the column axis (axis 1) collapsed.
+- With `keepdims=True` the collapsed axis stays with size 1: `(1, 4)` and `(3, 1)`. The result can then take part in further arithmetic with `A` without any reshaping (P1.B14).
+
+Use the Reduce mode of the widget above to see the arrow. In a data matrix of shape `(N, d)`, rows are examples and columns are features, so:
+
+- `X.mean(axis=0)` has shape `(d,)`: the **mean of each feature** over all examples.
+- `X.sum(axis=1)` has shape `(N,)`: one number **per example**.
+- For scores of shape `(B, K)` (a batch of $B$ examples and $K$ classes), `scores.argmax(axis=1)` has shape `(B,)`: the predicted class of each example.
+
+**Standardizing** the features is a short recipe: subtract each feature's mean and divide by its standard deviation, $z=(x-\mu)/\sigma$. In NumPy: `Z = (X - X.mean(axis=0)) / X.std(axis=0)`. Each column of `Z` then has mean 0 and standard deviation 1.
+
+For higher-dimensional arrays, `axis` can be a tuple (`T.sum(axis=(0, 2))`) and negative values count from the end (`axis=-1` is the last axis), as in P1.B14.
+
+<CodeRunner client:visible title="Try it: axes, reshape, masks and np.where" code={`
+import numpy as np
+
+A = np.array([[3, 1, 4, 1],
+              [5, 9, 2, 6],
+              [8, 3, 7, 0]], dtype=np.int64)
+print("sum, no axis:   ", A.sum())
+print("sum axis=0:     ", A.sum(axis=0), "  shape", A.sum(axis=0).shape)
+print("sum axis=1:     ", A.sum(axis=1), "  shape", A.sum(axis=1).shape)
+print("sum axis=1, keepdims=True:")
+print(A.sum(axis=1, keepdims=True), "  shape", A.sum(axis=1, keepdims=True).shape)
+print("max axis=0:     ", A.max(axis=0))
+print("argmax axis=1:  ", A.argmax(axis=1))
+print("mean axis=0:    ", A.mean(axis=0).round(2))
+
+# a data matrix: 4 examples (rows) by 3 features (columns)
+X = np.array([[1., 10., 100.],
+              [2., 20., 200.],
+              [3., 30., 300.],
+              [4., 40., 400.]])
+mu = X.mean(axis=0)
+sd = X.std(axis=0)
+Z = (X - mu) / sd
+print("feature means:        ", mu)
+print("standardized column 0:", Z[:, 0].round(3))
+print("standardized means:   ", Z.mean(axis=0).round(6))
+
+# reshape and the (n,) trap
+v = np.arange(6)
+print(v.reshape(2, 3).tolist(), v.reshape(3, -1).shape, v.reshape(-1, 1).shape)
+print("(n,) vs (n,1) vs (1,n):", v.shape, v[:, None].shape, v[None, :].shape)
+
+# masks and where
+s = np.array([-2., 0.5, 3., -0.1])
+print("mask:", s > 0, "| count:", (s > 0).sum())
+print("relu via where:", np.where(s > 0, s, 0.0))
+print("np.where, one argument:", np.where(s > 0))
+print("both conditions:", (s > 0) & (s < 1))
+`} />
+
+```
+sum, no axis:    49
+sum axis=0:      [16 13 13  7]   shape (4,)
+sum axis=1:      [ 9 22 18]   shape (3,)
+sum axis=1, keepdims=True:
+[[ 9]
+ [22]
+ [18]]   shape (3, 1)
+max axis=0:      [8 9 7 6]
+argmax axis=1:   [2 1 0]
+mean axis=0:     [5.33 4.33 4.33 2.33]
+feature means:         [  2.5  25.  250. ]
+standardized column 0: [-1.342 -0.447  0.447  1.342]
+standardized means:    [0. 0. 0.]
+[[0, 1, 2], [3, 4, 5]] (3, 2) (6, 1)
+(n,) vs (n,1) vs (1,n): (6,) (6, 1) (1, 6)
+mask: [False  True  True False] | count: 2
+relu via where: [0.  0.5 3.  0. ]
+np.where, one argument: (array([1, 2]),)
+both conditions: [False  True False False]
+```
+
+## Boolean masks and np.where
+
+A comparison gives an array of `True` and `False`, the **mask**. Use it three ways:
+
+- **Select**: `s[s > 0]` keeps the entries where the mask is `True` (a copy, shape `(count,)`).
+- **Assign**: `s[s < 0] = 0` sets those entries to 0 in place (this one writes into `s`).
+- **Count**: `(s > 0).sum()` counts the `True` values (`True` counts as 1), and `(s > 0).mean()` is the fraction. The accuracy of a classifier is `(pred == y).mean()`.
+
+To combine masks use `&` (and), `|` (or) and `~` (not), **with parentheses around each comparison**: `(s > 0) & (s < 1)`. The words `and`, `or` and `not` do not work on arrays, and without the parentheses the `&` binds more tightly than the comparison and the expression fails.
+
+`np.where(cond, a, b)` builds a new array that takes `a` where `cond` is true and `b` elsewhere: `np.where(s > 0, s, 0.0)` is a ReLU. With only the condition, `np.where(cond)` returns the **positions** of the true entries (as a tuple with one array per axis). `mask.any()` and `mask.all()` ask "is any / is every entry true".
+
+## Matrix product, stacking, sorting
+
+**Matrix product.** `A @ B` multiplies matrices, with the shape rule `(m, n) @ (n, p)` giving `(m, p)` (P1.B6). With a vector, `W @ x` of shapes `(2, 3)` and `(3,)` gives `(2,)`. Two 1D arrays give a single number, their dot product. Compare `W * x`, which is *not* a product of matrices but an entry-by-entry multiplication in which the row `x` is repeated for each row of `W`.
+
+**Joining arrays.** `np.concatenate([a, b], axis=0)` joins along an **existing** axis. `np.stack([a, b], axis=0)` joins along a **new** axis, so two arrays of shape `(3,)` give `(2, 3)`, or `(3, 2)` with `axis=1`. `np.vstack` and `np.hstack` are shorthand for stacking rows or columns. The new axis in `stack` is the same idea as the batch axis: a batch of $B$ examples of shape `(d,)` is a stack with shape `(B, d)`.
+
+**Sorting.** `np.sort(s)` returns a sorted **copy**. `s.sort()` sorts **in place** and returns `None`. `np.argsort(s)` returns the **positions** that would sort the array, which is how you rank things: `np.argsort(s)[::-1][:k]` gives the positions of the $k$ largest values. (`argsort` is not stable by default; pass `kind="stable"` if equal values must keep their order.)
+
+<CodeRunner client:visible title="Try it: stack, @, sort and argsort" code={`
+import numpy as np
+
+a = np.array([1, 2, 3], dtype=np.int64)
+b = np.array([10, 20, 30], dtype=np.int64)
+print("concatenate:", np.concatenate([a, b]))
+M = np.stack([a, b])
+print("stack axis=0:", M.shape)
+print(M)
+print("stack axis=1:", np.stack([a, b], axis=1).shape)
+print(np.stack([a, b], axis=1))
+print("vstack:")
+print(np.vstack([M, [7, 8, 9]]))
+
+W = np.array([[1, 0, 2], [0, 1, 3]], dtype=np.int64)    # shape (2, 3)
+x = np.array([4, 5, 6], dtype=np.int64)                 # shape (3,)
+print("W * x   (elementwise):")
+print(W * x)
+print("W @ x   (matrix-vector):", W @ x)
+print("a @ b   (dot product):  ", a @ b, "| a * b:", a * b)
+
+s = np.array([30, 10, 20, 40])
+print("np.sort(s):", np.sort(s), "| s is still", s)
+print("argsort(s):", np.argsort(s))
+print("indices of the 2 largest:", np.argsort(s)[::-1][:2])
+s.sort()
+print("after s.sort() (in place):", s)
+
+print("allclose:", np.allclose([0.1 + 0.2, 1.0], [0.3, 1.0]))
+print("a == b gives an array:", np.array([1, 2]) == np.array([1, 3]))
+print("np.array_equal:", np.array_equal([1, 2], [1, 3]))
+`} />
+
+```
+concatenate: [ 1  2  3 10 20 30]
+stack axis=0: (2, 3)
+[[ 1  2  3]
+ [10 20 30]]
+stack axis=1: (3, 2)
+[[ 1 10]
+ [ 2 20]
+ [ 3 30]]
+vstack:
+[[ 1  2  3]
+ [10 20 30]
+ [ 7  8  9]]
+W * x   (elementwise):
+[[ 4  0 12]
+ [ 0  5 18]]
+W @ x   (matrix-vector): [16 23]
+a @ b   (dot product):   140 | a * b: [10 40 90]
+np.sort(s): [10 20 30 40] | s is still [30 10 20 40]
+argsort(s): [1 2 0 3]
+indices of the 2 largest: [3 0]
+after s.sort() (in place): [10 20 30 40]
+allclose: True
+a == b gives an array: [ True False]
+np.array_equal: False
+```
+
+<GoDeeper title="Top k without sorting everything, and einsum">
+
+To find the $k$ largest of $n$ values you do not need to sort all of them. `np.argpartition(s, -k)[-k:]` puts the $k$ largest positions at the end (in no particular order) with less work than a full sort when $n$ is large. Then sort just those $k$ if you need the order.
+
+`np.einsum` writes sums over repeated indices directly, for example `np.einsum('ij,j->i', W, x)` is `W @ x`. It is the subject of P2.3.
+
+</GoDeeper>
+
+## Common bugs and their fixes
+
+- `b = a[1:3]; b[0] = 99`: also changes `a` (a view). Fix: `b = a[1:3].copy()`.
+- `b = a` then change `b`: same array, one object with two names. Fix: `b = a.copy()`.
+- `x[0] = 2.9` on an int array: stores `2`, silently. Fix: make the array float, or `astype(float)`.
+- `x += 0.5` on an int array: `UFuncTypeError`. Fix: `x = x + 0.5` (new float array).
+- `np.arange(1, 1.3, 0.1)`: the stop value is included. Fix: `np.linspace(1, 1.3, 4)`.
+- `a == b` on float arrays: exact comparison of rounded numbers. Fix: `np.allclose(a, b)`.
+- `if a == b:` on arrays: error: truth value is ambiguous. Fix: `np.array_equal(a, b)` or `.all()`.
+- `s > 0 & s < 1`: wrong precedence, error. Fix: `(s > 0) & (s < 1)`.
+- `(n,)` minus `(n, 1)`: an `(n, n)` table, no error. Fix: print the shapes; `reshape` one of them.
+- `int8` arithmetic near 127: wraps to a negative number. Fix: use a wider dtype.
+- `a * b` for matrices: elementwise, not a matrix product. Fix: `a @ b`.
+- Python's `sum(x)` on a big array: slow (a Python loop over entries). Fix: `x.sum()` or `np.sum(x)`.
+- `np.sort(s)` expecting `s` sorted: `s` is unchanged; it returns a copy. Fix: `s = np.sort(s)` or `s.sort()`.
+- `for v in arr:` in a hot loop: slow. Fix: an array expression.
+
+## Questions interviewers like
+
+- **Why is NumPy faster than a Python loop?** One call runs a compiled loop over numbers packed in memory, so the Python interpreter does not do work for each element. The Big-O is the same; the constant is smaller.
+- **View or copy?** Basic slices (and `reshape`, `ravel`, `.T` when possible) are views. Fancy indexing, boolean masks, `flatten` and `.copy()` are copies.
+- **What is the shape after `X.sum(axis=0)` for `(N, d)`?** `(d,)`. The named axis disappears.
+- **What is the difference between `np.dot`, `*` and `@`?** `*` is elementwise; `@` is the matrix product; `np.dot` matches `@` for 1D and 2D arrays and differs for higher dimensions.
+- **How do you stack two arrays into a batch?** `np.stack([a, b])` makes a new axis, `np.concatenate` uses an existing one.
+- **Why does `0.1 + 0.2 == 0.3` fail?** Floats are stored rounded; use `np.isclose`.
+
+<Depth>
+<Tab name="Intuition">
+
+A NumPy array is a labelled block of identical numbers. Because the numbers are alike and sit side by side, one operation can be pushed over all of them in a tight compiled loop. So think in whole arrays: "the mean of each column", "the squares of all entries", "where this is positive". Slices are windows onto the same block; masks and index lists make new blocks; the axis you name in a reduction is the one that gets squeezed away.
+
+</Tab>
+<Tab name="Math">
+
+The sum of squares is $\sum_{i=1}^n x_i^2=\mathbf{x}\cdot\mathbf{x}$, which is `x @ x` in code. A reduction along an axis is a sum over one index: for $\mathbf{A}\in\mathbb{R}^{m\times n}$, `A.sum(axis=0)` is $s_j=\sum_i A_{ij}$ and `A.sum(axis=1)` is $t_i=\sum_j A_{ij}$. The mean of each feature of a data matrix $\mathbf{X}\in\mathbb{R}^{N\times d}$ is $\mu_j=\frac1N\sum_i X_{ij}$, and standardizing gives $Z_{ij}=(X_{ij}-\mu_j)/\sigma_j$. Memory is `size * itemsize`: $12\times8=96$ bytes for a `(3, 4)` `float64` or `int64` array. The loop and the vectorized sum of squares are both $O(n)$.
+
+</Tab>
+<Tab name="Code">
+
+```python
+import numpy as np
+X = np.random.default_rng(0).random((100, 5))   # 100 examples, 5 features
+Z = (X - X.mean(axis=0)) / X.std(axis=0)        # standardize each feature
+mask = X[:, 0] > 0.5                            # boolean mask over examples
+print(X[mask].shape, mask.mean())               # the kept rows (a copy), fraction kept
+dist = np.sqrt(((X - X[0]) ** 2).sum(axis=1))   # distance of every example to example 0
+nearest = np.argsort(dist)[1:4]                 # three nearest (skipping itself)
+```
+
+</Tab>
+</Depth>
+
+<Misconception>
+"Vectorized code is always faster." A NumPy call inside a Python loop is not vectorized, and a tiny array can be slower in NumPy than in plain Python because each call has a fixed cost. The gain comes from handing NumPy a whole, reasonably large array in one call.
+</Misconception>
+
+<Misconception>
+"A NumPy array is just a Python list with more functions." A list holds pointers to separate objects of any types. An array holds packed numbers of one dtype. That is why `[1, 2, 3] * 2` repeats the list, while `np.array([1, 2, 3]) * 2` doubles each entry, and why slicing a list copies but slicing an array gives a view.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'Why is `(x * x).sum()` on a large NumPy array usually much faster than a Python `for` loop that adds up `v * v`?',
+    options: [
+      'NumPy runs one compiled loop over numbers stored side by side, so Python does not do bookkeeping for every element',
+      'NumPy does fewer arithmetic operations, because it skips most of the multiplications',
+      'NumPy uses an algorithm with a smaller Big-O, so the growth with $n$ is different',
+      'NumPy always runs on a GPU, which the Python loop cannot use',
+    ],
+    answer: 0,
+    explain: 'Both versions do about $n$ multiplications and $n$ additions, so the Big-O is the same and no operations are skipped. The speed comes from a smaller constant: one compiled loop over packed numbers instead of interpreter work per element. NumPy runs on the CPU by default, not on a GPU.',
+  },
+  {
+    q: 'With `a = np.arange(5)`, you run `b = a[1:3]` and then `b[0] = 99`. What is `a` afterwards?',
+    options: [
+      '`[0 99 2 3 4]`, because a basic slice is a view that shares memory with `a`',
+      '`[0 1 2 3 4]`, because slicing makes a copy, as it does for a Python list',
+      'An error is raised, because a slice cannot be assigned to',
+      '`[99 1 2 3 4]`, because the slice starts again at position 0',
+    ],
+    answer: 0,
+    explain: 'A basic slice of an array shares memory with the original, so `b[0]` is the same memory as `a[1]`. Lists behave differently, which is where the copy belief comes from. Assigning to a slice is allowed. The slice `b` starts at the original position 1, so position 0 of `a` is not touched.',
+  },
+  {
+    q: 'For `A` of shape `(3, 4)`, what is the shape of `A.sum(axis=0)`?',
+    options: ['`(4,)`', '`(3,)`', '`(1, 4)`', '`()` (a single number)'],
+    answer: 0,
+    explain: 'The axis you name disappears. Axis 0 has length 3, so it collapses and the 4 column sums remain: shape `(4,)`. The shape `(3,)` is what `axis=1` gives. The shape `(1, 4)` appears only with `keepdims=True`. A single number comes from `A.sum()` with no axis.',
+  },
+  {
+    q: 'Which of these returns a copy of part of `A` rather than a view?',
+    options: ['`A[A > 8]`, a boolean mask', '`A[1:3]`, a slice of rows', '`A[:, 0]`, a column', '`A.T`, the transpose'],
+    answer: 0,
+    explain: 'Boolean masks (and integer-array indexing) build a new array with copied values. A slice of rows, a column slice and the transpose are all views of the same memory.',
+  },
+  {
+    q: 'What does `np.array([1, 2, 3], dtype=np.int64) // 2` return?',
+    options: ['`[0 1 1]`', '`[0.5 1. 1.5]`', '`[1 1 2]`', 'An error, because integer arrays cannot be divided'],
+    answer: 0,
+    explain: 'The operator `//` is floor division, so 1, 2 and 3 divided by 2 give 0, 1 and 1. The result with decimals `[0.5 1. 1.5]` is what `/` gives. Rounding to nearest would give `[1 1 2]`, but `//` rounds down. Dividing integer arrays is allowed.',
+  },
+  {
+    q: 'In NumPy, `np.array([127], dtype=np.int8) + np.int8(1)` gives `[-128]`. What does this show?',
+    options: [
+      'Fixed-width integers wrap around when the result does not fit',
+      'NumPy has a bug that returns the wrong sum',
+      'The sum was computed in floating point and then rounded',
+      'int8 arrays store the sign in a separate array, which was reset',
+    ],
+    answer: 0,
+    explain: 'An 8-bit integer holds $-128$ to $127$, so $127+1$ does not fit and wraps to $-128$ (P1.G1). It is the defined behaviour of the dtype, not a bug. No floating point is involved, and the sign is part of the 8 bits.',
+  },
+]} />
+
+## Exercises
+
+1. An array has shape `(5, 4, 3)` and dtype `float32`. What are its `ndim`, `size` and `nbytes`? <Answer>`ndim` is 3, `size` is $5\cdot4\cdot3=60$, and `nbytes` is $60\cdot4=240$ bytes (4 bytes per `float32`).</Answer>
+2. What does `np.arange(2, 11, 3)` return, and what does `np.linspace(0, 1, 5)` return? <Answer>`[2 5 8]` (the next value, 8 + 3 = 11, equals the stop, which is excluded) and `[0.   0.25 0.5  0.75 1.  ]` (five points, both ends included).</Answer>
+3. With `B = np.arange(12).reshape(3, 4)`, what is `B[1:, ::2]` and what is its shape? <Answer>`[[ 4  6] [ 8 10]]`, shape `(2, 2)`: rows 1 and 2, columns 0 and 2.</Answer>
+4. A data array `X` has shape `(100, 5)`: 100 examples and 5 features. Give the code and the shape for (a) the mean of each feature and (b) the same with `keepdims`. <Answer>(a) `X.mean(axis=0)`, shape `(5,)`. (b) `X.mean(axis=0, keepdims=True)`, shape `(1, 5)`. The axis you name (axis 0, the examples) is the one that goes away.</Answer>
+5. A batch of scores has shape `(2, 3)`: `L = np.array([[2.0, 0.5, 0.1], [0.2, 0.3, 1.5]])`. Which class does the model predict for each example, and what is each winning score? <Answer>`L.argmax(axis=1)` gives `[0 2]` and `L.max(axis=1)` gives `[2.  1.5]`.</Answer>
+6. Write the ReLU of `s = np.array([-2., 0.5, 3., -0.1])` two ways, and count the positive entries. <Answer>`np.maximum(s, 0)` and `np.where(s > 0, s, 0.0)` both give `[0.  0.5 3.  0. ]`. The count is `(s > 0).sum()`, which is 2.</Answer>
+7. With `x = np.array([3., 4.])`, write the length $\sqrt{x_1^2+x_2^2}$ without a loop in two ways. <Answer>`np.sqrt((x * x).sum())` and `np.sqrt(x @ x)`, both 5.0.</Answer>
+8. `a = np.array([100], dtype=np.int8)`. What is `a * 2`, and how do you get 200? <Answer>`[-56]`, because 200 does not fit in an `int8` and wraps ($200-256=-56$). Use a wider type: `a.astype(np.int64) * 2` gives `[200]`.</Answer>
+9. Your code does `if pred == y:` with two arrays and fails with "truth value of an array is ambiguous". Give two ways to fix it, depending on what you mean. <Answer>If you mean "every entry matches", use `(pred == y).all()` or `np.array_equal(pred, y)`. If you want the fraction of matches (the accuracy), use `(pred == y).mean()`. For float arrays that should match approximately, use `np.allclose(pred, y)`.</Answer>
+
+**Next:** P2.3 gives the broadcasting rule and `einsum` the full treatment; P2.4 plots arrays with Matplotlib; P2.6 shows that PyTorch tensors work the same way, with gradients and GPUs added.
