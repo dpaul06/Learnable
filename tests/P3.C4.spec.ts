@@ -69,6 +69,13 @@ test('P3.C4: the widget draws the stored layout and the lesson claims hold', asy
   expect(await num(t(w, 'tsne-groups'))).toBe(11);
   const y2 = layout(F, 'clusters', 0, 0);
   expect(parseFloat((await pts.first().getAttribute('cx'))!)).toBeCloseTo(50 + 46 * y2[0][0], 3);
+  // perplexity 100, run A: four groups, one cluster has split; gaps 0.58, 1.21, 1.21
+  await setP(w, 5);
+  expect(await num(t(w, 'tsne-groups'))).toBe(4);
+  await expect(t(w, 'tsne-status')).toContainText('4 groups: one cluster has split');
+  expect(await num(t(w, 'tsne-map-dist-0'))).toBeCloseTo(0.58, 2);
+  expect(await num(t(w, 'tsne-map-dist-1'))).toBeCloseTo(1.21, 2);
+  await setP(w, 0);
   // run B moves the points
   await t(w, 'tsne-seed-1').click();
   const y3 = layout(F, 'clusters', 0, 1);

@@ -37,7 +37,8 @@
     }
     if (groups > 4) return `The data hold 3 clusters, but at perplexity ${perp} the map breaks them into ${groups} pieces.`;
     if (groups === 3) return `Three groups, as in the data. Now compare the sizes and distances below with the true ones before trusting anything else about the picture.`;
-    return `Perplexity ${perp} is large compared with the smallest cluster (40 points), so clusters begin to blend.`;
+    if (groups === 4) return `The data hold 3 clusters, but at perplexity ${perp} the map shows 4 groups: one cluster has split.`;
+    return `The map shows ${groups} groups.`;
   });
   const plotLabel = $derived(`t-SNE map of ${pts.length} made-up points, ${isClusters ? 'three true clusters shown by marker shape' : 'pure noise'}, perplexity ${perp}, run ${seed === 0 ? 'A' : 'B'}. The map shows ${groups} separate groups.`);
 </script>
