@@ -62,10 +62,10 @@ export const SCENARIOS: Scenario[] = [
       'The labels of the test rows helped choose the features. With so many measurements and so few rows, some look related to the label by chance, and the test rows then appear to confirm them. The choice must use the training rows only.',
   },
   {
-    id: 'cv-pipeline',
-    text: 'Goal: compare two models. A scaler and a model are put in one pipeline and cross-validated. In each round the scaler is fitted on the training folds only, and the held-out fold is scaled with those numbers.',
-    answer: 'none',
+    id: 'days-since-payment',
+    text: 'Goal: predict when a loan is made whether it will default. One feature is “days since last payment”, computed from a snapshot of the loan table taken after each loan had defaulted or been repaid.',
+    answer: 'target',
     explain:
-      'Each round fits every learned step on its own training folds and only applies it to the held-out fold, so nothing from the held-out fold reaches training. This is what a pipeline inside cross-validation is for.',
+      'The snapshot was taken after the outcome, so for a defaulted loan the feature already reflects the missed payments. When a loan is made there are no payments yet. Computing the feature from the table as it was on the decision date would be fine.',
   },
 ];

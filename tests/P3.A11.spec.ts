@@ -47,8 +47,8 @@ test('P3.A11: the scaling functions equal the NumPy values of the lesson', () =>
 test('P3.A11: the puzzles have defensible, balanced answers', () => {
   expect(SCENARIOS.length).toBe(8);
   const count = (k: string) => SCENARIOS.filter((s) => s.answer === k).length;
-  expect(count('none')).toBe(3);
-  expect(count('target')).toBe(1);
+  expect(count('none')).toBe(2);
+  expect(count('target')).toBe(2);
   expect(count('contam')).toBe(3);
   expect(count('time')).toBe(1);
   expect(KINDS.length).toBe(4);
