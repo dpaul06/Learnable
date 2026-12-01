@@ -1,0 +1,566 @@
+---
+id: P2.3
+title: NumPy broadcasting and einsum
+description: Use broadcasting for the jobs you meet in real ML code (standardising columns, normalising rows, distance tables, one-hot labels, masks), catch the silent shape bugs, and learn einsum, the notation that names every axis so a dot product, a matrix product and attention scores all look alike.
+minutes: 40
+difficulty: 2
+prerequisites: [P1.A3, P1.B14, P2.2]
+objectives:
+  - Write the standard broadcasting patterns without loops (centre and standardise columns, normalise rows with `keepdims`, add a bias to a batch, build outer and difference tables with `[:, None]`, one-hot encode by comparison, build masks)
+  - Compute all pairwise squared distances two ways, say how much memory the broadcast version needs, and explain why the faster formula can give small negative numbers
+  - Find a silent shape bug by printing and asserting shapes, and read the error message when a broadcast fails
+  - Read and write `np.einsum` specs (letters name axes, a repeated letter is summed, the letters after `->` are kept), including implicit mode, batched matrix products and attention scores
+summary:
+  - "Broadcasting jobs you will write again and again: `X - X.mean(axis=0)` centres columns, `/ X.std(axis=0)` standardises them, `X / norm(X, axis=1, keepdims=True)` normalises rows, `Z + b` adds a bias to every example, `a[:, None] - b[None, :]` builds a table of all pairs, `labels[:, None] == np.arange(k)` one-hot encodes, and `np.arange(n)[None, :] < lengths[:, None]` builds a padding mask."
+  - "All pairwise squared distances between `(n, d)` and `(m, d)` points: the broadcast version builds an `(n, m, d)` array of differences, so memory grows like $nmd$. The formula $\\lVert a\\rVert^2 + \\lVert b\\rVert^2 - 2\\,a\\cdot b$ needs only `(n, m)` arrays and one matrix product, but rounding can leave tiny negative values: clip with `np.maximum(D, 0)` before a square root."
+  - "A broadcast that succeeds is not a broadcast that is right. `(n, 1)` against `(n,)` gives `(n, n)` with no error. Print `.shape`, assert shapes where two arrays meet, and use `np.broadcast_shapes` to check a pair of shapes without making any data."
+  - "`np.einsum` names every axis with a letter. A letter that appears on the input side but not after `->` is summed over; the letters after `->` are kept. This is the sum $\\sum_k A_{ik}B_{kj}$ written as `'ik,kj->ij'`. Letters are only names: `'ij,jk->ik'` is the same product."
+  - "Without `->` (implicit mode) the output keeps the letters that appear exactly **once**, sorted alphabetically, so `'ba'` is a transpose. Write `->` yourself unless you want that rule."
+  - "Batched matrix product `'bik,bkj->bij'` and attention scores `'bqd,bkd->bqk'` are the same idea: keep the batch letter, sum the shared letter. Plain `einsum` can be much slower than `@` on big matrices; `optimize=True` lets NumPy pick a better order, but when a shape matches `@`, `@` is the usual choice."
+whyItMatters:
+  summary: "Real model code is mostly array expressions over batches, and two tools make them short and checkable: broadcasting (so no Python loops over examples) and einsum (so every axis has a name and every shape can be read off the line)."
+  uses:
+    - text: "Adding the bias vector to a whole batch, centring and standardising features, and normalising rows are all broadcasting one-liners."
+      lesson: P4.5
+    - text: "Distance-based methods such as k-nearest neighbours compute the distance from every query to every training point, and the pairwise-distance pattern is how that is done without loops."
+      lesson: P3.B1
+    - text: "Attention scores are one einsum, batch and token axes kept and the feature axis summed, and padding and causal masks are broadcast comparisons."
+      lesson: P7.3
+    - text: "Normalisation layers are written as a mean and a variance over chosen axes with `keepdims=True`, so that the result broadcasts back."
+      lesson: P4.19
+reviewed: 2026-12-01
+---
+import EinsumVisualizer from '../../../../widgets/tools/EinsumVisualizer.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+You have 3 points on a map and 2 shops. You want the table of squared distances: 3 rows, 2 columns, no `for` loop. And later you want the scores that say how well each of 5 queries matches each of 6 keys, for a whole batch at once, written in one short line that you can check by reading it.
+
+Both jobs are the same kind of problem: combine arrays so that every row meets every column, and keep track of which axis is which. P1.B14 taught the **rule** for broadcasting and P2.2 taught arrays and axis operations. This lesson is the **practice**: the patterns that real ML code is full of, the bugs that go with them, and `einsum`, a notation that writes axes by name. (P1.A3 promised it: `np.einsum('i,i->', a, b)` is $\sum_i a_i b_i$. You will see why.)
+
+## Broadcasting in one paragraph
+
+To combine two arrays of different shapes, NumPy aligns the shapes **from the right**, treats a missing leading axis as size 1, and requires each pair of sizes to be **equal or one of them 1**; a size of 1 is stretched to match. Otherwise it raises a `ValueError`. A row `(n,)` therefore acts like `(1, n)`, a column must be written `(n, 1)`, and no data is copied for the stretching. If any of that is not fresh, P1.B14 has the rule with a visualiser and shape puzzles. From here on we use it.
+
+## Patterns you will write again and again
+
+Every pattern below is one line, has no loop, and is checked by the shapes. The running data is a small table `X` of shape `(4, 3)`: 4 people, 3 features (height in cm, weight in kg, age in years).
+
+### Centre and standardise the columns
+
+The mean of each column is `X.mean(axis=0)`, shape `(3,)` (the axis you name disappears; P2.2). Subtracting it from `X` of shape `(4, 3)` aligns `(4, 3)` with `(3,)`: the vector is treated as one row and subtracted from every row.
+
+For the data in the code below, the column means are $(171.25,\ 67.5,\ 32.5)$ and the column standard deviations are about $(7.395,\ 9.014,\ 5.590)$. Dividing the centred data by them gives **standardised** columns: mean 0 and standard deviation 1 in each column. The first person becomes about $(-0.169, -0.277, -0.447)$.
+
+```python
+# centre: every column now has mean 0
+Xc = X - X.mean(axis=0)
+# standardise: every column now has std 1
+Z = Xc / X.std(axis=0)
+```
+
+Why do this? Features measured in different units (centimetres, kilograms, years) have very different sizes, and many methods behave badly when one feature is simply bigger than another (P3.C3 for PCA, P1.F3 for gradient descent). Two cautions. NumPy's `std` divides by $N$ by default (`ddof=0`), while many statistics tools divide by $N-1$, so state which you mean. And a **constant column** has standard deviation 0, so you divide $0/0$ and get `nan`; the usual fix is to divide by `std + eps` with a tiny `eps` such as `1e-8`. When you standardise a test set, reuse the mean and standard deviation of the **training** set (P3.A11 explains why).
+
+### Normalise each row, and why `keepdims` is not optional
+
+To make each row have length 1 you divide each row by its own norm. The norms come out as a flat vector of shape `(3,)` for a `(3, 2)` matrix, but you need them as a **column** `(3, 1)` so that each one is stretched across its row:
+
+```python
+# shape (3, 1), not (3,)
+norms = np.linalg.norm(R, axis=1, keepdims=True)
+unit_rows = R / norms
+```
+
+For `R = [[3, 4], [6, 8], [1, 0]]` the norms are $5, 10, 1$ and every row becomes $(0.6, 0.8)$ or $(1, 0)$. Without `keepdims=True` the norms have shape `(3,)`, which is aligned with the **last** axis of size 2: the shapes `(3, 2)` and `(3,)` clash and NumPy raises an error. That is the lucky case. For a **square** matrix the clash does not happen, the division goes the wrong way, and nothing warns you (P1.B14 shows it with row sums). The habit: when a reduction will be combined with the original array, use `keepdims=True`.
+
+### Add a bias to a whole batch
+
+A layer's output for a batch is `Z` of shape `(B, h)` (batch size $B$, $h$ outputs), and its bias is `b` of shape `(h,)`. `Z + b` adds the bias to every example. The mirror image, one number **per example** (say a weight for each row), needs a column: `w[:, None] * Z` with `w` of shape `(B,)`.
+
+### Tables of all pairs: outer products and differences
+
+To combine every entry of `a` with every entry of `b`, make one of them a column and the other a row. For `v = [1, 2, 4]`:
+
+```python
+# (3, 1) and (1, 3) -> (3, 3): every difference
+v[:, None] - v[None, :]
+# the outer product: every product
+v[:, None] * v[None, :]
+```
+
+The difference table is $\begin{pmatrix}0&-1&-3\\1&0&-2\\3&2&0\end{pmatrix}$ and the product table is $\begin{pmatrix}1&2&4\\2&4&8\\4&8&16\end{pmatrix}$. Both arrays are stretched, which is a case where that is exactly what you want (P1.B14 showed the same stretching as a bug when it is not what you meant). `None` and `np.newaxis` are the same thing.
+
+### One-hot encoding by comparison
+
+A class label is an integer such as 2. A **one-hot** vector for 3 classes is $(0, 0, 1)$ (P6.1). To turn a whole array of labels into one-hot rows, compare a column of labels with a row of class numbers:
+
+```python
+labels = np.array([2, 0, 1, 2])
+# (4, 1) == (3,) -> (4, 3)
+onehot = (labels[:, None] == np.arange(3)).astype(float)
+```
+
+Row $i$ is 1 in the column that equals `labels[i]` and 0 elsewhere, and every row sums to 1. Do not write `labels == np.arange(3)`: that compares `labels[i]` with class number $i$ one by one. If the two lengths differ it raises an error, and if they happen to be equal it silently returns a meaningless array of `True` and `False`.
+
+### Masks
+
+A **mask** is an array of `True` and `False` with the same shape as the data (or a shape that broadcasts to it) that says which entries to use. Two masks appear in language models (P7.8).
+
+A **padding mask**: sequences in a batch have different lengths and are padded to a common length $T$. If `lengths = [2, 3]` and $T=3$, then `np.arange(3)[None, :] < lengths[:, None]` compares a row `(1, 3)` with a column `(2, 1)` and gives the `(2, 3)` mask `[[True, True, False], [True, True, True]]`: position $t$ is real if $t$ is less than the length.
+
+A **causal mask**: token $t$ may look only at tokens $s \le t$. With `i = np.arange(T)`, `i[:, None] >= i[None, :]` is a `(T, T)` array that is `True` on and below the diagonal (the lower triangle).
+
+Masks are used by `np.where(mask, scores, -np.inf)`: the masked entries become $-\infty$, so after the softmax they get weight exactly 0 and the others still add to 1. If every entry of a row is masked, the row's maximum is $-\infty$, $-\infty-(-\infty)$ is `nan`, and the whole row becomes `nan`; keep at least one unmasked entry per row. For the scores $(2.0, 1.0, 0.5)$ with the last position masked, the weights are about $(0.731, 0.269, 0)$. The softmax itself is written with `keepdims=True` (P1.G2 shows the stable form). One more use: the mean of only the entries that pass a condition is `(x * mask).sum() / mask.sum()`; for `x = [3, 1, 4, 1, 5]` and `x > 1` it is $(3+4+5)/3 = 4$.
+
+<CodeRunner client:visible title="Try it: the patterns, with their shapes" code={`
+import numpy as np
+
+X = np.array([[170., 65., 30.],
+              [160., 55., 25.],
+              [180., 80., 40.],
+              [175., 70., 35.]])          # (4, 3): 4 people, 3 features
+print("X.shape:", X.shape)
+
+mu = X.mean(axis=0)
+sd = X.std(axis=0)
+print("mean:", mu, mu.shape)
+print("std :", sd.round(3))
+Z = (X - mu) / sd
+print("standardized:\\n", Z.round(3))
+print("column means ~0:", Z.mean(axis=0).round(6), " column stds:", Z.std(axis=0).round(6))
+
+# a constant column divides 0 by 0
+Xc = np.column_stack([X, np.ones(4)])
+with np.errstate(all="ignore"):
+    print("constant column ->", ((Xc - Xc.mean(0)) / Xc.std(0))[:, 3])
+print("with eps        ->", ((Xc - Xc.mean(0)) / (Xc.std(0) + 1e-8))[:, 3])
+
+# normalise rows: the norms must be a column
+R = np.array([[3., 4.], [6., 8.], [1., 0.]])
+norms = np.linalg.norm(R, axis=1, keepdims=True)
+print("norms.shape:", norms.shape)
+print("unit rows:\\n", R / norms)
+try:
+    R / np.linalg.norm(R, axis=1)
+except ValueError as e:
+    print("without keepdims -> ValueError:", e)
+
+# a bias for the whole batch
+Zb = np.array([[1., 2., 3.], [4., 5., 6.]])
+b = np.array([10., 20., 30.])
+print("Z + b:\\n", Zb + b)
+
+# tables of all pairs
+v = np.array([1, 2, 4])
+print("differences:\\n", v[:, None] - v[None, :])
+print("products:\\n", v[:, None] * v[None, :])
+
+# one-hot by comparison
+labels = np.array([2, 0, 1, 2])
+onehot = (labels[:, None] == np.arange(3)).astype(float)
+print("one-hot:\\n", onehot, onehot.shape, "row sums", onehot.sum(axis=1))
+
+# masks
+scores = np.array([[2.0, 1.0, 0.5], [0.1, 0.2, 0.3]])
+lens = np.array([2, 3])
+mask = np.arange(3)[None, :] < lens[:, None]
+print("padding mask:\\n", mask)
+masked = np.where(mask, scores, -np.inf)
+e = np.exp(masked - masked.max(axis=1, keepdims=True))
+w = e / e.sum(axis=1, keepdims=True)
+print("weights:\\n", w.round(3), "row sums", w.sum(axis=1))
+i = np.arange(4)
+print("causal mask:\\n", (i[:, None] >= i[None, :]).astype(int))
+x = np.array([3., 1., 4., 1., 5.])
+print("mean of entries above 1:", (x * (x > 1)).sum() / (x > 1).sum())
+`} />
+
+## All pairwise distances
+
+Given $n$ points in `A` (shape `(n, d)`) and $m$ points in `B` (shape `(m, d)`), the squared distance between point $i$ of `A` and point $j$ of `B` is $D_{ij}=\sum_k (A_{ik}-B_{jk})^2$. All $nm$ of them are used by k-nearest neighbours (P3.B1) and k-means (P3.C1). There are two standard ways to compute the whole table.
+
+### Way 1: broadcast the differences
+
+Give `A` a middle axis and `B` a leading one, subtract, square, and sum over the last axis:
+
+```python
+# (n, 1, d) - (1, m, d) -> (n, m, d)
+diff = A[:, None, :] - B[None, :, :]
+# sum over the feature axis -> (n, m)
+D2 = (diff ** 2).sum(axis=-1)
+```
+
+It is easy to read and always accurate. The cost is in `diff`: it holds $n\cdot m\cdot d$ numbers. For 3 points and 2 centres in 2 dimensions that is 12 numbers; for $n=10000$, $m=1000$, $d=128$ it is $1.28\times10^9$ numbers, about **10 GB** in 64-bit floats, while the answer `D2` has only $10^7$ numbers (80 MB). Broadcasting copies nothing for the *inputs*, but the *intermediate result* is full size.
+
+### Way 2: the expansion trick
+
+Expand the square: $\lVert\mathbf{a}-\mathbf{b}\rVert^2 = \lVert\mathbf{a}\rVert^2 + \lVert\mathbf{b}\rVert^2 - 2\,\mathbf{a}\cdot\mathbf{b}$ (P1.B3, P1.B4). All the dot products at once are the matrix product `A @ B.T` (P1.B6), and the squared lengths are one number per point:
+
+```python
+D2 = (A**2).sum(1)[:, None] + (B**2).sum(1)[None, :] - 2 * A @ B.T
+```
+
+Here the biggest array is `(n, m)`, and the work is done by one matrix product, which is fast. For the small example below both ways give the same table, $\begin{pmatrix}0&100\\25&25\\2&74\end{pmatrix}$ for the points $(0,0),(3,4),(1,1)$ against $(0,0),(6,8)$.
+
+**The numerical caveat.** The trick subtracts large, nearly equal numbers (P1.G1, P1.G2), so rounding can leave a tiny **negative** value where the true answer is 0 or very small, for example for two points that are almost the same. A negative squared distance breaks the next step, `np.sqrt`, which then returns `nan`. The cure is one line: `D2 = np.maximum(D2, 0)`. In the cell below, 32-bit numbers near 1000 are used on purpose: their squares are around 3 million, where 32-bit floats can only represent steps of 0.25, so the formula's error (here about 0.5) is huge compared with the true squared distance (about 0.000003). The cell applies the formula to 200 pairs of almost identical points. (The exact count of negative values you see may change a little with the computer and the NumPy build; that some values are negative is the point.)
+
+<CodeRunner client:visible title="Try it: pairwise distances, memory, and the negative-distance trap" code={`
+import numpy as np
+
+A = np.array([[0., 0.], [3., 4.], [1., 1.]])    # 3 points
+B = np.array([[0., 0.], [6., 8.]])               # 2 centres
+diff = A[:, None, :] - B[None, :, :]
+print("diff.shape:", diff.shape, " entries:", diff.size)
+D2 = (diff ** 2).sum(axis=-1)
+print("D2 (broadcast):\\n", D2)
+D2b = (A**2).sum(1)[:, None] + (B**2).sum(1)[None, :] - 2 * A @ B.T
+print("D2 (trick):\\n", D2b)
+print("same:", np.allclose(D2, D2b))
+
+n, m, d = 10000, 1000, 128
+print("diff would hold", n*m*d, "numbers =", n*m*d*8/1e9, "GB in float64; D2 holds", n*m, "numbers =", n*m*8/1e6, "MB")
+
+# the trap: 32-bit numbers near 1000, 200 pairs of almost identical points
+rng = np.random.default_rng(0)
+P = (rng.normal(size=(200, 3)) + 1000).astype(np.float32)
+Q = P + np.float32(0.001)
+exact = ((P - Q) ** 2).sum(axis=1)                                   # difference first: accurate
+trick = (P**2).sum(1) + (Q**2).sum(1) - 2 * (P * Q).sum(1)           # the expansion formula
+print("true squared distances, first 3:", exact[:3])
+print("trick, first 6                 :", trick[:6])
+print("negative entries:", (trick < 0).sum(), "of", len(trick), " smallest:", trick.min())
+with np.errstate(all="ignore"):
+    print("sqrt has nan without clipping:", np.isnan(np.sqrt(trick)).any())
+print("after np.maximum(trick, 0), nan:", np.isnan(np.sqrt(np.maximum(trick, 0))).any())
+`} />
+
+Which way to choose? Use the broadcast version when the arrays are small or you want the easiest code to check; use the trick when $nmd$ would not fit in memory. A third way is to process `A` in chunks of rows. Libraries such as SciPy (`scipy.spatial.distance.cdist`) and scikit-learn already do this for you.
+
+## When broadcasting goes wrong
+
+The danger of broadcasting is that it is **permissive**: it accepts any shapes whose sizes are equal or 1, whether or not you meant them to combine. P1.B14 showed the headline bug: `(n, 1)` minus `(n,)` is an `(n, n)` table, no error, and a mean squared error of 4.5 instead of 0.75. Three habits catch almost everything.
+
+1. **Print the shapes** of every array the first time you write a line. Print the shape of the *result* too: if you expected `(n,)` and see `(n, n)`, you have found it.
+2. **Assert shapes where two arrays meet**: `assert y_pred.shape == y.shape, (y_pred.shape, y.shape)`. An assert costs nothing and turns a silent wrong number into a loud error that shows both shapes.
+3. **Write the axes in a comment**: `# X: (B, T, d)`. NumPy does not know what an axis means; you must.
+
+Here are the failure messages you will meet, and what to do with them.
+
+- `np.ones((2, 3)) + np.ones(2)` raises `ValueError: operands could not be broadcast together with shapes (2,3) (2,)`. The last axes are 3 and 2. Make the second a column `(2, 1)` if you meant one number per row.
+- `a += b` where `a` is `(3, 1)` and `b` is `(1, 4)` raises `ValueError: non-broadcastable output operand with shape (3,1) doesn't match the broadcast shape (3,4)`. In-place operations cannot grow `a`: write `a = a + b`, a new array.
+- `(n, 1) - (n,)` works and gives `(n, n)` (P1.B14): assert the shapes.
+- A square matrix divided by its row sums without `keepdims` divides the wrong way (P1.B14): use `keepdims=True`.
+- `labels == np.arange(k)` gives an error, or a meaningless array if the lengths match. Write `labels[:, None] == np.arange(k)`.
+
+<GoDeeper title="np.broadcast_shapes and np.broadcast_to: check without making data">
+
+`np.broadcast_shapes((4, 1), (4,))` returns `(4, 4)`, and `np.broadcast_shapes((5, 1, 3), (4, 1))` returns `(5, 4, 3)`. It takes **shapes**, not arrays, so you can test a pair of shapes (or write a unit test for the shapes in a model) without allocating anything. When the shapes clash it raises a `ValueError` whose message begins with `shape mismatch: objects cannot be broadcast to a single shape` and names the two shapes. `np.broadcast_to(a, shape)` returns the stretched array as a **read-only view** whose stride along each stretched axis is 0, so it uses no extra memory; for `np.arange(3)` stretched to `(2, 3)` the strides are `(0, 8)` (8 bytes per 64-bit integer). Call `.copy()` if you need a writable array. P1.B14 explained the stride-0 idea.
+
+</GoDeeper>
+
+<CodeRunner client:visible title="Try it: shape bugs, checks and error messages" code={`
+import numpy as np
+
+y_pred = np.array([[2.], [6.], [2.], [5.]])   # (4, 1)
+y = np.array([3., 5., 2., 4.])               # (4,)
+print("bug  :", (y_pred - y).shape, ((y_pred - y) ** 2).mean())
+print("fixed:", ((y_pred.ravel() - y) ** 2).mean())
+try:
+    assert y_pred.shape == y.shape, (y_pred.shape, y.shape)
+except AssertionError as e:
+    print("the assert says:", e)
+
+print(np.broadcast_shapes((4, 1), (4,)), np.broadcast_shapes((5, 1, 3), (4, 1)))
+try:
+    np.broadcast_shapes((2, 3), (2,))
+except ValueError as e:
+    print("ValueError:", e)
+try:
+    np.ones((2, 3)) + np.ones(2)
+except ValueError as e:
+    print("ValueError:", e)
+a = np.ones((3, 1))
+try:
+    a += np.ones((1, 4))
+except ValueError as e:
+    print("in place:", e)
+bb = np.broadcast_to(np.arange(3), (2, 3))
+print(bb, "strides", bb.strides, "writeable", bb.flags.writeable)
+`} />
+
+## Einsum: name every axis
+
+So far we have kept axes straight by position: "axis 0", "the last axis", `[:, None]`. That works until a line has three or four axes and a matrix product in the middle. **Einsum** (Einstein summation) lets you give every axis a letter and write down what to do with the letters. It is the same Σ notation you met in P1.A3, with the sum sign left out.
+
+### From Σ to letters
+
+The matrix product of P1.B6 is written with a sum:
+
+$$
+(\mathbf{A}\mathbf{B})_{ij}=\sum_k A_{ik}\,B_{kj}
+$$
+
+Look at the indices. $i$ and $j$ stay on the left, so they label the result. $k$ appears twice on the right and not on the left, so it is the one being summed. Einsum writes exactly this, with the inputs on the left of an arrow and the result on the right:
+
+```python
+# the same as A @ B
+np.einsum('ik,kj->ij', A, B)
+```
+
+Read it aloud: "`A` has axes $i$ and $k$, `B` has axes $k$ and $j$; the result has axes $i$ and $j$." The letter `k` is not after the arrow, so it is **summed over**. The same rule covers the dot product from P1.A3: `np.einsum('i,i->', a, b)` is $\sum_i a_i b_i$, with nothing after the arrow, because every letter is summed and the result is a single number.
+
+<KeyIdea>
+**Name every axis with a letter. A letter that appears on the input side but not after `->` is summed over (the entries that share it are multiplied first). The letters after `->` are kept, in the order you write them.** Letters are only names, and only inside one spec: `'ik,kj->ij'` and `'ij,jk->ik'` are the same matrix product. What matters is which letters are repeated and which are after the arrow.
+</KeyIdea>
+
+The rule has three parts, and the tour below uses all of them. **Multiply:** entries with the same letter value are multiplied. **Sum:** letters not after the arrow are added up. **Keep:** letters after the arrow become the axes of the result, in that order.
+
+### A tour of small examples
+
+With `a = [1, 2, 3]`, `b = [4, 5, 6]`, `M = [[1, 2, 3], [4, 5, 6]]` (shape `(2, 3)`) and `S = [[1, 2], [3, 4]]`:
+
+- `'i->'` sums all entries: $6$ (`a.sum()`).
+- `'i,i->'` is the dot product: $32$ (`a @ b`).
+- `'i,j->ij'` is the outer product, every pair: `[[4 5 6] [8 10 12] [12 15 18]]` (`np.outer(a, b)`).
+- `'ij->i'` sums over $j$, the row sums: `[6 15]` (`M.sum(axis=1)`).
+- `'ij->j'` sums over $i$, the column sums: `[5 7 9]` (`M.sum(axis=0)`).
+- `'ij->ji'` swaps the axes, the transpose: shape `(3, 2)` (`M.T`).
+- `'ii->'` adds the diagonal, the trace: $5$ for `S` (`np.trace(S)`).
+- `'ii->i'` is the diagonal: `[1 4]` for `S` (`np.diag(S)`).
+- `'ij,j->i'` is matrix times vector: `[14 32]` for `M` and `a` (`M @ a`).
+- `'ik,kj->ij'` is the matrix product: see the cell below (`A @ B`).
+- `'ij,ij->ij'` is the entry by entry product: `[[1 4 9] [16 25 36]]` (`M * M`).
+- `'ij,ij->'` multiplies entry by entry, then adds everything: $91$ (`(M * M).sum()`).
+- `'i,ij,j->'` is $\mathbf{x}^\top\mathbf{M}\mathbf{y}$ with three inputs: $78$ for `(1, 2)`, `M`, `a` (`x @ M @ y`).
+
+A letter repeated **inside one input** (`'ii'`) means "take the diagonal": the two axes are tied to the same index. The `'ii->'` line is the trace, and `'ii->i'` keeps the diagonal as a vector.
+
+Now explore. Pick an example, or type your own spec. Each distinct letter gets a size you can change with the small buttons, the inputs are filled with small whole numbers, and you can **select any cell of the result** to see exactly which input cells are multiplied and which products are added.
+
+<Figure caption="Einsum visualizer. Choose an example or type a spec such as ik,kj->ij. Each letter has a size (change it with the buttons; sizes go from 1 to 4). The input arrays are filled with small whole numbers and their axes are labelled with the letters. Select a cell of the result (the highlighted one) and the cells of the inputs that feed it are marked, with the sum of products written out underneath. For the nine examples the results were checked against NumPy when the lesson was written; for a spec you type, the result is computed by the same rule in your browser and is not checked against NumPy. A spec that is not valid shows a message instead of arrays. Up to 3 inputs, up to 3 axes each, lowercase letters; the ellipsis form is not supported here.">
+  <EinsumVisualizer client:visible />
+</Figure>
+
+Things to try:
+
+1. Start with **matrix product** and select each of the four result cells in turn. For `R[i=0, j=1]` the marked cells are the whole first row of `A` and the whole second column of `B`: $1\times5 + 2\times1 + 3\times2 = 13$. The letter `k` ran over its 3 values, which is why there are 3 products.
+2. Click **dot product**, then **outer product**. The dot product has one result cell made from every input cell; the outer product has 6 result cells, each made from **one** pair and nothing added (no summed letters, so one product per cell).
+3. Click **transpose** and select a cell: it is built from a single input cell, nothing is multiplied, the number is only moved.
+4. Click **trace**: the matrix has the letter `i` twice, so only the **diagonal** cells are marked.
+5. In **batched matrix product**, the two slices (`b = 0` and `b = 1`) are separate matrix products; the result cell for `b = 1` uses only cells of slice 1.
+6. Type **`ik,kj`** (no arrow) and compare with **`ik,kj->ij`**: the status line explains the rule for the implicit form. Then type **`ba`**: the result is the transpose.
+7. Break it on purpose. Type `ij->ijk` (a result letter that was never named on the left) and `ij,jk->ikk` (a letter kept twice), and read the messages.
+
+<Depth>
+<Tab name="Intuition">
+
+Think of a spreadsheet. Each input array is a sheet, and each letter is the name of a **row or column dimension**. The result is a new sheet. To fill one cell of the result, you let the summed letters run through all their values, take one product per combination, and add. The letters after the arrow pick *which* cell of the result you are filling.
+
+Why is that useful? Because the line tells you the shapes. In `'bqd,bkd->bqk'` you can see that `b` (batch) is on both inputs and on the result, `d` is on both inputs only (so it is summed), and `q` and `k` come from one input each. You can read the output shape off the spec: batch, then queries, then keys. The same line with `@` needs a transpose and a leading-axes rule in your head. The analogy has a limit: einsum is only for **multiply-and-sum** patterns. Taking a maximum along an axis, or applying a function such as a softmax, is not an einsum.
+
+</Tab>
+<Tab name="Math">
+
+Einsum is the sum formula with the summation signs dropped. Write the result entries as a function of the kept indices and sum over every index that does not appear on the left:
+
+$$
+R_{\text{kept}}=\sum_{\text{summed}}\;A_{\ldots}\,B_{\ldots}\cdots
+$$
+
+Examples in the notation of P1.A3 and P1.B6:
+
+- `'i,i->'` is $\sum_i a_i b_i$.
+- `'ik,kj->ij'` is $R_{ij}=\sum_k A_{ik}B_{kj}$.
+- `'bik,bkj->bij'` is $R_{bij}=\sum_k A_{bik}B_{bkj}$.
+- `'bqd,bkd->bqk'` is $R_{bqk}=\sum_d Q_{bqd}K_{bkd}$.
+
+The naive loop visits every combination of values of **all** the letters (summed or kept) once, so the work is the product of all the sizes. For `'ik,kj->ij'` with $i$, $k$, $j$ of sizes $m, n, p$ that is $mnp$, the same count as a naive matrix product.
+
+</Tab>
+<Tab name="Code">
+
+```python
+import numpy as np
+
+a = np.array([1, 2, 3]); b = np.array([4, 5, 6])
+M = np.array([[1, 2, 3], [4, 5, 6]])
+N = np.array([[1, 0], [2, 1], [0, 3]])
+
+np.einsum('i,i->', a, b)        # 32, the dot product
+np.einsum('ik,kj->ij', M, N)    # [[5 11] [14 23]], the same as M @ N
+np.einsum('ij->ji', M)          # the transpose, shape (3, 2)
+```
+
+`torch.einsum` takes the same specs (P2.6).
+
+</Tab>
+</Depth>
+
+### Explicit and implicit mode
+
+When you write `->` it is **explicit** mode: you decide the result axes. When you leave it out, NumPy is in **implicit** mode and applies a rule: **the result keeps the letters that appear exactly once in the whole spec, sorted alphabetically**; letters that appear twice or more are summed.
+
+- `'ij,jk'` has `i` once, `j` twice, `k` once, so the result is `'ik'`: the matrix product. `'ik,kj'` gives `'ij'`, also the matrix product.
+- `'ii'` has `i` twice, so nothing is kept: the trace. `'ij,ij'` sums everything: $91$ for `M` above. `'i,j'` keeps both letters: the outer product.
+- `'ba'` keeps `a` and `b` in alphabetical order, `'ab'`. The input's first axis is labelled `b`, so the result is the **transpose**: for `M` of shape `(2, 3)` the result has shape `(3, 2)`. Written explicitly, `'ba->ba'` returns `M` unchanged.
+
+The third case is the trap: **the *names* you choose can change the result in implicit mode** (the kept letters are sorted alphabetically), but never in explicit mode. So: write `->` yourself. It documents the output shape and cannot be changed by a renamed letter.
+
+### Batches and attention
+
+The batched matrix product from P1.B14, a stack of $B$ matrices, is one letter more:
+
+```python
+# the same as X @ Y for 3-axis arrays
+np.einsum('bik,bkj->bij', X, Y)
+```
+
+`b` is on both inputs and on the result, so it is **kept**: the batch items stay separate. `k` is summed. The attention scores of P7.3 are one more line of the same shape. With queries `Q` of shape `(B, T_q, d)` and keys `K` of shape `(B, T_k, d)`:
+
+```python
+# shape (B, T_q, T_k)
+scores = np.einsum('bqd,bkd->bqk', Q, K)
+```
+
+For every example `b`, every query `q` and every key `k`, the score is the dot product over the feature letter `d`. Here the letter `k` means "key position", while in the matrix product above it was the summed letter: a letter's meaning is **local to one spec**. With a head axis `h` it becomes `'bhtd,bhsd->bhts'` (P1.B14, P7.5), and the scaling by $\sqrt{d_k}$ and the softmax over the last axis (P7.4) are separate steps: einsum does the multiply-and-sum only.
+
+<GoDeeper title="Three inputs, ellipsis, and the order of the work">
+
+An einsum can have any number of inputs. `np.einsum('i,ij,j->', x, M, y)` is $\sum_{i,j} x_i M_{ij} y_j = \mathbf{x}^\top\mathbf{M}\mathbf{y}$, a **bilinear form**. NumPy can do it as one triple loop, or as two smaller steps (first `M @ y`, then a dot product with `x`). The cheaper order may be very different from the naive one, which is what `optimize=True` is for (next section).
+
+An **ellipsis** `...` stands for "any leading axes, whatever they are", so one spec works with and without batch axes: `'...ik,...kj->...ij'` is `X @ Y` for any number of leading axes, and `'...ij->...ji'` transposes the last two axes of anything. This visualizer does not draw ellipsis specs, but NumPy and PyTorch accept them.
+
+</GoDeeper>
+
+### Speed: einsum against `@`
+
+For the same job, a plain `np.einsum` call is **not always as fast as `@`**. A matrix product with `@` is handed to an optimised linear-algebra library; the default einsum runs its own loops. On the computer used to write this lesson, a plain `np.einsum('ik,kj->ij', A, B)` of two $500\times500$ matrices was many times slower than `A @ B` (25 times there; about 2 times on another computer), and with `optimize=True` it was about as fast. The gap depends on your machine, so measure.
+
+- `optimize=True` (or `optimize='optimal'`) lets NumPy plan the work: it can pick a cheaper order for three or more inputs, and call matrix-product routines where it can. `np.einsum_path` shows the plan and an estimate of the cost.
+- With **three or more inputs** the order matters a lot. For `'ij,jk,k->i'` it is much cheaper to multiply the matrix by the vector first (about $n^2$ work) than to form the matrix product first (about $n^3$): `optimize=True` finds the cheap order.
+- Use `@` when the operation *is* a matrix product and the shapes are what `@` expects. Use einsum when the line is clearer with names (a transpose in the middle, a batch and head axis, a diagonal), or when no combination of `@`, `.T` and `sum` says it simply.
+
+<CodeRunner client:visible title="Try it: an einsum tour, and a speed check" code={`
+import numpy as np
+
+a = np.array([1, 2, 3]); b = np.array([4, 5, 6])
+M = np.array([[1, 2, 3], [4, 5, 6]])           # (2, 3)
+N = np.array([[1, 0], [2, 1], [0, 3]])         # (3, 2)
+S = np.array([[1, 2], [3, 4]])
+print("sum    :", np.einsum("i->", a), a.sum())
+print("dot    :", np.einsum("i,i->", a, b), a @ b)
+print("outer  :\\n", np.einsum("i,j->ij", a, b))
+print("rowsum :", np.einsum("ij->i", M), M.sum(axis=1))
+print("colsum :", np.einsum("ij->j", M), M.sum(axis=0))
+print("transp :\\n", np.einsum("ij->ji", M))
+print("trace  :", np.einsum("ii->", S), np.trace(S), " diag:", np.einsum("ii->i", S))
+print("matvec :", np.einsum("ij,j->i", M, a), M @ a)
+print("matmul :\\n", np.einsum("ik,kj->ij", M, N), "\\n", M @ N)
+print("sum of entry-by-entry product:", np.einsum("ij,ij->", M, M), (M * M).sum())
+print("three inputs:", np.einsum("i,ij,j->", a[:2], M, a), a[:2] @ M @ a)
+
+print("--- implicit mode (no arrow)")
+print("ij,jk :\\n", np.einsum("ij,jk", M, N))
+print("ii    :", np.einsum("ii", S))
+print("ij,ij :", np.einsum("ij,ij", M, M))
+print("ba    : shape", np.einsum("ba", M).shape, "(a transpose)")
+print("ba->ba: shape", np.einsum("ba->ba", M).shape, "(unchanged)")
+
+print("--- batches and attention")
+rng = np.random.default_rng(1)
+Xb = rng.integers(0, 4, size=(2, 2, 3))
+Yb = rng.integers(0, 4, size=(2, 3, 2))
+print("bik,bkj->bij:", np.einsum("bik,bkj->bij", Xb, Yb).shape, np.array_equal(np.einsum("bik,bkj->bij", Xb, Yb), Xb @ Yb))
+Q = rng.normal(size=(2, 5, 4)); K = rng.normal(size=(2, 6, 4))
+sc = np.einsum("bqd,bkd->bqk", Q, K)
+print("scores:", sc.shape, np.allclose(sc, Q @ K.swapaxes(-1, -2)))
+print("ellipsis:", np.allclose(np.einsum("...ik,...kj->...ij", Xb, Yb), Xb @ Yb))
+
+print("--- speed (your numbers will differ)")
+import time
+A = rng.normal(size=(150, 150)); B = rng.normal(size=(150, 150))
+def best(f):
+    t = []
+    for _ in range(3):
+        s = time.perf_counter(); f(); t.append(time.perf_counter() - s)
+    return min(t) * 1000
+print("A @ B           : %.2f ms" % best(lambda: A @ B))
+print("einsum          : %.2f ms" % best(lambda: np.einsum("ik,kj->ij", A, B)))
+print("einsum optimize : %.2f ms" % best(lambda: np.einsum("ik,kj->ij", A, B, optimize=True)))
+`} />
+
+### Common einsum mistakes
+
+- **Using the same letter for two axes that are not the same.** If `'ij,ij->ij'` was meant to be a matrix product, it is not: both inputs share *both* letters, so it multiplies entry by entry. Letters link axes: reusing one says "these two axes have the same index".
+- **A size mismatch.** `'ik,kj->ij'` with `A` of shape `(2, 3)` and `B` of shape `(4, 2)` raises a `ValueError` whose message begins "operands could not be broadcast together with remapped shapes". Read it as "the sizes of a shared letter do not agree". Note that NumPy's `einsum` is lenient about this: an axis of size 1 can stand in for a longer one, so `'ij,jk->ik'` with shapes `(2, 3)` and `(1, 2)` runs without an error (it gave a result filled with 3s with the NumPy version we tried). The documentation does not promise this, so do not rely on it; check shapes.
+- **A letter after the arrow that was never named before it** (`'ij->ijk'`): `ValueError: einstein sum subscripts string included output subscript 'k' which never appeared in an input`.
+- **The wrong number of letters** for an input: `'ijk->ij'` for a 2-axis array raises "too many subscripts for operand 0"; and giving the wrong number of arrays for the terms in the spec raises a `ValueError` about operands (NumPy's wording for this one is confusing, so count your arrays and your commas).
+- **Relying on implicit mode.** A renamed letter can transpose the result. Write the arrow.
+- **Thinking einsum can do anything.** It multiplies and sums. A maximum, an average of absolute values or a softmax needs other functions (the mean is a sum divided by the count: divide afterwards).
+
+## Where you will meet it next
+
+- **The forward pass (P4.5, P4.10).** A layer on a batch is `X @ W.T + b`, and the bias is the broadcast from this lesson.
+- **Normalisation (P4.19).** Each normalisation layer is `(x - mean) / sqrt(var + eps)` with the mean and variance over chosen axes and `keepdims=True`: the standardise pattern, with the axes changed.
+- **Attention (P7.3 to P7.5) and masks (P7.8).** The score einsum, the padding mask and the causal mask are the ones you built here.
+- **Nearest neighbours and clustering (P3.B1, P3.C1).** All pairwise distances.
+- **PyTorch (P2.6).** `torch.einsum` has the same notation, and broadcasting follows the same rule.
+
+## Common mistakes
+
+<Misconception>
+“The distance trick $\lVert a\rVert^2+\lVert b\rVert^2-2a\cdot b$ is exactly the same as the broadcast version.” In exact arithmetic it is. In floating point it can return a small negative number where the true value is 0, especially for 32-bit numbers or for points far from the origin, and then `np.sqrt` gives `nan`. Clip with `np.maximum(D2, 0)`.
+</Misconception>
+
+<Misconception>
+“Einsum is always faster (or always slower) than `@`.” Plain einsum can be much slower than `@` for a big matrix product, and `optimize=True` can close the gap or beat a naive chain of products. It depends on the shapes, so measure when speed matters.
+</Misconception>
+
+<Quiz questions={[
+  {
+    q: '`X` has shape `(100, 5)`. Which line standardises each **column** (mean 0, standard deviation 1)?',
+    options: ['`(X - X.mean(axis=0)) / X.std(axis=0)`', '`(X - X.mean(axis=1)) / X.std(axis=1)`', '`X - X.mean()`', '`X / X.sum()`'],
+    answer: 0,
+    explain: 'The column means have shape `(5,)`, which lines up with the last axis of `X`, so one mean and one standard deviation is used for each column. The version that takes means along the other axis gives shape `(100,)`, which clashes with the last axis of size 5 and raises an error. Subtracting one overall mean centres the whole table, not each column, and dividing by the total sum does not centre or rescale anything column by column.',
+  },
+  {
+    q: '`labels` is an integer array of shape `(6,)` with values from 0 to 3. Which expression gives a `(6, 4)` array whose row `i` is the one-hot vector of `labels[i]`?',
+    options: ['`labels[:, None] == np.arange(4)`', '`labels == np.arange(4)`', '`np.arange(4)[:, None] == labels`', '`labels[None, :] == np.arange(4)`'],
+    answer: 0,
+    explain: 'A column of labels `(6, 1)` compared with a row of class numbers `(4,)` broadcasts to `(6, 4)`: entry `(i, c)` is `labels[i] == c`. Comparing the flat array of 6 labels with 4 class numbers fails (sizes 6 and 4 clash). Putting the class numbers in a column and the labels in a row gives the transpose, `(4, 6)`. A row of labels `(1, 6)` against `(4,)` is again a clash on the last axis.',
+  },
+  {
+    q: '`A` has shape `(3, 4)` and `x` has shape `(4,)`. Which call is the same as `A @ x`?',
+    options: ["`np.einsum('ij,j->i', A, x)`", "`np.einsum('ij,i->j', A, x)`", "`np.einsum('ij,j->j', A, x)`", "`np.einsum('ij,j->ij', A, x)`"],
+    answer: 0,
+    explain: 'In `A @ x` every row of `A` is dotted with `x`: the column index `j` is shared and summed, and the row index `i` is kept, giving shape `(3,)`. The other specs mean something else: `\'ij,i->j\'` labels `x` with the letter `i` of size 3, but `x` has length 4, so it is an error; `\'ij,j->j\'` keeps `j` and sums `i`, giving a length-4 vector (the column sums of `A` times `x`); and `\'ij,j->ij\'` keeps both letters, giving the `(3, 4)` array of entry by entry products.',
+  },
+  {
+    q: '`A` and `B` both have shape `(3, 4)`. What does `np.einsum("ij,ij->", A, B)` compute?',
+    options: ['The sum of all the entry by entry products, `(A * B).sum()`', 'The matrix product of `A` and `B`', 'The entry by entry product `A * B`, still of shape `(3, 4)`', 'A vector with the sum of each row of `A * B`'],
+    answer: 0,
+    explain: 'Both letters are shared by the two inputs, so entries with the same `(i, j)` are multiplied, and both letters are missing after the arrow, so everything is summed into one number. The matrix product would need one shared letter only (and shapes `(3, 4)` and `(3, 4)` cannot be multiplied that way). Keeping both letters gives the entry by entry product, and keeping only `i` gives the row sums.',
+  },
+  {
+    q: '`M` has shape `(2, 3)`. What is the shape of `np.einsum("ba", M)`?',
+    options: ['`(3, 2)`', '`(2, 3)`', '`(6,)`', 'It raises an error, because there is no `->`'],
+    answer: 0,
+    explain: 'Without an arrow NumPy is in implicit mode: the letters that appear once are kept in alphabetical order, so the result axes are `a` then `b`. The letter `b` labels the first axis of `M` (size 2) and `a` the second (size 3), so the result has `a` (size 3) first and `b` (size 2) second, which is the transpose. A missing arrow is allowed, and nothing is summed because no letter is repeated.',
+  },
+  {
+    q: '`A` has shape `(n, d)` and `B` has shape `(m, d)`. How many numbers does the intermediate array `A[:, None, :] - B[None, :, :]` hold?',
+    options: ['$n\\cdot m\\cdot d$', '$n\\cdot m$', '$(n+m)\\cdot d$', '$n\\cdot d$'],
+    answer: 0,
+    explain: 'The subtraction stretches both arrays to `(n, m, d)`, one difference for every pair of points and every feature, so the result holds $nmd$ numbers (the inputs themselves are not copied). The $nm$ count is the size of the finished table of distances, after the sum over the feature axis, and the other two are the sizes of the inputs.',
+  },
+]} />
+
+## Exercises
+
+1. Standardise the columns of $\begin{pmatrix}1&10\\3&20\\5&30\end{pmatrix}$ (use NumPy's default standard deviation, dividing by $N$). What is the result? <Answer>The means are $(3, 20)$ and the standard deviations are $\sqrt{8/3}\approx1.633$ and $\sqrt{200/3}\approx8.165$. Both columns become $(-1.225,\ 0,\ 1.225)$, because the second column is 5 times the first plus 5, and standardising removes a shift and a positive scale. In code: `(X - X.mean(axis=0)) / X.std(axis=0)`.</Answer>
+2. Write one line that builds the $4\times4$ table of $\lvert i-j\rvert$ for $i,j=0,\dots,3$. <Answer>`i = np.arange(4); np.abs(i[:, None] - i[None, :])`, which is `[[0 1 2 3] [1 0 1 2] [2 1 0 1] [3 2 1 0]]`.</Answer>
+3. One-hot encode `labels = [1, 3, 0]` for 4 classes in one line. <Answer>`(np.array([1, 3, 0])[:, None] == np.arange(4)).astype(int)` gives `[[0 1 0 0] [0 0 0 1] [1 0 0 0]]`.</Answer>
+4. For `A = [[0, 0], [1, 0]]` and `B = [[0, 3], [4, 0]]`, compute the table of squared distances by hand, and say how many numbers `A[:, None, :] - B[None, :, :]` holds. <Answer>$D=\begin{pmatrix}9&16\\10&9\end{pmatrix}$ (for example $(1,0)-(0,3)=(1,-3)$ has squared length $10$). The difference array has shape `(2, 2, 2)`, so $2\cdot2\cdot2=8$ numbers. For $n=m=1000$ and $d=100$ the same array would hold $10^8$ numbers, 800 MB in 64-bit floats.</Answer>
+5. Write an einsum for $\sum_{i,j}A_{ij}B_{ji}$, which is the trace of the matrix product $\mathbf{A}\mathbf{B}$, without forming the product. <Answer>`np.einsum('ij,ji->', A, B)`. Letter `i` is the row of `A` and the column of `B`, `j` the other way round, and both are summed. For `A = [[1, 2], [3, 4]]` and `B = [[5, 6], [7, 8]]` it gives $69$, the same as `np.trace(A @ B)`. (`'ij,ij->'` would give 70, a different number.)</Answer>
+6. Shapes `(5, 2, 3)` and `(5, 3, 4)`: what is the shape of `np.einsum('bij,bjk->bik', X, Y)`? What happens if `Y` has shape `(5, 4, 3)`? <Answer>`(5, 2, 4)`: the batch letter `b` and the letters `i` and `k` are kept, `j` is summed. With `Y` of shape `(5, 4, 3)` the shared letter `j` has size 3 in `X` and size 4 in `Y`: a `ValueError` ("operands could not be broadcast together with remapped shapes").</Answer>
+7. `A` has shape `(2, 3)` and `B` has shape `(4, 3)`. What does `np.einsum('ij,kj', A, B)` return, and which ordinary NumPy expression is it? <Answer>Without an arrow, the letters that appear once are `i` and `k`, so the output is `'ik'`, shape `(2, 4)`; `j` appears twice and is summed. It is `A @ B.T`: every row of `A` dotted with every row of `B`.</Answer>
+8. Code: for the rows of `X = [[1, 0], [1, 1], [0, 2]]`, build the $3\times3$ table of cosine similarities (P1.B3) using row normalisation and one matrix product. <Answer>`Xn = X / np.linalg.norm(X, axis=1, keepdims=True)` and `Xn @ Xn.T`. The result is `[[1, 0.707, 0], [0.707, 1, 0.707], [0, 0.707, 1]]` (rounded). Normalising the rows first is why a single matrix product gives all the cosines (P1.B3).</Answer>
