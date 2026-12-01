@@ -86,7 +86,7 @@
       return { key: 'reverse-optimum', cls: best ? 'good' : '', text: `q is at a local optimum of the reverse KL (${side}): ${R} nats${best ? `, the lowest found for this p${optima!.length > 1 && optima![1] !== hit && Math.abs(optima![1].rev - hit.rev) < 0.003 ? ' (tied with another)' : ''}` : ', but not the lowest found'}. The forward KL here is ${F}: ${pct(kl.pOver)} of p's probability lies where q is under a twentieth of p, and forward KL charges heavily for that.` };
     }
     if (kl.fwd < 0.03 && kl.rev < 0.03)
-      return { key: 'close', cls: 'good', text: `Both KLs are tiny (${F} and ${R} nats): q is almost the same curve as p. They would be exactly 0 only if q equalled p everywhere, which one Gaussian cannot do for a target with two separate peaks.` };
+      return { key: 'close', cls: 'good', text: `Both KLs are tiny (${F} and ${R} nats): q is almost the same curve as p. They would be exactly 0 only if q equalled p everywhere, which one Gaussian can do only when the two peaks coincide (distance 0).` };
     if (kl.pOver > 0.05 && kl.fwd >= kl.rev)
       return { key: 'forward-large', cls: 'bad', text: `${Cap(pct(kl.pOver))} of p's probability lies where q is under a twentieth of p. Forward KL, which weights by p, charges for this: ${F} nats, against ${R} for the reverse KL. A q that is tiny where p has mass can make the forward KL as large as you like.` };
     if (kl.qOver > 0.05 && kl.rev > kl.fwd)
