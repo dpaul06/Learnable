@@ -39,6 +39,7 @@ npm run dev            # dev server (Astro 7 runs it in the background: `npx ast
 npm run build          # regenerates curriculum data, checks lesson plans, builds, indexes search
 npm test               # Playwright tests at phone and desktop sizes (uses installed Chrome)
 npm run test:ci-fonts  # the same tests with the DejaVu Sans font of the GitHub runner: run before pushing
+npm run deploy         # build for https://learnable-3wf.pages.dev, check links, deploy with wrangler (needs `npx wrangler login`)
 npm run check:plans    # lesson plans only
 scripts/render-animation.sh <scene.py> <SceneClass> <output-name>   # Manim → MP4/WebM/poster
 ```
