@@ -28,7 +28,7 @@ When **editing** an existing lesson, re-check every claim you touched and update
 - **Accuracy first.** Only state facts you're confident of. For dates, model details and paper results, check the source or phrase generally and note "Verify: …" in the plan's Author notes. Never invent statistics or benchmark numbers. Closed models' architectures are not public: never guess them.
 - **Plain English.** Short sentences; define every term on first use; readers may be reading in a second language.
 - **Notation** follows the table in lesson-plans/README.md. **Colors** follow [docs/STYLE_GUIDE.md](docs/STYLE_GUIDE.md): forward values blue, gradients always orange.
-- **Affordability** (PLAN.md §15): no lesson may require a paid API key or GPU. In-browser code uses only the standard library and NumPy; heavier work goes in Colab. Downloads over ~1 MB must be opt-in with their size shown.
+- **Affordability** (PLAN.md §15): no lesson may require a paid API key or GPU. In-browser code uses the standard library and NumPy; the toolkit lessons may also run Matplotlib (P2.4) and pandas (P2.5) in the browser as opt-in downloads, with pre-rendered outputs so the page reads without running anything. Heavier work (PyTorch, models) goes in Colab. Downloads over ~1 MB must be opt-in with their real size shown before the first run.
 - **Mobile first.** Everything must work on a 360 px phone with touch, and on slow connections.
 - Don't change lesson IDs or part slugs in CURRICULUM.md casually: they're used in URLs, plans and cross-links.
 
