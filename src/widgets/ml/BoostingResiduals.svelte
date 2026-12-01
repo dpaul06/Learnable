@@ -124,10 +124,10 @@
     <Slider label="Round m (trees added)" bind:value={m} min={0} max={MAX_ROUNDS} step={1} digits={0} oninput={stop} />
     <Slider label="Learning rate ν" bind:value={nu} min={0.05} max={1} step={0.05} digits={2} />
   </div>
-  <div class="widget-row" role="radiogroup" aria-label="Tree depth">
+  <div class="widget-row" role="group" aria-label="Tree depth">
     <span class="lab">Tree depth:</span>
     {#each [1, 2, 3] as d (d)}
-      <button type="button" class="btn btn-small" role="radio" aria-checked={depth === d} class:active={depth === d} data-testid={`bst-depth-${d}`} onclick={() => (depth = d)}>{d === 1 ? '1 (stump)' : d}</button>
+      <button type="button" class="btn btn-small" aria-pressed={depth === d} class:active={depth === d} data-testid={`bst-depth-${d}`} onclick={() => (depth = d)}>{d === 1 ? '1 (stump)' : d}</button>
     {/each}
     <label class="chk"><input type="checkbox" bind:checked={showVal} data-testid="bst-showval" /> Show validation points</label>
   </div>
