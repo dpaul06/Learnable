@@ -1,0 +1,659 @@
+---
+id: P3.A4
+title: Train, validation and test sets
+description: Why a model must be judged on data it has not seen, what the training, validation and test sets are each for, how to cut the data fairly (random, stratified, grouped, in time order), and how k-fold cross-validation uses small data well.
+minutes: 40
+difficulty: 2
+prerequisites: [P3.A1, P3.A3]
+whyItMatters:
+  summary: "A model is built to work on new data, but the only data you have is the data it was fitted to. Holding some data back, and keeping the holdout honest, is how you find out how well a model will really do."
+  uses:
+    - text: "The strength of a ridge or lasso penalty is not learned from the data by the fitting step. It is a setting, chosen by validation or cross-validation."
+      lesson: P3.A6
+    - text: "Every metric in the evaluation lesson (accuracy, precision, recall, AUC) is only trustworthy when it is computed on data the model did not train on."
+      lesson: P3.A9
+    - text: "Hyperparameter search tries many settings and keeps the best, which is exactly how a validation score becomes too good to be true."
+      lesson: P4.23
+    - text: "Training curves show the loss on a training set and on a validation set; the epoch where the validation loss is lowest is where early stopping would stop."
+      lesson: P4.22
+    - text: "Data leakage, such as the same patient on both sides of a split, makes a test score look better than the model really is."
+      lesson: P3.A11
+    - text: "Language-model benchmark scores mean little if the test questions leaked into the training text."
+      lesson: P10.G1
+objectives:
+  - Explain why the training error is an optimistic estimate and why a held-out set gives an honest one
+  - Say what the training, validation and test sets are each used for, and what goes wrong when one is used for another's job
+  - Choose a fair way to cut the data (random, stratified, grouped, or in time order) for a given problem, and keep the preprocessing on the training side of the cut
+  - Run k-fold cross-validation by hand, report its mean and spread, say what it costs, and know when a single split is enough
+summary:
+  - "The training error is optimistic because the parameters were fitted to those very examples. The error on held-out examples estimates the error on new data. The estimate is noisy: a test set of $n$ examples has a standard error of about $\\sqrt{p(1-p)/n}$ for an accuracy $p$."
+  - "The training set fits the parameters. The validation set chooses everything else: hyperparameters, the model type, the stopping epoch. The test set gives one final estimate, after all choices are made. Splits such as $60/20/20$ or $80/10/10$ are conventions; with a very large data set the held-out sets can be a tiny share, and with a small one they need care."
+  - "A random split after shuffling is the default. Use a stratified split when a class is rare, a group split when several rows come from the same patient, user or source, and a time split (train on the past, test on the future) when the model will predict forward."
+  - "Each time you look at the test score and then change something, the test set becomes a validation set and its score becomes optimistic. In the lesson's example, the best-of-nine test score was below the true error in 146 of 200 repeated experiments, against 114 for an honest, once-only test score."
+  - "In $k$-fold cross-validation each of $k$ folds is held out once while the model is fitted on the other $k-1$. Report the mean of the $k$ scores with their spread. It costs $k$ fits and uses every example for validation once. Common choices are $k=5$ and $k=10$. Refit on all the non-test data afterwards, and keep a test set outside the loop."
+  - "Preprocessing that learns from data (a median, a mean, a feature choice) is fitted on the training part of each split only. Selecting features on all the data before cross-validation gave $0.82$ accuracy on pure noise, against $0.46$ when the selection was done inside each fold."
+reviewed: 2026-12-02
+---
+import SplitsKFoldRotation from '../../../../../widgets/ml/SplitsKFoldRotation.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+You fit a curve with nine adjustable terms to 36 points, and its error on those points is $0.052$. That is lower than the noise in the data, so no honest model could score that well on new points. The curve has partly memorized the points it was given. So how do you find out how a model will do on data it has not seen? You keep some data away from it, and you test the model on that.
+
+This lesson is about doing that well. The idea is simple. The details decide whether the number you report is honest.
+
+## Why the training error is too good
+
+A model's parameters are chosen to make the loss small on the training examples (P0.2, P3.A1). So the training loss measures how well the parameters were fitted, not how well the model will work on a new example. A model with enough freedom can reach a very small training loss by fitting the noise, which is overfitting (P3.A3). What you want is the **generalization error**: the average loss on new examples from the same source.
+
+The remedy is to keep some examples out of the fitting. Because the model never saw them, they stand in for new data, and the average loss on them is an **estimate** of the generalization error. It is an estimate, not the true value: the held-out examples are a random sample, so the number has noise (P1.D13).
+
+A student who studies from last year's exam can score well on that exam by remembering the answers. A fresh exam shows what the student learned. The held-out set is the fresh exam. The comparison breaks in one way: a student can sit many exams, but a held-out set stops being fresh once you have looked at it and acted on what you saw. That is the main theme of this lesson.
+
+## One data set, three jobs
+
+Here is a small experiment with made-up data, where the right answer is known. The 60 points follow a sine curve plus random noise of standard deviation $0.3$, so even the perfect curve would have a squared error of $0.3^2=0.09$ on new data. The model is a polynomial of some **degree** (the highest power of $x$; P3.A3). A higher degree gives a more flexible curve.
+
+The 60 examples are shuffled once and cut into $36$ for training, $12$ for validation and $12$ for testing. For each degree from $1$ to $9$ the code fits the polynomial on the training rows and prints the mean squared error (MSE) on the training rows and on the validation rows. A column called “true” is the error on brand-new data. It is available only because the data are made up: it adds the noise variance $0.09$ to the average squared gap between the fitted curve and the true sine curve.
+
+<CodeRunner client:visible title="Try it: choose the degree on validation, test once" code={`
+import numpy as np
+
+def make(seed, n):
+    rng = np.random.default_rng(seed)
+    x = rng.uniform(0, 1, n)
+    y = np.sin(2 * np.pi * x) + rng.normal(0, 0.3, n)   # true curve plus noise (sd 0.3)
+    return x, y
+
+def fit(x, y, d):                       # least-squares polynomial of degree d
+    return np.polyfit(x - 0.5, y, d)
+
+def mse(c, x, y):                       # mean squared error of the fitted curve c
+    return float(np.mean((np.polyval(c, x - 0.5) - y) ** 2))
+
+grid = np.linspace(0, 1, 2001)
+def true_mse(c):                        # error on brand-new data: noise variance + gap to the true curve
+    return 0.3 ** 2 + float(np.mean((np.polyval(c, grid - 0.5) - np.sin(2 * np.pi * grid)) ** 2))
+
+x, y = make(2, 60)                      # 60 made-up examples
+order = np.random.default_rng(1002).permutation(60)   # shuffle the row numbers once
+train, val, test = order[:36], order[36:48], order[48:]   # 36 / 12 / 12 = 60% / 20% / 20%
+
+print("degree  train    val   true")
+val_mse = {}
+for d in range(1, 10):
+    c = fit(x[train], y[train], d)      # parameters come from the training rows only
+    val_mse[d] = mse(c, x[val], y[val])
+    print(f"{d:6d}  {mse(c, x[train], y[train]):.3f}  {val_mse[d]:.3f}  {true_mse(c):.3f}")
+
+best = min(val_mse, key=val_mse.get)    # the validation set chooses the setting (degree)
+c = fit(x[train], y[train], best)
+print("validation picks degree", best)
+print("test MSE, looked at once: %.3f" % mse(c, x[test], y[test]))
+`} />
+
+Running the code prints this table (the printed outputs in this lesson come from running the code on the machine used to write it):
+
+| Degree | Training MSE | Validation MSE | True MSE |
+|---|---|---|---|
+| 1 | $0.244$ | $0.223$ | $0.301$ |
+| 3 | $0.071$ | $0.088$ | $0.102$ |
+| 4 | $0.064$ | $0.084$ | $0.118$ |
+| 9 | $0.052$ | $0.129$ | $0.188$ |
+
+Read the columns one at a time.
+
+- The **training** error keeps falling as the degree grows, from $0.244$ to $0.052$. It cannot tell you where to stop, because more flexibility lowers it here. The value $0.052$ is below the noise floor of $0.09$, which is the sign of fitting noise.
+- The **validation** error falls and then rises again. It is lowest at degree $4$ ($0.084$), so degree $4$ is the choice. The “true” column agrees in shape: degrees $3$ to $6$ are good and degree $9$ is much worse. Validation picked degree $4$ although degree $3$ has the lower true error ($0.102$ against $0.118$). With only $12$ validation examples a gap this small is within the noise.
+- The **test** error of the chosen model, computed once, is $0.109$. The true error of that model is $0.118$.
+
+That is the whole procedure in one run. The next sections say why each set has its own job, and what can go wrong.
+
+## The three roles
+
+| Set | Job |
+|---|---|
+| **Training** | Fit the parameters (gradient descent or least squares updates, and nothing else) |
+| **Validation** | Choose the settings: compare models, tune hyperparameters, pick the stopping epoch, choose a decision threshold |
+| **Test** | Estimate the final performance with one evaluation, after the choices are final |
+
+A **parameter** is a number the fitting step finds by itself, such as a weight. A **hyperparameter** is a setting you choose before or around the fitting: the polynomial degree, the strength of a penalty (P3.A6), the learning rate, the number of layers, how many epochs to train. Choosing among model types, feature sets or stopping times is the same kind of choice, and the validation set is where it is made. (Methods for searching many settings are in P4.23, and the validation curves of training runs are in P4.22.)
+
+Why not use the validation set as the final estimate? Because it was used to choose. When you pick the best of nine degrees, you pick the one that happened to do best on those $12$ validation examples, noise included. The winner's validation score is therefore a little too good, in the same way that the best of several dice rolls is higher than a typical roll. A fresh test set has not been involved in the choice, so it has no such bias.
+
+The next cell repeats the whole experiment on $200$ different data sets, each with its own shuffle and split, and compares four numbers for the winning degree. It also shows what happens if you pick the degree with the test set.
+
+<CodeRunner client:visible title="Try it: the same recipe on 200 data sets" code={`
+import numpy as np
+
+def make(seed, n):
+    rng = np.random.default_rng(seed)
+    x = rng.uniform(0, 1, n)
+    y = np.sin(2 * np.pi * x) + rng.normal(0, 0.3, n)
+    return x, y
+
+def fit(x, y, d):
+    return np.polyfit(x - 0.5, y, d)
+
+def mse(c, x, y):
+    return float(np.mean((np.polyval(c, x - 0.5) - y) ** 2))
+
+grid = np.linspace(0, 1, 2001)
+def true_mse(c):
+    return 0.3 ** 2 + float(np.mean((np.polyval(c, grid - 0.5) - np.sin(2 * np.pi * grid)) ** 2))
+
+val_best, honest, true_win, peeked = [], [], [], []
+for seed in range(200):                 # 200 different data sets, each with its own split
+    x, y = make(seed, 60)
+    o = np.random.default_rng(1000 + seed).permutation(60)
+    tr, va, te = o[:36], o[36:48], o[48:]
+    coefs = [fit(x[tr], y[tr], d) for d in range(1, 10)]
+    v = np.array([mse(c, x[va], y[va]) for c in coefs])
+    t = np.array([mse(c, x[te], y[te]) for c in coefs])
+    f = np.array([true_mse(c) for c in coefs])
+    val_best.append(v.min())            # the winner's validation score
+    honest.append(t[v.argmin()])        # choose on validation, report on test
+    true_win.append(f[v.argmin()])      # what the winner really scores on new data
+    peeked.append(t.min())              # choose AND report on the test set
+
+def show(name, a):
+    lo, mid, hi = np.percentile(a, [25, 50, 75])
+    print(f"{name:21s}{lo:.3f} {mid:.3f} {hi:.3f}")
+
+print("score                 25%   50%   75%")
+show("validation, winner", val_best)
+show("test, winner", honest)
+show("true error, winner", true_win)
+show("peeked test, best", peeked)
+val_best, honest, true_win, peeked = map(np.array, (val_best, honest, true_win, peeked))
+print("validation below true:", int((val_best < true_win).sum()), "of 200")
+print("peeked test below true:", int((peeked < true_win).sum()), "of 200")
+print("honest test below true:", int((honest < true_win).sum()), "of 200")
+`} />
+
+The printed output (25th, 50th and 75th percentiles over the 200 runs):
+
+```text
+score                 25%   50%   75%
+validation, winner   0.059 0.086 0.112
+test, winner         0.082 0.106 0.145
+true error, winner   0.101 0.108 0.119
+peeked test, best    0.069 0.090 0.120
+validation below true: 147 of 200
+peeked test below true: 146 of 200
+honest test below true: 114 of 200
+```
+
+Three things stand out.
+
+1. The validation score of the winner has a median of $0.086$, lower than its true error of $0.108$, and it is below the true error in $147$ of the $200$ runs. The choice made it optimistic.
+2. The honest test score is centred near the true error (median $0.106$ against $0.108$), and it is below the true error in $114$ of $200$ runs, close to half, as an unbiased estimate should be. It is spread widely, though: the middle half of the runs run from $0.082$ to $0.145$. A test set of $12$ examples is a noisy ruler.
+3. When the degree is also chosen on the test set (“peeked”), the median test score falls to $0.090$ and it is below the true error in $146$ of $200$ runs. The test set has become a second validation set.
+
+<KeyIdea>
+The training set fits the parameters, the validation set chooses the settings, and the test set is looked at once, at the end, to report how well the final model should do on new data.
+</KeyIdea>
+
+## How to cut the data
+
+**Shuffle, then cut.** Data files are often in an order that means something: sorted by label, by date, by user or by source. If you take the first 80% as training, the split depends on the order. The widget below stores its 40 examples with the common class first, as in a file sorted by label. Without shuffling, the first fold holds only the common class, and when that fold is the whole training set the model never sees a rare example. Shuffle the row numbers once, then cut, and fix the seed so that the split can be repeated (P1.G3).
+
+**Sizes are conventions.** Common choices are $60/20/20$, $70/15/15$ and $80/10/10$ for training, validation and test. The right split depends on how much data you have, not on a rule. With $1{,}000{,}000$ examples, $98/1/1$ still leaves $10{,}000$ examples in each held-out set, which is plenty. With $60$ examples, even a $20\%$ test set is only $12$ examples, as in the run above, and the estimate is rough. What matters is the **number** of held-out examples, because the noise of an accuracy estimate is about $\sqrt{p(1-p)/n}$ for $n$ examples (P1.D13). For an accuracy near $0.85$, that standard error is $0.080$ with $n=20$ examples, $0.025$ with $n=200$ and $0.008$ with $n=2000$.
+
+**Match the use.** Both held-out sets should look like the data the model will meet after deployment, in the same mix of cases and the same quality. A test set cleaned more carefully than real inputs gives an estimate that real use will not match. If the world changes later, the estimate goes stale (P12.5).
+
+**Reference: a split in scikit-learn.** The `train_test_split` function shuffles and cuts. In the Code tab below you will find it, with real output, next to `KFold` and `cross_val_score`.
+
+## When a random cut is wrong
+
+A random split assumes that any example could have been picked for any set, and that knowing a training example tells you little about a test example. Three common situations break this.
+
+### Rare classes: stratify
+
+Suppose $10$ of $100$ examples are positive and you hold out $20\%$ as a test set. Chance decides how many positives land in the $20$ test examples. Exact counting gives a $9.5\%$ chance of none at all and an $11.0\%$ chance of four or more, when two is the fair share. Five random splits with different seeds gave $3, 0, 3, 2$ and $1$ positives. A **stratified** split cuts each class separately, so that each set gets about the same share of each class: here, $2$ positives in the test set.
+
+The widget in the next section has a switch for this. Stratification matters most for rare classes and small sets. (What to do about class imbalance itself, such as class weights, is P3.A10.)
+
+### Several rows from one source: split by group
+
+Suppose the data holds several scans from each patient, several clips from each speaker, or several photos of each product. A random split puts some of a patient's scans in training and others in the test set. The model can then recognize the patient, not the disease, and the test score is too high: this is **leakage** (P3.A11). In general, the rule is to split by the unit that the model will meet as new. For a medical model that is the patient, so every row of a patient goes to the same set. This is a **group split**, and it also applies to near-duplicates such as the same photo cropped twice.
+
+A check on the Titanic data from P2.5 shows that this is not a rare worry. The split `sample(frac=0.8, random_state=2)` gave $1047$ training rows and $262$ test rows. Rows with the same ticket number are people who travelled on one ticket, often a family or a travelling party, and $109$ of the $262$ test rows share a ticket with a training row. For some questions that would not matter, and for others it would. Ask what a “new example” means for your use, and split on that.
+
+### Predicting the future: split by time
+
+If the model will predict forward (sales next month, a price tomorrow), a shuffled split lets the model train on days after the day it is tested on. It then looks better than it can be in use, because the future has leaked into training. Cut by time instead: train on the earlier rows, validate on a later block, test on the last block. For cross-validation, a **time-series split** uses an expanding window: train on the first block and test on the second, then train on the first two and test on the third, and so on. Do not shuffle across time.
+
+The code below shows all three splits in scikit-learn, with the output it printed (scikit-learn 1.8, run locally; scikit-learn is not available in the in-browser cells).
+
+```python
+import numpy as np
+from sklearn.model_selection import train_test_split, GroupKFold, TimeSeriesSplit
+
+# stratified split: 10 positives among 100 examples, a test set of 20
+y = np.array([1] * 10 + [0] * 90)
+X = np.arange(100).reshape(-1, 1)
+for seed in range(5):
+    _, _, _, y_te = train_test_split(X, y, test_size=0.2, random_state=seed)
+    print("random split, seed", seed, "-> positives in test:", int(y_te.sum()))
+_, _, _, y_te = train_test_split(X, y, test_size=0.2, stratify=y, random_state=0)
+print("stratified split         -> positives in test:", int(y_te.sum()))
+
+# group split: 6 patients with 5 rows each; no patient is on both sides
+patient = np.repeat(np.arange(6), 5)
+for tr, va in GroupKFold(n_splits=3).split(np.arange(30), groups=patient):
+    print("validation patients:", sorted(set(patient[va].tolist())),
+          "| shared with training:", sorted(set(patient[va]) & set(patient[tr])))
+
+# time split: train on the past, validate on the future
+for tr, va in TimeSeriesSplit(n_splits=3).split(np.arange(12)):
+    print("train", tr.tolist(), "validate", va.tolist())
+```
+
+```text
+random split, seed 0 -> positives in test: 3
+random split, seed 1 -> positives in test: 0
+random split, seed 2 -> positives in test: 3
+random split, seed 3 -> positives in test: 2
+random split, seed 4 -> positives in test: 1
+stratified split         -> positives in test: 2
+validation patients: [2, 5] | shared with training: []
+validation patients: [1, 4] | shared with training: []
+validation patients: [0, 3] | shared with training: []
+train [0, 1, 2] validate [3, 4, 5]
+train [0, 1, 2, 3, 4, 5] validate [6, 7, 8]
+train [0, 1, 2, 3, 4, 5, 6, 7, 8] validate [9, 10, 11]
+```
+
+## Keep the test set clean
+
+Every time you look at the test score and then change the model, the data, the settings or even which score you report, the test set has played a part in a choice. It is now a validation set, and the number it gives is no longer an honest estimate. This is the “peeked” row of the output above, and it is the same effect as the best of $20$ models in P1.D13: the winner of many tries looks better than it is, and a fresh test set removes the effect.
+
+Practical rules that follow:
+
+- Put the test set aside at the start and do not use it to explore, to tune or to compare drafts.
+- Do all choices, including feature choices and preprocessing, with the training and validation data only.
+- Evaluate on the test set once, report the number whatever it is, and do not change the model afterwards because of it.
+- If you have used the test set up, the honest fix is new data. Collecting a fresh test set, or confirming an important winner on fresh data, is better than pretending the old one is still unseen.
+- A common last step is to refit the chosen model on the training and validation rows together, then evaluate it once on the test rows. The test number then describes a model trained on more data than the one that was validated, which is usually what you ship.
+
+A model's own confidence is not a substitute for any of this. A classifier can output $0.93$ for a label and still be wrong: how often it is right is measured with held-out labelled examples (P3.A9 has the metrics).
+
+## K-fold cross-validation
+
+A single validation set of $12$ examples is noisy, and setting aside $20\%$ of a small data set for it is expensive. **$k$-fold cross-validation** uses the same data more thoroughly.
+
+1. Shuffle the rows and cut them into $k$ parts of nearly equal size, called **folds**.
+2. For each fold in turn, hold it out as the validation fold, fit the model on the other $k-1$ folds, and score it on the held-out fold.
+3. You now have $k$ scores. Report their **mean**, and their **spread** (the standard deviation of the $k$ scores).
+
+Each example is in the validation fold exactly once and in the training folds $k-1$ times. The widget shows the rotation: each row is one round, the outlined block is the validation fold, and the faded blocks are the training folds.
+
+<Figure caption="Cross-validation on 40 made-up examples with two classes: 28 common (short blue bars) and 12 rare (tall pink bars). Each row is one round: the outlined block is the held-out fold, the faded blocks are used for training. The score at the right end of the row is the accuracy of a nearest-centroid classifier on the held-out fold, and below the picture are the mean and the standard deviation of the scores. Play or Step moves the rotation one round at a time. Change k from 2 to 10, turn shuffling off to see the file order, switch on stratification to give each fold about the same class mix, and change the seed to see how the scores move with the shuffle. In Lite Mode every round is shown at once.">
+<SplitsKFoldRotation client:visible />
+</Figure>
+
+Things to try in the widget, with what it shows on the machine used for this lesson:
+
+- **No shuffle.** With $k=2$ and shuffling off, the first fold holds only common-class examples. In round 2 the model is fitted on that fold alone, never sees a rare example, and guesses the common class: its accuracy is $0.40$, against $0.85$ in round 1. The mean is $0.625$ with a standard deviation of $0.318$. Shuffling the rows, or stratifying, removes the problem.
+- **Fold noise.** With shuffling on and $k=5$, the number of rare examples in the validation folds is $3, 2, 2, 1, 4$ for seed $1$. Stratifying makes it $2, 2, 2, 3, 3$. The fold scores for seed $1$ are $0.75, 0.75, 0.88, 1, 0.75$ (mean $0.825$, standard deviation $0.112$).
+- **The seed.** With shuffling on and stratifying off, seeds $1$, $2$ and $5$ at $k=5$ give standard deviations of $0.112$, $0.259$ and $0.068$. The mean stays near $0.8$, but how scattered the fold scores look changes with the shuffle.
+- **Large k.** At $k=10$ each fold has only $4$ examples, so a fold score can only be $0$, $0.25$, $0.5$, $0.75$ or $1$.
+
+### Using cross-validation to choose
+
+Back to the polynomial data. The $48$ training and validation rows form the pool for choosing, and the $12$ test rows stay locked away. The code cuts the pool into $5$ folds of $10, 10, 10, 9$ and $9$ rows and computes the mean fold score for each degree.
+
+<CodeRunner client:visible title="Try it: 5-fold cross-validation chooses the degree" code={`
+import numpy as np
+
+def make(seed, n):
+    rng = np.random.default_rng(seed)
+    x = rng.uniform(0, 1, n)
+    y = np.sin(2 * np.pi * x) + rng.normal(0, 0.3, n)
+    return x, y
+
+def fit(x, y, d):
+    return np.polyfit(x - 0.5, y, d)
+
+def mse(c, x, y):
+    return float(np.mean((np.polyval(c, x - 0.5) - y) ** 2))
+
+grid = np.linspace(0, 1, 2001)
+def true_mse(c):
+    return 0.3 ** 2 + float(np.mean((np.polyval(c, grid - 0.5) - np.sin(2 * np.pi * grid)) ** 2))
+
+x, y = make(2, 60)
+order = np.random.default_rng(1002).permutation(60)
+train, val, test = order[:36], order[36:48], order[48:]
+dev = np.concatenate([train, val])      # the 48 rows that may be used for choosing; the test rows stay locked
+k = 5
+folds = np.array_split(np.random.default_rng(0).permutation(dev), k)   # folds of 10, 10, 10, 9, 9
+
+print("degree  mean   sd")
+cv_mean, all_scores = {}, {}
+for d in range(1, 10):
+    scores = []
+    for j in range(k):
+        held = folds[j]
+        rest = np.concatenate([folds[i] for i in range(k) if i != j])
+        scores.append(mse(fit(x[rest], y[rest], d), x[held], y[held]))
+    cv_mean[d] = np.mean(scores)
+    all_scores[d] = scores
+    print(f"{d:6d}  {np.mean(scores):.3f}  {np.std(scores, ddof=1):.3f}")
+
+best = min(cv_mean, key=cv_mean.get)
+print("cross-validation picks degree", best)
+print("its fold scores:", np.round(all_scores[best], 3))
+c = fit(x[dev], y[dev], best)           # refit on all 48 rows, then look at the test rows once
+print("test MSE: %.3f" % mse(c, x[test], y[test]))
+print("true error of this model: %.3f" % true_mse(c))
+`} />
+
+```text
+degree  mean   sd
+     1  0.261  0.174
+     2  0.301  0.201
+     3  0.089  0.030
+     4  0.089  0.036
+     5  0.105  0.050
+     6  0.216  0.240
+     7  0.263  0.239
+     8  0.220  0.233
+     9  0.301  0.378
+cross-validation picks degree 4
+its fold scores: [0.092 0.049 0.085 0.146 0.072]
+test MSE: 0.106
+true error of this model: 0.117
+```
+
+Read it as you would read the widget. The means for degrees $3$ and $4$ are both $0.089$ (degree $4$ is lower by $0.0004$), while the fold-to-fold spread is $0.03$ to $0.04$. A difference that small is noise, so treat the two as tied and prefer the simpler model (degree $3$); a common rule of thumb, the “one standard error rule”, makes this precise. The high degrees have a large spread, which flags unstable fits: one fold at degree $9$ scores $0.97$.
+
+After choosing, the pattern is the same as before: **refit** the chosen setting on all $48$ rows, then evaluate on the test rows once. The $k$ models fitted during cross-validation were only for scoring, and none of them is the model you keep (the misconception box below returns to this).
+
+### Choices and costs
+
+- **How big is $k$?** The common choices are $k=5$ and $k=10$. Each fit uses a fraction $(k-1)/k$ of the data ($80\%$ for $k=5$, $90\%$ for $k=10$), so the score describes a model trained on a bit less data than the final one, and a small $k$ can be slightly pessimistic. A larger $k$ removes that, but costs more.
+- **Cost.** Cross-validation needs $k$ fits (plus one for the final refit), so it multiplies the training time by about $k$. For a model that trains in seconds this is nothing. For a network that trains for days, it is why deep learning usually uses one validation split.
+- **Leave-one-out** is the extreme $k=N$: each example is held out once, so there are $N$ fits. It uses almost all the data for each fit, and suits very small data sets. For some models, such as least squares, there is a shortcut that avoids the $N$ refits (a box below).
+- **Variants.** Use stratified folds for a rare class, group folds when rows share a source, and the time-series split for forecasts. Repeating $k$-fold with several different shuffles, then averaging, reduces the part of the noise that comes from one particular cut. (scikit-learn has `StratifiedKFold`, `GroupKFold`, `TimeSeriesSplit` and `RepeatedKFold`.)
+- **The test set stays outside.** Cross-validation plays the role of the validation set, so the test rows are not part of the loop.
+
+<GoDeeper title="Leave-one-out without N refits">
+For a model fitted by least squares, the predictions are a matrix times the targets, $\hat{\mathbf{y}}=\mathbf{H}\mathbf{y}$, where $\mathbf{H}$ is the “hat matrix”. The error of the model that left example $i$ out is $e_i/(1-h_{ii})$, where $e_i=y_i-\hat y_i$ is the ordinary residual from the single fit on all the data and $h_{ii}$ is the $i$th diagonal entry of $\mathbf{H}$. So the leave-one-out mean squared error is $\frac1N\sum_i\bigl(e_i/(1-h_{ii})\bigr)^2$, from one fit. On the $60$ points of this lesson and degree $4$, this formula and $60$ real refits both give $0.0891$. The shortcut works for least squares and some close relatives (ridge regression has a similar one), but not for most other models.
+</GoDeeper>
+
+<GoDeeper title="The spread of fold scores is not a standard error">
+It is tempting to divide the standard deviation of the $k$ fold scores by $\sqrt{k}$ and call it the standard error of the mean, as for independent measurements (P1.D8). The fold scores are not independent: the training sets overlap heavily, and the validation examples are a sample from the same limited data. The usual standard-error formula therefore tends to be too small. Bengio and Grandvalet (“No Unbiased Estimator of the Variance of K-Fold Cross-Validation”, *Journal of Machine Learning Research*, 2004) showed that no unbiased estimator of this variance exists. In practice, report the mean with the spread of the fold scores, repeat with several seeds, and treat small gaps between models as ties unless a paired comparison on the same folds says otherwise (P1.D13).
+</GoDeeper>
+
+<GoDeeper title="Nested cross-validation: choosing and reporting in one loop">
+If you choose the degree by cross-validation and then report the best cross-validation score as your performance estimate, the estimate is optimistic for the same reason as the validation score above: you picked the winner on those same folds. When there is no spare test set (very small data), use **nested** cross-validation. An outer loop cuts off a fold to evaluate on. Inside the outer training part, an inner cross-validation chooses the setting. The outer folds are never used for choosing, so their mean is an honest estimate of the whole “choose and fit” procedure. It costs about $k_{\text{outer}}\times k_{\text{inner}}$ fits, per candidate setting.
+
+The cell below runs it on $200$ data sets of $60$ points, with $5$ outer and $4$ inner folds. It takes some seconds in the browser.
+
+<CodeRunner client:visible title="Try it: best CV score against nested CV" code={`
+import numpy as np
+
+def make(seed, n):
+    rng = np.random.default_rng(seed)
+    x = rng.uniform(0, 1, n)
+    y = np.sin(2 * np.pi * x) + rng.normal(0, 0.3, n)
+    return x, y
+
+def fit(x, y, d):
+    return np.polyfit(x - 0.5, y, d)
+
+def mse(c, x, y):
+    return float(np.mean((np.polyval(c, x - 0.5) - y) ** 2))
+
+grid = np.linspace(0, 1, 2001)
+def true_mse(c):
+    return 0.3 ** 2 + float(np.mean((np.polyval(c, grid - 0.5) - np.sin(2 * np.pi * grid)) ** 2))
+
+def cv_means(x, y, idx, k, rng):         # mean fold score for every degree 1..9
+    folds = np.array_split(rng.permutation(idx), k)
+    out = []
+    for d in range(1, 10):
+        s = []
+        for j in range(k):
+            tr = np.concatenate([folds[i] for i in range(k) if i != j])
+            s.append(mse(fit(x[tr], y[tr], d), x[folds[j]], y[folds[j]]))
+        out.append(np.mean(s))
+    return np.array(out)
+
+best_cv, nested, true_err = [], [], []
+for seed in range(200):
+    x, y = make(seed, 60)
+    rng = np.random.default_rng(5000 + seed)
+    rows = np.arange(60)
+    cm = cv_means(x, y, rows, 5, rng)
+    best_cv.append(cm.min())                         # the usual report: the best CV score
+    true_err.append(true_mse(fit(x, y, int(cm.argmin()) + 1)))
+    outer = np.array_split(rng.permutation(rows), 5)
+    scores = []
+    for j in range(5):                               # outer loop: estimate
+        tr = np.concatenate([outer[i] for i in range(5) if i != j])
+        inner = cv_means(x, y, tr, 4, rng)           # inner loop: choose the degree, training rows only
+        d = int(inner.argmin()) + 1
+        scores.append(mse(fit(x[tr], y[tr], d), x[outer[j]], y[outer[j]]))
+    nested.append(np.mean(scores))
+
+best_cv, nested, true_err = map(np.array, (best_cv, nested, true_err))
+for name, a in (("best CV score", best_cv), ("nested CV", nested), ("true error", true_err)):
+    lo, mid, hi = np.percentile(a, [25, 50, 75])
+    print(f"{name:14s}{lo:.3f} {mid:.3f} {hi:.3f}")
+print("best CV below true:", int((best_cv < true_err).sum()), "of 200")
+print("nested below true: ", int((nested < true_err).sum()), "of 200")
+`} />
+
+```text
+best CV score 0.081 0.095 0.114
+nested CV     0.092 0.106 0.125
+true error    0.098 0.102 0.107
+best CV below true: 134 of 200
+nested below true:  95 of 200
+```
+
+The best cross-validation score has a median of $0.095$, below the median true error of $0.102$ of the refitted winner, and it is below the true error in $134$ of $200$ runs. The nested estimate has a median of $0.106$ and falls below the true error in $95$ runs, close to half. Nested cross-validation estimates the whole procedure, not one fixed model, and it does not choose the final setting for you.
+</GoDeeper>
+
+## Fit every preprocessing step on the training side
+
+Any step that learns something from the data is part of the model: filling missing values with a median, scaling by a mean and standard deviation, choosing which features to keep, and so on. These steps must see only the training part of each split. In P2.5 the median age was $28.25$ on the $1047$ training rows and $27.0$ on the $262$ test rows, and the rule was to fill both sets with the training value. Cross-validation needs the same rule in every round: the fill value, the scaling constants and the chosen features come from the training folds of that round and are then applied to the validation fold.
+
+Leaking through feature selection is the most dramatic case, because it can show a skill that does not exist. The cell below creates $50$ examples with $500$ random features and random labels, so no model can do better than guessing. It keeps the $10$ features most correlated with the label, then runs $5$-fold cross-validation of a nearest-centroid classifier. The wrong way selects the features once, using all the labels. The right way selects them again inside each round, using the training folds only.
+
+<CodeRunner client:visible title="Try it: selecting features before the split" code={`
+import numpy as np
+
+rng = np.random.default_rng(0)
+n, p, keep = 50, 500, 10
+X = rng.normal(size=(n, p))             # 500 features of pure noise
+y = rng.integers(0, 2, n)               # labels that have nothing to do with X
+
+def top_features(X, y, keep):           # the features most correlated with the label
+    Xc = X - X.mean(0)
+    yc = y - y.mean()
+    r = np.abs(Xc.T @ yc) / (np.linalg.norm(Xc, axis=0) * np.linalg.norm(yc))
+    return np.argsort(r)[-keep:]
+
+def nearest_centroid_acc(Xtr, ytr, Xva, yva):
+    m0, m1 = Xtr[ytr == 0].mean(0), Xtr[ytr == 1].mean(0)
+    pred = (np.linalg.norm(Xva - m1, axis=1) < np.linalg.norm(Xva - m0, axis=1)).astype(int)
+    return float(np.mean(pred == yva))
+
+folds = np.array_split(rng.permutation(n), 5)
+wrong, right = [], []
+cols_all = top_features(X, y, keep)     # WRONG: chosen with every label, including the validation rows
+for j in range(5):
+    va = folds[j]
+    tr = np.concatenate([folds[i] for i in range(5) if i != j])
+    wrong.append(nearest_centroid_acc(X[tr][:, cols_all], y[tr], X[va][:, cols_all], y[va]))
+    cols = top_features(X[tr], y[tr], keep)         # RIGHT: chosen inside the fold, training rows only
+    right.append(nearest_centroid_acc(X[tr][:, cols], y[tr], X[va][:, cols], y[va]))
+print("selection before the split:  accuracy %.2f" % np.mean(wrong))
+print("selection inside each fold:  accuracy %.2f" % np.mean(right))
+`} />
+
+```text
+selection before the split:  accuracy 0.82
+selection inside each fold:  accuracy 0.46
+```
+
+Selecting the features with all the labels, then cross-validating, reports $0.82$ on data that contain no signal. Doing it inside each fold gives $0.46$, which is chance (the $5$ folds of $10$ examples are a small sample, so a value somewhat below or above $0.5$ is expected). The textbook *The Elements of Statistical Learning* (Hastie, Tibshirani and Friedman) discusses this exact trap under the title “the wrong and the right way to do cross-validation”. The full list of leaks, and how to spot them, is in P3.A11.
+
+In scikit-learn the safe habit is a `Pipeline`, which refits each step on the training part of every fold:
+
+```python
+import numpy as np
+from sklearn.model_selection import StratifiedKFold, cross_val_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LogisticRegression
+
+rng = np.random.default_rng(1)
+X = rng.normal(size=(100, 3)) * [1, 10, 100]          # three features on very different scales
+y = (X[:, 0] + X[:, 1] / 10 + rng.normal(size=100) > 0).astype(int)
+
+# the pipeline refits the scaler on the training part of every fold
+pipe = make_pipeline(StandardScaler(), LogisticRegression())
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=0)
+scores = cross_val_score(pipe, X, y, cv=cv)
+print("accuracy per fold:", scores.round(2), "mean %.2f" % scores.mean())
+```
+
+```text
+accuracy per fold: [0.7  0.7  0.75 0.8  0.85] mean 0.76
+```
+
+## Small data, noisy scores
+
+All the numbers above come with noise, and the noise is larger when the held-out sets are small.
+
+- A test set of $n$ examples gives an accuracy with a standard error of about $\sqrt{p(1-p)/n}$ (P1.D13). At $n=20$ and an accuracy near $0.85$ that is $0.080$, so a score of $0.85$ is consistent with true values from about $0.69$ to $1$. A gap of one or two points between two models on a set that small says nothing.
+- A different shuffle gives different folds, and different folds give different scores. In the experiment above, the honest test score of the same recipe had a middle half from $0.082$ to $0.145$, while the true errors of the winners had a middle half from $0.101$ to $0.119$. Much of the spread came from the small test set, not from the models.
+- With small data, prefer cross-validation, repeat it with several shuffles, and report a mean with a spread. State how many examples were held out. When comparing training runs of a neural network, repeat with several seeds too (P1.G3, P12.3).
+- Do not read digits that the noise has not earned: a difference of $0.004$ between two cross-validated means with a spread of $0.04$ is a tie.
+
+## In practice
+
+- **Deep learning and big data.** One training run can take hours, so a single large validation set replaces cross-validation. Early stopping uses the validation loss to decide when to stop (P4.22), which makes that validation score slightly optimistic: the test set is still needed for the final number.
+- **Pretrained models and benchmarks.** A model may have seen test questions in its training text. If so, the score does not measure what you think it does (P10.G1).
+- **Seeds and records.** Write down the split seed, the data version and the sizes, so that someone else can recreate your split (P1.G3).
+
+<Misconception>
+It is tempting to think that “a good cross-validation score gives me a trained model.” The $k$ models fitted during cross-validation are only there to produce the scores, and each saw only part of the data. The model you keep is fitted once more on all the non-test data with the chosen settings, and the test set then gives its final estimate.
+</Misconception>
+
+<Misconception>
+It is tempting to think that “a larger $k$ is always the better choice.” A larger $k$ trains each model on more of the data but costs more fits, and each fold is smaller, so single fold scores are noisier. The mean over folds is a smoother number than any one fold, yet leave-one-out is not automatically the best estimate. For most problems $5$ or $10$ is a reasonable default.
+</Misconception>
+
+<Misconception>
+It is tempting to think that “taking the last $20\%$ of the file as the test set is as good as a random split.” A file is often sorted by label, source or date. Its last rows then differ in kind from the first ones, and the test score reflects that difference. Shuffle, group or cut by time on purpose, and know which one your problem needs.
+</Misconception>
+
+<Depth>
+<Tab name="Intuition">
+
+The held-out data are questions the model has never seen. The training score is a student's mark on questions they practised, the validation score is a mark on questions they used to decide how to study, and the test score is a mark on a fresh exam. Only the fresh exam is a fair measure of what was learned, and it stays fresh only if you do not let it guide your studying.
+
+</Tab>
+<Tab name="Math">
+
+Let $L$ be the loss and $f$ a fitted model. The error on a held-out set of $n$ examples is $\hat{R}=\frac1n\sum_{i=1}^{n}L\bigl(f(\mathbf{x}_i),y_i\bigr)$. For an accuracy $p$ the standard error is about $\sqrt{p(1-p)/n}$.
+
+The $k$-fold estimate with folds $F_1,\dots,F_k$, where $f^{(-j)}$ is fitted without fold $j$: $\hat{R}_{\mathrm{CV}}=\frac1k\sum_{j=1}^{k}\hat{R}_j$ with $\hat{R}_j=\frac1{|F_j|}\sum_{i\in F_j}L\bigl(f^{(-j)}(\mathbf{x}_i),y_i\bigr)$. The spread is the sample standard deviation of $\hat{R}_1,\dots,\hat{R}_k$ (divide by $k-1$).
+
+Choosing the best of $m$ settings by their validation scores gives $\mathbb{E}\bigl[\min_j\hat{R}_j\bigr]\le\min_j\mathbb{E}\bigl[\hat{R}_j\bigr]$: the minimum of noisy estimates is below the minimum of their means, which is why the winner's score is optimistic.
+
+</Tab>
+<Tab name="Code">
+
+The scikit-learn calls (scikit-learn 1.8, run locally; the in-browser cells use NumPy only). `train_test_split` first sets the test rows aside, then `cross_val_score` runs $5$-fold cross-validation on the rest:
+
+```python
+import numpy as np
+from sklearn.model_selection import train_test_split, KFold, cross_val_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import PolynomialFeatures
+from sklearn.linear_model import LinearRegression
+
+rng = np.random.default_rng(2)
+x = rng.uniform(0, 1, 60)
+y = np.sin(2 * np.pi * x) + rng.normal(0, 0.3, 60)
+X = x.reshape(-1, 1)
+
+# set the test rows aside first, and do not touch them again until the end
+X_dev, X_test, y_dev, y_test = train_test_split(X, y, test_size=12, random_state=0)
+
+model = make_pipeline(PolynomialFeatures(4), LinearRegression())
+cv = KFold(n_splits=5, shuffle=True, random_state=0)
+scores = cross_val_score(model, X_dev, y_dev, cv=cv, scoring="neg_mean_squared_error")
+print(X_dev.shape, X_test.shape)
+print("fold MSE:", (-scores).round(3))
+print("mean %.3f, sd %.3f" % (-scores.mean(), scores.std(ddof=1)))
+```
+
+```text
+(48, 1) (12, 1)
+fold MSE: [0.113 0.153 0.086 0.061 0.075]
+mean 0.097, sd 0.036
+```
+
+The shuffle here is scikit-learn's own, so these folds and the numbers differ from the NumPy cell (mean $0.089$ for degree $4$). Passing the NumPy folds to `cv=` as a list of (train, validation) index pairs reproduces that cell's fold scores. The sign flip is there because scikit-learn scores are “higher is better”, so an error is reported as a negative number.
+
+</Tab>
+</Depth>
+
+## Try it
+
+1. In the first cell, change the seed of the shuffle from $1002$ to $1003$, $1004$ and so on. Watch the degree that validation picks and the test score move around. What does it tell you about a single $12$-example validation set?
+2. In the last cell, set `keep = 3` and `p = 50`. Does the wrong way still look good? Try `p = 5`. When does the leak stop mattering?
+3. In the widget, use $k=10$ and compare seeds $1$ to $5$ with and without stratification. Which setting gives the more stable standard deviation?
+
+## Check yourself
+
+<Quiz questions={[
+  {
+    q: 'You compare ridge strengths $\\lambda=0.1$, $1$ and $10$ and keep the one with the lowest error. On which set should that error be measured?',
+    options: ['A validation set, kept separate from the set the weights were fitted on', 'The training set, because that is where the weights come from', 'The test set, so that the final number is available at once', 'The training and test sets together, for more data'],
+    answer: 0,
+    explain: 'Choosing a setting is the validation set’s job. The training error keeps favouring the most flexible model, so it cannot be the guide. If the test set is used to choose, it is no longer fresh and its score becomes optimistic. Mixing training and test rows does both of those wrong things at once.',
+  },
+  {
+    q: 'A hospital data set has $10$ scans from each of $200$ patients. The model will be used on new patients. Which split is fair?',
+    options: ['Split by patient, so that each patient’s scans are all in one set', 'A random split of the $2000$ scans, since shuffling makes it fair', 'Put the first $80\\%$ of the file in training, whatever its order', 'Stratify by scan number so that each set has the same scan numbers'],
+    answer: 0,
+    explain: 'New patients are the unit the model will meet, so a patient must not appear on both sides. With a random split of scans, the model can recognize a patient from their other scans and the test score is too high. Cutting the file at $80\\%$ depends on the file order, and stratifying by scan number does not keep patients together.',
+  },
+  {
+    q: 'In $5$-fold cross-validation on $100$ examples, how is each example used?',
+    options: ['Once as validation data and in four rounds as training data', 'Once as training data and in four rounds as validation data', 'In five rounds as validation data', 'Only in the round where it is in the first fold'],
+    answer: 0,
+    explain: 'Each example sits in exactly one fold, which is held out in one round, and the other four rounds fit the model on it. Using it five times for validation, or mostly for validation, would reverse the roles. An example in some other fold is not limited to one round.',
+  },
+  {
+    q: 'You build a model that predicts next week’s sales from past weeks. Which split avoids leaking the future?',
+    options: ['Train on earlier weeks and validate on later ones', 'A random shuffle of all weeks, then an $80/20$ cut', 'Validate on the earliest weeks and train on the later ones', 'Stratify the weeks by sales level'],
+    answer: 0,
+    explain: 'The model will be asked about weeks after the ones it learned from, so the evaluation should do the same. A shuffled split lets the model learn from weeks after the week it is tested on. Validating on the earliest weeks while training on later ones reverses time, and stratifying by the target does not respect time.',
+  },
+  {
+    q: 'Before cross-validating, you scale each feature with the mean and standard deviation of the whole data set. What is wrong with that?',
+    options: ['The scaling constants include information from the validation rows, so the estimate is a little too good', 'Nothing is wrong: scaling does not use the labels, so no information leaks', 'The features lose their original units, which makes the score meaningless', 'It makes every fold the same size'],
+    answer: 0,
+    explain: 'A mean and a standard deviation are learned from data, so they are part of the model and must come from the training folds only, then be applied to the validation fold. Not using labels makes the leak small for scaling, but it is still a leak, and a larger one for steps that do use labels such as feature selection. Units and fold sizes are not affected.',
+  },
+]} />
+
+## Exercises
+
+1. A data set has $47$ examples and you use $5$-fold cross-validation. What are the fold sizes, and how many examples does each fit use? <Answer>With $47=5\times9+2$, the first two folds have $10$ examples and the other three have $9$: sizes $10, 10, 9, 9, 9$. Each fit uses the other folds, so $37$ examples for the two larger validation folds and $38$ for the three smaller ones.</Answer>
+2. A classifier scores about $0.90$ on a test set of $100$ examples. What is the standard error of the accuracy, and roughly how many examples would make it $0.01$? <Answer>$\sqrt{0.9\times0.1/100}=0.03$. For $0.01$ you need $n=0.9\times0.1/0.01^2=900$ examples, so about nine times as many.</Answer>
+3. You have $1{,}000{,}000$ examples. Is a $98/1/1$ split reasonable? And for $200$ examples? <Answer>For $1{,}000{,}000$ examples the validation and test sets have $10{,}000$ each, which gives a standard error below $0.005$ for an accuracy near $0.9$ (about $0.003$), so it is reasonable. For $200$ examples $1\%$ is two examples, which is too few to measure anything. A split such as $60/20/20$, or cross-validation for the choosing, is needed, and even then the estimate is rough.</Answer>
+4. Five-fold cross-validation gives these mean errors for four models: A $0.210$ (spread $0.040$), B $0.205$ (spread $0.050$), C $0.300$ (spread $0.040$), D $0.208$ (spread $0.045$). Which would you choose, and what would you do next? <Answer>A, B and D differ by $0.005$ or less, far inside the spread of about $0.04$ to $0.05$, so they are tied. C is clearly worse. Among the tied ones prefer the simplest or cheapest, then refit it on all the non-test data and evaluate once on the test set.</Answer>
+5. A teammate reports: “our test accuracy was $0.78$, then we tuned the threshold and the test accuracy became $0.84$.” What is wrong, and how would you fix the report? <Answer>The threshold was tuned on the test set, so the second number is optimistic: the test set was used as a validation set. Choose the threshold on a validation set, then evaluate the final model on the test set once. If the test set has been used up, get a fresh one, or report that the number has been used for tuning.</Answer>
+6. Validation MSE is $0.08$ and test MSE is $0.25$ for the chosen model. List two possible causes. <Answer>Possible causes: the validation set was small and lucky, or the choice among many models made its score optimistic; or the test set is different in kind from the validation set (a time shift, other sources), or rows were split without regard to groups, so the validation score was inflated by leakage. Check the sizes, the way the split was made, and whether preprocessing was fitted on the training rows only.</Answer>
+
+**Next:** P3.A5 explains why the validation error is U-shaped, as bias and variance. P3.A6 adds the penalty that validation sets the strength of, and P3.A9 gives the metrics to compute on the held-out data. P3.A11 lists the leaks that spoil a split, P4.23 searches many settings against a validation set, and P12.3 records the seeds and splits of an experiment.
