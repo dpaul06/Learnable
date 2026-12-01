@@ -1,6 +1,6 @@
 <script lang="ts">
   // P3.C3: rotate a line through the centred points. Blue dots are the projections; red segments are the perpendicular errors.
-  // The variance of the projections and the mean squared perpendicular distance (both divided by N − 1) always add up to the total variance.
+  // The variance of the projections and the squared perpendicular distances divided by N − 1 (the variance uses the same divisor) always add up to the total variance.
   import Plot from '../kit/Plot.svelte';
   import Slider from '../kit/Slider.svelte';
   import { draggable } from '../kit/drag';
@@ -45,7 +45,7 @@
     if (Math.abs(gapDeg - 90) < 0.05) return 'The line is on PC2: the blue variance is as small as it can be, so the red error is as large as it can be.';
     return `PC1 would give ${fmt(pc.l1, 3)} blue and ${fmt(pc.l2, 3)} red. Rotate until the blue part is as large as it can get.`;
   });
-  const plotLabel = $derived(`${pts.length} centred points. A line through the origin at ${fmt(theta, 1)} degrees. Variance of the projections ${fmt(st.proj, 3)}, mean squared perpendicular distance ${fmt(st.perp, 3)}, total variance ${fmt(st.total, 3)}. PC1 is at ${fmt(pc.angle, 1)} degrees.`);
+  const plotLabel = $derived(`${pts.length} centred points. A line through the origin at ${fmt(theta, 1)} degrees. Variance of the projections ${fmt(st.proj, 3)}, squared perpendicular distances divided by N minus 1: ${fmt(st.perp, 3)}, total variance ${fmt(st.total, 3)}. PC1 is at ${fmt(pc.angle, 1)} degrees.`);
 </script>
 
 <div class="widget pca-widget" data-testid="pca-root">
@@ -122,7 +122,7 @@
   </div>
   <div class="readouts two">
     <div class="kept-t">Variance of the projections: <b data-testid="pca-proj">{fmt(st.proj, 3)}</b></div>
-    <div class="lost-t">Mean squared perpendicular distance: <b data-testid="pca-perp">{fmt(st.perp, 3)}</b></div>
+    <div class="lost-t">Squared perpendicular distances ÷ (N−1): <b data-testid="pca-perp">{fmt(st.perp, 3)}</b></div>
     <div class="full">Sum = total variance <b data-testid="pca-total">{fmt(st.total, 3)}</b> (the same at every angle). Share kept: <b data-testid="pca-share">{fmt(100 * (st.total > 0 ? st.proj / st.total : 0), 1)}%</b></div>
     <div>Line angle: <b data-testid="pca-theta">{fmt(theta, 1)}</b>°</div>
     <div>PC1 angle: <b data-testid="pca-pc1">{fmt(pc.angle, 1)}</b>°, PC2: <b data-testid="pca-pc2">{fmt(pc2, 1)}</b>°</div>
