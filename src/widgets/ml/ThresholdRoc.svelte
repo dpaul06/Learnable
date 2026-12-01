@@ -38,7 +38,7 @@
   const hmax = Math.ceil(Math.max(...hp, ...hn) * 20) / 20;
 
   const f3 = (v: number | null) => (v === null ? 'undefined' : fmt(v, 3));
-  const pct = (v: number) => `${fmt(v * 100, v < 0.1 ? 1 : 0)}%`;
+  const pct = (v: number) => `${fmt(v * 100, v < 0.01 ? 1 : 0)}%`;
   const total = $derived(c.tp + c.fn + c.fp + c.tn);
 
   function onTabKey(e: KeyboardEvent) {
@@ -56,7 +56,7 @@
 
 <div class="widget tr-widget" data-testid="tr-widget">
   <p class="widget-title">Move the threshold through the scores</p>
-  <p class="widget-hint">Made-up scores from a classifier: 100 positives and {N_NEG_POOL} negatives (times the ratio below). An example is called positive when its score is at least the threshold.</p>
+  <p class="widget-hint">Made-up scores from a classifier: 100 positives and {N_NEG_POOL} negatives; the ratio below repeats every negative that many times in the counts, ROC and PR curves (not in the histogram). An example is called positive when its score is at least the threshold.</p>
 
   <p class="chart-title">Scores, as a share of each class</p>
   <Plot x={[0, 1]} y={[0, hmax]} aspect={0.42} minHeight={130} maxHeight={200} pad={{ top: 10, right: 12, bottom: 26, left: 34 }}
