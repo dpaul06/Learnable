@@ -1,0 +1,385 @@
+---
+id: P3.C5
+title: Anomaly detection
+description: Find the examples that do not fit. Turn every method into a score, see how the alarm threshold (the contamination setting) sets how many points are flagged, and compare a Gaussian model, nearest-neighbor distances and an isolation forest on the same data.
+minutes: 40
+difficulty: 2
+prerequisites: [P1.D2, P1.D7, P3.A9, P3.B4]
+whyItMatters:
+  summary: "Rare, unusual examples such as a fraud, a failing machine or an intrusion are often the ones that matter most, and there are usually too few labelled cases to train a classifier. Anomaly detection learns what usual looks like and scores how far each example is from it."
+  uses:
+    - text: "A bank flags card payments that do not resemble a customer's usual ones, when only a handful of confirmed frauds exist."
+      lesson: P3.A10
+    - text: "A factory monitors sensors on a machine and raises an alarm before a failure, using readings of healthy operation only."
+      lesson: P12.5
+    - text: "A neural network trained to rebuild normal inputs (an autoencoder) rebuilds unusual inputs badly, and the rebuilding error becomes the anomaly score."
+      lesson: P8.2
+    - text: "Evaluation of a rare-event detector needs precision, recall and the precision-recall curve, because accuracy hides the rare class."
+      lesson: P3.A9
+objectives:
+  - Tell outliers, novelties and anomalies apart, name the three kinds of anomaly (point, contextual, collective), and say when to use unsupervised, semi-supervised or supervised detection
+  - Turn a score into an alarm with a threshold, and say what the contamination setting of scikit-learn does and does not mean
+  - Score points with a z-score or IQR fence, the Mahalanobis distance, the distance to the k-th neighbor, and an isolation forest, and say where each one fails
+  - Judge a detector when labels are rare, using precision, recall and average precision instead of accuracy
+summary:
+  - "An anomaly is an example that does not resemble the rest. Unsupervised methods learn usual from unlabelled data, semi-supervised methods learn it from data believed to be normal, and supervised methods need labelled anomalies, which are rare. An outlier is a fact about the numbers, and whether to delete it, fix it or study it depends on what produced it."
+  - "Every method here gives each point a score, and a threshold turns scores into alarms. The threshold sets the alarm rate: the contamination setting in scikit-learn is the share of the training points that will be flagged, not an estimate of how many anomalies exist."
+  - "The squared Mahalanobis distance $(\\mathbf{x}-\\boldsymbol{\\mu})^\\top\\boldsymbol{\\Sigma}^{-1}(\\mathbf{x}-\\boldsymbol{\\mu})$ measures distance in units of the data's own spread and correlation. It describes the data with one ellipse, so it misses unusual points that sit between two clouds."
+  - "The distance to the k-th nearest neighbor works for any shape of data but depends on the scale of each feature, so scale first (P3.A11). Local outlier factor compares a point's density with its neighbors' density."
+  - "An isolation forest cuts the space with random splits. Anomalies are isolated in fewer cuts, and the score is $s=2^{-E[h]/c(\\psi)}$: near 1 for easily isolated points, about 0.5 when no point stands out."
+  - "With rare labels, accuracy is useless (flag nothing and be right 96% of the time on this lesson's data). Use precision, recall and average precision at an alarm rate you can afford. A reconstruction error from PCA or an autoencoder is another score, and it has blind spots too."
+reviewed: 2026-12-02
+---
+import AnomalyContamination from '../../../../../widgets/ml/AnomalyContamination.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+A sensor on a pump reports its temperature every second. For months the readings wander between $60$ and $70$ degrees. Then one reads $95$. Nobody ever recorded a failure that looked like this, so there is no “failure” label to train on. Yet the reading is a sensor reading that does not resemble any normal reading, and that alone is a reason to look.
+
+**Anomaly detection** is the task of learning what usual looks like and flagging what does not fit. This lesson builds it from small pieces: a score for each example, a threshold that turns scores into alarms, and four ways to compute a score. Then it asks how to tell whether a detector is any good when the examples you care about are rare.
+
+## What counts as an anomaly
+
+The words overlap, so fix them first.
+
+- An **outlier** is a value far from the rest of the data, a statement about the numbers (P1.D2). A broken sensor that reports $-999$ is an outlier.
+- An **anomaly** is an example that does not fit the process that made the rest, a statement about the world. A fraudulent payment is an anomaly, and it may or may not be an outlier in the numbers.
+- **Outlier detection** looks for such points in the training data itself, which may be polluted with them. **Novelty detection** assumes the training data is clean, and judges new examples as they arrive. The same algorithms are used for both, and scikit-learn names the two settings in its user guide.
+
+P1.D2 asked what to do with an outlier, and said that for a real but rare event, such as a fraud transaction or a rare disease, deleting it deletes what you wanted to find. This lesson is where that sentence pays off: here the odd rows are the product, not the noise.
+
+Anomalies come in three kinds.
+
+- A **point anomaly** is unusual on its own, such as the $95$ degrees.
+- A **contextual anomaly** is unusual only in its context: $30$ degrees is normal in July and strange in January. The context (time, place, user) has to be a feature, or the detector cannot see it.
+- A **collective anomaly** is a group that is odd together even though each member is ordinary: a heartbeat trace that is flat for ten seconds, each value normal. Methods on single rows miss it unless the features describe the window.
+
+How you detect depends on what labels exist.
+
+- **Unsupervised:** no labels. Learn the shape of the data, flag the points at its edge. This lesson's main setting.
+- **Semi-supervised:** you have data believed to be normal. Train on that alone, then score new examples. This is novelty detection.
+- **Supervised:** you have labelled anomalies and an ordinary classifier (P3.A9). Use it when there are enough, but a rare class brings the problems of P3.A10 (class imbalance), and a classifier only finds the kinds of anomaly it saw before.
+
+## Scores, thresholds and the alarm rate
+
+Every method below produces a **score** for each example: a number that is larger when the example is more unusual. (Some libraries flip the sign, so check which way is which.) A score alone does not raise an alarm. A **threshold** does: flag the examples with a score at or above it.
+
+The threshold decides how many alarms there are. A high threshold gives few alarms, most of them real, but misses subtler anomalies. A low threshold catches more, and also flags many normal points. Choosing it is a decision about cost (what does a missed fraud cost, and what does a false alarm cost the analyst who has to check it), not a fact the algorithm can find out.
+
+In scikit-learn this decision is made with the **contamination** setting, and it is easy to misread. In `IsolationForest`, `LocalOutlierFactor` and `EllipticEnvelope`, a number such as `contamination=0.05` means: when fitting, set the threshold at the score that $5\%$ of the training points exceed. It is a way of choosing a threshold from a share, which is also how the widget below works. It is not an estimate of the share of anomalies, and it does not tell the model how many to look for. If the real share is $1\%$, a setting of $0.05$ flags five times as many points as there are anomalies; if the real share is $10\%$, at least half of them are missed. On new data the fixed threshold flags whatever share exceeds it, which can be quite different from $5\%$.
+
+Defaults differ between the estimators. For `IsolationForest` and `LocalOutlierFactor` the default is `contamination="auto"`, which does not use a share: `IsolationForest` flags scores above $0.5$ (the neutral value of the paper’s score), and `LocalOutlierFactor` flags a factor above about $1.5$. `EllipticEnvelope` defaults to $0.1$. `OneClassSVM` has no contamination setting, but its `nu` plays a similar role: for large samples it is roughly an upper bound on the share of training points outside the boundary.
+
+## One feature: z-scores and fences
+
+For a single feature the scores are old friends from P1.D2. Take the seven readings $2,3,3,5,7,8,30$. The $z$-score of $30$ is $\frac{30-\bar x}{s}=2.21$, and the **$z$ rule** flags $|z|\gt3$. It does not fire: one extreme value inflates $s$ and shifts $\bar x$, which shrinks its own $z$ (masking), and for $n=7$ no $z$ can exceed $\frac{n-1}{\sqrt n}=2.27$. The **IQR rule** uses the quartiles: the fences are $Q_1-1.5\,\text{IQR}=-3.75$ and $Q_3+1.5\,\text{IQR}=14.25$, and $30$ lies far beyond the upper one. The quartiles hardly notice a single bad value, so the IQR rule is the safer score for small samples.
+
+Two words for the same trouble in several dimensions. **Masking** is when anomalies hide each other (or themselves) by distorting the statistics: three similar anomalies look like a small cluster, and a method that counts neighbors sees company. **Swamping** is the reverse: anomalies pull the model so that normal points near them look unusual. A method that is fitted on data containing anomalies can suffer from both, which is why a robust fit or a small random sample (isolation forests, below) helps.
+
+Real data has several features, and one feature at a time misses points that are ordinary in each coordinate but odd in combination. The next sections score the whole point at once.
+
+## Several features: the Gaussian and the Mahalanobis distance
+
+The simplest model of “usual” is a single Gaussian: fit a mean $\boldsymbol{\mu}$ and a covariance matrix $\boldsymbol{\Sigma}$ to the data (P1.D7), and call a point unusual when its density is low. The density depends on the point only through the squared Mahalanobis distance,
+
+$$
+d^2=(\mathbf{x}-\boldsymbol{\mu})^\top\boldsymbol{\Sigma}^{-1}(\mathbf{x}-\boldsymbol{\mu}),
+$$
+
+so $d^2$ itself is the score: a large $d^2$ means a low density. It counts distance in units of the cloud's own spread and tilt.
+
+Here is the example of P1.D7. A machine has two sensors, with $\boldsymbol{\mu}=\mathbf{0}$ and (made up)
+
+$$
+\begin{aligned}
+\boldsymbol{\Sigma}&=\begin{pmatrix}2&1\\1&2\end{pmatrix},\\
+\boldsymbol{\Sigma}^{-1}&=\frac13\begin{pmatrix}2&-1\\-1&2\end{pmatrix}.
+\end{aligned}
+$$
+
+Four readings:
+
+- $(1,1)$ lies along the cloud's long direction: $d^2=\frac23$, $d=0.82$. Common.
+- $(1,-1)$ lies across it: $d^2=2$, $d=1.41$. The same ordinary distance from the center, but rarer.
+- $(3,3)$: $d^2=6$, $d=2.45$, even though it is $4.24$ from the origin.
+- $(3,-2)$: $d^2=12.67$, $d=3.56$, with an ordinary distance of only $3.61$. It is far *less* ordinary than $(3,3)$ although it is closer to the origin, because it lies across the cloud.
+
+How big is too big? If the data really are Gaussian with two features, then $d^2$ follows a known distribution whose upper tail is simply $e^{-d^2/2}$ (this exact form holds for two features only). So a cut-off at $d^2=9.21$ flags the outer $1\%$, $(3,3)$ is exceeded by about $5\%$ of normal readings and stays unflagged, and $(3,-2)$, exceeded by only $0.18\%$, is flagged. The first cell below checks these numbers.
+
+<CodeRunner client:visible title="Try it: z-score, fences and Mahalanobis distance" code={`
+import numpy as np
+
+# 1. One feature: the seven sensor readings of P1.D2
+x = np.array([2, 3, 3, 5, 7, 8, 30.0])
+z = (x - x.mean()) / x.std(ddof=1)
+q1, q3 = np.percentile(x, [25, 75])
+lo, hi = q1 - 1.5 * (q3 - q1), q3 + 1.5 * (q3 - q1)
+print("z of 30:", round(z[-1], 2), "| largest possible:", round(6 / np.sqrt(7), 2))
+print("fences:", lo, hi, "| flagged by IQR rule:", x[(x < lo) | (x > hi)])
+
+# 2. Two features: Mahalanobis distance with the covariance matrix of P1.D7
+S = np.array([[2.0, 1.0], [1.0, 2.0]])
+pts = np.array([[1, 1], [1, -1], [3, 3], [3, -2]], float)
+d2 = np.einsum("ij,ij->i", pts @ np.linalg.inv(S), pts)
+for p, v in zip(pts, d2):
+    print(p, "euclid", round(np.linalg.norm(p), 2), "d2", round(v, 2), "d", round(np.sqrt(v), 2),
+          "share of normal points further out", round(np.exp(-v / 2), 4))
+print("d2 cut-off for the outer 1%:", round(-2 * np.log(0.01), 2))
+`} />
+
+The cell prints $z=2.21$ (the largest possible is $2.27$), the fences $-3.75$ and $14.25$ with $30$ flagged, and the four distances above.
+
+A single Gaussian has two weak spots. It is **one ellipse**: if the normal data form two clouds, the mean falls in the gap between them, and an anomaly sitting in the gap looks perfectly central. The widget below plants exactly such points. And the mean and covariance are computed from data that include the anomalies, which stretch the ellipse (swamping and masking again). `EllipticEnvelope` in scikit-learn reduces the second problem by fitting a robust covariance estimate (the minimum covariance determinant), which ignores the most extreme points while fitting.
+
+## Distance to the k-th neighbor, and local density
+
+A different idea needs no model of the shape: a normal point has other points nearby, and an anomaly is far from everything. The **$k$-th nearest neighbor distance** of a point is the distance to its $k$-th closest other point (the neighbors of P3.B1). A large value is a high score. Any shape of normal data is allowed, including several clouds, so this score finds the points in the gap that the Gaussian misses. The price: it stores all the data, it depends on $k$, and it depends on the scale of each feature.
+
+**Scale matters** (P3.A11). Suppose a person has an age and an income in dollars, a query is $(30\text{ years},\,50\,000\text{ dollars})$, and two stored people are $A=(31,\,53\,000)$ and $B=(90,\,50\,500)$. The raw distance to $A$ is $3000$ and to $B$ is $504$: the income, with its huge numbers, decides, and the person who is $60$ years older counts as the nearer one. After dividing each feature by a standard deviation ($15$ years and $10\,000$ dollars, made up), the distances are $0.31$ and $4.0$. The third cell below reproduces this. Scale the features before any distance-based score, and learn the scaling on training data only.
+
+The **local outlier factor** (LOF; Breunig, Kriegel, Ng and Sander, 2000) fixes a second weakness. If one cloud is dense and another is spread out, a single distance threshold flags the edge of the spread-out one. LOF divides the density around a point's neighbors by the density around the point itself: about $1$ means “as crowded as my neighbors”, clearly above $1$ means “much emptier than my neighbors”. In scikit-learn, `LocalOutlierFactor` scores the training data by default; to score new data, create it with `novelty=True` and fit it on normal data only.
+
+## Isolation forests: anomalies are easy to cut off
+
+The methods so far describe where the normal data are and measure the distance from it. The **isolation forest** of Liu, Ting and Zhou (2008) never models normal data at all. It asks how easily a point can be separated from the others.
+
+Play the game on the seven readings $2,3,3,5,7,8,30$. Pick a cut point at random between the smallest and the largest value, keep the side that holds your reading, and repeat until it is alone. For $30$, a cut anywhere from $8$ to $30$ (most of the range) separates it at once. For $5$, the cuts keep missing it: it sits in the crowd, and it takes several cuts. An anomaly is a **few and different** point, so random cuts isolate it after fewer steps. Isolation is a tree: each cut is a node (a random feature, a random value between that feature's smallest and largest value in the node), and the number of cuts to isolate a point is its **path length** $h$.
+
+One tree is noisy, so build many and average the path lengths $E[h]$, as P3.B4 averaged trees. The trees use no labels and no information about the target. Two details make this cheap and effective: each tree is built from a small random subsample of $\psi$ points (the paper uses small samples, such as $256$), which keeps normal points from crowding out anomalies, and the trees are grown only to a depth of about $\log_2\psi$.
+
+To turn an average path length into a score between $0$ and $1$, compare it with a typical path length. In a binary search tree built on $n$ points, the average length of an unsuccessful search is
+
+$$
+c(n)=2H(n-1)-\frac{2(n-1)}{n},
+$$
+
+where $H(i)\approx\ln i+0.5772$ (the number $0.5772$ is Euler’s constant).
+
+(For $n=256$, $c(n)=10.24$; for $n=7$, $c(n)=3.02$.) The **isolation score** is
+
+$$
+s(\mathbf{x},\psi)=2^{-E[h(\mathbf{x})]/c(\psi)}.
+$$
+
+Read it at three points. If a point is isolated at once, $E[h]\to0$ and $s\to1$. If its average path equals the typical length, $E[h]=c(\psi)$ and $s=0.5$. If it takes very long to isolate, $s$ falls toward $0$. So a score well above $0.5$ marks an anomaly, scores clearly below $0.5$ mark safe normal points, and if all points score near $0.5$, no point stands out. scikit-learn's `score_samples` returns the negative of $s$, so that lower means more abnormal.
+
+The second cell plays the game with random cuts, $4000$ times per value (a tree-less version: a stopping rule “all values left are equal” replaces the leaf adjustment of the real implementation, because the two readings of $3$ cannot be told apart).
+
+<CodeRunner client:visible title="Try it: isolate a reading with random cuts" code={`
+import numpy as np
+
+rng = np.random.default_rng(0)
+x = np.array([2, 3, 3, 5, 7, 8, 30.0])
+
+def depth_of(v, data):
+    """Cut at a random point between the smallest and largest value until v is alone (or all left are equal)."""
+    h = 0
+    while len(data) > 1 and data.min() < data.max():
+        cut = rng.uniform(data.min(), data.max())
+        data = data[data <= cut] if v <= cut else data[data > cut]
+        h += 1
+    return h
+
+def c(n):                                   # average path length of an unsuccessful search in a binary tree
+    return 0.0 if n <= 1 else 2 * (np.log(n - 1) + 0.5772156649) - 2 * (n - 1) / n
+
+trees = 4000
+for v in x:
+    h = np.mean([depth_of(v, x) for _ in range(trees)])
+    print(f"value {v:4.0f}  average cuts {h:4.2f}  score {2 ** (-h / c(len(x))):.2f}")
+print("c(7) =", round(c(7), 2), "  c(256) =", round(c(256), 2))
+`} />
+
+The value $30$ needs $1.23$ cuts on average and scores $0.75$. The others need between $3.0$ and $3.7$ cuts and score $0.43$ to $0.50$, close to the neutral $0.5$ because in a sample of seven there is little room to stand out. The real isolation forest also picks a random feature for each cut, and a cut is placed uniformly between that feature's smallest and largest value, so stretching one feature changes no path. It does not need the scaling that a distance needs.
+
+## See it: a contamination slider
+
+This widget scores $200$ made-up points in two features: a large tilted cloud of $150$ normal points, a small round cloud of $42$ normal points, and $8$ planted anomalies. Five of them are far from everything. Three are a tight group in the gap between the two clouds. All of this is invented for the lesson; the planted label is used only to count the readouts, never by the methods.
+
+<Figure caption="Contamination slider. 200 made-up points: 192 normal (circles, two clouds) and 8 planted anomalies (triangles; five far away, three in the gap between the clouds). Pick a score: the squared Mahalanobis distance from the mean of all 200 points, the distance to the 5th nearest other point, or the isolation score of 50 trees (scikit-learn, 64 points per tree). The slider flags the top share of points by score, from 0.5% to 20% (1 to 40 points), and the readouts count how many planted anomalies are caught and how many normal points are flagged. The grey background shades every location in five bands by how many of the 200 points have a lower score than a point there would have (a stronger shade means a higher share, and the strongest band is above 95% of the points). It does not change with the slider. The black line encloses the area at or above the alarm threshold, and it does move. Flagged points are drawn with a diamond outline, so the picture does not rely on color.">
+<AnomalyContamination client:visible />
+</Figure>
+
+Try these.
+
+1. **Gaussian at 4%.** The $8$ top scores are five planted points and three normal ones: $5$ of $8$ caught. The three gap points rank $97$th to $153$rd of $200$: their $d^2$ is between $0.3$ and $1.0$, since the mean of all the points sits in the gap. Move the slider to $20\%$ and the Gaussian still catches only $5$ of $8$, while flagging $35$ normal points.
+2. **Distance to the 5th neighbor.** At $4\%$ it catches $6$ of $8$, at $6\%$ it catches $7$, and at $20\%$ all $8$. The three gap points are close to each other, so with $k=5$ they partly hide each other (masking), and they need a threshold that flags more normal points as well.
+3. **Isolation forest.** At $2\%$ it flags $4$ points and catches $2$; at $4\%$, $5$ of $8$.
+4. **Precision and recall.** Going from $0.5\%$ to $20\%$ raises recall and, here, lowers precision from $100\%$ (one flagged point, a real anomaly) to between $12.5\%$ and $20\%$. The best case at $20\%$ is $8$ of $8$ caught with $32$ normal points among $40$ flagged: recall $100\%$, precision $20\%$.
+
+## Reconstruction error: PCA now, autoencoders later
+
+A third family of scores learns a compressed description of normal data, rebuilds each point from it, and flags points that are rebuilt badly. With PCA (P3.C3), the description is a projection onto a few directions of largest variance. A normal point lies near those directions, and the **reconstruction error** (the distance between the point and its projection) is small. A point away from them has a large error. A neural network can do the same with a nonlinear bottleneck: an **autoencoder** (P8.2) trained on normal data only. The preview is the one idea: whatever a model has learned to rebuild well is called normal.
+
+That idea has a blind spot, which the third cell shows. Made-up normal data lie close to the line $b=2a$. A typical point on the line has error $0.01$. A point off the line, $(1,-1)$, has error $1.33$ and a squared Mahalanobis distance of $93.1$. A point on the line but far along it, $(4,8)$, has an error of only $0.02$: PCA rebuilds it perfectly, because the line is all it knows. Its Mahalanobis distance of $17.2$ does flag it. The reconstruction error only sees the distance from the subspace, and not how far along the subspace the point lies.
+
+<CodeRunner client:visible title="Try it: reconstruction error and scaling" code={`
+import numpy as np
+
+rng = np.random.default_rng(0)
+a = rng.normal(0, 1, 200)
+X = np.c_[a, 2 * a + rng.normal(0, 0.3, 200)]        # made-up "normal" data: points near the line b = 2a
+
+mu = X.mean(axis=0)
+_, _, Vt = np.linalg.svd(X - mu, full_matrices=False)
+v = Vt[0]                                             # first principal direction (P3.C3)
+print("direction:", np.round(v, 2))
+
+def recon_error(p):                                   # distance from p to its own projection on the line
+    c = (p - mu) @ v
+    return np.linalg.norm((p - mu) - c * v)
+
+C = np.cov(X.T)
+def d2(p):                                            # squared Mahalanobis distance
+    d = p - mu
+    return d @ np.linalg.solve(C, d)
+
+tests = {"typical (on the line)": [0.5, 1.0], "off the line": [1.0, -1.0], "on the line, far out": [4.0, 8.0]}
+for name, p in tests.items():
+    p = np.array(p)
+    print(f"{name:22s} reconstruction error {recon_error(p):5.2f}   d2 {d2(p):7.1f}")
+
+# Scaling: which of two stored people is the nearer to the query (30 years, 50000 dollars)?
+q, A, B = np.array([30, 50000.0]), np.array([31, 53000.0]), np.array([90, 50500.0])
+print("raw: A", round(np.linalg.norm(q - A)), " B", round(np.linalg.norm(q - B)))
+s = np.array([15, 10000.0])                           # a standard deviation for each feature (made up)
+print("scaled: A", round(np.linalg.norm((q - A) / s), 2), " B", round(np.linalg.norm((q - B) / s), 2))
+`} />
+
+<Misconception>
+It is tempting to think that “a point with a small reconstruction error is normal.” It only means the model can rebuild it, and the blind spot above shows that an unusual point can be rebuilt well. Compare with a second score.
+</Misconception>
+
+## The same data in scikit-learn
+
+Here are four scikit-learn detectors on the widget's data, each with the share $4\%$ (so $8$ points) as its contamination (for `OneClassSVM`, `nu=0.04`). This is a static block, because scikit-learn does not run in the browser: the output below was produced on the machine used for this lesson, with scikit-learn 1.8.
+
+```python
+import numpy as np
+from sklearn.ensemble import IsolationForest
+from sklearn.neighbors import LocalOutlierFactor
+from sklearn.covariance import EllipticEnvelope
+from sklearn.svm import OneClassSVM
+from sklearn.metrics import average_precision_score
+
+# Made-up data of the widget: two normal clouds and 8 planted anomalies (y = 1).
+rng = np.random.default_rng(5)
+big = rng.multivariate_normal([-1.2, -0.6], [[0.9, 0.72], [0.72, 0.9]], 150)
+small = rng.multivariate_normal([3.0, 3.0], [[0.25, 0], [0, 0.25]], 42)
+planted = np.array([[-4.2, 2.6], [5.6, -0.8], [0.2, 5.0], [-3.0, -4.0],
+                    [0.9, 1.2], [1.1, 0.6], [1.6, 1.6], [4.8, 5.2]])
+order = rng.permutation(200)                          # shuffle the rows, as in the widget
+X = np.round(np.vstack([big, small, planted])[order], 3)
+y = np.r_[np.zeros(192), np.ones(8)][order]
+
+models = {
+    "IsolationForest": IsolationForest(n_estimators=50, max_samples=64, contamination=0.04, random_state=0),
+    "LocalOutlierFactor": LocalOutlierFactor(n_neighbors=20, contamination=0.04),
+    "EllipticEnvelope": EllipticEnvelope(contamination=0.04, random_state=0),
+    "OneClassSVM": OneClassSVM(nu=0.04, gamma="scale"),
+}
+for name, m in models.items():
+    flag = m.fit_predict(X) == -1                     # -1 means "anomaly"
+    score = -(m.negative_outlier_factor_ if name == "LocalOutlierFactor" else m.score_samples(X))
+    print(f"{name:19s} flagged {flag.sum():2d}  planted caught {int(flag[y == 1].sum())}"
+          f"  average precision {average_precision_score(y, score):.2f}")
+
+iso = models["IsolationForest"]                       # the threshold was fixed on the training scores
+new = np.vstack([rng.multivariate_normal([-1.2, -0.6], [[0.9, 0.72], [0.72, 0.9]], 1560),
+                 rng.multivariate_normal([3.0, 3.0], [[0.25, 0], [0, 0.25]], 440)])
+print("flagged among 2000 new normal points:", (iso.predict(new) == -1).mean())
+```
+
+```text
+IsolationForest     flagged  8  planted caught 5  average precision 0.55
+LocalOutlierFactor  flagged  8  planted caught 5  average precision 0.82
+EllipticEnvelope    flagged  8  planted caught 4  average precision 0.56
+OneClassSVM         flagged  9  planted caught 6  average precision 0.77
+flagged among 2000 new normal points: 0.02
+```
+
+Read the output with care. The isolation forest here is the one in the widget, and its $8$ flags match the widget at $4\%$ ($5$ of $8$ caught). `OneClassSVM` flagged $9$ and not $8$, because `nu` only controls the share approximately. The last line shows the threshold at work: it was fixed on the training scores (where $4\%$ were flagged), and on $2000$ new normal points about $2\%$ are flagged, not $4\%$, because five of the eight flagged training points are planted anomalies, which score higher than most normal points, so the threshold sits higher than it would for clean data. With `contamination="auto"` the same forest flags $63$ of the $200$ training points: that threshold means “score above $0.5$”, and on this data far more than $4\%$ of the points exceed it. A default is a starting point.
+
+## How good is the detector?
+
+Suppose $8$ of the $200$ points are anomalies. A detector that flags nothing is right on $192$ of them, an **accuracy** of $96\%$, and finds no anomaly at all. With rare events accuracy mostly reports the size of the normal class. The numbers that matter are about the rare class (P3.A9).
+
+- **Precision:** of the points flagged, the share that are really anomalies. It tells the analyst how much of their time the alarms waste.
+- **Recall:** of the real anomalies, the share that are flagged. It tells you what slips through.
+
+Both depend on the threshold, which is why the widget shows them for each setting of the slider. To judge a *score*, independent of any one threshold, sweep the threshold and plot precision against recall: the area under that curve is summarised as **average precision**. It punishes false alarms in a way that the area under the ROC curve does not when normal points greatly outnumber anomalies. On the widget's data, the three scores have a ROC AUC of $0.78$ (Gaussian), $0.99$ ($k$-NN distance) and $0.96$ (isolation forest), but average precisions of $0.65$, $0.84$ and $0.55$: the isolation forest ranks most planted points high, yet a dozen or more normal points rank above each of the three in the gap, and average precision feels that far more.
+
+Two cautions about real data. Labels for anomalies are often incomplete: a fraud nobody noticed is labelled normal, so the measured precision is a lower bound, and the labelled cases may not look like future ones. And the alarm rate is a budget. If an analyst can review $30$ cases a day out of $3000$ transactions, the threshold is the one that flags the top $1\%$, and the question to ask of a detector is how many true cases are in those $30$.
+
+<Misconception>
+It is tempting to think that “an outlier is bad data, so remove it before training.” Fix a typo or a broken sensor, but keep a real rare event, since a detector exists to find it.
+</Misconception>
+
+<Depth>
+<Tab name="Intuition">
+
+Think of a school playground at break. Ask for the one child who wears a red hat, and a few questions find them: “left half or right half?” Ask for one child out of a crowd who all look alike, and you need many questions. The isolation forest is that guessing game with random questions, and the number of questions is the score. A method that measures a distance from the group's center instead asks “how far from the crowd?”. The analogy breaks when the crowd has two parts: the center is empty, and “far from the center” no longer means “unusual”.
+
+</Tab>
+<Tab name="Math">
+
+Squared Mahalanobis distance: $d^2=(\mathbf{x}-\boldsymbol{\mu})^\top\boldsymbol{\Sigma}^{-1}(\mathbf{x}-\boldsymbol{\mu})$. For Gaussian data in $m$ dimensions, $d^2$ follows a chi-squared distribution with $m$ degrees of freedom, and for $m=2$ the tail is $P(d^2\gt t)=e^{-t/2}$.
+
+$k$-NN score: $\text{score}(\mathbf{x})=\lVert\mathbf{x}-\mathbf{x}_{(k)}\rVert$, where $\mathbf{x}_{(k)}$ is the $k$-th closest other point.
+
+Isolation score: $s(\mathbf{x},\psi)=2^{-E[h(\mathbf{x})]/c(\psi)}$ with $c(n)=2H(n-1)-2(n-1)/n$ and $H(i)\approx\ln i+0.5772$. In an implementation, a leaf that still holds $n_\ell$ points at depth $e$ gives the path length $e+c(n_\ell)$, to account for the part of the tree that was not grown.
+
+Threshold from a contamination share $\alpha$: flag a point when its score is at or above about the $(1-\alpha)$ quantile of the training scores.
+
+</Tab>
+<Tab name="Code">
+
+```python
+from sklearn.ensemble import IsolationForest
+
+iso = IsolationForest(n_estimators=100, contamination=0.01, random_state=0)
+iso.fit(X_train)                       # X_train: the training features (scaling is optional for trees, but it matters for distance scores)
+scores = -iso.score_samples(X_new)     # larger means more unusual
+alarm = iso.predict(X_new) == -1       # True for flagged points
+```
+
+`score_samples` is the negative of the paper's $s$. Set `random_state` (P1.G3): the trees are random.
+
+</Tab>
+</Depth>
+
+<Quiz questions={[
+  {
+    q: 'With the mean and covariance matrix of the two-sensor example above, which reading is more unusual: $(3,3)$ or $(3,-2)$?',
+    options: ['$(3,-2)$, with $d^2=12.67$, against $d^2=6$ for the other', '$(3,3)$, because it is farther from the origin', 'They are equally unusual, since both have coordinates of size 3', 'Neither: a Mahalanobis distance below $4$ is always normal'],
+    answer: 0,
+    explain: 'The Mahalanobis distance measures distance in units of the data’s own spread. $(3,3)$ lies along the long direction of the cloud, where points are common, and $(3,-2)$ lies across it, where they are rare. The ordinary distance from the origin (4.24 against 3.61) points the wrong way. Equal coordinates do not give equal distances once the features are correlated. No fixed value separates normal from unusual: the cut-off depends on the share you want to flag.'
+  },
+  {
+    q: 'A data scientist sets `contamination=0.05` in an isolation forest. What does that setting do?',
+    options: ['It sets the threshold so that $5\\%$ of the training points are flagged', 'It tells the forest that $5\\%$ of all future data will be anomalies', 'It estimates the share of anomalies from the data', 'It removes $5\\%$ of the data before the trees are grown'],
+    answer: 0,
+    explain: 'Contamination chooses the threshold as a share of the training scores. It does not estimate anything and does not change the scores. On new data, the same threshold flags whatever share of points exceeds it, which can differ from $5\\%$. Nothing is removed before the trees are grown.'
+  },
+  {
+    q: 'In an isolation forest, a point’s average path length equals $c(\\psi)$, the typical path length for the sample size. What is its anomaly score $s=2^{-E[h]/c(\\psi)}$?',
+    options: ['$0.5$, which gives no evidence that the point is unusual', '$1$, which marks it as an anomaly', '$0$, which marks it as certainly normal', '$c(\\psi)$'],
+    answer: 0,
+    explain: 'With $E[h]=c(\\psi)$ the exponent is $-1$, so $s=2^{-1}=0.5$. A score close to $1$ needs an average path length close to $0$, and a score close to $0$ needs a path as long as the tree allows. The value $c(\\psi)$ is a path length, not a score.'
+  },
+  {
+    q: 'Only $0.5\\%$ of transactions are fraud. A model that flags no transaction is therefore right $99.5\\%$ of the time. What should be reported instead of accuracy?',
+    options: ['Precision and recall for the fraud class (or average precision)', 'Accuracy on the normal transactions only', 'The mean score over all transactions', 'The contamination value that was used'],
+    answer: 0,
+    explain: 'Precision says how many alarms are real, and recall says how many frauds are found, so together they describe the rare class that matters. Accuracy on the normal class alone would also be high for a model that finds no fraud. A mean score and the contamination value say nothing about how well the alarms match the frauds.'
+  },
+]} />
+
+## Exercises
+
+1. In the seven readings $2,3,3,5,7,8,30$, replace $30$ by $3000$. What is its $z$-score, and does the IQR rule still flag it? <Answer>The $z$-score is $2.268$, hardly more than before, and below the largest possible value $2.27$ for $n=7$, so the $z$ rule with cut-off $3$ still does not fire. The quartiles ($3$ and $7.5$) do not change, so the fences are the same and the IQR rule flags $3000$ at once.</Answer>
+2. With the mean and covariance matrix of the two-sensor example, find $d^2$ for $(-2,2)$, and the share of normal readings that would lie further out (use $e^{-d^2/2}$). <Answer>Multiplying $\boldsymbol{\Sigma}^{-1}$ by $(-2,2)$ gives $(-2,2)$ again, so $d^2=(-2)(-2)+2\cdot2=8$. The share is $e^{-4}=0.018$, about $1.8\%$, so it would not be flagged by the $1\%$ cut-off $d^2=9.21$.</Answer>
+3. An isolation forest with $\psi=256$ has $c(256)=10.24$. What score does a point with an average path length of $3$ get, and what score does one with $12$ get? <Answer>$2^{-3/10.24}=0.82$ and $2^{-12/10.24}=0.44$. The first is easily isolated and well above $0.5$; the second is a little below $0.5$, the normal side.</Answer>
+4. In the widget, use the $k$-NN distance at $20\%$. How many planted anomalies are caught, how many normal points are flagged, and what are the precision and recall? <Answer>All $8$ are caught, with $32$ normal points among the $40$ flagged. Precision is $8/40=20\%$ and recall $100\%$. Catching the three gap points costs a high alarm rate.</Answer>
+5. Analysts can check $30$ of $3000$ daily transactions. Which contamination share does that suggest, and why can the number of alarms on a given day still differ from $30$? <Answer>$30/3000=1\%$. The threshold is fixed from the training scores, so a day with more unusual transactions raises more than $30$ alarms and a quiet day fewer.</Answer>
+
+**Next:** P3.C6 groups the points instead of scoring them, with hierarchical and density clustering (DBSCAN, which also labels the points that belong to no cluster as noise). P8.2 returns to the autoencoder, and P12.5 returns to monitoring.
