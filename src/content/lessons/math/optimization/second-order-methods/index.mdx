@@ -1,0 +1,462 @@
+---
+id: P1.F6
+title: Second-order methods
+description: Gradient descent uses only the slope. Newton's method also uses the curvature, and on a quadratic it jumps straight to the minimum. It can also be sent to a maximum or a saddle, and it is too expensive for large networks.
+minutes: 35
+difficulty: 2
+prerequisites: [P1.F3, P1.C8, P1.B9]
+whyItMatters:
+  summary: "Curvature tells you how far to step. Newton's method uses it to take very few, very good steps, which makes it the standard tool for small, smooth problems. It also explains why deep learning, with its millions or billions of parameters, almost always settles for the gradient alone."
+  uses:
+    - text: "Logistic regression is a small convex problem, and Newton-type solvers fit it in a handful of iterations. Newton-CG, Newton-Cholesky and L-BFGS are all options of scikit-learn's LogisticRegression."
+      lesson: P3.A7
+    - text: "On the squared-error loss of linear regression, one Newton step from any starting point lands on the solution of the normal equations."
+      lesson: P3.A2
+    - text: "The memory of the Hessian grows with the square of the number of parameters, so networks are trained with first-order optimizers such as SGD with momentum and the Adam family."
+      lesson: P4.13
+    - text: "Newton's method solves “the gradient is zero”, so it can be drawn to a saddle or a maximum. This is one reason the shape of the loss surface matters."
+      lesson: P1.F2
+objectives:
+  - Write Newton's step in one variable and in many, and say what it does to a quadratic
+  - Run a few Newton steps by hand and say what quadratic convergence looks like
+  - Explain, with an example each, how Newton's method fails (negative curvature, tiny curvature, a far-away start, a singular Hessian)
+  - Name the standard repairs and the cheaper approximations (damping, trust regions, adding a multiple of the identity matrix, quasi-Newton, Hessian-vector products)
+  - Explain why Newton's method is rarely used for large neural networks, and where it is used
+summary:
+  - "Newton's method fits a parabola to the function at the current point and jumps to the parabola's bottom: x ← x − f′(x)/f″(x). It is the same as gradient descent with η = 1/f″(x), recomputed at every point."
+  - "On a quadratic the parabola is the function, so one step reaches the minimum whatever the curvature. In many variables the step solves HΔ = −g (use solve, not an inverse), and on x² + κy² it lands on the minimum in one step for every κ, also when the bowl is tilted."
+  - "Near a minimum with f″ ≠ 0 the error is roughly squared at each step (quadratic convergence): on eˣ − 2x from 0 the errors are 3.1e−1, 4.3e−2, 9.0e−4, 4.0e−7, 8.0e−14. Gradient descent with η = 0.1 needs 83 steps to reach 1e−8."
+  - "Newton's method solves f′ = 0, so it does not know a minimum from a maximum or a saddle. With f″ < 0 it moves to the top of the parabola; with f″ near 0 it takes an enormous step; far from a minimum it can cycle or diverge even when f is convex; with a singular H there is no step."
+  - "Repairs: shorten the step until f drops (damping or line search), trust the parabola only nearby (trust region), use H + μI so that all curvatures are positive (Levenberg–Marquardt style), approximate H from gradient differences (BFGS, L-BFGS), or work with Hessian-vector products only."
+  - "For n parameters the Hessian has n² entries (about 4 terabytes in fp32 for n = 10⁶) and a dense solve costs about n³ operations. Mini-batch Hessians are noisy and the loss of a network is not convex, so first-order methods dominate deep learning."
+  - "Second-order ideas remain useful for small and medium problems (logistic regression, L-BFGS on full batches, least squares) and as research on cheaper curvature estimates for networks."
+reviewed: 2026-12-01
+---
+import NewtonVsGd1D from '../../../../../widgets/optimization/NewtonVsGd1D.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+Walk down a hillside in thick fog. Gradient descent feels only the slope under its feet, and then needs to be told how long a stride to take. Too short is slow. Too long overshoots, and past a limit it falls off the other side (P1.F3). The right stride depends on how sharply the ground bends, and gradient descent does not measure that.
+
+**Newton's method** measures it. It feels the slope and the bend (the second derivative, P1.C8), builds a small bowl that matches both, and jumps to the bottom of that bowl. If the ground really is a bowl, it arrives in one step. If the ground is not, the bowl can be a poor guide, and this lesson shows how. It also explains why almost no large neural network is trained this way.
+
+## From slope and bend to a step
+
+P1.C8 built the **quadratic model** of a function around the point $x$: the value, plus the slope times the step $d$, plus half the curvature times $d^2$.
+
+$$
+\begin{aligned}
+f(x+d)\approx{}& f(x)+f'(x)\,d\\
+&+\tfrac12 f''(x)\,d^2 .
+\end{aligned}
+$$
+
+This is a parabola in $d$. If $f''(x)>0$ it opens upward and has a lowest point. To find it, set the derivative of the right-hand side with respect to $d$ to zero: $f'(x)+f''(x)\,d=0$. So the bottom is at $d=-f'(x)/f''(x)$, and **Newton's method** repeats
+
+$$
+x\leftarrow x-\frac{f'(x)}{f''(x)} .
+$$
+
+There is a second way to read the same formula. Finding a minimum means solving the equation $f'(x)=0$. Draw the tangent line of $f'$ at the current $x$ (its slope is $f''(x)$) and move to the point where that line crosses zero: that is $x-f'(x)/f''(x)$. This is the root-finding method that Newton's name is attached to, applied to $f'$. Keep this second reading in mind: it looks for the zero of $f'$ and nothing more.
+
+Compare with gradient descent, $x\leftarrow x-\eta f'(x)$. Newton's method is gradient descent with the step size $\eta=1/f''(x)$, worked out again at every point from the local curvature. No step size has to be chosen.
+
+<KeyIdea>
+Newton's method jumps to the bottom of the parabola that matches the function's value, slope and curvature at the current point: $x\leftarrow x-f'(x)/f''(x)$. It is gradient descent whose step size, $1/f''(x)$, is measured and not chosen.
+</KeyIdea>
+
+## On a quadratic: one step, whatever the curvature
+
+Take $f(x)=(x-1)^2$, which has $f'(x)=2(x-1)$ and $f''(x)=2$. From $x=4$: $f'=6$, $f''=2$, and the step is $-6/2=-3$, so Newton's method lands on $x=1$, the minimum. The parabola it jumps to is $f$ itself, because $f$ is already a parabola.
+
+Gradient descent with $\eta=0.5=1/f''$ gives $4-0.5\cdot 6=1$ as well. With $\eta=0.1$ it moves only to $3.4$. P1.F3 showed that the error is multiplied by $1-\eta f''$ at every step. With $\eta=1/f''$ that factor is exactly $0$: the best possible step size is the reciprocal of the curvature, and Newton's method finds it by itself.
+
+Now make the bowl five times sharper, $f(x)=5(x-1)^2$. At $x=4$: $f'=30$, $f''=10$, and Newton's step is still $-3$: it lands on $1$. A fixed $\eta=0.5$ would now multiply the error by $1-0.5\cdot 10=-4$ and blow up, because the safe range shrank to $\eta<2/10=0.2$. Newton's step adapts to the curvature, and a fixed step size does not.
+
+## A function that is not a quadratic
+
+For $f(x)=\mathrm{e}^x-2x$ the slope is $f'(x)=\mathrm{e}^x-2$ and the curvature is $f''(x)=\mathrm{e}^x$. The minimum is where $\mathrm{e}^x=2$, at $x^*=\ln 2=0.693147\ldots$, and there $f''=2$. Start at $x=0$ and use a calculator for the second step.
+
+- At $x=0$: $f'=-1$, $f''=1$, step $=-(-1)/1=+1$, so $x=1$.
+- At $x=1$: $f'=\mathrm{e}-2=0.7183$, $f''=\mathrm{e}=2.7183$, step $=-0.2642$, so $x=0.7358$.
+- Next: $0.6940$, then $0.693148$, then $0.6931471806$.
+
+The error $\lvert x-x^*\rvert$ after each step, for Newton's method and for gradient descent with $\eta=0.1$ (running the code confirms every entry):
+
+| Step | Newton | GD, $\eta=0.1$ |
+|---|---|---|
+| 1 | $3.1\times10^{-1}$ | $5.9\times10^{-1}$ |
+| 2 | $4.3\times10^{-2}$ | $5.0\times10^{-1}$ |
+| 3 | $9.0\times10^{-4}$ | $4.2\times10^{-1}$ |
+| 4 | $4.0\times10^{-7}$ | $3.6\times10^{-1}$ |
+| 5 | $8.0\times10^{-14}$ | $3.0\times10^{-1}$ |
+
+Newton's errors fall like $10^{-1},10^{-2},10^{-4},10^{-7},10^{-14}$. The number of correct decimal places goes roughly $0,1,3,6,13$, so it **roughly doubles at every step**. This is **quadratic convergence**: the new error is about a constant times the *square* of the old one, $e_{k+1}\approx C\,e_k^2$. Here $C\approx\frac12$ (the ratios $e_{k+1}/e_k^2$ settle near $0.5$). Gradient descent has **linear convergence**: the error is multiplied by about the same factor every step ($1-\eta f''(x^*)=0.8$ here), so it needs $83$ steps to get below $10^{-8}$, against $5$ for Newton's method.
+
+Quadratic convergence is a promise with conditions. It holds when $f''(x^*)\ne0$ at the minimum, when $f$ is smooth enough (its second derivative must not jump around), and when the start is **close enough** to $x^*$. The next sections are about what happens when the last condition fails. One honest comparison first: gradient descent with the perfect step size $\eta=1/f''(x^*)=0.5$ also needs only $5$ steps on this function. The gain of Newton's method is that it does not need to be told that number.
+
+## The widget: Newton against gradient descent
+
+Both methods start at the same $x$. Blue dots are gradient descent. Pink squares are Newton's method, and the dashed pink parabola is the model it jumps to from its current square; the pink diamond is the parabola's lowest (or highest) point. The chart shows each method's distance to the minimum on a log scale. Switch functions, drag the start, change $\eta$, and turn on damped Newton (explained below) to see the failures and the repair.
+
+<Figure caption="Blue dots: gradient descent with step size η. Pink squares: Newton's method. The dashed pink curve is the parabola that Newton's method jumps to from its current point; the pink diamond is that parabola's lowest or highest point. Orange arrows along the bottom edge are the next steps (gradient step in orange, Newton step in pink). Pick a function, drag the start ring or move the Start slider, change η, and press Play or Step. The chart and the table show the distance to the minimum after each step.">
+  <NewtonVsGd1D client:visible />
+</Figure>
+
+Things to try, all checked against the widget's own rules ("within $10^{-8}$" means the error is below $10^{-8}$ at that step; the widget runs 12 steps):
+
+- **Smooth and convex, the defaults** (start $0$, $\eta=0.1$). Newton's method is within $10^{-8}$ at step 5. Gradient descent has error $7.2\times10^{-2}$ after 12 steps (it needs 83). Press the button that sets $\eta\approx1/f''$ at the minimum ($0.5$): gradient descent now arrives at step 5 too.
+- **Quadratic, start 4.** Newton's method is exact at step 1, for any $\eta$. Gradient descent with $\eta=0.5$ is exact at step 1 as well. At $\eta=1$ (which is exactly $2/f''$) it bounces $4,-2,4,-2,\dots$ for ever. At $\eta=1.1$ the error grows by a factor $1.2$ each step: after 12 steps $x=27.7$.
+- **Smooth and convex, start $-3.4$.** There the function is almost a straight line, so $f''=0.033$ is tiny and Newton's first jump is $+58.9$, to $x=55.5$. The function is convex and Newton's method still goes the wrong way for a long time: at $x=55$, $f''$ is huge, so it walks back only one unit per step (60 steps in all). Gradient descent with $\eta=0.5$ is within $10^{-8}$ at step 8. Tick **damped Newton** and Newton's method arrives at step 6.
+- **Two valleys and a hill, start 0.5.** Here $f''=-1.25$, so the parabola opens downward and Newton's step goes to its top. It moves $0.5\to0.12\to0.2026\to0.2043$, the local maximum, and three of its steps raise $f$. Gradient descent with $\eta=0.1$ walks toward the right-hand valley. With damped Newton the path ends at the minimum, $x=1.301$, at step 6.
+- **Newton cycles, start 0.** The step from $0$ goes to $1$ and the step from $1$ goes back to $0$, for ever. Damped Newton goes $-1,-1.75,-1.7696,\ldots$ and arrives at step 5. From start $0.3$ the pure steps jump around ($1.12$, $0.47$, $1.34$, $0.83$, then $-9.84$) before settling down toward the minimum near $-1.77$.
+- **Convex, yet Newton diverges, start 2.** This function has $f''=1/(1+x^2)>0$ everywhere. Newton's steps go $2,-3.54,13.95,-279.3,1.2\times10^5$ and the path stops at step 5 when $\lvert x\rvert$ passes one million. From start $1.2$ it converges at step 5. The dividing line is $x\approx1.39$: start at $1.35$ and it converges (step 7), start at $1.4$ and it escapes (step 9). Gradient descent with $\eta=1$ reaches the minimum at step 4, so the more elaborate method is not always the better one.
+
+## Many variables
+
+For several parameters, the second derivative becomes the Hessian matrix $\mathbf{H}$ (P1.C8) and the slope becomes the gradient $\mathbf{g}=\nabla f$. The quadratic model is $f(\mathbf{p}+\boldsymbol{\Delta})\approx f(\mathbf{p})+\mathbf{g}\cdot\boldsymbol{\Delta}+\tfrac12\boldsymbol{\Delta}^\top\mathbf{H}\boldsymbol{\Delta}$, and setting its gradient to zero gives **Newton's step**
+
+$$
+\boldsymbol{\Delta}=-\mathbf{H}^{-1}\mathbf{g}.
+$$
+
+In practice the inverse is never formed. The step is the solution of the linear system $\mathbf{H}\boldsymbol{\Delta}=-\mathbf{g}$, and `np.linalg.solve` does that faster and more accurately than inverting (P1.B9).
+
+P1.C8 did this once. On the loss of P0.2 from $(1,0)$ the step is $\boldsymbol{\Delta}=(1.5,-1)$, which lands on $(2.5,-1)$, the minimum with $\mathcal{L}=0.5$, in one step. Gradient descent on the same loss is held back by the condition number $\kappa=46.1$ (P1.C8).
+
+Now the ravine of P1.F5, $\mathcal{L}=x^2+\kappa y^2$, with $\mathbf{H}=\mathrm{diag}(2,2\kappa)$. From $(-3.5,1)$ the gradient is $(-7,2\kappa)$ and the Newton step is $(3.5,-1)$ for every $\kappa$: it lands exactly on $(0,0)$ for $\kappa=10$, $100$ and $1000$. Plain gradient descent with $\eta=0.95/\kappa$ needs $33$, $186$ and $1870$ steps (P1.F5). Turn the bowl by $45^\circ$ and the answer does not change: the Hessian for $\kappa=100$ becomes $\begin{pmatrix}101&-99\\-99&101\end{pmatrix}$, the step solves the full system, and the minimum is still reached in one step (to rounding error of about $10^{-15}$, as the second code cell shows). Dividing each coordinate by its own scale, as adaptive methods do, cannot fix such a tilted valley: for the diagonal of this $\mathbf{H}$ the condition number stays $100$ (P1.F5). Newton's method uses the off-diagonal numbers too, and those hold the tilt.
+
+<GoDeeper title="Why Newton's step does not care how the axes are chosen">
+
+Describe the same loss in new coordinates $\mathbf{x}=\mathbf{A}\mathbf{y}$ with an invertible matrix $\mathbf{A}$ (a stretch, a turn, or any mix). In the new coordinates the gradient is $\mathbf{A}^\top\mathbf{g}$ and the Hessian is $\mathbf{A}^\top\mathbf{H}\mathbf{A}$. Newton's step there is $-(\mathbf{A}^\top\mathbf{H}\mathbf{A})^{-1}\mathbf{A}^\top\mathbf{g}=-\mathbf{A}^{-1}\mathbf{H}^{-1}\mathbf{g}$, and mapping it back with $\mathbf{A}$ gives $-\mathbf{H}^{-1}\mathbf{g}$: the same step in the original coordinates. Gradient descent is different: its step in the new coordinates, $-\eta\mathbf{A}^\top\mathbf{g}$, maps back to $-\eta\mathbf{A}\mathbf{A}^\top\mathbf{g}$, which is not $-\eta\mathbf{g}$. So the speed of gradient descent depends on how the problem is written (this is why rescaling the inputs helps, P3.A11), and Newton's method is immune to that.
+
+</GoDeeper>
+
+## Least squares and logistic regression
+
+Linear regression with the loss $\tfrac12\lVert\mathbf{X}\mathbf{w}-\mathbf{y}\rVert^2$ has gradient $\mathbf{X}^\top(\mathbf{X}\mathbf{w}-\mathbf{y})$ and a constant Hessian $\mathbf{X}^\top\mathbf{X}$. The loss is a quadratic in $\mathbf{w}$, so one Newton step from any starting weights lands on the minimum, and that minimum satisfies $\mathbf{X}^\top\mathbf{X}\,\mathbf{w}=\mathbf{X}^\top\mathbf{y}$: the normal equations of P3.A2. Solving the normal equations *is* one Newton step. (Averaging the loss over the $N$ examples divides both the gradient and the Hessian by $N$, so the step does not change.) The step needs $\mathbf{X}^\top\mathbf{X}$ to be invertible, which fails when two features are copies of each other; the fix of adding $\mu\mathbf{I}$ comes up below.
+
+Logistic regression (P3.A7) has no closed form, but its loss is convex and the number of weights is small. Newton's method on it is classical, and it is the idea behind the iteratively reweighted least squares that statistical software uses for it. The third code cell below counts the steps on a small data set: Newton's method needs 7 steps, and gradient descent with the standard safe step size $1/L$ (where $L$ bounds the curvature) needs 302.
+
+## Where Newton's method goes wrong
+
+Newton's method trusts the parabola. Every failure is a case where the parabola is a bad copy of $f$, or where it has no bottom to jump to.
+
+**1. The curve bends the wrong way.** On the two-valley curve $f(x)=\frac{x^4}{4}-x^2+0.4x$ of P1.F3, at $x=0.5$ the slope is $f'=-0.475$ and the curvature is $f''=-1.25$. The parabola opens *downward*. Its stationary point is a top, and Newton's step $-f'/f''=-0.38$ goes there, to $x=0.12$. The function value rises from $-0.0344$ to $0.0337$. The next steps are $0.2026$ and $0.2043$, which is the local maximum of $f$. Gradient descent from the same point with $\eta=0.1$ slides downhill into the valley at $1.30$.
+
+This is the core weakness. Newton's method solves $f'(x)=0$ (second reading above), and a maximum and a saddle solve it as well as a minimum does. Near a maximum it converges *as fast as* near a minimum. In many variables the same happens when $\mathbf{H}$ has a negative eigenvalue (P1.B12, P1.C8). For $f=x^2-y^2$, a saddle (P1.F2), the Hessian is $\mathrm{diag}(2,-2)$, and from $(1,0.01)$ Newton's step goes straight to $(0,0)$, the saddle, in one step. Gradient descent with $\eta=0.1$ multiplies $x$ by $0.8$ and $y$ by $1.2$ at every step, so after 30 steps it has left the saddle along $y$ (at $(0.001,2.37)$). Gradient descent is pushed away from a saddle, slowly. Newton's method is pulled in.
+
+**2. Almost no curvature.** On $\mathrm{e}^x-2x$ from $x=-3.4$ the curvature is $0.033$ and the slope is $-1.95$, so the step $-f'/f''$ is $+58.9$. In one dimension a tiny $f''$ means "the parabola is very wide, so its bottom is very far away". When $f''=0$ exactly there is no bottom at all and the step is undefined.
+
+**3. Far from the minimum.** The parabola is only a *local* model. The function $x\arctan x-\tfrac12\ln(1+x^2)$ has $f''=1/(1+x^2)>0$ everywhere, so it is convex, yet from $x=2$ the Newton path is $2,-3.54,13.95,-279.3,\ldots$: each jump is bigger than the last. The curve $\frac{x^4}{4}-x^2+2x$ makes Newton's method alternate $0\to1\to0\to1$ for ever. Even for a convex function, quadratic convergence is a promise about the start being close.
+
+**4. A singular Hessian.** If $\mathbf{H}$ has an eigenvalue $0$, the system $\mathbf{H}\boldsymbol{\Delta}=-\mathbf{g}$ has no solution or infinitely many. For $f=x^2+y$ the Hessian is $\mathrm{diag}(2,0)$ and the gradient is $(2x,1)$: the second equation reads $0\cdot\Delta_y=-1$, and `np.linalg.solve` raises an error. If the eigenvalue is tiny but not zero, the step is enormous: with $\mathrm{diag}(2,10^{-12})$ the step along $y$ is $-10^{12}$. This is the many-variable version of failure 2.
+
+<Misconception>
+“Newton's method finds the minimum.” It finds a point where the gradient is zero. Which kind of point (minimum, maximum or saddle) depends on the signs of the curvature there, and the method does not check. The widget's two-valley curve shows Newton's method settling on the top of the hill at $0.2043$, as quickly as it settles on a valley.
+</Misconception>
+
+## Repairs
+
+Each of these is a family of methods with its own lesson in a numerical-optimization course. Here is the idea of each, in a few lines.
+
+- **Damping and line search.** Use the Newton direction but do not trust the full length: halve the step until $f$ really drops. The widget's *damped Newton* does this. It also uses $\lvert f''\rvert$ in place of $f''$, with a floor of $0.1$, so that a negative curvature no longer turns the step uphill and a tiny one does not blow it up. From $x=0.5$ on the two-valley curve it ends at the minimum $1.301$ (step 6), from $-3.4$ on $\mathrm{e}^x-2x$ it arrives at step 6, and on the cycling curve it reaches the minimum at step 5. Near a minimum it takes the full Newton step, so the fast convergence stays.
+- **Trust regions.** Decide how far the parabola can be trusted (a radius). Take the best step inside that radius. If the parabola predicted the drop well, enlarge the radius; if it did not, shrink it.
+- **Adding a multiple of the identity.** Use $(\mathbf{H}+\mu\mathbf{I})\boldsymbol{\Delta}=-\mathbf{g}$. The eigenvalues of $\mathbf{H}+\mu\mathbf{I}$ are the old ones plus $\mu$, so if $\mu$ is bigger than the most negative eigenvalue they are all positive, and the matrix is invertible. For $\mu=0$ this is Newton's step. For a large $\mu$ it is $-\mathbf{g}/\mu$, a small gradient step with $\eta=1/\mu$. On $\mathrm{e}^x-2x$ at $x=-3$ (where $f'=-1.95$ and $f''=0.0498$) the step is $39.2$ for $\mu=0$, $1.86$ for $\mu=1$ and $0.194$ for $\mu=10$. On the two-valley curve at $x=0.5$, $\mu=2$ turns the curvature $-1.25$ into $+0.75$ and the step becomes $+0.633$, downhill, to $x=1.133$ with $f=-0.4187$. This is the Levenberg–Marquardt idea (Levenberg 1944, Marquardt 1963, for least-squares fitting); ridge regression adds the same kind of term (P3.A6).
+- **Quasi-Newton methods** replace $\mathbf{H}$ by an estimate built from the gradients seen so far. **Hessian-vector products** avoid ever writing $\mathbf{H}$ down. Both are in boxes below.
+
+<GoDeeper title="Gauss–Newton and Levenberg–Marquardt for least squares">
+
+For a loss $\tfrac12\sum_i r_i(\boldsymbol{\theta})^2$ made of residuals $r_i$ (prediction minus target), let $\mathbf{J}$ be the matrix of derivatives of the residuals (the Jacobian, P1.C7). The gradient is $\mathbf{J}^\top\mathbf{r}$, and the Hessian is $\mathbf{J}^\top\mathbf{J}+\sum_i r_i\nabla^2 r_i$. **Gauss–Newton** keeps only the first part: it solves $\mathbf{J}^\top\mathbf{J}\,\boldsymbol{\Delta}=-\mathbf{J}^\top\mathbf{r}$. The matrix $\mathbf{J}^\top\mathbf{J}$ is never negative-definite (it has no negative curvature), and it needs no second derivatives. It is exact when the residuals are linear in $\boldsymbol{\theta}$, which is linear regression and its normal equations. **Levenberg–Marquardt** solves $(\mathbf{J}^\top\mathbf{J}+\mu\mathbf{I})\boldsymbol{\Delta}=-\mathbf{J}^\top\mathbf{r}$ and adjusts $\mu$ during the run. These are standard tools for fitting curves to data, for example in SciPy's `least_squares`.
+
+</GoDeeper>
+
+<GoDeeper title="Quasi-Newton methods: learning the curvature from gradients">
+
+Newton's method needs $f''$. But $f''$ is how fast $f'$ changes, and two slopes at two points show that. In one variable, replace $f''(x_k)$ by $\dfrac{f'(x_k)-f'(x_{k-1})}{x_k-x_{k-1}}$. This is the **secant method** applied to $f'$. On $\mathrm{e}^x-2x$ with $x_0=0$ and $x_1=1$ the errors are $3.1\times10^{-1}$, $1.1\times10^{-1}$, $1.6\times10^{-2}$, $9.3\times10^{-4}$, $7.7\times10^{-6}$, $3.6\times10^{-9}$, $1.4\times10^{-14}$. It is a little slower than Newton's method (its order of convergence is about $1.6$, not $2$) and it never computes a second derivative.
+
+In many variables the same idea is the requirement that the new Hessian estimate $\mathbf{B}$ satisfy $\mathbf{B}\,(\boldsymbol{\theta}_{k}-\boldsymbol{\theta}_{k-1})=\mathbf{g}_k-\mathbf{g}_{k-1}$. **BFGS** (found independently by Broyden, Fletcher, Goldfarb and Shanno, all in 1970) updates $\mathbf{B}$ or its inverse by a small correction at every step. It still stores an $n\times n$ matrix, so for large $n$ it has the same memory problem. **L-BFGS** (Liu and Nocedal, 1989) stores only the last $m$ pairs of vectors (the parameter change and the gradient change), often $m$ between 5 and 20, which costs about $2mn$ numbers, and computes the step from them without ever forming a matrix. It is a common choice for medium-sized, full-batch problems and is the default solver of scikit-learn's LogisticRegression. The difficulty with noisy mini-batch gradients is that the gradient *differences* it relies on are then mostly noise, and making quasi-Newton methods work in that setting is a research topic.
+
+</GoDeeper>
+
+<GoDeeper title="Hessian-free methods: Newton's step from Hessian-vector products only">
+
+The step solves $\mathbf{H}\boldsymbol{\Delta}=-\mathbf{g}$. The **conjugate gradient** method solves such a system (for positive definite $\mathbf{H}$) using only products $\mathbf{H}\mathbf{v}$ for a sequence of vectors $\mathbf{v}$: in exact arithmetic it finishes in at most $n$ iterations, and stopping after a few gives an approximate step. A Hessian-vector product is cheap without the Hessian: it is the change of the gradient along $\mathbf{v}$, $\mathbf{H}\mathbf{v}\approx\bigl(\nabla f(\mathbf{p}+\varepsilon\mathbf{v})-\nabla f(\mathbf{p})\bigr)/\varepsilon$, or computed exactly by differentiating the gradient (automatic differentiation, P1.C10), at a cost of a small multiple of one gradient. So a Newton-like step needs memory of order $n$ and no $n\times n$ matrix. This is the idea of **Newton-CG** and of the **Hessian-free** optimization that Martens popularized for neural networks around 2010; it is why the second-order methods that are used for large models work with products and not with matrices. A damping term $\mu\mathbf{I}$ is normally added, and each conjugate-gradient iteration costs about as much as one more pass over the data.
+
+</GoDeeper>
+
+<GoDeeper title="Newton's method when the second derivative is zero at the minimum">
+
+The function $f(x)=x^4$ has its minimum at $0$ with $f''(0)=0$, so a condition of quadratic convergence fails. Newton's step is $x-4x^3/(12x^2)=\tfrac23x$: the error is multiplied by $\tfrac23$ at every step, which is linear convergence: from $x=1$ it goes $0.667,0.444,0.296,0.198,0.132$. That is still much better than gradient descent here (with $\eta=0.1$ it is at $0.391$ after 5 steps and, as P1.F3 found, at $0.11$ after 100), because $(2/3)^{100}\approx2.5\times10^{-18}$. The general rule: when $f''$ vanishes at the minimum, Newton's method slows to linear convergence, and when it is near zero the parabola is almost flat and the steps are large and unreliable.
+
+</GoDeeper>
+
+## Why it is rarely used at scale
+
+The case for Newton's method is the number of steps: five instead of eighty-three, seven instead of three hundred. The case against is the price of each step and a few more things that go wrong for neural networks.
+
+- **Memory.** A model with $n$ parameters has an $n\times n$ Hessian. For $n=10^6$ that is $10^{12}$ entries, about $4$ terabytes in 32-bit numbers (P1.C8). For $n=10^9$ it is $10^{18}$ entries, $4\times10^{18}$ bytes. For a model with $1.75\times10^{11}$ parameters (the size reported for GPT-3) it is about $3\times10^{22}$ entries, around $10^{23}$ bytes.
+- **Time.** A dense solve of $\mathbf{H}\boldsymbol{\Delta}=-\mathbf{g}$ costs about $n^3/3$ operations. For $n=10^9$ that is $3\times10^{26}$ for a single step: at an assumed $10^{17}$ operations per second it is about a hundred years. A gradient costs about as much as a pass over the data.
+- **Noise.** The training loss is an average over millions of examples, and a mini-batch (P1.F4) gives a noisy estimate of its gradient and of its Hessian. Newton's method divides by the curvature, so directions with small curvature get large steps, and an error in a small curvature is amplified. If the true curvature is $0.1$ and the gradient is $1$, the step is $10$; a mini-batch estimate of $0.05$ or $0.15$ gives $20$ or $6.7$, and an estimate at or below $0$ gives a huge or wrong-way step.
+- **Non-convexity.** The loss of a network has saddles and regions of negative curvature, where plain Newton's method is drawn to the wrong kind of point (above). The repairs help, and cost more per step.
+- **Cost against steps.** For logistic regression with $d$ weights and $N$ examples, a gradient costs about $N d$ operations. A Newton step builds the Hessian ($N d^2$) and solves ($d^3/3$). That is roughly $d$ times more per step. With $d=3$ and $302/7\approx43$ times fewer steps, Newton's method wins easily. With $d=10^6$ weights, the extra factor is $10^6$ and no step count can pay for it. Newton's method wins when the number of parameters is small, and the advantage disappears as it grows.
+
+Where second-order ideas do appear:
+
+- **Small and medium problems.** Newton-type solvers and L-BFGS fit logistic regression and many other classical models, and are standard in statistics software. L-BFGS is also used for full-batch problems of moderate size.
+- **Least squares.** Gauss–Newton and Levenberg–Marquardt, above.
+- **Curvature as a research tool for networks.** Estimating the largest curvature $\lambda_{\max}$ with Hessian-vector products (P1.C8), natural-gradient methods and cheaper curvature approximations such as K-FAC and Shampoo (proposed around 2015 and 2018) are studied as ways to get some of the benefit of Newton's method at a price like that of a gradient. How well they compare with Adam-style methods depends on the model and the setting, and it is still an active research question.
+
+What does train most deep networks is first-order: SGD with momentum, and Adam and its relatives (P4.13). They use only gradients. A rescaling by the size of recent gradients is not curvature (P1.F5), so these methods are not second-order methods, however much their step may look like a division.
+
+<Misconception>
+“Newton's method is never used in machine learning.” It is used wherever the number of parameters is small enough to form the Hessian, as in logistic regression and nonlinear least squares, and L-BFGS is a common solver. It is rare for large neural networks, for the reasons above.
+</Misconception>
+
+<Misconception>
+“Adam is a second-order method, because it divides each step by a number.” The number is a running average of squared *gradients*, not a second derivative. Adam, RMSProp and AdaGrad use only first-order information (P1.F5, P4.13).
+</Misconception>
+
+<Misconception>
+“Newton's method is always faster than gradient descent, because it takes fewer steps.” Only near a minimum where the parabola fits. On $\mathrm{e}^x-2x$ from $-3.4$ it needs 60 steps, and gradient descent with $\eta=0.5$ needs 8. Each step also costs more.
+</Misconception>
+
+## The recipe in one place
+
+<Depth>
+<Tab name="Intuition">
+
+Newton's method draws a bowl that matches the ground at your feet (height, slope and bend) and walks to the bottom of that bowl. If the ground is a bowl, you arrive at once. Near the bottom of a smooth valley the bowl is a very good copy, so each step roughly doubles the number of correct digits. Far away the bowl can be a bad copy: if the ground bends the wrong way you walk to a hilltop, if it is almost flat the bowl's bottom is miles away, and if the bowl does not exist (no curvature in some direction) there is nowhere to go. The repairs shorten the walk, or bend the bowl upward, or only trust it nearby.
+
+The price is that you must measure the bend in every direction at once, and for a model with a million parameters that is a million-by-million table.
+
+</Tab>
+<Tab name="Math">
+
+One variable: $x_{k+1}=x_k-\dfrac{f'(x_k)}{f''(x_k)}$. This is gradient descent with $\eta_k=1/f''(x_k)$, and Newton's root-finding method applied to $f'$.
+
+Many variables: $\boldsymbol{\Delta}=-\mathbf{H}^{-1}\mathbf{g}$, computed by solving $\mathbf{H}\boldsymbol{\Delta}=-\mathbf{g}$.
+
+Convergence: if $f''(x^*)\ne0$, $f'''$ is continuous and $x_0$ is close enough to $x^*$, then
+$$
+\begin{aligned}
+e_{k+1}&\approx\frac{f'''(x^*)}{2f''(x^*)}\,e_k^2,\\
+e_k&=x_k-x^*.
+\end{aligned}
+$$
+For gradient descent on a quadratic, $e_{k+1}=(1-\eta f'')\,e_k$, which is $0$ for $\eta=1/f''$.
+
+Quadratic: $f(\mathbf{p}+\boldsymbol{\Delta})$ equals its own model, so one step reaches the minimum when $\mathbf{H}$ is positive definite.
+
+Failures: $f''<0$ (or $\mathbf{H}$ with a negative eigenvalue): the stationary point of the model is a top or a saddle. $f''\to0$: $\lvert\Delta\rvert\to\infty$. $\mathbf{H}$ singular: no unique solution.
+
+Repairs: $(\mathbf{H}+\mu\mathbf{I})\boldsymbol{\Delta}=-\mathbf{g}$ with eigenvalues $\lambda_i+\mu$; step halving until $f(\mathbf{p}+t\boldsymbol{\Delta})\le f(\mathbf{p})+c\,t\,\mathbf{g}\cdot\boldsymbol{\Delta}$ with $c=10^{-4}$ (the widget's rule); trust regions; BFGS, L-BFGS; conjugate gradient with $\mathbf{H}\mathbf{v}$ products.
+
+Cost: memory $n^2$, a dense solve about $n^3/3$ operations.
+
+</Tab>
+<Tab name="Code">
+
+```python
+import numpy as np
+
+def newton(grad, hess, theta, steps):
+    for _ in range(steps):
+        g, H = grad(theta), hess(theta)
+        theta = theta + np.linalg.solve(H, -g)   # solve H d = -g, never inv(H)
+    return theta
+```
+
+For a model with many parameters you would not call `hess`. PyTorch can compute a Hessian-vector product by differentiating the gradient a second time (`torch.autograd.grad` with `create_graph=True`), and `scipy.optimize.minimize(method="L-BFGS-B")` or `"Newton-CG"` give ready-made solvers for medium problems.
+
+</Tab>
+</Depth>
+
+<CodeRunner client:visible title="Try it: Newton against gradient descent in one variable, and two ways to fail" code={`
+import math
+
+# f(x) = e^x - 2x: slope e^x - 2, curvature e^x, minimum at x = ln 2
+df = lambda x: math.exp(x) - 2
+d2 = lambda x: math.exp(x)
+x_star = math.log(2)
+
+newton, gd = 0.0, 0.0
+eta = 0.1
+print("step   Newton error    GD error (eta = 0.1)")
+for k in range(1, 6):
+    newton = newton - df(newton) / d2(newton)       # jump to the bottom of the parabola
+    gd = gd - eta * df(gd)                          # gradient step
+    print(f"{k:4d}   {abs(newton - x_star):.1e}      {abs(gd - x_star):.1e}")
+
+# How many steps until the error is below 1e-8?
+def steps_to_reach(step, x, tol=1e-8, limit=10000):
+    for k in range(1, limit + 1):
+        x = step(x)
+        if abs(x - x_star) < tol:
+            return k
+    return None
+
+print("Newton:", steps_to_reach(lambda x: x - df(x) / d2(x), 0.0), "steps")
+print("GD, eta = 0.1:", steps_to_reach(lambda x: x - 0.1 * df(x), 0.0), "steps")
+print("GD, eta = 0.5 (that is 1/f'' at the minimum):", steps_to_reach(lambda x: x - 0.5 * df(x), 0.0), "steps")
+
+# The same Newton rule from a far-away start: f'' is tiny there, so the first jump is enormous
+x = -3.4
+print()
+print("start -3.4: f'' =", round(d2(x), 4), " Newton jumps to", round(x - df(x) / d2(x), 2))
+print("steps to reach 1e-8 from there:", steps_to_reach(lambda x: x - df(x) / d2(x), -3.4))
+
+# Two valleys and a hill: f(x) = x^4/4 - x^2 + 0.4x. Newton from 0.5 (f'' < 0 there)
+f = lambda x: x ** 4 / 4 - x ** 2 + 0.4 * x
+dv = lambda x: x ** 3 - 2 * x + 0.4
+hv = lambda x: 3 * x ** 2 - 2
+x = 0.5
+print()
+for k in range(4):
+    print(f"step {k}: x = {x:.4f}  f = {f(x):+.4f}  f'' = {hv(x):+.3f}")
+    x = x - dv(x) / hv(x)
+print("f'' is negative at 0.5, so Newton climbs to the hill top near 0.204 instead of a valley.")
+
+# Try: start at 0.3 instead of 0.5, or change eta, or use f(x) = x**4 (f'' = 0 at the minimum).
+`} />
+
+The second cell is the many-variable version: the one-step landings, a saddle, a singular Hessian, and least squares.
+
+<CodeRunner client:visible title="Try it: Newton's step in many variables" code={`
+import numpy as np
+
+def newton_step(H, g):
+    return np.linalg.solve(H, -g)            # solve H d = -g; never form the inverse
+
+# 1. The P0.2 loss of P1.C8 from (1, 0): one step lands on the minimum
+H = np.array([[28 / 3, 4.0], [4.0, 2.0]])
+p = np.array([1.0, 0.0])
+g = np.array([-10.0, -4.0])
+print("P0.2 loss: step", newton_step(H, g), "-> lands at", p + newton_step(H, g))
+
+# 2. A ravine L = u^2 + kappa w^2, turned by 0 and 45 degrees; start (-3.5, 1) in the bowl's own axes
+for kappa in (10, 100, 1000):
+    for deg in (0, 45):
+        c, s = np.cos(np.radians(deg)), np.sin(np.radians(deg))
+        R = np.array([[c, -s], [s, c]])
+        Hb = R @ np.diag([2.0, 2.0 * kappa]) @ R.T        # Hessian of the turned bowl
+        p = R @ np.array([-3.5, 1.0])
+        g = Hb @ p                                        # gradient of 1/2 p^T H p
+        p_new = p + newton_step(Hb, g)
+        print(f"kappa = {kappa:4d}, tilt {deg:2d} degrees: one Newton step ends at {np.round(p_new, 10) + 0.0}")
+
+# 3. A saddle f = x^2 - y^2: Newton walks to the saddle point, gradient descent walks away from it
+H = np.diag([2.0, -2.0])
+p = np.array([1.0, 0.01])
+print("saddle: Newton lands at", p + newton_step(H, H @ p))
+q = p.copy()
+for _ in range(30):
+    q = q - 0.1 * (H @ q)                                 # gradient of x^2 - y^2 is (2x, -2y)
+print("saddle: gradient descent (eta = 0.1) after 30 steps is at", np.round(q, 3))
+
+# 4. A singular Hessian: f = x^2 + y has curvature 2 in x and none in y
+H = np.diag([2.0, 0.0])
+g = np.array([2.0, 1.0])
+try:
+    newton_step(H, g)
+except np.linalg.LinAlgError as err:
+    print("singular H:", err)
+print("nearly singular H gives an enormous step:", newton_step(np.diag([2.0, 1e-12]), g))
+
+# 5. Least squares: one Newton step from w = 0 solves the normal equations
+i = np.arange(1, 41)
+X = np.column_stack([np.ones(40), np.sin(0.9 * i), np.cos(0.37 * i)])
+y = X @ np.array([1.0, 2.0, -1.0]) + 0.3 * np.sin(2.3 * i)
+w = np.zeros(3)
+g = X.T @ (X @ w - y)               # gradient of 1/2 * sum of squared errors
+H = X.T @ X                         # its Hessian: the same matrix at every w
+w_newton = w + newton_step(H, g)
+print("one Newton step:   ", np.round(w_newton, 4))
+print("normal equations:  ", np.round(np.linalg.solve(X.T @ X, X.T @ y), 4))
+`} />
+
+The third cell counts the steps on a small logistic regression, with the data made by a formula so that every run gives the same numbers.
+
+<CodeRunner client:visible title="Try it: logistic regression with Newton's method and with gradient descent" code={`
+import numpy as np
+
+n = 200
+i = np.arange(n)
+x1 = 1.5 * np.sin(0.7 * i)
+x2 = np.cos(1.3 * i)
+noise = np.sin(12.9898 * i)
+X = np.column_stack([np.ones(n), x1, x2])                      # a bias column and two features
+y = (1.2 * x1 - 0.8 * x2 + 0.5 + 1.0 * noise > 0).astype(float)  # labels, partly decided by "noise"
+
+def sigmoid(z):
+    return 1 / (1 + np.exp(-z))
+
+def grad(w):
+    return X.T @ (sigmoid(X @ w) - y) / n
+
+def hess(w):
+    p = sigmoid(X @ w)
+    return (X * (p * (1 - p))[:, None]).T @ X / n
+
+# The logistic Hessian never exceeds X^T X / (4 n), which gives a step size that is safe everywhere
+L = np.linalg.eigvalsh(X.T @ X / n).max() / 4
+eta = 1 / L
+tol = 1e-8
+
+w = np.zeros(3)
+for k in range(1, 100001):
+    w = w - eta * grad(w)
+    if np.linalg.norm(grad(w)) < tol:
+        break
+print("gradient descent, eta = 1/L =", round(eta, 3), ":", k, "steps to a gradient below 1e-8")
+
+w = np.zeros(3)
+for k in range(1, 50):
+    w = w + np.linalg.solve(hess(w), -grad(w))
+    if np.linalg.norm(grad(w)) < tol:
+        break
+print("Newton:", k, "steps, weights", np.round(w, 3))
+`} />
+
+<Quiz questions={[
+  {
+    q: 'For $f(x)=3(x-2)^2+1$, where does one Newton step from $x=10$ land?',
+    options: ['At $x=2$, the minimum', 'At $x=6$, halfway there', 'At $x=-38$, because the curvature is large', 'Nowhere useful: it depends on a step size $\\eta$ that must be small enough'],
+    answer: 0,
+    explain: 'Here $f\'(10)=6\\cdot8=48$ and $f\'\'=6$, so the step is $-48/6=-8$ and the landing point is $2$. A quadratic is its own quadratic model, so the jump to the bottom of the model is a jump to the minimum. Newton\'s method has no step size to tune, and a large curvature makes its step smaller, not larger.',
+  },
+  {
+    q: 'At the current point $f\'=-0.475$ and $f\'\'=-1.25$. What does Newton\'s step do?',
+    options: ['It moves to the top of the parabola, here to the left, away from the downhill direction', 'It moves to the bottom of the parabola, which is downhill', 'It does not move, because $f\'\\neq0$', 'It is undefined, because the curvature is negative'],
+    answer: 0,
+    explain: 'The step is $-f\'/f\'\'=-0.38$, which is to the left, while a negative slope means $f$ falls to the right. With negative curvature the parabola opens downward and its only stationary point is a top. The step is perfectly well defined; it just goes to the wrong kind of point. It would stay put only if $f\'=0$.',
+  },
+  {
+    q: 'Newton\'s method has quadratic convergence and the error is now about $10^{-3}$, with the constant $C$ near 1. What error should the next two steps give, roughly?',
+    options: ['About $10^{-6}$, then about $10^{-12}$', 'About $10^{-4}$, then about $10^{-5}$', 'About $10^{-3}\\cdot0.8$ each time, as for a fixed step size', 'It cannot be predicted, because the method has no step size'],
+    answer: 0,
+    explain: 'The new error is about $C$ times the square of the old one, so the number of correct digits roughly doubles: $10^{-3}\\to10^{-6}\\to10^{-12}$. A constant factor per step is linear convergence, the behavior of gradient descent. The rate is predictable (given the conditions near a minimum), and not having a step size does not change that.',
+  },
+  {
+    q: 'Why is a dense Newton step impractical for a network with $10^9$ parameters?',
+    options: ['The Hessian has about $10^{18}$ entries, far more than can be stored, and solving with it costs far more still', 'A network has no gradient, so there is nothing to start from', 'Newton\'s method works only in one dimension', 'The Hessian of a network is always singular, so a solution never exists'],
+    answer: 0,
+    explain: 'The Hessian is $n\\times n$, so $n=10^9$ gives $10^{18}$ entries, and a dense solve costs about $n^3/3$ operations. Networks do have gradients (that is how they are trained), Newton\'s step is defined in many variables, and the Hessian may be singular or not depending on the model, so "always singular" is not the reason.',
+  },
+  {
+    q: 'A Hessian has eigenvalues $-2$ and $5$. Which change makes the step solve a system whose matrix has only positive eigenvalues?',
+    options: ['Solve $(\\mathbf{H}+\\mu\\mathbf{I})\\boldsymbol{\\Delta}=-\\mathbf{g}$ with $\\mu$ larger than $2$', 'Compute the inverse with `np.linalg.inv` instead of using `solve`', 'Change the sign of the gradient', 'Compute in 64-bit numbers instead of 32-bit'],
+    answer: 0,
+    explain: 'The eigenvalues of $\\mathbf{H}+\\mu\\mathbf{I}$ are the old ones plus $\\mu$, so $-2+\\mu$ and $5+\\mu$ are both positive when $\\mu>2$. Inverting explicitly gives the same matrix problem with less accuracy. Flipping the gradient\'s sign would send the step toward a maximum along the good directions. More digits of precision do not change a sign.',
+  },
+]} />
+
+## Exercises
+
+1. Newton's method on $f(x)=2x^2-8x+3$ from $x=10$: where does it land? <Answer>$f'(10)=4\cdot10-8=32$ and $f''=4$, so the step is $-32/4=-8$ and the landing point is $x=2$, which is where $f'=0$ ($4x-8=0$). One step, because $f$ is a quadratic.</Answer>
+2. Run one more Newton step on $f(x)=\mathrm{e}^x-2x$ from $x=1$. <Answer>$f'(1)=\mathrm{e}-2=0.7183$ and $f''(1)=\mathrm{e}=2.7183$, so the step is $-0.7183/2.7183=-0.2642$ and $x=0.7358$. The minimum is $0.6931$, so the error went from $0.307$ to $0.043$.</Answer>
+3. For $f(x)=x^3-3x$ (a local minimum at $x=1$, a local maximum at $x=-1$) take one Newton step from $x=0.5$ and one from $x=-0.5$. Where does each go? <Answer>$f'=3x^2-3$ and $f''=6x$. From $0.5$: $f'=-2.25$, $f''=3$, step $+0.75$, to $1.25$, toward the minimum at $1$. From $-0.5$: $f'=-2.25$, $f''=-3$, step $-0.75$, to $-1.25$, toward the maximum at $-1$. The same formula goes to a minimum on one side and a maximum on the other, depending on the sign of $f''$.</Answer>
+4. A model has $n=2\times10^5$ parameters. How much memory does its Hessian need in 32-bit numbers? <Answer>$n^2=4\times10^{10}$ entries, times $4$ bytes, is $1.6\times10^{11}$ bytes, about $160$ gigabytes, for one matrix.</Answer>
+5. $f(x,y)=2x^2+\tfrac12y^2$. What is the Newton step from $(4,4)$, and where does it land? <Answer>$\mathbf{g}=(4x,y)=(16,4)$ and $\mathbf{H}=\mathrm{diag}(4,1)$, so $\boldsymbol{\Delta}=-(16/4,4/1)=(-4,-4)$ and the landing point is $(0,0)$, the minimum, in one step.</Answer>
+6. On $\mathrm{e}^x-2x$ at $x=-3$ the slope is $-1.95$ and the curvature is $0.0498$. What are the plain Newton step and the step with $\mu=1$ added to the curvature? <Answer>Plain: $1.95/0.0498=39.2$. With $\mu=1$: $1.95/(0.0498+1)=1.86$. The added $\mu$ keeps the step from exploding when the curvature is tiny.</Answer>
+
+**Next:** P1.F7 adds constraints: how to optimize when the answer must stay on a curve or inside a region. P4.13 returns to the optimizers used in practice, which are first-order, with full training runs.
