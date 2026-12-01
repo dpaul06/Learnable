@@ -1,0 +1,574 @@
+---
+id: P3.C2
+title: Gaussian mixtures and EM
+description: "Cluster data with soft labels. Describe the data as a mixture of Gaussians, fit it with the expectation-maximization loop (responsibilities, then weighted means, covariances and weights), watch the ellipses move, and learn what can go wrong: local optima, collapsing components, and how many components to use."
+minutes: 45
+difficulty: 3
+prerequisites: [P1.D6, P1.D7, P1.D10, P3.A1, P3.B2, P3.C1]
+whyItMatters:
+  summary: "A Gaussian mixture is the simplest model with a hidden variable: each point comes from one of several groups, but the group is not recorded. Expectation-maximization is the standard way to fit such models, by guessing the hidden group softly and then refitting."
+  uses:
+    - text: "k-means (hard assignment to the nearest centre) is the limit of a Gaussian mixture with equal round clusters that shrink, so a mixture is the probabilistic version of the method."
+      lesson: P3.C1
+    - text: "A fitted mixture gives a probability density for the data, and a point with very low density is a candidate anomaly."
+      lesson: P3.C5
+    - text: "A variational autoencoder also has a hidden variable for every data point. It is trained by maximizing a lower bound on the log-likelihood, the same bound that explains why EM works."
+      lesson: P8.3
+    - text: "Naive Bayes with Gaussian class densities is a mixture model whose group labels are known. A mixture fits the same kind of model when the labels are missing."
+      lesson: P3.B2
+objectives:
+  - 'Say what soft clustering is, and write a mixture of Gaussians as a story: pick a component with probability $\pi_k$, then draw the point from $\mathcal{N}(\boldsymbol{\mu}_k,\boldsymbol{\Sigma}_k)$'
+  - Explain why the log-likelihood of a mixture is hard to maximize directly, and carry out the E-step (responsibilities by Bayes’ rule) and the M-step (weighted means, covariances and weights) by hand on a small example
+  - State what EM guarantees (the log-likelihood never decreases) and what it does not (a global best), and explain initialization, restarts, and the collapse of a component onto one point
+  - Choose the covariance type and the number of components with BIC, and use a fitted mixture for soft labels, density and new samples
+summary:
+  - "A **mixture of Gaussians** says: pick component $k$ with probability $\\pi_k$, then draw $\\mathbf{x}\\sim\\mathcal{N}(\\boldsymbol{\\mu}_k,\\boldsymbol{\\Sigma}_k)$. The density is $p(\\mathbf{x})=\\sum_k\\pi_k\\,\\mathcal{N}(\\mathbf{x}\\mid\\boldsymbol{\\mu}_k,\\boldsymbol{\\Sigma}_k)$. Soft clustering gives each point a share for every component instead of one label."
+  - "The log-likelihood $\\sum_i\\ln\\sum_k\\pi_k\\mathcal{N}(\\cdot)$ has a log of a sum, so it does not split into one simple term per component and has no closed-form maximum. If the component of every point were known, fitting would be counting and averaging (P1.D10)."
+  - "**EM** alternates two steps. **E-step:** the responsibility $r_{ik}=\\frac{\\pi_k\\mathcal{N}(\\mathbf{x}_i\\mid\\boldsymbol{\\mu}_k,\\boldsymbol{\\Sigma}_k)}{\\sum_j\\pi_j\\mathcal{N}(\\mathbf{x}_i\\mid\\boldsymbol{\\mu}_j,\\boldsymbol{\\Sigma}_j)}$ is the posterior probability of component $k$ (Bayes’ rule, P1.D6). **M-step:** with $N_k=\\sum_ir_{ik}$, set $\\pi_k=N_k/N$, $\\boldsymbol{\\mu}_k=\\frac1{N_k}\\sum_ir_{ik}\\mathbf{x}_i$ and $\\boldsymbol{\\Sigma}_k=\\frac1{N_k}\\sum_ir_{ik}(\\mathbf{x}_i-\\boldsymbol{\\mu}_k)(\\mathbf{x}_i-\\boldsymbol{\\mu}_k)^\\top$."
+  - "On the five made-up numbers $1,2,4,7,8$ with a starting guess of means $3$ and $6$ and variances $4$, the point $4$ gets responsibilities $0.5927$ and $0.4073$, and the log-likelihood rises $-11.9528\\to-11.6391\\to-11.1792\\to-10.8829$."
+  - "The log-likelihood never decreases from one iteration to the next, but EM stops at a local optimum that depends on the start. Run several starts (k-means initialization is common) and keep the one with the highest log-likelihood."
+  - "Without a limit, the likelihood has no maximum: a component centred on one data point with variance going to $0$ makes the density there grow without bound. On the six points of P1.D10 the log-likelihood is $-11.64,\\,-10.81,\\,-8.54,\\,-6.24$ for spreads $1,\\,0.1,\\,0.01,\\,0.001$. The fix is a floor on the variance (`reg_covar` in scikit-learn)."
+  - "k-means is the limit of EM with equal weights, one shared round variance held fixed (not refit) and shrinking to $0$: the responsibilities become $0$ or $1$. The covariance type (full, tied, diag, spherical) sets how many parameters a component has, and BIC, $-2\\ln\\hat L+p\\ln N$, picks the number of components because the training log-likelihood alone always favours more."
+reviewed: 2026-12-02
+---
+import GmmEmEllipses from '../../../../../widgets/ml/GmmEmEllipses.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+A point sits between two clusters of dots. Is it in the left cluster or the right one? A hard rule, such as “join the nearest centre”, must pick one, and the choice can flip when the point moves by a hair. A more honest answer is “probably 60% left and 40% right”.
+
+This lesson builds a model that gives such answers. It describes the data as a **mixture** of Gaussians (the bell shapes of P1.D3 and the ellipses of P1.D7), and fits it with a loop called **expectation-maximization**, or **EM**. In the widget below you can watch the loop turn a rough guess into ellipses that match the data.
+
+## Hard and soft clustering
+
+**Clustering** means grouping points that look alike when nobody has told you the groups. There are no labels $y$, so this is unsupervised learning (P3.A1).
+
+- In **hard clustering** every point gets exactly one cluster. k-means (P3.C1) is the standard example: each point goes to the nearest centre, and each centre becomes the mean of its points.
+- In **soft clustering** every point gets a share for each cluster, and the shares add to 1. A point in the overlap region might get $0.6$ and $0.4$.
+
+A Gaussian mixture does soft clustering, and it also describes the *shape* of each cluster. k-means uses only a centre, so it treats every cluster as a round blob of the same size. A mixture gives each cluster its own centre, size, tilt and weight.
+
+## A mixture as a story
+
+Statisticians describe a mixture as a two-step story for how one data point is made. This is a **generative model**: a recipe that can produce data.
+
+1. Pick a component number $k\in\{1,\dots,K\}$ at random, with probability $\pi_k$. These **mixing weights** are not negative and add to 1.
+2. Draw the point from that component’s Gaussian: $\mathbf{x}\sim\mathcal{N}(\boldsymbol{\mu}_k,\boldsymbol{\Sigma}_k)$, with the notation of P1.D7.
+
+The number $k$ is a **hidden** (or **latent**) variable: it is part of the story but is not in the data. Adding up over the $K$ ways a point could have been made gives its density:
+
+$$
+p(\mathbf{x})=\sum_{k=1}^{K}\pi_k\,\mathcal{N}(\mathbf{x}\mid\boldsymbol{\mu}_k,\boldsymbol{\Sigma}_k).
+$$
+
+(The letter $\pi_k$ is a weight here. The number $3.14\ldots$ appears in the Gaussian density itself, and the context tells them apart.) The model has $K$ weights (one is fixed by the sum), $K$ means and $K$ covariance matrices. Together they are the parameters $\boldsymbol{\theta}$.
+
+This is the model behind naive Bayes with Gaussian features (P3.B2), except that there the class labels are recorded. In a mixture the components play the role of classes that nobody wrote down.
+
+If the labels *were* recorded, fitting would be easy: for each class, count the points for $\pi_k$, average them for $\boldsymbol{\mu}_k$ and take their covariance for $\boldsymbol{\Sigma}_k$. That is maximum likelihood (P1.D10). The whole difficulty of this lesson is that the labels are missing.
+
+## The likelihood, and why it is hard
+
+Maximum likelihood (P1.D10) chooses the parameters that make the data most probable. For $N$ independent points $\mathbf{x}_1,\dots,\mathbf{x}_N$ the log-likelihood is
+
+$$
+\begin{aligned}
+\ln p(\mathbf{X}\mid\boldsymbol{\theta})&=\sum_{i=1}^{N}\ln\Bigl(\sum_{k=1}^{K}\pi_k\\
+&\qquad\times\mathcal{N}(\mathbf{x}_i\mid\boldsymbol{\mu}_k,\boldsymbol{\Sigma}_k)\Bigr).
+\end{aligned}
+$$
+
+Compare this with a single Gaussian, where the log of the density is simple: it is a quadratic in $\mathbf{x}$ plus a constant, so the maximum has a closed form (the sample mean and covariance). Here the logarithm sits *outside* a sum, and $\ln(a+b)$ does not split into $\ln a+\ln b$. The terms of the $K$ components are tangled together, and setting the derivatives to zero gives equations that cannot be solved in one go.
+
+The model is still worth the trouble. In P1.D10’s “two clusters” example, the points $1,\ 1.5,\ 2,\ 6,\ 6.5,\ 7$ were fitted by one Gaussian, which sat at $4$ between the groups and reached a log-likelihood of $-14.09$. A mixture of two Gaussians with means $1.5$ and $6.5$, spread $0.41$ and weight $\frac12$ each reaches $-7.30$. Higher is better, and the gain is large.
+
+## EM: guess softly, then refit
+
+The loop rests on one idea. **If we knew how much each point belongs to each component, fitting would be easy. If we knew the components, working out how much each point belongs to each would be easy.** Each is a problem the other solves, so alternate:
+
+1. Start with a guess for the parameters.
+2. **E-step (expectation):** with the current parameters, work out for every point how likely each component is to be the one that made it.
+3. **M-step (maximization):** refit every component to the data, counting each point as much as that component is responsible for it.
+4. Repeat 2 and 3 until nothing changes much.
+
+### The E-step: responsibilities
+
+The **responsibility** $r_{ik}$ is the probability that point $i$ came from component $k$, given the point and the current parameters. It is a posterior, so Bayes’ rule (P1.D6) gives it. The prior is the weight $\pi_k$. The likelihood is the density of the point under that component:
+
+$$
+r_{ik}=\frac{\pi_k\,\mathcal{N}(\mathbf{x}_i\mid\boldsymbol{\mu}_k,\boldsymbol{\Sigma}_k)}{\sum_{j=1}^{K}\pi_j\,\mathcal{N}(\mathbf{x}_i\mid\boldsymbol{\mu}_j,\boldsymbol{\Sigma}_j)}.
+$$
+
+For each point, the responsibilities add to 1. The denominator is the mixture density $p(\mathbf{x}_i)$. Two things to notice. Responsibility is not just closeness: a component with a large weight, or a wide spread, claims more of a point than a small, narrow one at the same distance. And the nearest centre by plain distance can lose, because the Mahalanobis distance of P1.D7 (which uses $\boldsymbol{\Sigma}_k$) is what counts.
+
+### The M-step: weighted averages
+
+Add up the responsibilities of component $k$ to get its **effective number of points**, $N_k=\sum_i r_{ik}$ (the $N_k$ add to $N$). Then refit with the responsibilities as weights:
+
+$$
+\pi_k=\frac{N_k}{N},\qquad
+\boldsymbol{\mu}_k=\frac{1}{N_k}\sum_{i=1}^{N}r_{ik}\,\mathbf{x}_i,
+$$
+
+$$
+\begin{aligned}
+\boldsymbol{\Sigma}_k=\frac{1}{N_k}\sum_{i=1}^{N}r_{ik}\,&(\mathbf{x}_i-\boldsymbol{\mu}_k)\\
+&\times(\mathbf{x}_i-\boldsymbol{\mu}_k)^\top.
+\end{aligned}
+$$
+
+These are the ordinary mean and covariance, with each point counted $r_{ik}$ times. If every $r_{ik}$ were exactly $0$ or $1$, they would be exactly the “count and average” formulas of labelled data. The covariance uses the *new* mean $\boldsymbol{\mu}_k$ and divides by $N_k$, not $N_k-1$, because it is the maximum likelihood estimate (P1.D10 divided by $N$ too: its points $2,3,3.5,4.5,5,6$ gave the variance $1.75$).
+
+## A tiny example by hand
+
+Take five made-up numbers on a line: $1,\ 2,\ 4,\ 7,\ 8$. In one dimension a component has a mean $\mu_k$ and a variance $\sigma_k^2$, and $\mathcal{N}(x\mid\mu,\sigma^2)=\frac{1}{\sqrt{2\pi\sigma^2}}\mathrm{e}^{-(x-\mu)^2/(2\sigma^2)}$. Use $K=2$ and a rough starting guess:
+
+$$
+\begin{aligned}
+\pi_1=\pi_2&=0.5,\\
+\mu_1=3,\ \mu_2&=6,\\
+\sigma_1^2=\sigma_2^2&=4.
+\end{aligned}
+$$
+
+**E-step.** For each point compute the two weighted densities $\pi_k\mathcal{N}(x\mid\mu_k,\sigma_k^2)$ and divide each by their sum. For $x=4$: $\mathcal{N}(4\mid3,4)=\frac{\mathrm{e}^{-1/8}}{\sqrt{8\pi}}=0.1760$ and $\mathcal{N}(4\mid6,4)=\frac{\mathrm{e}^{-4/8}}{\sqrt{8\pi}}=0.1210$. With the weights, $0.0880$ and $0.0605$, so $r_{\cdot1}=\frac{0.0880}{0.0880+0.0605}=0.5927$.
+
+| $x$ | $\pi_1\mathcal{N}_1$ | $\pi_2\mathcal{N}_2$ | $r_{i1}$ | $r_{i2}$ |
+|---|---|---|---|---|
+| 1 | 0.0605 | 0.0044 | 0.9325 | 0.0675 |
+| 2 | 0.0880 | 0.0135 | 0.8670 | 0.1330 |
+| 4 | 0.0880 | 0.0605 | 0.5927 | 0.4073 |
+| 7 | 0.0135 | 0.0880 | 0.1330 | 0.8670 |
+| 8 | 0.0044 | 0.0605 | 0.0675 | 0.9325 |
+
+(The responsibilities were computed from unrounded densities. The point $4$ is nearer to $\mu_1=3$ than to $\mu_2=6$, so component 1 gets the larger share, but component 2 keeps $0.4073$.)
+
+**M-step.** The effective counts are $N_1=0.9325+0.8670+0.5927+0.1330+0.0675=2.5927$ and $N_2=2.4073$. Then
+
+$$
+\begin{aligned}
+\pi_1&=\frac{2.5927}{5}=0.5185,\\
+\mu_1&=\frac{1}{2.5927}\bigl(0.9325\cdot1+0.8670\cdot2\\
+&\qquad+0.5927\cdot4+0.1330\cdot7\\
+&\qquad+0.0675\cdot8\bigr)=2.5103.
+\end{aligned}
+$$
+
+By the same steps $\pi_2=0.4815$ and $\mu_2=6.4352$. The variances are the weighted mean of $(x-\mu_k)^2$ around the new means: $\sigma_1^2=3.2337$ and $\sigma_2^2=3.9821$.
+
+**Did it help?** The log-likelihood of the data is the sum over points of $\ln$ of the mixture density. At the starting guess it is $-11.9528$, and after one M-step it is $-11.6391$. The next cell repeats the loop for four iterations.
+
+<CodeRunner client:visible title="Step 1: EM by hand, in NumPy" code={`
+import numpy as np
+
+x = np.array([1, 2, 4, 7, 8.])          # five made-up numbers
+pi = np.array([0.5, 0.5])               # starting guess
+mu = np.array([3.0, 6.0])
+var = np.array([4.0, 4.0])
+
+def normal(x, m, v):
+    return np.exp(-(x - m) ** 2 / (2 * v)) / np.sqrt(2 * np.pi * v)
+
+for it in range(1, 5):
+    w = pi * normal(x[:, None], mu, var)          # pi_k * N(x_i | mu_k, var_k), shape (5, 2)
+    total = w.sum(axis=1)                          # the mixture density at each x_i
+    print(f"iteration {it}: log-likelihood {np.log(total).sum():.4f}")
+    r = w / total[:, None]                         # E-step: responsibilities
+    if it == 1:
+        print("r for x=4:", r[2].round(4))
+    n_k = r.sum(axis=0)                            # M-step: weighted counts, means, variances
+    mu = (r * x[:, None]).sum(axis=0) / n_k
+    var = (r * (x[:, None] - mu) ** 2).sum(axis=0) / n_k
+    pi = n_k / len(x)
+    print("  pi", pi.round(4), "mu", mu.round(4), "var", var.round(4))
+`} />
+
+Expected output:
+
+```text
+iteration 1: log-likelihood -11.9528
+r for x=4: [0.5927 0.4073]
+  pi [0.5185 0.4815] mu [2.5103 6.4352] var [3.2337 3.9821]
+iteration 2: log-likelihood -11.6391
+  pi [0.5223 0.4777] mu [2.2537 6.7466] var [1.9985 2.8462]
+iteration 3: log-likelihood -11.1792
+  pi [0.5366 0.4634] mu [2.1571 6.9973] var [1.434  1.8237]
+iteration 4: log-likelihood -10.8829
+  pi [0.5648 0.4352] mu [2.2304 7.2152] var [1.4721 1.1503]
+```
+
+Both means are drifting towards the two groups, $\{1,2,4\}$ and $\{7,8\}$, and the variances are shrinking. The log-likelihood rises at every step.
+
+## Watch the ellipses fit
+
+The same loop in two dimensions, on made-up points. The solid ellipse around each centre is one standard deviation of its Gaussian and the dashed one is two (the level sets of P1.D7). Press **E-step** and the points take the colour and shape of the component with the largest responsibility, paler where it is shared. Press **M-step** and the ellipses refit. The chart under the picture shows the log-likelihood after every iteration.
+
+<Figure caption="Expectation-maximization for a Gaussian mixture on made-up 2-D points. Pick a data set (three round clusters, two elongated clusters that overlap, or two thin stripes where k-means fails) and the number of components k from 1 to 5. The starting guess is k data points as centres with round covariances. E-step colours each point by its largest responsibility, with a distinct marker shape per component, paler when shared. M-step moves each component’s ellipses (solid: one standard deviation, dashed: two) and refits the weights. Play alternates the two steps, Jump to convergence runs the loop at once (in Lite Mode, which has no Play button, use the step buttons or Jump), Reset returns to the starting guess and New start picks different starting centres. The readouts show the iteration, the log-likelihood and its change, and a chart of the log-likelihood after each iteration.">
+<GmmEmEllipses client:visible />
+</Figure>
+
+Things to try:
+
+- **Round clusters, $k=3$.** From the first start the log-likelihood rises from about $-368.7$ to $-302.78$ within five iterations, and the three ellipses sit on the three groups. This is the easy case.
+- **Elongated, overlapping, $k=2$.** Two long, tilted groups cross in the middle. The ellipses stretch and tilt to follow them, and the log-likelihood reaches $-284.09$ after 25 iterations. Round clusters, as in k-means, could not describe these groups.
+- **The stripes, $k=2$.** From the first start the two ellipses lie along the two stripes (log-likelihood $-282.68$, 11 iterations). Now press **New start** a few times. From start 5 the loop ends near $-335.4$ (this start is still creeping up when the widget reaches its 300-iteration limit): the ellipses cut across the stripes, a worse solution that EM does not leave on its own. Start 8 stops at $-322.04$. The same data, the same algorithm, different answers: the next section explains why.
+- **Change $k$.** With $k=5$ on the round clusters the extra components split the groups, and the log-likelihood is higher than with $k=3$ ($-289.23$ from start 1) although the groups did not change. A higher training log-likelihood is not a better model (see choosing $k$ below).
+- **A collapse.** On “Elongated, overlapping” with $k=4$ (start 5), a component ends on about nine points with a very thin ellipse, and the widget warns (see “When a component collapses”).
+
+## A 2-D mixture in NumPy
+
+The widget’s loop, as code with full covariance matrices. The data are three made-up groups of $120$, $80$ and $100$ points. The cell computes the densities with logarithms and subtracts the largest term before exponentiating (the log-sum-exp trick of P1.G2), so that nothing underflows.
+
+<CodeRunner client:visible title="Step 2: EM for a 2-D mixture" code={`
+import numpy as np
+
+rng = np.random.default_rng(7)                  # made-up 2-D data: three groups
+A = rng.multivariate_normal([0, 0], [[1.0, 0.8], [0.8, 1.0]], 120)
+B = rng.multivariate_normal([4, 1], [[0.5, 0], [0, 0.5]], 80)
+C = rng.multivariate_normal([1, 5], [[0.6, -0.3], [-0.3, 0.8]], 100)
+X = np.vstack([A, B, C])
+n, d, K = len(X), 2, 3
+
+def log_gauss(X, m, S):                         # ln N(x | m, S) for every row of X
+    diff = X - m
+    maha = np.einsum("ni,ij,nj->n", diff, np.linalg.inv(S), diff)
+    return -0.5 * (d * np.log(2 * np.pi) + np.linalg.slogdet(S)[1] + maha)
+
+start = rng.choice(n, K, replace=False)         # start: K random points as centres
+mu = X[start].copy()
+S = np.array([np.eye(d)] * K)
+pi = np.full(K, 1 / K)
+lls = []
+for it in range(100):
+    logw = np.stack([np.log(pi[k]) + log_gauss(X, mu[k], S[k]) for k in range(K)], axis=1)
+    top = logw.max(axis=1, keepdims=True)
+    lse = top[:, 0] + np.log(np.exp(logw - top).sum(axis=1))     # ln p(x_i), computed stably
+    lls.append(lse.sum())
+    r = np.exp(logw - lse[:, None])                                # E-step
+    n_k = r.sum(axis=0)                                            # M-step
+    mu = (r.T @ X) / n_k[:, None]
+    S = np.array([(r[:, k, None] * (X - mu[k])).T @ (X - mu[k]) / n_k[k] + 1e-6 * np.eye(d)
+                  for k in range(K)])
+    pi = n_k / n
+    if it > 0 and lls[-1] - lls[-2] < 1e-8:
+        break
+print("iterations:", len(lls))
+print("log-likelihood at iterations 1, 2, 3:", np.round(lls[:3], 2))
+print("final log-likelihood:", round(lls[-1], 2))
+print("never decreased:", bool(np.all(np.diff(lls) > -1e-9)))
+order = np.argsort(mu[:, 0])
+print("weights:", pi[order].round(3))
+print("means:\\n", mu[order].round(2))
+`} />
+
+Expected output:
+
+```text
+iterations: 27
+log-likelihood at iterations 1, 2, 3: [-1647.6  -1042.94 -1014.87]
+final log-likelihood: -946.74
+never decreased: True
+weights: [0.403 0.334 0.263]
+means:
+ [[0.2  0.1 ]
+ [0.78 4.87]
+ [3.98 0.99]]
+```
+
+The true weights are $0.4,\ 0.267,\ 0.333$ (from $120,\ 80,\ 100$ points out of $300$) and the true means are $(0,0)$, $(4,1)$ and $(1,5)$. The fitted values are close to them, but not equal: the fit follows the sample, which is only a random draw. The term `1e-6 * np.eye(d)` is a variance floor, explained below.
+
+## What EM guarantees
+
+**The log-likelihood never decreases.** Each full iteration (E-step, then M-step) leaves the log-likelihood the same or higher (apart from a tiny effect of the variance floor, explained below). This was shown by Dempster, Laird and Rubin in 1977, in the paper that named the algorithm. You saw it in the hand example ($-11.95$ up to $-10.88$), in the cell, and in the chart of the widget. It also gives a clean test for bugs: if your own log-likelihood goes down by more than rounding error (apart from a tiny effect of the variance floor, explained below), the code is wrong.
+
+<GoDeeper title="Why the log-likelihood cannot go down">
+Write $q_{ik}$ for any weights with $\sum_kq_{ik}=1$ (a guess of the hidden component of point $i$). Because the logarithm is concave, Jensen’s inequality (the log of an average is at least the average of the logs) gives, for every point,
+
+$$
+\begin{aligned}
+\ln\sum_k\pi_k\mathcal{N}_k&=\ln\sum_kq_{ik}\frac{\pi_k\mathcal{N}_k}{q_{ik}}\\
+&\ge\sum_kq_{ik}\ln\frac{\pi_k\mathcal{N}_k}{q_{ik}}.
+\end{aligned}
+$$
+
+Summing over the points, the right side is a **lower bound** $F(\mathbf{q},\boldsymbol{\theta})$ on the log-likelihood. The two sides are *equal* when $q_{ik}$ is the responsibility $r_{ik}$ computed with the same $\boldsymbol{\theta}$. So:
+
+- The **E-step** sets $\mathbf{q}$ to the responsibilities. The bound now touches the log-likelihood at the current parameters.
+- The **M-step** chooses the new parameters to maximize the bound for this $\mathbf{q}$. The new bound is at least as high as the old one.
+- The log-likelihood at the new parameters is at least the bound there.
+
+In a chain: $\ln L(\boldsymbol{\theta}_{\text{old}})=F(\mathbf{q},\boldsymbol{\theta}_{\text{old}})\le F(\mathbf{q},\boldsymbol{\theta}_{\text{new}})\le\ln L(\boldsymbol{\theta}_{\text{new}})$. For the hand example the numbers are $-11.9528\le-11.7873\le-11.6391$. A bound of this kind is the idea behind the training objective of variational autoencoders (P8.3).
+</GoDeeper>
+
+**What it does not guarantee.** The log-likelihood rises until the changes become tiny, but the point where EM stops is a *stationary point*, usually a local maximum, and not necessarily the best of all. Like gradient descent on a bumpy surface (P1.F3), the end of the road depends on where you start. The stripes in the widget showed this: different starts, different final log-likelihoods ($-282.68$ and about $-335.4$), and the higher number is the better fit.
+
+## Starts, restarts and labels
+
+Because of local optima, the start matters. Common practice:
+
+- **Start from k-means.** Run k-means (P3.C1) first, use its centres as the initial means and the spread of each group as its covariance. This is the default in scikit-learn (`init_params="kmeans"`). Another option is to pick $k$ data points as the centres. The widget picks them spread out (a k-means++-style choice) and starts every component as a round ellipse. scikit-learn’s `"random_from_data"` picks them uniformly at random.
+- **Restart several times and keep the best log-likelihood.** scikit-learn’s `n_init` does this. On the stripes data of the widget, scikit-learn’s default k-means start ends in a left-right split (log-likelihood about $-335.5$) for seeds 0 to 4. With `n_init=10` the best of ten starts is the stripes solution ($-282.7$) for one of those five seeds, and with `init_params="random_from_data"` and `n_init=10` for all five. With other seeds the result varies: over seeds 0 to 19, `n_init=10` with the k-means start found the stripes 13 times and with `"random_from_data"` 20 times. The higher log-likelihood is the way to tell.
+- **Stop when the gain is small.** Both the widget and scikit-learn stop when the improvement is below a tolerance (scikit-learn’s default is `tol=0.001` on the average log-likelihood per point, and at most `max_iter=100` iterations).
+
+One more point about the answer: **the labels of the components are arbitrary.** Swapping “component 1” and “component 2” gives the same model, so two runs can describe the same fit with the numbers in a different order. That is why the code cells above sort the components before printing.
+
+## When a component collapses
+
+Look again at the log-likelihood. Put one component exactly on one data point, $\boldsymbol{\mu}_k=\mathbf{x}_i$, and let its variance shrink. The density of that point under the component, $\frac{1}{\sigma\sqrt{2\pi}}$ in one dimension, grows without bound as $\sigma\to0$. The other points are still covered by the other components, so the total log-likelihood goes up and up. The likelihood has **no maximum**, and a loop that chases the likelihood can fall into such a spike.
+
+P1.D10 promised this example. Take its six points $2,\ 3,\ 3.5,\ 4.5,\ 5,\ 6$ and a mixture of two Gaussians: weight $\frac12$ on a Gaussian centred on the first point $x_1=2$ with spread $s$, and weight $\frac12$ on a Gaussian with $\mu=4$ and $\sigma=1.5$.
+
+<CodeRunner client:visible title="Step 3: the spike on one point" code={`
+import numpy as np
+
+x = np.array([2, 3, 3.5, 4.5, 5, 6.0])           # the six points of P1.D10
+
+def normal(x, m, s):
+    return np.exp(-(x - m) ** 2 / (2 * s ** 2)) / (s * np.sqrt(2 * np.pi))
+
+print("spike spread s    log-likelihood")
+for s in [1, 0.1, 0.01, 0.001, 0.0001]:
+    dens = 0.5 * normal(x, 2.0, s) + 0.5 * normal(x, 4.0, 1.5)
+    print(f"{s:>12}      {np.log(dens).sum():10.2f}")
+
+floor_var = 0.01                  # no variance below this
+s = np.sqrt(floor_var)            # the smallest spread allowed
+dens = 0.5 * normal(x, 2.0, s) + 0.5 * normal(x, 4.0, 1.5)
+print("with a variance floor of 0.01:", round(float(np.log(dens).sum()), 2))
+`} />
+
+Expected output:
+
+```text
+spike spread s    log-likelihood
+           1          -11.64
+         0.1          -10.81
+        0.01           -8.54
+       0.001           -6.24
+      0.0001           -3.93
+with a variance floor of 0.01: -10.81
+```
+
+Each time $s$ is divided by $10$, the log-likelihood rises by $\ln10=2.30$, and it keeps rising. (A log of a *density* can be positive, because a density can be larger than $1$; it is not a probability.) The spike gives a huge likelihood but a useless model: it has memorized one point.
+
+The usual fix is a **variance floor**: never let a variance fall below a small value. In scikit-learn this is `reg_covar`, a small number added to the diagonal of every covariance matrix (default $10^{-6}$), which keeps the matrices invertible. The widget adds $0.001$ in every M-step, and warns when a component’s narrow axis is nearly at the floor. Another way is a prior on the covariance (P1.D11). In practice, also watch for a component with very few points ($N_k$ near 1), and use fewer components if you see one. The floor is added to each covariance after the M-step has found its best value, so the M-step is no longer an exact maximizer of the bound. The guarantee then holds only approximately: with a component on a few points the log-likelihood can dip by a tiny amount (in the widget, by at most about $0.003$).
+
+## k-means is a limit of EM
+
+Make the mixture as simple as possible: equal weights, and every component round with the same variance $v$, held fixed (not refit). Then the E-step depends only on the distances to the centres. In the hand example the responsibility of component 1 for $x=4$ is $0.5927$ for $v=4$, $0.8176$ for $v=1$ and $0.9975$ for $v=0.25$, and it goes to $1$ as $v\to0$: every responsibility becomes $0$ or $1$, going to the *nearest* centre. The M-step mean with $0$-or-$1$ weights is the plain mean of the cluster, which is the k-means loop. So k-means is the hard, round, equal-size limit of EM, and relaxing those three limits gives a mixture: soft shares, a shape for each cluster, and a weight for each cluster.
+
+<GoDeeper title="The responsibility with a shared round variance">
+With equal weights and the covariance $v\mathbf{I}$ for every component, the weights and the normalizing constants cancel in $r_{ik}$, leaving $r_{ik}=\mathrm{softmax}_k\bigl(-\lVert\mathbf{x}_i-\boldsymbol{\mu}_k\rVert^2/(2v)\bigr)$. For two components and $x=4$ with centres $3$ and $6$ the squared distances are $1$ and $4$, so $r_{\cdot1}=\frac{1}{1+\mathrm{e}^{-3/(2v)}}$. As $v\to0$ the softmax tends to a one-hot vector at the nearest centre.
+</GoDeeper>
+
+## Covariance types
+
+A full $d\times d$ covariance matrix has $d(d+1)/2$ numbers, which is many in high dimensions. A mixture can limit what a covariance matrix may look like. scikit-learn’s four `covariance_type` options:
+
+- **full:** each component has its own general matrix. Ellipses of any size and tilt. The most flexible.
+- **tied:** all components share one general matrix. The ellipses have one shape, in different places.
+- **diag:** each component has its own diagonal matrix. Ellipses along the coordinate axes, with different widths.
+- **spherical:** each component has one variance. Circles of different sizes.
+
+A simpler type trains faster and overfits less when there are few points, but it cannot describe tilted ellipses. Also, “diag” and “spherical” depend on the scale of each feature, so scale the features first (P3.A11).
+
+<GoDeeper title="Counting the parameters">
+A mixture with $K$ components in $d$ dimensions has $Kd$ numbers for the means and $K-1$ for the weights. The covariances need $K\,d(d+1)/2$ numbers (full), $d(d+1)/2$ (tied), $K\,d$ (diag) or $K$ (spherical). For $d=10$ and $K=4$ the totals are $263$ (full), $98$ (tied), $83$ (diag) and $47$ (spherical).
+</GoDeeper>
+
+## Choosing the number of components
+
+The number of components $K$ is a choice made before the fit, and the log-likelihood cannot choose it: on the same data, adding components almost always raises the training log-likelihood, because a more flexible model can fit the sample more closely. For the three-group data of Step 2, the best log-likelihood found for each $k$ keeps creeping up even after the true number, $3$ (the BIC column is explained next):
+
+| $k$ | Log-likelihood | BIC |
+|---|---|---|
+| 1 | $-1265.6$ | $2559.7$ |
+| 2 | $-1039.1$ | $2141.0$ |
+| 3 | $-946.8$ | $1990.5$ |
+| 4 | $-946.4$ | $2023.9$ |
+| 5 | $-945.9$ | $2057.2$ |
+| 6 | $-939.6$ | $2078.9$ |
+
+Two criteria add a price for each extra parameter. With $p$ free parameters, $N$ points and $\hat L$ the maximum likelihood,
+
+$$
+\begin{aligned}
+\mathrm{BIC}&=-2\ln\hat L+p\ln N,\\
+\mathrm{AIC}&=-2\ln\hat L+2p.
+\end{aligned}
+$$
+
+Lower is better in both (this is the sign convention of scikit-learn’s `bic` and `aic`). BIC charges $\ln N$ per parameter, which is more than $2$ once $N\ge8$, so it prefers smaller models than AIC. For the three-group data with a full covariance, $p=3\cdot2+3\cdot3+2=17$, and $\mathrm{BIC}=-2(-946.8)+17\ln300=1990.5$. BIC is lowest at $k=3$, as the table shows. Both are rules of thumb that assume the Gaussian model is right, so also look at the clusters and, with held-out data, at its log-likelihood (P3.A4).
+
+## Using a fitted mixture
+
+A fitted mixture is a full model of the data, so it can do several things.
+
+- **Soft labels.** The E-step formula applied to a *new* point gives its responsibilities (scikit-learn: `predict_proba`). Taking the largest gives a hard label (`predict`).
+- **Density.** $p(\mathbf{x})$ is the mixture formula. The log of it, per point, is `score_samples`. Points in dense regions score high.
+- **New data.** Follow the story: pick a component with probability $\pi_k$, then draw from its Gaussian (`sample`). With a Cholesky factor, as in P1.D7, drawing from $\mathcal{N}(\boldsymbol{\mu}_k,\boldsymbol{\Sigma}_k)$ is easy.
+- **Anomaly scores.** A point with a very low density is one the model finds unlikely, which is the starting point for anomaly detection (P3.C5). Note that a density is not a probability and its scale depends on the units of the data, so you pick a threshold from the data, for example the lowest 1% of the training scores.
+
+scikit-learn does all of this in a few lines. This block is shown as text, not run in the page, because scikit-learn is not available in the in-browser runner; the output is from a local run (scikit-learn 1.8.0), on the same data as Step 2.
+
+```python
+import numpy as np
+from sklearn.mixture import GaussianMixture
+
+rng = np.random.default_rng(7)                 # the same made-up data as Step 2
+A = rng.multivariate_normal([0, 0], [[1.0, 0.8], [0.8, 1.0]], 120)
+B = rng.multivariate_normal([4, 1], [[0.5, 0], [0, 0.5]], 80)
+C = rng.multivariate_normal([1, 5], [[0.6, -0.3], [-0.3, 0.8]], 100)
+X = np.vstack([A, B, C])
+
+gm = GaussianMixture(n_components=3, covariance_type="full",
+                     n_init=5, random_state=0).fit(X)
+order = np.argsort(gm.means_[:, 0])            # component order is arbitrary
+print("converged:", gm.converged_, " iterations:", gm.n_iter_)
+print("weights:", gm.weights_[order].round(3))
+print("means:\n", gm.means_[order].round(2))
+print("soft labels of (2, 2):", gm.predict_proba([[2.0, 2.0]])[:, order].round(3))
+
+print("choose k with BIC (lower is better):")
+for k in range(1, 7):
+    m = GaussianMixture(k, n_init=5, random_state=0).fit(X)
+    print(f"  k={k}  BIC {m.bic(X):7.1f}  AIC {m.aic(X):7.1f}")
+```
+
+Output:
+
+```text
+converged: True  iterations: 5
+weights: [0.402 0.334 0.264]
+means:
+ [[0.19 0.09]
+ [0.78 4.87]
+ [3.97 0.99]]
+soft labels of (2, 2): [[0.988 0.007 0.006]]
+choose k with BIC (lower is better):
+  k=1  BIC  2559.7  AIC  2541.2
+  k=2  BIC  2141.0  AIC  2100.2
+  k=3  BIC  1990.5  AIC  1927.5
+  k=4  BIC  2023.9  AIC  1938.8
+  k=5  BIC  2057.2  AIC  1949.8
+  k=6  BIC  2078.9  AIC  1949.3
+```
+
+The point $(2,2)$ gets $98.8\%$ of its share from the group centred near $(0.2,0.1)$, whose tilted ellipse points towards it. The weights differ a little from the Step 2 cell ($0.402$ and $0.403$), because scikit-learn stops by a different tolerance.
+
+<GoDeeper title="Using scikit-learn further">
+The same fitted model, with the other covariance types, densities and samples (a local run, scikit-learn 1.8.0, continuing the block above):
+
+```python
+print("covariance types, k=3 (BIC):")
+for ct in ["full", "tied", "diag", "spherical"]:
+    m = GaussianMixture(3, covariance_type=ct, n_init=5, random_state=0).fit(X)
+    print(f"  {ct:9} BIC {m.bic(X):7.1f}")
+
+print("log density of three points:",
+      gm.score_samples([[0, 0], [2, 2.5], [8, -4]]).round(2))
+print("three new points drawn from the model:\n", gm.sample(3)[0].round(2))
+```
+
+Output:
+
+```text
+covariance types, k=3 (BIC):
+  full      BIC  1990.5
+  tied      BIC  2097.3
+  diag      BIC  2124.5
+  spherical BIC  2107.4
+log density of three points: [ -2.05  -5.49 -60.46]
+three new points drawn from the model:
+ [[ 5.46  0.92]
+ [-1.21 -1.78]
+ [ 0.13  5.45]]
+```
+
+The densities say that $(0,0)$ sits at the centre of a group ($-2.05$), $(2,2.5)$ in the gap ($-5.49$) and $(8,-4)$ far from everything ($-60.46$). Full covariance has the lowest BIC because two of the three groups are tilted ellipses, which a round model cannot reproduce.
+</GoDeeper>
+
+## Where mixtures struggle
+
+- **Shape and size of the data.** A curved group, such as a crescent, needs several Gaussians, and then the pieces are not the groups you meant (density-based methods, P3.C6, can suit it better). In many dimensions a full covariance has $d(d+1)/2$ numbers per component, so with few points use a simpler type, a bigger floor, or reduce the dimension first (P3.C3).
+- **Choices and confidence.** The start and $k$ are choices the fit cannot make for you. The responsibilities are the model’s beliefs: a point with responsibility $0.99$ is “99% component 2 *if the model is right*”.
+
+<Misconception>
+It is tempting to read a responsibility of $0.6$ as “this point is truly in cluster 1 with 60% chance”, as if the cluster were a real thing in the world. It is the probability under the fitted model, and it depends on the number of components, the covariance type and the start. A different $k$ or a different local optimum gives different shares for the same point.
+</Misconception>
+
+<Misconception>
+It is tempting to believe that EM finds the best mixture. It finds a local optimum that depends on where it started, and some starts end clearly worse (the widget’s stripes). Compare the final log-likelihoods of several starts and keep the highest.
+</Misconception>
+
+<Depth>
+<Tab name="Intuition">
+
+Think of sorting a mixed bag of coins you cannot see well, from two countries. First you guess what each country’s coins look like. Then, for every coin, you work out how much it looks like each country’s coins, and write down shares such as “70% country A”. Then you redraw each country’s typical coin using every coin, weighted by its share. With the better picture, you re-judge the coins, and so on. The shares and the pictures sharpen each other.
+
+Where the comparison breaks: coins have only one true origin, so a share is your doubt. In a mixture, the model itself claims each point was made by one component, and the share is the model’s doubt about which.
+
+</Tab>
+<Tab name="Math">
+
+**Model.** $z_i\sim\mathrm{Categorical}(\boldsymbol{\pi})$ and $\mathbf{x}_i\mid z_i=k\sim\mathcal{N}(\boldsymbol{\mu}_k,\boldsymbol{\Sigma}_k)$. The marginal is $p(\mathbf{x})=\sum_k\pi_k\mathcal{N}(\mathbf{x}\mid\boldsymbol{\mu}_k,\boldsymbol{\Sigma}_k)$.
+
+**Why the M-step has those formulas.** Given the responsibilities, the bound $F$ of the Go-deeper box depends on the parameters only through $\sum_{i,k}r_{ik}\bigl[\ln\pi_k+\ln\mathcal{N}(\mathbf{x}_i\mid\boldsymbol{\mu}_k,\boldsymbol{\Sigma}_k)\bigr]$. This is a weighted version of the labelled-data log-likelihood. Its maximum over the weights, subject to $\sum_k\pi_k=1$, is $\pi_k=N_k/N$ (the categorical estimate of P1.D10), and over $\boldsymbol{\mu}_k,\boldsymbol{\Sigma}_k$ it is the weighted mean and covariance.
+
+**Limit.** For $\boldsymbol{\Sigma}_k=v\mathbf{I}$ with $v$ held fixed and equal $\pi_k$, $r_{ik}=\mathrm{softmax}_k\bigl(-\lVert\mathbf{x}_i-\boldsymbol{\mu}_k\rVert^2/(2v)\bigr)$, which tends to a one-hot vector at the nearest centre as $v\to0$.
+
+</Tab>
+<Tab name="Code">
+
+Fitting by scikit-learn is shown in the static block above. The two NumPy cells (Steps 1 and 2) are the whole algorithm: a log-density function, an E-step that normalizes the weighted densities, and an M-step of weighted sums. To explore, change `K` in Step 2 to $2$ or $4$ and compare the final log-likelihood.
+
+</Tab>
+</Depth>
+
+## Try it
+
+1. In the widget, choose “k-means fails here”, press **New start** until the log-likelihood ends near $-335.4$, and then near $-282.68$. How do the two final pictures differ? Which start would you keep?
+2. In Step 1, change the starting variances from $4$ to $1$. After the first E-step, is the point $4$ still the least certain? What happens to its responsibility?
+3. In Step 2, change `K` to $2$ and to $4$ and compare the final log-likelihoods. Then compute the BIC of each (for full covariances in two dimensions $p=6K-1$, and $N=300$). On “Three round clusters” in the widget, raise $k$ from 3 to 5: does the log-likelihood rise, and is the picture better?
+
+## Exercises
+
+1. In the table of the hand example, find $r_{i2}$ for $x=7$ from the two weighted densities. <Answer>The weighted densities are $0.0135$ for component 1 and $0.0880$ for component 2, so $r_{i2}=\frac{0.0880}{0.0135+0.0880}=0.867$. Point 7 is mostly component 2, and the table’s unrounded value is $0.8670$.</Answer>
+2. Count the free parameters of a mixture with $K=4$ components, spherical covariances and $d=10$ features. <Answer>Means: $4\cdot10=40$. Weights: $4-1=3$. Spherical covariances: one variance per component, so $4$. In total $47$.</Answer>
+3. Model A has $\ln\hat L=-100$ and $5$ parameters. Model B has $\ln\hat L=-93$ and $10$. There are $N=50$ points. Which model do BIC and AIC prefer? <Answer>BIC: A $=200+5\ln50=219.56$ and B $=186+10\ln50=225.12$, so BIC prefers A. AIC: A $=200+10=210$ and B $=186+20=206$, so AIC prefers B. BIC’s price per parameter, $\ln50=3.91$, is higher than AIC’s $2$, so it is more cautious about the extra parameters.</Answer>
+4. In Step 3 the log-likelihood is $-3.93$ at $s=0.0001$. Predict it at $s=0.00001$ without running the code. <Answer>Dividing $s$ by $10$ adds $\ln10=2.30$ (the spike’s density at the point $x_1$ is multiplied by $10$, the other terms are almost unchanged), so about $-3.93+2.30=-1.63$. Running the code gives $-1.63$. The log-likelihood is still increasing: there is no maximum.</Answer>
+5. Why can EM not lower the log-likelihood, and why can the final answer still be bad? <Answer>The E-step makes the lower bound touch the log-likelihood and the M-step raises the bound, so the log-likelihood cannot fall. But EM only follows the bound uphill from its start, so it can end on a local maximum that is lower than the global one.</Answer>
+
+<Quiz questions={[
+  {
+    q: 'What does the E-step compute for a point?',
+    options: ['The probability, under the current parameters, that each component produced it', 'The new mean of each component', 'The component whose centre is nearest, with no probabilities', 'The log-likelihood gradient with respect to the weights'],
+    answer: 0,
+    explain: 'The E-step is Bayes’ rule: weight times density for each component, divided by the sum over components, which gives shares that add to 1. Updating the means is the job of the M-step, assigning to the nearest centre alone is hard clustering as in k-means, and EM does not use a gradient.',
+  },
+  {
+    q: 'Why is the log-likelihood of a mixture hard to maximize in one step?',
+    options: ['The logarithm sits outside a sum over components, so the terms do not separate and there is no closed-form solution', 'The Gaussian density cannot be differentiated', 'The weights must add to 1, which has no solution', 'There are too few parameters to fit'],
+    answer: 0,
+    explain: 'The log of a sum is not a sum of logs, so the components stay tangled and the equations for the parameters involve the responsibilities, which themselves depend on the parameters. The Gaussian density is smooth, the sum-to-1 condition is easy to meet, and a mixture has more parameters than a single Gaussian, not fewer.',
+  },
+  {
+    q: 'During EM, how does the log-likelihood behave from one full iteration to the next?',
+    options: ['It never decreases, but the loop can still stop at a poor local optimum', 'It always reaches the global maximum', 'It can go up or down, which is why we run many iterations', 'It goes up in the E-step and down in the M-step'],
+    answer: 0,
+    explain: 'The lower-bound argument gives a log-likelihood that goes up or stays the same at each iteration. That does not mean the best solution is reached: the stripes in the widget end near $-335.4$ from one start and $-282.68$ from another. Going down by more than a tiny amount is a sign of a bug (a variance floor can cause a tiny dip), up and down at random is not how EM behaves, and the E-step leaves the parameters, and so the log-likelihood, unchanged.',
+  },
+  {
+    q: 'One component is centred exactly on a data point and its variance shrinks to $0$. What happens to the likelihood, and what is the usual remedy?',
+    options: ['It grows without bound; put a floor on the variances (such as `reg_covar`)', 'It drops to $0$; add more components', 'It stays the same; nothing needs to be done', 'It becomes negative; normalize the data'],
+    answer: 0,
+    explain: 'The density at that point, proportional to $1/\\sigma$, grows without bound as $\\sigma$ shrinks, so the likelihood has no maximum. A floor on the variance stops it. The likelihood does not fall to $0$, it is not unchanged, and a likelihood is never negative (its log can be), so normalizing the data does not address the cause.',
+  },
+  {
+    q: 'You fit mixtures with $k=1,2,\\dots,6$ and the training log-likelihood keeps rising slightly after $k=3$. What is the sensible way to choose $k$?',
+    options: ['Use a criterion that charges for parameters, such as BIC, or check held-out log-likelihood', 'Take the largest $k$, because a higher log-likelihood is a better model', 'Take the $k$ with the lowest log-likelihood', 'Always take $k=2$'],
+    answer: 0,
+    explain: 'More components nearly always raise the training log-likelihood because a flexible model fits the sample more closely, even the noise. BIC subtracts a price per parameter, and held-out data tests the model on points it did not fit. The lowest log-likelihood is a worse fit, and no fixed $k$ suits every data set.',
+  },
+]} />
+
+**Next:** P3.C3 finds the directions of largest variance, which are the long axes of the covariance ellipses of this lesson. P3.C5 uses the density of a fitted mixture to flag anomalies. P3.C6 shows clustering by density, for shapes that Gaussians describe badly.
