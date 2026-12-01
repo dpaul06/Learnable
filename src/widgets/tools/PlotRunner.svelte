@@ -135,7 +135,7 @@ __plot_png()
   {#if !plotState.loaded && status === 'idle'}
     <p class="runner-note" data-testid="size-note">
       Optional: runs real Matplotlib in your browser. The first run downloads about {total} MB
-      (Python {PLOT_DOWNLOAD_MB.python} MB, then Matplotlib with NumPy {PLOT_DOWNLOAD_MB.matplotlib} MB), once; your browser keeps it.
+      (Python {PLOT_DOWNLOAD_MB.python} MB, then Matplotlib with NumPy {PLOT_DOWNLOAD_MB.matplotlib} MB), once; your browser keeps it (less if you already ran another Python cell on this site).
       The picture below is what the code draws.
     </p>
   {/if}
