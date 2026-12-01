@@ -72,7 +72,7 @@
     if (iq.kind === 'unbounded') return null;
     const up = solveIneq(O, C, cVal + DC), dn = solveIneq(O, C, cVal - DC);
     if (up.kind === 'unbounded' || dn.kind === 'unbounded') return null;
-    return (up.V - dn.V) / (2 * DC);
+    return { q: (up.V - dn.V) / (2 * DC), straddle: up.kind !== dn.kind };
   });
   const nearest = $derived.by(() => {
     let b: (typeof sol.pts)[number] | null = null, bd = Infinity;
@@ -194,7 +194,7 @@
     }
     if (par && lam !== null) {
       const kind = nearest ? (nearest.kind === 'min' ? 'a minimum' : 'a maximum') : 'a stationary point';
-      return { cls: 'good', text: `The contour of f touches the ${unitWord} here: ∇f = λ∇g with λ = ${sgn(lam)}. The slope of f along the ${unitWord} is zero, and this point is ${kind} of f on it.` };
+      return { cls: 'good', text: `The contour of f touches the ${unitWord} here: ∇f = λ∇g with λ = ${sgn(lam)}. The slope of f along the ${unitWord} is about zero, and this point is ${kind} of f on it.` };
     }
     return { cls: '', text: `The contour of f crosses the ${unitWord} here, so the slope of f along it (${sgn(slope)}) is not zero: moving one way lowers f and the other way raises it. Slide toward where ∇f and ∇g line up.` };
   });
@@ -328,7 +328,7 @@
     {#if mode === 'eq' && B && eqRate && !sol.flat}
       <div class="full" data-testid="lt-rate">V(c + {DC}) − V(c − {DC}), divided by {2 * DC}, is <b>{fmt(eqRate.fd, 3)}</b>; the multiplier at the best point is λ = <b>{eqRate.lam === null ? '—' : fmt(eqRate.lam, 3)}</b>.</div>
     {:else if mode === 'ineq' && iqRate !== null && iq.kind !== 'unbounded'}
-      <div class="full" data-testid="lt-rate">The same difference quotient of the best value is <b>{fmt(iqRate, 3)}</b>; −μ at the best point is <b>{fmt(iq.mu === 0 ? 0 : -iq.mu, 3)}</b>.</div>
+      <div class="full" data-testid="lt-rate">The same difference quotient of the best value is <b>{fmt(iqRate.q, 3)}</b>; −μ at the best point is <b>{fmt(iq.mu === 0 ? 0 : -iq.mu, 3)}</b>.{#if iqRate.straddle}&nbsp;Here c − {DC} and c + {DC} fall on different sides of the point where the constraint switches between inactive and active, so the two numbers can differ a little.{/if}</div>
     {/if}
   </div>
   <p class="widget-hint">Thin grey lines are contour lines of f ({O.levelsText}); the thick dark one passes through your point. The pink curve is the constraint{mode === 'ineq' ? ' and the pink wash is the allowed region' : ''}; the dashed segment is its tangent at your point. Arrows show direction only (their lengths are not to scale). Green diamonds are the best Lagrange points{mode === 'ineq' ? '; the green square is the unconstrained minimum of f when it exists (hollow when it is outside the region)' : ''}; hollow diamonds are the other Lagrange points.</p>
