@@ -66,8 +66,8 @@
 
   // Error chart (own SVG so that the vertical axis can be logarithmic).
   let cw = $state(320);
-  const CH = 206;
-  const P = { l: 44, r: 14, t: 10, b: 46 };
+  const CH = 222;
+  const P = { l: 44, r: 14, t: 26, b: 46 };
   const LO = 0.01;
   const HI = 1000;
   const lg = (v: number) => Math.log10(Math.min(HI, Math.max(LO, v)));
@@ -136,7 +136,7 @@
         {#each yTicks as t (t)}<text x={P.l - 6} y={cy(t) + 4} text-anchor="end">{t}</text>{/each}
         {#each xTicks as k (k)}<text x={cx(k)} y={CH - P.b + 16} text-anchor="middle">{k}</text>{/each}
         <text class="axis-label" x={(cw + P.l - P.r) / 2} y={CH - 4} text-anchor="middle">degree</text>
-        <text class="axis-label" x={P.l + 4} y={P.t + 10}>error (log scale)</text>
+        <text class="axis-label" x={P.l} y={P.t - 9}>error (log scale)</text>
       </g>
       <line class="floor" x1={P.l} x2={cw - P.r} y1={cy(noise)} y2={cy(noise)} />
       <line class="now" x1={cx(cur.k)} x2={cx(cur.k)} y1={P.t} y2={CH - P.b} />
