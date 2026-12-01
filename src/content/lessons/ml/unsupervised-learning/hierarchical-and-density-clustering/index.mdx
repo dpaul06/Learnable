@@ -1,0 +1,490 @@
+---
+id: P3.C6
+title: Hierarchical and density clustering
+description: Two ways to find groups without choosing k first. Hierarchical clustering merges the closest clusters one at a time and draws the result as a tree, and DBSCAN grows clusters through crowded regions and labels the rest as noise. Build a dendrogram step by step, cut it, and watch core, border and noise points change with the radius.
+minutes: 45
+difficulty: 2
+prerequisites: [P3.C1, P3.A11, P3.B1]
+whyItMatters:
+  summary: "Hierarchical clustering shows groups at every scale in one tree, and DBSCAN finds groups of any shape and marks the points that belong to none, so neither needs the number of clusters in advance."
+  uses:
+    - text: "Both methods are built on distances, so the units of the features decide the answer unless they are standardized first."
+      lesson: P3.A11
+    - text: "DBSCAN's noise label is a simple anomaly detector, and other detectors use the same idea of low density."
+      lesson: P3.C5
+    - text: "In many dimensions distances lose contrast, which is why density-based clustering struggles on raw high-dimensional data."
+      lesson: P3.B1
+    - text: "k-means and Gaussian mixtures need k and prefer round clusters; these two methods are the standard alternatives when that does not fit."
+      lesson: P3.C1
+objectives:
+  - Run agglomerative clustering by hand on a handful of points with single, complete, average and Ward linkage, and read the merge heights off a dendrogram
+  - Cut a dendrogram at a height or at k clusters, and explain why single linkage chains and complete linkage prefers compact groups
+  - Classify points as core, border or noise for a given radius and min_samples, build DBSCAN clusters from them, and choose the radius with a k-distance plot as a heuristic
+  - Choose between k-means, Gaussian mixtures, hierarchical clustering and DBSCAN, and score a clustering with the silhouette (no labels) and the adjusted Rand index (with labels)
+summary:
+  - "Agglomerative clustering starts with every point alone and repeatedly merges the two closest clusters. The merge heights form a dendrogram, and cutting it at a height, or at k clusters, gives a flat clustering. Divisive clustering works top-down and is only named here."
+  - "The linkage defines the distance between clusters. Single uses the nearest pair and chains, complete uses the farthest pair and favours compact groups, average uses the mean of all pairs, and Ward merges the pair that increases the within-cluster sum of squares least (Euclidean only). On the points 0, 2, 3, 6, 10 single and complete give different 2-cluster cuts."
+  - "A naive implementation needs about n cubed steps, and the matrix of pairwise distances takes n squared memory. SciPy's linkage reaches n squared time for these four methods."
+  - "DBSCAN has two settings, the radius ε and min_samples. A point with at least min_samples points within ε (counting itself) is a core point; clusters are the density-connected regions of core points; a border point lies within ε of a core point but is not core; the rest is noise, labelled −1 in scikit-learn."
+  - "DBSCAN finds curved clusters such as two moons and needs no k, but one ε serves every cluster, so very different densities, many dimensions and unscaled features hurt it. The k-distance plot is a heuristic for ε, HDBSCAN relaxes the single-ε limit, and a border point between two clusters can go to either one, depending on the order of the data."
+  - "Without labels, the silhouette compares each point's distance to its own cluster with its distance to the nearest other cluster, and it favours round, well-separated groups. With labels, the adjusted Rand index counts agreeing pairs, corrected for chance: 1 is perfect and about 0 is random."
+reviewed: 2026-12-02
+---
+import ClusteringDendrogram from '../../../../../widgets/ml/ClusteringDendrogram.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+You have 17 points on a page and no labels. How many groups are there? A person may see three, but a program needs a rule. k-means (P3.C1) asks you for the number of groups first, assigns each point to the nearest of k centres, and moves each centre to the mean of its points. That rule gives round groups, and it can cut a curved group in half: on two interleaved half-moons it fails, as P3.C1 shows.
+
+This lesson covers two methods that start from a different idea. **Hierarchical clustering** does not choose the number of groups at the start. It builds a whole tree of groupings, from every point alone to one big group, and you choose where to cut. **DBSCAN** defines a group as a crowded region and calls the points in empty regions **noise**.
+
+Neither method has a single loss that it minimizes, the way k-means minimizes the within-cluster sum of squares. Each is a procedure with a rule, and the quality of its answer has to be judged afterwards. A later section shows how.
+
+## The picture: a dendrogram building up
+
+The widget has made-up points in the plane. Press **Step** to merge the two closest clusters. The scatter plot shows the current clusters, and the **dendrogram** below it grows: each U-shaped line joins two clusters at a height equal to the distance at which they merged. The dashed orange line is the **cut**. Drag its round handle (or focus it and press the arrow keys) to cut the tree at a different height and see which clusters that gives.
+
+<Figure caption="Agglomerative clustering on made-up points, one merge at a time. Clusters are shown by colour and by marker shape, and a point still alone is a hollow grey circle. The dendrogram grows to each merge height, and the cut line sets how many merges are done. The DBSCAN tab shows core points (large, filled), border points (small, hollow) and noise (crosses) for a radius ε and a min_samples value.">
+  <ClusteringDendrogram client:visible />
+</Figure>
+
+Things to try:
+
+- **Blobs, any linkage.** Press Step 12 times. The three blobs of 5 points are complete, and every merge so far was at a height of at most $1.2$ (single linkage). The next merge is at $3.56$, a big jump. Cut in that gap and you get 5 clusters: the three blobs and the two outliers as single points. Cut lower and you split the blobs.
+- **Chain between blobs, single versus complete.** With single linkage the bridge of close points is absorbed early, so the tree has no tall merge in it: the top merge height is $1.38$, hardly more than the $1.06$ before it. Cut at 3 clusters and the groups have 11, 7 and 1 points, so one straggler is peeled off. With complete linkage, the same cut gives groups of 7, 7 and 5 points (the two blobs and the bridge).
+- **Two moons.** Single linkage cut at 2 clusters gives exactly the two moons (11 points each), although the last merge, at $1.54$, is only a little taller than the one before it, at $1.44$, so the tree gives little warning. Switch to complete, average or Ward and the cut at 2 clusters gives groups of 12 and 10 points that mix the two moons.
+- **DBSCAN tab.** On two moons, set min_samples to $3$ and slide ε. At $1.5$ the two moons are two clusters with no noise. At $1.2$ they are still two clusters but five points are noise. At $1.0$ only 7 of the 22 points are still in clusters. Move the probe slider to see how many points lie within ε of any point.
+
+## Agglomerative clustering
+
+**Agglomerative** means "gathering together". The algorithm is short:
+
+1. Start with every point as its own cluster, so $n$ points give $n$ clusters.
+2. Find the two clusters that are closest, and merge them.
+3. Repeat until one cluster is left. That takes $n-1$ merges.
+
+The one thing missing is a definition of the distance **between two clusters**. Points have an obvious distance; clusters need a rule. That rule is the **linkage**.
+
+## Four linkages
+
+For clusters $A$ and $B$, with $d(a,b)$ the distance between two points:
+
+- **Single linkage.** The distance of the nearest pair: $\min_{a\in A,\,b\in B}d(a,b)$. Two clusters are close if any one point of each is close.
+- **Complete linkage.** The distance of the farthest pair: $\max_{a\in A,\,b\in B}d(a,b)$. Two clusters are close only if every point of one is close to every point of the other.
+- **Average linkage.** The mean of all the pair distances between the two clusters.
+- **Ward linkage.** Merge the pair of clusters whose union increases the total within-cluster sum of squares the least. It is the hierarchical cousin of k-means, since that is the quantity k-means minimizes. Ward is defined for Euclidean distances (SciPy says the result is wrong if the distances are not Euclidean).
+
+## A worked example you can do by hand
+
+Five made-up points on a line, at positions $0, 2, 3, 6, 10$. Single and complete linkage will give different trees on the same data, and every step below is a distance you can read off the line.
+
+**Single linkage** (nearest pair):
+
+1. The closest pair of points is $2$ and $3$, distance $1$. Merge them at height $1$.
+2. The cluster $\{2,3\}$ is $2$ from the point $0$ (nearest pair $0$ and $2$), $3$ from $6$, and the point $6$ is $4$ from $10$. The smallest is $2$: merge $0$ into it at height $2$.
+3. Now $\{0,2,3\}$ is $3$ from the point $6$ (nearest pair $3$ and $6$), and $6$ is $4$ from $10$. Merge at height $3$.
+4. Last, the point $10$ joins $\{0,2,3,6\}$ at height $4$ (nearest pair $6$ and $10$).
+
+The heights are $1, 2, 3, 4$: each merge adds one point to the same growing cluster. This is the **chaining** effect, and the tree has no gap that says "two groups".
+
+**Complete linkage** (farthest pair):
+
+1. $\{2,3\}$ at height $1$, as before.
+2. The point $0$ is at distance $3$ from $\{2,3\}$ (farthest pair $0$ and $3$). The point $6$ is $4$ from $\{2,3\}$ (farthest pair $2$ and $6$), and $4$ from $10$. The smallest is $3$: merge $0$ into $\{2,3\}$ at height $3$.
+3. Now $\{0,2,3\}$ and $6$ are $6$ apart, but $6$ and $10$ are only $4$ apart. Merge $\{6,10\}$ at height $4$.
+4. The two clusters $\{0,2,3\}$ and $\{6,10\}$ are $10$ apart at their farthest pair, so they merge last at height $10$.
+
+The heights are $1, 3, 4, 10$, and the last merge is much taller than the rest. Cut just below it and you get two clear groups.
+
+The same points, two linkages, two different 2-cluster answers:
+
+- Single, cut at height $3.5$: $\{0,2,3,6\}$ and $\{10\}$.
+- Complete, cut at height $3.5$: $\{0,2,3\}$, $\{6\}$ and $\{10\}$. Cut at 2 clusters instead (between $4$ and $10$): $\{0,2,3\}$ and $\{6,10\}$.
+
+Average linkage on the same points merges $\{2,3\}$ at $1$, the point $0$ into it at $2.5$ (the mean of $2$ and $3$), then $\{6,10\}$ at $4$, then the two groups at $38/6=6.333$ (the mean of the six pair distances $6,4,3,10,8,7$). Ward, with the merge increases in sum of squares, gives $0.5$, $4.167$, $8$ and $48.133$ for the same four merges, which add up to the total sum of squares about the mean, $60.8$. For two clusters $A$ and $B$, the increase in the within-cluster sum of squares equals $\dfrac{n_An_B}{n_A+n_B}\lVert\mathbf{c}_A-\mathbf{c}_B\rVert^2$, where $\mathbf{c}_A$ and $\mathbf{c}_B$ are the cluster centres. For $\{0\}$ joining $\{2,3\}$: $\tfrac{1\cdot2}{3}(2.5)^2=4.167$.
+
+<KeyIdea>
+The linkage is the whole difference between the hierarchical methods. Single links clusters through their nearest points, so it can chain along a path. Complete links through the farthest points, so it keeps clusters compact. Average and Ward sit in between.
+</KeyIdea>
+
+## Reading a dendrogram
+
+A **dendrogram** draws the merge history. The bottom row of **leaves** is the points. Each U-shaped line is one merge, and its height is the merge distance. For single, complete and average linkage and for Ward, the heights never decrease as the merging goes on, so the tree can be drawn without crossing lines.
+
+- **Cutting at a height.** Draw a horizontal line at height $h$. Every vertical line it crosses is one cluster. In the example, a cut at $3.5$ gives the clusters above.
+- **Cutting at k clusters.** Cut just below the $(k-1)$ tallest merges. The cut at 2 clusters is a cut below the last merge only.
+- **A tall merge is a signal.** If two clusters merge at a height much bigger than the merges before, the data were not close to being one group. Cutting in the long empty gap is a common way to choose $k$, but it is a heuristic: some data have no gap.
+
+The same tree gives every cut at once. That is the practical advantage over k-means, where each new $k$ means a new run, and it is why a dendrogram is useful for exploring data at several scales.
+
+**Divisive** (top-down) clustering goes the other way: start with one cluster and split it repeatedly. It exists, but it is rarer, and this lesson does not use it.
+
+## Cost
+
+A direct implementation of the loop above looks at every pair of clusters at every step: $n$ steps with about $n^2$ pairs each is $O(n^3)$ time, and the pairwise distance matrix needs $O(n^2)$ memory. SciPy's `linkage` documents $O(n^2)$ time for single linkage (a minimum-spanning-tree method) and for complete, average and Ward (a nearest-neighbour-chain method), and $O(n^2)$ memory for all of them. Two quadratic costs are why hierarchical clustering is used on thousands of points, not millions. scikit-learn's `AgglomerativeClustering` uses SciPy's routines when no connectivity graph is given.
+
+## Using it in code
+
+The code below is shown with the output from a local run (SciPy 1.17 and scikit-learn 1.8). It is not run in the browser because scikit-learn is not available there. The first columns of the SciPy matrix are the two clusters merged (leaves are numbered $0$ to $4$ in the order of the data, and the new clusters get the next numbers) and the third is the merge height.
+
+```python
+import numpy as np
+from scipy.cluster.hierarchy import linkage, fcluster
+from sklearn.cluster import AgglomerativeClustering
+
+x = np.array([[0.], [2.], [3.], [6.], [10.]])
+for method in ["single", "complete"]:
+    Z = linkage(x, method=method)
+    print(method)
+    print(Z[:, [0, 1, 2]])
+    print(" 2 clusters:", fcluster(Z, t=2, criterion="maxclust"))
+    print(" cut at 3.5:", fcluster(Z, t=3.5, criterion="distance"))
+m = AgglomerativeClustering(n_clusters=2, linkage="single").fit(x)
+print("sklearn single, 2 clusters:", m.labels_)
+m = AgglomerativeClustering(n_clusters=None, distance_threshold=3.5,
+                            linkage="complete").fit(x)
+print("complete, threshold 3.5:", m.labels_, m.n_clusters_)
+```
+
+```text
+single
+[[1. 2. 1.]
+ [0. 5. 2.]
+ [3. 6. 3.]
+ [4. 7. 4.]]
+ 2 clusters: [1 1 1 1 2]
+ cut at 3.5: [1 1 1 1 2]
+complete
+[[ 1.  2.  1.]
+ [ 0.  5.  3.]
+ [ 3.  4.  4.]
+ [ 6.  7. 10.]]
+ 2 clusters: [1 1 1 2 2]
+ cut at 3.5: [1 1 1 2 3]
+sklearn single, 2 clusters: [0 0 0 0 1]
+complete, threshold 3.5: [0 0 0 2 1] 3
+```
+
+The heights are the ones computed by hand. Row two of the single-linkage matrix reads "merge point $0$ with cluster $5$ (the cluster made in step one) at height $2$". In scikit-learn, `AgglomerativeClustering` takes either `n_clusters` or a `distance_threshold` (with `n_clusters=None`), and its default linkage is `"ward"`. The cluster numbers it prints are arbitrary names. For Ward, SciPy reports the height $\sqrt{2\,\Delta}$, where $\Delta$ is the increase in the sum of squares, and this is also the convention in the widget.
+
+## DBSCAN
+
+**DBSCAN** (density-based spatial clustering of applications with noise) was introduced by Ester, Kriegel, Sander and Xu at KDD 1996. It has two settings:
+
+- the **radius** $\varepsilon$ (written `eps` in code), and
+- **min_samples**, a count.
+
+The $\varepsilon$-neighbourhood of a point is all the points within distance $\varepsilon$ of it, **counting the point itself** (this is scikit-learn's convention). Then every point is one of three kinds:
+
+- **Core point.** Its neighbourhood has at least min_samples points. It sits in a crowded place.
+- **Border point.** Not core, but within $\varepsilon$ of a core point. It sits at the edge of a crowd.
+- **Noise point.** Neither. It is labelled $-1$ in scikit-learn.
+
+A **cluster** is a set of core points that can be reached from each other through chains of core points that are within $\varepsilon$ of the next one (the cluster is **density-connected**), together with the border points attached to them. The shape of the cluster does not matter, only that the crowd is connected. That is why DBSCAN can follow a curve.
+
+### A worked example
+
+Ten made-up points, with $\varepsilon=1.5$ and min_samples $=4$:
+
+- $A(0,0)$, $B(1,0)$, $C(0,1)$, $D(1,1)$: a unit square.
+- $E(2.4,0)$: a lone point between two groups.
+- $F(3.8,0)$, $G(4.8,0)$, $H(3.8,1)$, $I(4.8,1)$: another unit square.
+- $J(2.4,4)$: far from everything.
+
+Count the points within $1.5$ of each, including itself. In the left square each corner has the other three within $\sqrt2=1.414$, so $A$, $C$ and $D$ have $4$ and $B$ has $5$ (it also has $E$, at distance $1.4$). $E$ has itself, $B$ and $F$ (both $1.4$ away): $3$. In the right square $G$, $H$ and $I$ have $4$ and $F$ has $5$. $J$ has only itself: $1$.
+
+So the core points are $A$, $B$, $C$, $D$, $F$, $G$, $H$, $I$. $E$ has $3$, which is fewer than $4$, so it is not core, but it is within $\varepsilon$ of the core points $B$ and $F$: a **border** point. $J$ is **noise**. The two squares are not density-connected, because the only link between them is $E$, and a border point does not pass the connection on. DBSCAN finds **two clusters** and one noise point.
+
+Now lower min_samples to $3$. $E$ has $3$ neighbours and becomes core, so it links the two squares: one cluster of nine points and the noise point $J$. One setting changed the answer from two clusters to one.
+
+Which cluster does $E$ get when min_samples is $4$? It is within $\varepsilon$ of core points of both squares, so it could belong to either. scikit-learn gives it to the cluster that reaches it first when the points are processed in order. Shuffling the rows can move $E$ to the other cluster (a local run with 300 random orders gave each outcome about half the time). Core points and noise points never depend on the order, but border points can.
+
+### Two moons
+
+Here is a comparison on 300 points of the two-moons data set (scikit-learn's `make_moons` with noise $0.06$, seed $0$). The adjusted Rand index (ARI) compares the clusters with the true moon labels, and the silhouette is described below.
+
+```python
+import numpy as np, warnings
+warnings.filterwarnings("ignore")
+from sklearn.cluster import DBSCAN, KMeans, AgglomerativeClustering
+from sklearn.datasets import make_moons
+from sklearn.metrics import adjusted_rand_score, silhouette_score
+
+X, y = make_moons(300, noise=0.06, random_state=0)
+models = {
+    "k-means, k=2": KMeans(2, n_init=10, random_state=0),
+    "Ward, k=2": AgglomerativeClustering(n_clusters=2, linkage="ward"),
+    "single, k=2": AgglomerativeClustering(n_clusters=2, linkage="single"),
+    "DBSCAN eps=0.2": DBSCAN(eps=0.2, min_samples=5),
+    "DBSCAN eps=0.1": DBSCAN(eps=0.1, min_samples=5),
+    "DBSCAN eps=0.5": DBSCAN(eps=0.5, min_samples=5),
+}
+print("method          clusters noise   ARI  silh.")
+for name, m in models.items():
+    lab = m.fit_predict(X)
+    k = len(set(lab) - {-1})
+    sil = silhouette_score(X, lab) if k > 1 else float("nan")
+    print(f"{name:15s} {k:5d} {(lab == -1).sum():6d} "
+          f"{adjusted_rand_score(y, lab):6.3f} {sil:6.3f}")
+print("true labels: silhouette", round(silhouette_score(X, y), 3))
+```
+
+```text
+method          clusters noise   ARI  silh.
+k-means, k=2        2      0  0.234  0.488
+Ward, k=2           2      0  0.297  0.437
+single, k=2         2      0  1.000  0.327
+DBSCAN eps=0.2      2      0  1.000  0.327
+DBSCAN eps=0.1     11     15  0.337  0.238
+DBSCAN eps=0.5      1      0  0.000    nan
+true labels: silhouette 0.327
+```
+
+Three lessons from the table:
+
+- k-means and Ward cut the moons into round halves and score low on the ARI. Single linkage and DBSCAN with a good $\varepsilon$ recover the moons exactly (ARI $1.0$).
+- $\varepsilon$ matters. At $0.1$ the moons shatter into $11$ clusters and $15$ noise points. At $0.5$ everything is one cluster (the silhouette is undefined for one cluster).
+- The silhouette prefers the wrong answer. The true moons have a silhouette of $0.327$, lower than k-means' $0.488$. The silhouette rewards round, well-separated groups, so it is not a fair judge of curved ones.
+
+### Choosing ε: the k-distance plot
+
+A common heuristic: set $k$ to min_samples, compute for every point the distance to its $k$-th nearest point (counting itself as the first), sort these values from smallest to largest and plot them. Points inside crowds have small values, and noise points have large ones. Pick $\varepsilon$ near the **bend** where the curve starts to rise steeply.
+
+For the ten-point example with $k=4$, the sorted values are $1.40, 1.40, 1.41\times6, 1.72, 3.84$. The curve is flat at about $1.4$ and then jumps, so $\varepsilon=1.5$, just above the flat part, matches the choice used above. This is a heuristic: real curves often have no clean bend, and different bends give different clusterings. It is also common to start with min_samples near twice the number of features (or the default $5$) and raise it for noisy data, which is also only a rule of thumb.
+
+### Weaknesses
+
+- **One ε for every cluster.** If some clusters are dense and others sparse, no single $\varepsilon$ fits both. The test below uses three made-up blobs: two tight ones close together and one spread-out one.
+- **Many dimensions.** Distances become similar in high dimensions (P3.B1), so "within $\varepsilon$" stops separating crowds from empty space.
+- **Scale.** The radius is one number for all features, so features must be on comparable scales (P3.A11).
+- **Border points** can depend on the order of the data, as seen above.
+
+```python
+import numpy as np, warnings
+warnings.filterwarnings("ignore")
+from sklearn.cluster import DBSCAN, HDBSCAN
+from sklearn.metrics import adjusted_rand_score
+
+rs = np.random.RandomState(0)
+X = np.vstack([rs.randn(60, 2) * 0.25,
+               rs.randn(60, 2) * 0.25 + [1.6, 0],
+               rs.randn(60, 2) * 1.0 + [6, 0]])
+y = np.repeat([0, 1, 2], 60)
+for eps in (0.15, 0.5, 0.8):
+    lab = DBSCAN(eps=eps, min_samples=5).fit_predict(X)
+    print(f"DBSCAN eps={eps}: clusters {len(set(lab) - {-1})}, "
+          f"noise {(lab == -1).sum()}, ARI {adjusted_rand_score(y, lab):.3f}")
+lab = HDBSCAN(min_cluster_size=15).fit_predict(X)
+print(f"HDBSCAN: clusters {len(set(lab) - {-1})}, "
+      f"noise {(lab == -1).sum()}, ARI {adjusted_rand_score(y, lab):.3f}")
+```
+
+```text
+DBSCAN eps=0.15: clusters 3, noise 90, ARI 0.498
+DBSCAN eps=0.5: clusters 3, noise 28, ARI 0.869
+DBSCAN eps=0.8: clusters 2, noise 7, ARI 0.517
+HDBSCAN: clusters 3, noise 7, ARI 0.947
+```
+
+With $\varepsilon=0.15$, all 60 points of the spread-out blob and 30 of the 120 tight-blob points are noise (90 in all). At $\varepsilon=0.8$ the two tight blobs merge (two clusters, ARI $0.517$). **HDBSCAN** (hierarchical DBSCAN, available in scikit-learn since version 1.3) runs DBSCAN over many radii and keeps the groups that stay stable, so it does not need a single $\varepsilon$. On this data it recovers all three groups. It has its own settings (such as `min_cluster_size`), it is not guaranteed to work on every data set, and its details are outside this lesson.
+
+## Choosing a method
+
+- **k-means** (P3.C1). Needs $k$. Round, similar-size groups. Every point is assigned, so no noise. Fast, grows with $n$ roughly linearly per pass.
+- **Gaussian mixtures** (P3.C2). Needs the number of components. Elliptical groups, soft memberships. Every point is assigned.
+- **Hierarchical.** Choose $k$ or a height after the fact, from one tree. Shape depends on the linkage: compact for complete and Ward, flexible but chain-prone for single. Every point is assigned (outliers become singletons or small clusters). Memory and time grow with $n^2$.
+- **DBSCAN.** No $k$, but needs $\varepsilon$ and min_samples. Any shape. Labels noise. Struggles with different densities and many dimensions.
+
+No method is best for every data set. Look at the data first (P3.C4 shows how to draw it, and how drawings can mislead).
+
+## Judging a clustering
+
+Without labels, you can only measure how well a clustering fits the data's own geometry. With labels (for testing a method on data where the truth is known), you can compare.
+
+**Silhouette (no labels).** For a point $i$, let $a$ be its mean distance to the other points of its own cluster, and $b$ its mean distance to the points of the nearest other cluster. The silhouette is
+$$
+s=\frac{b-a}{\max(a,b)},
+$$
+between $-1$ and $1$. Near $1$ means far closer to its own cluster than to any other, near $0$ means on the border, and negative means probably in the wrong cluster. By convention a point alone in its cluster gets $0$. The score of a clustering is the mean over the points.
+
+On the five points $0,2,3,6,10$: take the point $6$ in the complete-linkage clustering $\{0,2,3\}$, $\{6,10\}$. Then $a=4$ (its distance to $10$) and $b=(6+4+3)/3=4.333$ (its mean distance to $0$, $2$ and $3$), so $s=(4.333-4)/4.333=0.077$: nearly on the border. The mean silhouette is $0.527$ for the complete-linkage clusters and $0.386$ for the single-linkage ones $\{0,2,3,6\}$, $\{10\}$, so the silhouette prefers the complete-linkage answer here. It was computed with scikit-learn's `silhouette_score`. As the moons showed, a high silhouette does not prove that clusters are correct.
+
+**Adjusted Rand index (with labels).** The Rand index looks at every pair of points and asks whether the two clusterings agree about the pair: both put it together, or both put it apart. The **adjusted** Rand index (ARI) subtracts what random labels would score, so that $1$ means identical clusterings (the names of the clusters do not matter), about $0$ means no better than chance, and it can be slightly negative. For example, true groups $\{1,2,3\}$ and $\{4,5,6\}$ against found groups $\{1,2\}$ and $\{3,4,5,6\}$: of the $15$ pairs, $4$ are together in both and $6$ are apart in both, so the Rand index is $10/15=0.667$, while the ARI is $0.324$. Labels in real clustering tasks are often not available, and a clustering that disagrees with one labelling can still be a valid grouping of the data.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Agglomerative clustering is like a map of villages becoming towns becoming regions: the closest houses join first, and the tree records at what distance each join happened. DBSCAN is like finding islands from a map of lit windows at night: crowded areas are islands, and a lone light far from everything is not part of any island. The analogy breaks because villages are joined by roads, while a linkage is only a rule about distances, and because an island has a coastline while DBSCAN's border points are set by an arbitrary radius.
+
+</Tab>
+<Tab name="Math">
+
+Linkage between clusters $A,B$: single $\min d(a,b)$, complete $\max d(a,b)$, average $\frac{1}{|A||B|}\sum d(a,b)$, Ward $\Delta(A,B)=\frac{|A||B|}{|A|+|B|}\lVert\mathbf{c}_A-\mathbf{c}_B\rVert^2$ with SciPy's height $\sqrt{2\Delta}$. DBSCAN with $N_\varepsilon(\mathbf{x})=\{\mathbf{x}'\,:\,\lVert\mathbf{x}-\mathbf{x}'\rVert\le\varepsilon\}$ (including $\mathbf{x}$ itself): $\mathbf{x}$ is core if $|N_\varepsilon(\mathbf{x})|\ge m$, where $m$ is min_samples. Two core points are in the same cluster if there is a chain of core points between them in which consecutive points are within $\varepsilon$. A non-core point within $\varepsilon$ of a core point is a border point of that core point's cluster; all other points are noise. Silhouette $s_i=(b_i-a_i)/\max(a_i,b_i)$. ARI $=\dfrac{\text{Index}-\text{Expected}}{\text{Max}-\text{Expected}}$, where Index is the number of pairs together in both clusterings.
+
+</Tab>
+<Tab name="Code">
+
+```python
+from sklearn.cluster import AgglomerativeClustering, DBSCAN
+
+hier = AgglomerativeClustering(n_clusters=3, linkage="ward")   # needs Euclidean distance
+labels = hier.fit_predict(X_scaled)
+
+db = DBSCAN(eps=0.5, min_samples=5).fit(X_scaled)
+labels = db.labels_                       # -1 means noise
+core = db.core_sample_indices_            # indices of the core points
+```
+
+Scale first (P3.A11): both methods use distances.
+
+</Tab>
+</Depth>
+
+<GoDeeper title="Why Ward's merge cost has that formula">
+
+Let cluster $A$ have $n_A$ points with centre $\mathbf{c}_A$, and $B$ have $n_B$ points with centre $\mathbf{c}_B$. The merged cluster has centre $\mathbf{c}=(n_A\mathbf{c}_A+n_B\mathbf{c}_B)/(n_A+n_B)$. The sum of squares about a centre splits into the sum about each cluster's own centre plus $n_A\lVert\mathbf{c}_A-\mathbf{c}\rVert^2+n_B\lVert\mathbf{c}_B-\mathbf{c}\rVert^2$. Substituting $\mathbf{c}$, the extra part is $\dfrac{n_An_B}{n_A+n_B}\lVert\mathbf{c}_A-\mathbf{c}_B\rVert^2$. That is what merging adds, so Ward merges the pair with the smallest extra. It is a greedy rule: each merge is the best single step, and the final clustering need not be the one with the smallest total sum of squares for its number of clusters, which is why k-means can still improve it.
+
+</GoDeeper>
+
+<GoDeeper title="Single linkage and the minimum spanning tree">
+
+Single-linkage clusters at height $h$ are exactly the connected pieces of the graph that joins every pair of points closer than $h$. Because only the nearest links matter, the merge heights are the edge lengths of the **minimum spanning tree** of the points (the cheapest set of edges that connects all points). This is why single linkage can be computed in $O(n^2)$ time, and why it chains: one chain of short edges is enough to connect two crowds. It is also close to DBSCAN with min_samples $=2$ (where every point with a neighbour within $\varepsilon$ is core), and larger min_samples makes DBSCAN less sensitive to thin bridges.
+
+</GoDeeper>
+
+## Try it in NumPy
+
+The first cell implements single, complete and average linkage for the five points and prints the merge sequences from the hand example. The second implements DBSCAN on the ten-point example, with min_samples $4$ and then $3$, and the sorted 4-distances.
+
+<CodeRunner client:visible title="Try it: agglomerative clustering from scratch" code={`
+import numpy as np
+
+x = np.array([0, 2, 3, 6, 10], float)       # the five made-up points
+
+def agglomerate(x, linkage):
+    clusters = [[i] for i in range(len(x))]
+    steps = []
+    while len(clusters) > 1:
+        best = None
+        for a in range(len(clusters)):
+            for b in range(a + 1, len(clusters)):
+                d = np.abs(x[clusters[a]][:, None] - x[clusters[b]][None, :])
+                if linkage == "single":
+                    h = d.min()
+                elif linkage == "complete":
+                    h = d.max()
+                else:
+                    h = d.mean()
+                if best is None or h < best[0]:
+                    best = (h, a, b)
+        h, a, b = best
+        merged = clusters[a] + clusters[b]
+        steps.append((sorted(clusters[a]), sorted(clusters[b]), h))
+        clusters = [c for k, c in enumerate(clusters) if k not in (a, b)] + [merged]
+    return steps
+
+for linkage in ["single", "complete", "average"]:
+    print(linkage)
+    for left, right, h in agglomerate(x, linkage):
+        print("  merge", left, "and", right, "at height", round(float(h), 3))
+`} />
+
+The numbers in brackets are positions in the list, so $[3]$ is the point $6$. The merge heights match the hand calculation. To try Ward, replace the height by the increase in the sum of squares.
+
+<CodeRunner client:visible title="Try it: DBSCAN from scratch" code={`
+import numpy as np
+
+P = np.array([[0, 0], [1, 0], [0, 1], [1, 1], [2.4, 0],
+              [3.8, 0], [4.8, 0], [3.8, 1], [4.8, 1], [2.4, 4]])
+names = "ABCDEFGHIJ"
+D = np.linalg.norm(P[:, None] - P[None, :], axis=2)
+
+def dbscan(D, eps, min_samples):
+    n = len(D)
+    near = [np.flatnonzero(D[i] <= eps) for i in range(n)]   # includes the point itself
+    core = np.array([len(nb) >= min_samples for nb in near])
+    label = np.full(n, -1)
+    c = 0
+    for i in range(n):
+        if label[i] != -1 or not core[i]:
+            continue
+        label[i] = c
+        stack = [i]
+        while stack:                       # grow the cluster through core points
+            p = stack.pop()
+            if not core[p]:
+                continue                   # a border point is labelled but does not spread
+            for q in near[p]:
+                if label[q] == -1:
+                    label[q] = c
+                    stack.append(q)
+        c += 1
+    return label, core, [len(nb) for nb in near]
+
+for ms in (4, 3):
+    label, core, count = dbscan(D, 1.5, ms)
+    print("eps = 1.5, min_samples =", ms)
+    print("  neighbours:", dict(zip(names, count)))
+    print("  core:", [names[i] for i in np.flatnonzero(core)])
+    print("  labels:", dict(zip(names, label.tolist())))
+
+# k-distance: distance to the 4th nearest point, counting the point itself as the 1st
+kd = np.sort(np.sort(D, axis=1)[:, 3])
+print("sorted 4-distances:", kd.round(2))
+`} />
+
+The output shows two clusters (labels $0$ and $1$, with $E$ in cluster $0$ and $J$ as $-1$) for min_samples $4$, and a single cluster for min_samples $3$. In the loop, a border point is labelled but never added to the stack as a spreading point. Try putting the loop over `range(n)` in reverse order and see which cluster $E$ joins.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that “the dendrogram tells you the right number of clusters.” The tree only shows the order and the distances of the merges. A long empty gap is a hint, but the right cut depends on the linkage (the same five points gave two different 2-cluster answers) and on what the clusters are for. Some data have no gap at all.
+</Misconception>
+
+<Misconception>
+It is tempting to think that “DBSCAN noise points are errors or outliers to delete.” Noise only means “no crowd was found within ε for this point”. A different ε or min_samples changes which points are noise (on the two moons, $\varepsilon=0.1$ labelled $15$ of $300$ points as noise, and $0.2$ labelled none), and in a sparse cluster most points can be noise for a radius that suits the dense ones.
+</Misconception>
+
+## Exercises
+
+1. Three points on a line at $0$, $1$ and $5$. Give the single-linkage and complete-linkage merge heights. <Answer>The closest pair is $0$ and $1$, merged at height $1$ in both. The point $5$ is $4$ from the nearest point of $\{0,1\}$ (which is $1$), so single linkage merges it at height $4$. Its farthest point is $0$, at distance $5$, so complete linkage merges it at height $5$. Single: $1, 4$. Complete: $1, 5$.</Answer>
+2. For the five points $0,2,3,6,10$, how many clusters does a complete-linkage cut at height $5$ give, and which are they? <Answer>The merge heights are $1,3,4,10$. A cut at $5$ is above $1$, $3$ and $4$ and below $10$, so those three merges are done and the last is not. Two clusters: $\{0,2,3\}$ and $\{6,10\}$.</Answer>
+3. A DBSCAN run uses $\varepsilon=1$ and min_samples $=3$. A point has two other points within distance $1$. Is it core? <Answer>Yes. The neighbourhood counts the point itself, so it has $3$ points, which meets min_samples $=3$.</Answer>
+4. In the ten-point example with min_samples $4$, what happens to $E$ if $\varepsilon$ is raised to $1.8$? <Answer>With $\varepsilon=1.8$ the point $E$ also reaches $D$ (distance $1.72$) and $H$ (distance $1.72$), so its count rises from $3$ to $5$ and it becomes a core point. It links the two squares, giving one cluster of nine points; $J$, whose nearest point is $3.31$ away, stays noise.</Answer>
+5. Two clusterings of six points give the same groups, but one names them $0,1$ and the other $1,0$. What is the adjusted Rand index? <Answer>$1$. The index counts pairs of points together or apart, so the names of the clusters do not matter.</Answer>
+
+<Quiz questions={[
+  {
+    q: 'On the five points $0,2,3,6,10$, what does complete linkage give when the tree is cut into 2 clusters?',
+    options: ['$\\{0,2,3\\}$ and $\\{6,10\\}$', '$\\{0,2,3,6\\}$ and $\\{10\\}$', '$\\{0\\}$ and $\\{2,3,6,10\\}$', '$\\{0,2\\}$ and $\\{3,6,10\\}$'],
+    answer: 0,
+    explain: 'Complete linkage merges $\\{2,3\\}$ at $1$, the point $0$ at $3$, and $\\{6,10\\}$ at $4$, and the final merge happens at $10$, so cutting below it leaves $\\{0,2,3\\}$ and $\\{6,10\\}$. The split with $10$ alone is what single linkage gives, because single linkage keeps adding the nearest point to one growing cluster. The other two splits separate points that merged early.'
+  },
+  {
+    q: 'Which linkage is most likely to join two blobs through a thin bridge of closely spaced points?',
+    options: ['Single linkage, because it uses the nearest pair', 'Complete linkage, because it uses the farthest pair', 'Ward linkage, because it minimizes the increase in the sum of squares', 'None of them, because the bridge has too few points to matter'],
+    answer: 0,
+    explain: 'Single linkage links two clusters if any one pair of their points is close, so a chain of near points connects them. Complete linkage needs all pairs to be close, so a bridge does not help it. Ward looks at the cluster centres and sizes, not at the nearest pair, so it also resists chaining. A bridge can matter a great deal to single linkage even if it has only a few points.'
+  },
+  {
+    q: 'In scikit-learn, a point has 3 points within $\\varepsilon$ (counting itself), none of them core, and min_samples is $4$. What is it?',
+    options: ['Noise, labelled $-1$', 'A core point', 'A border point', 'A point in a cluster of its own'],
+    answer: 0,
+    explain: 'It has fewer than min_samples points in its neighbourhood, so it is not core, and none of its neighbours is core, so it is not a border point either. Points that are neither are noise and get the label $-1$. DBSCAN does not create one-point clusters for them.'
+  },
+  {
+    q: 'You run DBSCAN with one $\\varepsilon$ on data with two tight blobs close together and one very spread-out blob. What typically goes wrong?',
+    options: ['A small $\\varepsilon$ makes the spread-out blob mostly noise, and a large one merges the tight blobs', 'DBSCAN always splits the spread-out blob into many clusters', 'DBSCAN cannot find clusters unless they are round', 'DBSCAN needs the number of clusters, which cannot be chosen here'],
+    answer: 0,
+    explain: 'One radius has to serve every cluster. A radius small enough to separate the tight blobs is too small for the sparse blob, whose points then lack neighbours, while a radius large enough for the sparse blob joins the tight ones. DBSCAN does not need the number of clusters and is not limited to round shapes, and it does not shatter a sparse blob into many clusters when the radius is large.'
+  },
+  {
+    q: 'For the two-moons data, k-means has a higher silhouette than the true labels. What does that show?',
+    options: ['The silhouette favours round, well-separated groups, so it can prefer a wrong answer for curved clusters', 'k-means found the true moons and the labels are wrong', 'The silhouette is broken and should never be used', 'DBSCAN must have been run with a bad $\\varepsilon$'],
+    answer: 0,
+    explain: 'The silhouette is a distance-based score that rewards compact groups, and half-moons are not compact. It is still useful for comparing clusterings of similar shapes. The true labels are the moons, and k-means cut them across, so it did not find them. The DBSCAN run that matched the truth had a good $\\varepsilon$, and the silhouette itself is not broken.'
+  },
+]} />
+
+**Next:** Part 3 ends here. Part 4 starts with P4.1, “From neurons to the perceptron”, the first step towards neural networks. P3.C4 draws data in two dimensions and shows how to misread the clusters in a picture, and P3.C5 uses density to find anomalies.
