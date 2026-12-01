@@ -1,0 +1,457 @@
+---
+id: P3.A6
+title: "Regularization: L1 and L2"
+description: Add a price on large weights to the loss. See how the L2 penalty (ridge) shrinks every weight and always has a solution, how the L1 penalty (lasso) switches weights off exactly, and why the corners of the L1 diamond are the reason.
+minutes: 40
+difficulty: 2
+prerequisites: [P3.A2, P3.A3, P1.B4]
+whyItMatters:
+  summary: "A model with many features or a flexible curve can fit the noise in its training data. A penalty on the size of the weights makes big weights expensive, so the model keeps only the weights the data really supports."
+  uses:
+    - text: "Weight decay, the standard way to keep the weights of a neural network small, is the L2 penalty of this lesson."
+      lesson: P4.17
+    - text: "Ridge regression repairs least squares when features are near-copies of each other, the unstable case of linear regression."
+      lesson: P3.A2
+    - text: "The penalty strength is a hyperparameter chosen on held-out data, the same game as choosing the polynomial degree."
+      lesson: P3.A4
+    - text: "An L2 penalty is a Gaussian prior on the weights and an L1 penalty is a Laplace prior (MAP estimation)."
+      lesson: P1.D11
+objectives:
+  - Write a penalized loss, compute the ridge solution with a linear solve, and explain why $\mathbf{X}^\top\mathbf{X}+\lambda\mathbf{I}$ is invertible for every $\lambda>0$
+  - Explain, with the one-weight picture and the corners of the diamond, why L1 gives exact zeros and L2 does not
+  - Read a regularization path, and say why the bias term is left out of the penalty and why features need a common scale
+  - Match the penalty form to the constraint form, and convert the penalty strength between this lesson’s convention and scikit-learn’s
+summary:
+  - "A penalized loss is loss plus $\\lambda$ times a measure of the weights’ size. $\\lambda=0$ is plain fitting; a larger $\\lambda$ pushes the weights toward $0$ and gives a simpler model with higher bias and lower variance."
+  - "L2 (ridge) penalizes $\\lVert\\mathbf{w}\\rVert^2$. The solution $(\\mathbf{X}^\\top\\mathbf{X}+\\lambda\\mathbf{I})^{-1}\\mathbf{X}^\\top\\mathbf{y}$ exists for every $\\lambda>0$ (each eigenvalue rises by $\\lambda$), is computed with a solve, and shrinks all weights smoothly without making them exactly $0$."
+  - "L1 (lasso) penalizes $\\lVert\\mathbf{w}\\rVert_1$. It has no general closed form, but for one weight the answer is soft-thresholding, $\\mathrm{sign}(z)\\max(|z|-\\lambda,0)$: weights whose pull is weaker than $\\lambda$ become exactly $0$."
+  - "Geometrically the penalty is a constraint: minimize the loss inside a disc (L2) or a diamond (L1). The loss contour touches the diamond at a corner on an axis, which means a zero weight, and touches the disc at a smooth point."
+  - "Weight decay equals an L2 penalty for plain gradient descent but not for adaptive optimizers such as Adam (hence AdamW). The L2 penalty is a Gaussian prior and the L1 penalty a Laplace prior."
+  - "Practical rules: leave the bias unpenalized, put the features on a common scale first, choose $\\lambda$ on validation data from a log-spaced grid, and check how a library scales its penalty (scikit-learn’s `Lasso` divides the squared error by $2N$)."
+reviewed: 2026-12-02
+---
+import RegularizationGeometry from '../../../../../widgets/ml/RegularizationGeometry.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+Eight points are scattered around a straight line. A polynomial of degree 7 has eight weights, so it can pass through all eight points exactly, and its training error is $0$. Its error against the *true* line is $0.897$, far above the $0.010$ of a penalized fit later in this lesson, and one of its weights is $93.45$. The weights are huge because the curve has to swing up and down to hit every noisy point.
+
+What if large weights simply cost something? Then the fit would have to earn each big weight with a real improvement in the fit, and the noise could no longer buy a swing. That is **regularization**: add a price on the size of the weights to the loss. This lesson shows the two standard prices, L2 and L1, what each does, and why one of them switches weights off completely.
+
+## The penalized loss
+
+You know how overfitting arises from P3.A3: a model with enough freedom fits the noise as well as the signal. P3.A2 gave the loss for a linear model, the squared error between the predictions $\mathbf{X}\mathbf{w}$ and the targets $\mathbf{y}$. A **penalized loss** adds a second term:
+
+$$
+J(\mathbf{w})=\lVert\mathbf{y}-\mathbf{X}\mathbf{w}\rVert^2+\lambda\,R(\mathbf{w}) .
+$$
+
+The first term asks the model to fit the data. The second, $R(\mathbf{w})$, measures how large the weights are.
+
+The number $\lambda\ge0$ is the **penalty strength**, a hyperparameter. With $\lambda=0$ you get plain least squares. As $\lambda$ grows, the second term matters more and the weights shrink. The two standard choices of $R(\mathbf{w})$ are norms from P1.B4:
+
+- **L2, ridge:** $R=\lVert\mathbf{w}\rVert_2^2=\sum_j w_j^2$, the squared length.
+- **L1, lasso:** $R=\lVert\mathbf{w}\rVert_1=\sum_j|w_j|$, the sum of absolute values.
+
+(Ridge regression is also called Tikhonov regularization. “Lasso” stands for least absolute shrinkage and selection operator.)
+
+One weight shows the whole idea. Take the loss $(w-3)^2$, lowest at $w=3$, and add the L2 penalty $\alpha w^2$. The slope of the sum is $2(w-3)+2\alpha w=0$, so
+
+$$
+w=\frac{3}{1+\alpha}.
+$$
+
+For $\alpha=0.5$ this is $2$, for $\alpha=1$ it is $1.5$ and for $\alpha=3$ it is $0.75$. The penalty pulls the weight from the data’s favourite value $3$ toward $0$, and a larger price pulls harder. (P1.F7 used this same example to show that a penalty and a constraint are two views of one problem, and we return to that below.)
+
+<KeyIdea>
+A penalized loss is “fit the data” plus $\lambda$ times “how big the weights are”. The penalty strength $\lambda$ is a dial between a flexible fit ($\lambda=0$) and a simple one (large $\lambda$). L2 and L1 differ in how they measure “big”, and that difference decides what the solution looks like.
+</KeyIdea>
+
+## L2 (ridge): shrink everything smoothly
+
+For the squared error with an L2 penalty, $J(\mathbf{w})=\lVert\mathbf{y}-\mathbf{X}\mathbf{w}\rVert^2+\lambda\lVert\mathbf{w}\rVert^2$, setting the gradient to zero (P1.C11) gives a linear system:
+
+$$
+(\mathbf{X}^\top\mathbf{X}+\lambda\mathbf{I})\,\mathbf{w}=\mathbf{X}^\top\mathbf{y}.
+$$
+
+This is the normal equations of P3.A2 with $\lambda\mathbf{I}$ added. In code you solve it with `np.linalg.solve` and do not form the inverse (P1.B9). The textbook form of the answer is $\hat{\mathbf{w}}=(\mathbf{X}^\top\mathbf{X}+\lambda\mathbf{I})^{-1}\mathbf{X}^\top\mathbf{y}$.
+
+**Why it can always be solved.** Without the penalty, $\mathbf{X}^\top\mathbf{X}$ has no inverse when columns of $\mathbf{X}$ are copies of each other (P1.B7, P1.B11). Take the matrix of P1.B9, with column 2 equal to twice column 1:
+
+$$
+\mathbf{X}=\begin{pmatrix}1&2\\2&4\\3&6\end{pmatrix},
+$$
+
+$$
+\mathbf{X}^\top\mathbf{X}=\begin{pmatrix}14&28\\28&56\end{pmatrix},\qquad\det=0 .
+$$
+
+Add $\lambda=1$: the matrix becomes $\begin{pmatrix}15&28\\28&57\end{pmatrix}$, with determinant $15\cdot57-28\cdot28=71\ne0$, so the system has exactly one solution. The reason is in the eigenvalues (P1.B12). The matrix $\mathbf{X}^\top\mathbf{X}$ has eigenvalues $0$ and $70$. Adding $\lambda\mathbf{I}$ adds $\lambda$ to every eigenvalue, giving $1$ and $71$, and a matrix whose eigenvalues are all non-zero is invertible. This holds in general: for any vector $\mathbf{v}\ne\mathbf{0}$,
+
+$$
+\begin{aligned}
+\mathbf{v}^\top(\mathbf{X}^\top\mathbf{X}+\lambda\mathbf{I})\mathbf{v}&=\lVert\mathbf{X}\mathbf{v}\rVert^2+\lambda\lVert\mathbf{v}\rVert^2\\
+&\ge\lambda\lVert\mathbf{v}\rVert^2>0,
+\end{aligned}
+$$
+
+so every eigenvalue of the new matrix is at least $\lambda>0$.
+
+The answer for that example, with $\mathbf{y}=(1,2,3)$, is $\mathbf{w}=(0.1972,0.3944)$ for $\lambda=1$. Plain least squares has infinitely many solutions here, and the smallest-length one is $(0.2,0.4)$. The ridge solution is a slightly shrunk copy of it ($70/71=0.986$ of its size), and it gives column 2 twice the weight of column 1, $w_2=2w_1$, as the smallest-length solution does.
+
+**The condition number falls too.** The ratio of the largest to the smallest eigenvalue measures how wobbly a solve is (P1.B13). It was infinite here and is $71/1=71$ now. P1.F2 gave a gradient-descent version: for the P0.2 loss, with the penalty $\tfrac{\lambda}{2}(w^2+b^2)$ added, the Hessian eigenvalues $11.09$ and $0.24$ each rise by $\lambda$. With $\lambda=1$ they are $12.09$ and $1.24$, and with $\lambda=2$ they are $13.09$ and $2.24$. The ratio falls from $46$ to $9.8$ and then to $5.8$, so gradient descent (P1.F3) has an easier valley. (That example penalized the bias $b$ to keep the numbers simple; see below for why real code does not.)
+
+**What the shrinkage does.** In the SVD of $\mathbf{X}$ (P1.B13), ridge scales the contribution of each direction $i$, compared with the pseudo-inverse solution, by $\sigma_i^2/(\sigma_i^2+\lambda)$, where $\sigma_i$ is its singular value. Directions with $\sigma_i^2\gg\lambda$ are barely touched, and directions with $\sigma_i^2\ll\lambda$, the ones where the data barely pin the weights down, are squashed. The $0.986$ above is $70/(70+1)$. Ridge shrinks every weight smoothly, and generally no weight becomes exactly $0$: with one weight, $w=z/(1+\lambda)$ is $0$ only if $z=0$.
+
+### The polynomial, regularized
+
+Back to the eight points. The data below are made up (the noise values are typed in) around the true line $y=1+2x$, and the model has the features $1,x,x^2,\dots,x^7$. Because we made the data up, we can measure the error against the true line.
+
+<CodeRunner client:visible title="Try it: ridge on the degree-7 polynomial" code={`
+import numpy as np
+
+# Made-up data: 8 points around the line y = 1 + 2x (the noise values are typed in by hand)
+x = np.linspace(-1, 1, 8)
+noise = np.array([0.3, -0.4, 0.5, -0.2, 0.4, -0.5, 0.2, -0.3])
+y = 1 + 2 * x + noise
+
+def features(x, degree=7):                      # columns 1, x, x^2, ..., x^7
+    return np.vander(x, degree + 1, increasing=True)
+
+F = features(x)
+x_test = np.linspace(-1, 1, 201)
+F_test = features(x_test)
+y_true = 1 + 2 * x_test                         # we know the truth because we made the data up
+
+def ridge(F, y, lam):
+    """Minimise ||y - F w||^2 + lam * ||w||^2, but leave the intercept (column 0) unpenalised."""
+    if lam == 0:
+        return np.linalg.lstsq(F, y, rcond=None)[0]
+    P = np.eye(F.shape[1])
+    P[0, 0] = 0.0
+    return np.linalg.solve(F.T @ F + lam * P, F.T @ y)   # solve, never invert
+
+print("lambda    train   test  max|w|")
+for lam in [0, 1e-4, 1e-2, 0.1, 1, 100]:
+    w = ridge(F, y, lam)
+    train = np.mean((F @ w - y) ** 2)
+    test = np.mean((F_test @ w - y_true) ** 2)
+    print(f"{lam:<9g} {train:6.3f} {test:6.3f} {np.abs(w[1:]).max():7.2f}")
+`} />
+
+On the machine used for this lesson the table reads:
+
+```text
+lambda    train   test  max|w|
+0         0.000  0.897   93.45
+0.0001    0.036  0.163   27.84
+0.01      0.078  0.023    2.22
+0.1       0.104  0.010    1.60
+1         0.208  0.127    1.04
+100       1.388  1.200    0.06
+```
+
+The training error only rises as $\lambda$ grows, because the penalty stops the fit from chasing the points. The error against the true line falls first, to $0.010$ at $\lambda=0.1$, and then rises again once the weights are squeezed so hard that even the true trend is lost ($\lambda=100$: a nearly flat curve). The training error would have chosen $\lambda=0$, a poor fit to the truth. So $\lambda$ cannot be chosen by training error; more on that below.
+
+### Weight decay, and where the Bayesian view fits
+
+Gradient descent (P1.F3) on the loss plus $\tfrac{\lambda}{2}\lVert\mathbf{w}\rVert^2$ has a penalty gradient $\lambda\mathbf{w}$, so one step is
+
+$$
+\begin{aligned}
+\mathbf{w}&\leftarrow\mathbf{w}-\eta(\nabla L+\lambda\mathbf{w})\\
+&=(1-\eta\lambda)\,\mathbf{w}-\eta\nabla L .
+\end{aligned}
+$$
+
+The weights are first multiplied by $1-\eta\lambda$, a little less than $1$, and then take the usual step: they **decay** toward $0$ unless the data pull them back. This is **weight decay**. For plain gradient descent, weight decay and an L2 penalty are the same update. With adaptive optimizers such as Adam they are not the same, which is why “decoupled” weight decay (AdamW) exists; P4.13 and P4.17 explain this for neural networks.
+
+P1.D11 showed where the penalty comes from. If the noise is Gaussian with standard deviation $\sigma$ and each weight has a Gaussian prior with standard deviation $\tau$, the most probable weights (the MAP estimate) minimize the ridge loss with $\lambda=\sigma^2/\tau^2$. A narrow prior (small $\tau$) means a large $\lambda$, a strong belief that the weights are small.
+
+## L1 (lasso): switch weights off
+
+Replace the squared length with the sum of absolute values. The L1 penalty has a corner at $0$, and that corner changes everything.
+
+**One weight first.** To keep the numbers simple, this section writes the lasso loss with a $\tfrac12$ in front of the squared error:
+
+$$
+J(\mathbf{w})=\tfrac12\lVert\mathbf{y}-\mathbf{X}\mathbf{w}\rVert^2+\lambda\lVert\mathbf{w}\rVert_1 .
+$$
+
+This changes the meaning of $\lambda$ by a factor of $2$ from P1.D11, whose lasso loss has no $\tfrac12$ and writes the penalty strength $\lambda_1$; here $\lambda=\lambda_1/2$. For one weight, with data’s favourite value $z$, minimize $\tfrac12(w-z)^2+\lambda|w|$. If $w>0$ the slope is $w-z+\lambda$, which is zero at $w=z-\lambda$, valid when $z>\lambda$. If $w<0$ it is $w=z+\lambda$, valid when $z<-\lambda$. In between, nothing moves the weight off $0$: leaving $0$ to the right changes the cost at rate $\lambda-z$, and to the left at rate $\lambda+z$, and both are at least $0$ when $|z|\le\lambda$. Together:
+
+$$
+w^*=\mathrm{sign}(z)\,\max\bigl(|z|-\lambda,\;0\bigr).
+$$
+
+This is **soft-thresholding**. For $z=3$ and $\lambda=1$ it gives $2$: it subtracts a fixed amount $\lambda$. For $z=0.8$ and $\lambda=1$ it gives exactly $0$, because the data’s pull ($0.8$) is weaker than the price of a non-zero weight ($1$). For $z=3$ it reaches $0$ once $\lambda\ge3$. Compare ridge on the same weight: $z/(1+\lambda)$ takes a fixed *fraction*, so it is $1.5$ for $z=3$ and $\lambda=1$, and it is $0$ only when $z=0$. The widget of P1.D11 draws this one-weight picture.
+
+**Several weights.** If the columns of $\mathbf{X}$ are orthonormal ($\mathbf{X}^\top\mathbf{X}=\mathbf{I}$), the weights separate and each one is soft-thresholded: $w_j=\mathrm{sign}(z_j)\max(|z_j|-\lambda,0)$, with $z_j$ the plain least-squares weight (for ridge in the same setting, $z_j/(1+\lambda)$). In general there is no formula for the lasso solution, because the corner makes the loss non-differentiable, but it is still a convex problem (P1.F2), so a solver finds the global minimum. A simple one is **coordinate descent**: update one weight at a time with a soft-threshold of the feature’s correlation with the current residual, and sweep over the weights until nothing changes. It is in the code below.
+
+A weight is exactly $0$ at the lasso solution when the data’s pull on it is no larger than $\lambda$: for a weight at $0$, the slope of the data term, $|\partial L/\partial w_j|$, must be at most $\lambda$. This also tells you when the whole solution is $\mathbf{0}$: when $\lambda\ge\max_j|\mathbf{x}_j^\top\mathbf{y}|$, where $\mathbf{x}_j$ is column $j$ of $\mathbf{X}$.
+
+### A regularization path
+
+The **regularization path** is the list of weights as $\lambda$ grows. The data here are made up: $N=40$ examples, $5$ features standardized to mean $0$ and standard deviation $1$, and $y=3x_1-2x_3+\text{noise}$ (with the features numbered from $1$). Only features $1$ and $3$ matter, and feature $2$ is partly a copy of feature $1$ (correlation $0.66$).
+
+<CodeRunner client:visible title="Try it: ridge and lasso paths" code={`
+import numpy as np
+
+# Made-up data: 40 examples, 5 features. Only features 0 and 2 matter; feature 1 is partly a copy of feature 0.
+rng = np.random.default_rng(3)
+N, d = 40, 5
+X = rng.normal(size=(N, d))
+X[:, 1] = 0.8 * X[:, 0] + 0.6 * X[:, 1]
+X = (X - X.mean(0)) / X.std(0)                  # every column: mean 0, standard deviation 1
+y = 3 * X[:, 0] - 2 * X[:, 2] + rng.normal(size=N)
+y = y - y.mean()                                # centred, so no intercept is needed
+
+def soft(z, lam):                               # soft-thresholding: sign(z) * max(|z| - lam, 0)
+    return np.sign(z) * np.maximum(np.abs(z) - lam, 0.0)
+
+def ridge(X, y, lam):                           # minimise ||y - Xw||^2 + lam ||w||^2
+    return np.linalg.solve(X.T @ X + lam * np.eye(X.shape[1]), X.T @ y)
+
+def lasso(X, y, lam, sweeps=500):               # minimise 1/2 ||y - Xw||^2 + lam ||w||_1, by coordinate descent
+    w = np.zeros(X.shape[1])
+    r = y.copy()                                # residual y - Xw
+    sq = (X ** 2).sum(axis=0)
+    for _ in range(sweeps):
+        for j in range(X.shape[1]):
+            r += X[:, j] * w[j]                 # take feature j out of the fit
+            w[j] = soft(X[:, j] @ r, lam) / sq[j]
+            r -= X[:, j] * w[j]                 # put it back
+    return w
+
+print("lambda_max =", round(np.abs(X.T @ y).max(), 1))
+print("ols       ", " ".join(f"{v:6.2f}" for v in ridge(X, y, 0.0)))
+for lam in [5, 20, 50, 100, 200]:
+    print(f"ridge{lam:>4d}", " ".join(f"{v:6.2f}" for v in ridge(X, y, lam)))
+    print(f"lasso{lam:>4d}", " ".join(f"{v:6.2f}" for v in lasso(X, y, lam) + 0.0))
+`} />
+
+The output on the machine used for this lesson:
+
+```text
+lambda_max = 133.0
+ols          3.44  -0.33  -1.94   0.01   0.07
+ridge   5   2.80   0.13  -1.68  -0.01   0.07
+lasso   5   3.12   0.00  -1.77   0.00   0.00
+ridge  20   1.93   0.53  -1.25  -0.05   0.07
+lasso  20   2.76   0.00  -1.41   0.00   0.00
+ridge  50   1.28   0.57  -0.84  -0.07   0.06
+lasso  50   2.04   0.00  -0.69   0.00   0.00
+ridge 100   0.85   0.47  -0.55  -0.07   0.05
+lasso 100   0.82   0.00   0.00   0.00   0.00
+ridge 200   0.51   0.32  -0.33  -0.05   0.04
+lasso 200   0.00   0.00   0.00   0.00   0.00
+```
+
+Read it row by row. Ridge switches nothing off: all five weights are non-zero even at $\lambda=200$, and they all shrink together. Lasso is zero for features 2, 4 and 5 from $\lambda=5$ on, keeps the two true features longest (feature 3 until $\lambda$ is between $50$ and $100$, feature 1 until $\lambda$ reaches $133$), and is all zeros from $\lambda=133$, the `lambda_max` printed on the first line, $\max_j|\mathbf{x}_j^\top\mathbf{y}|$. So lasso does **feature selection**: it picks a short list of features. It also shrinks the weights it keeps: at $\lambda=50$ the weight $2.04$ is well below the plain value $3.44$, which is the price of the penalty.
+
+**Correlated features.** Feature 2 is partly a copy of feature 1. Lasso dropped it, but when features are strongly correlated, lasso can keep one of a group and drop the others, and which one it keeps can change with a small change in the data. Ridge instead spreads the credit across the group. The **elastic net** mixes both penalties, $\tfrac12\lVert\mathbf{y}-\mathbf{X}\mathbf{w}\rVert^2+\lambda_1\lVert\mathbf{w}\rVert_1+\tfrac{\lambda_2}{2}\lVert\mathbf{w}\rVert^2$, to get sparsity and group-sharing together. In the scikit-learn run below it keeps feature 2 with a small weight.
+
+### scikit-learn, and its penalty scaling
+
+scikit-learn writes the same models, but it does not scale the penalty the same way for each. The objectives from the scikit-learn documentation (version 1.8) are:
+
+- `Ridge(alpha)`: $\lVert\mathbf{y}-\mathbf{X}\mathbf{w}\rVert^2+\alpha\lVert\mathbf{w}\rVert^2$. This is this lesson’s ridge loss with $\alpha=\lambda$.
+- `Lasso(alpha)`: $\tfrac{1}{2N}\lVert\mathbf{y}-\mathbf{X}\mathbf{w}\rVert^2+\alpha\lVert\mathbf{w}\rVert_1$. It divides the squared error by $2N$, so multiplying by $N$ gives this lesson’s lasso loss with $\lambda=N\alpha$.
+- `ElasticNet(alpha, l1_ratio)`: $\tfrac{1}{2N}\lVert\mathbf{y}-\mathbf{X}\mathbf{w}\rVert^2+\alpha\rho\lVert\mathbf{w}\rVert_1+\tfrac{\alpha(1-\rho)}{2}\lVert\mathbf{w}\rVert^2$ with $\rho$ = `l1_ratio`.
+
+This is the same data as the cell above, with $\lambda=20$ and $N=40$, so the lasso uses `alpha=20/40`. The ridge and lasso rows match the $\lambda=20$ rows of the cell (these blocks are a local run, not run in your browser, because scikit-learn is not available there).
+
+```python
+from sklearn.linear_model import Ridge, Lasso, ElasticNet
+
+ridge = Ridge(alpha=20, fit_intercept=False)
+ridge.fit(X, y)
+lasso = Lasso(alpha=20 / 40, fit_intercept=False)  # alpha = lambda / N
+lasso.fit(X, y)
+enet = ElasticNet(alpha=0.5, l1_ratio=0.5, fit_intercept=False)
+enet.fit(X, y)
+```
+
+```text
+ridge   [ 1.93  0.53 -1.25 -0.05  0.07]
+lasso   [ 2.76  0.   -1.41  0.    0.  ]
+enet    [ 2.28  0.25 -1.31  0.    0.  ]
+```
+
+## Why corners give zeros: the geometry
+
+Here is the picture that explains the lasso. Instead of adding a penalty, **limit the size of the weights**: minimize the loss subject to $\lVert\mathbf{w}\rVert_2\le t$ (L2) or $\lVert\mathbf{w}\rVert_1\le t$ (L1). With two weights the allowed set is a disc for L2, and a diamond with corners on the axes for L1 (P1.B4). The loss, for a linear model with squared error, has elliptical contours (P1.C5) around the unconstrained best weights $\mathbf{w}^*$. You are looking for the lowest contour that still touches the allowed set (P1.F7).
+
+The two views are one problem. For a convex loss, each penalty strength $\lambda>0$ gives the same answer as some size $t$, and a larger $\lambda$ matches a smaller $t$. P1.F7’s example is the one-weight loss $(w-3)^2+\alpha w^2$, whose answer for $\alpha=1$ is $w=1.5$. It is also the answer to “minimize $(w-3)^2$ with $w^2\le1.5^2$”, and the constraint’s multiplier is $\mu=1=\alpha$. The widget shows this matching strength for each shape.
+
+<Figure caption="The weight plane of a model with two weights. Grey ovals are contours of the loss, lowest at the circled dot w* (drag it, or use its sliders or arrow keys). The blue disc is the L2 constraint and the pink diamond the L1 constraint, both of size t. The blue dot is the best point inside the disc and the pink diamond marker the best point inside the diamond, each computed exactly; dashed ovals through them show the contour touching the shape. A green ring marks an L1 solution that sits on an axis, where one weight is exactly 0. Choose the contour shape, move w* and change t.">
+  <RegularizationGeometry client:visible />
+</Figure>
+
+Things to try (each checked against the widget’s code and an independent computation):
+
+- **The defaults** (stretched ovals, $\mathbf{w}^*=(2,1.5)$, $t=1.5$). The L1 point is the corner $(1.5,0)$: the weight $w_2$ is exactly $0$ and the ring appears. The L2 point is $(1.354,0.647)$, with both weights non-zero. The losses are $2.392$ (L1) and $1.719$ (L2), and the matching penalties are $\lambda=3.44$ (L1) and $\mu=2.41$ (L2).
+- **Near the $w_1$ axis** with the round contours ($\mathbf{w}^*=(2.2,0.5)$, $t=1.5$). L1 lands at $(1.5,0)$ and L2 at $(1.463,0.332)$.
+- **On the diagonal** with the round contours ($\mathbf{w}^*=(1.8,1.8)$, $t=1.5$). L1 lands at $(0.75,0.75)$, on a side of the diamond and not at a corner. Both weights are non-zero. A corner is more likely to be touched, but nothing forces it.
+- **Slide $t$ up** with the round contours at $\mathbf{w}^*=(2.2,0.5)$. The disc has radius $t$ and $\lVert\mathbf{w}^*\rVert_2=2.26$, and the diamond’s corners are at distance $t$ and $\lVert\mathbf{w}^*\rVert_1=2.7$. At $t=3$ the unconstrained best is inside both and the widget says the constraint does nothing. A weak penalty is a big $t$.
+- **Slide $t$ down** with the same settings. At $t=0.5$ L1 is $(0.5,0)$ and L2 is $(0.488,0.111)$. A strong penalty is a small $t$.
+
+**Why a corner wins.** The loss contours are smooth. On a smooth boundary such as the circle, each point has exactly one direction of “straight out”, and a contour touches there only if its own tilt matches. At a corner of the diamond, a whole range of tilts fits, so many different ovals touch the diamond at the same corner. The corners stick out the most, so an expanding oval tends to hit one first. A corner on an axis is a point where one weight is $0$. This is the same fact as soft-thresholding: a weight at $0$ stays there while the data’s pull on it is at most $\lambda$.
+
+In more dimensions the diamond becomes the cross-polytope (an octahedron in 3-D). With $d$ weights it has $2d$ corners, all on the axes, where all but one weight is $0$. Its edges lie in coordinate planes, where some weights are $0$ too. The sparse solutions sit on these corners and edges.
+
+## The bias term, feature scale and choosing λ
+
+**Leave the bias out.** The bias $b$ (the intercept) only shifts the predictions up or down. It does not make the function wiggle, and shrinking it toward $0$ would make the model depend on where the origin of $y$ is. A tiny example: a model with no features but a bias, fitted to $y=(9,10,11,10,10)$ by minimizing $\sum(y_i-b)^2+\lambda b^2$, gives $b=\sum y_i/(N+\lambda)$. With $\lambda=5$ this is $50/10=5$, half the mean $10$, a loss with no benefit. So code usually does not penalize the bias (the polynomial cell above set the first entry of `P` to $0$, and scikit-learn’s `fit_intercept=True` handles it the same way).
+
+**Put the features on a common scale.** The penalty adds up the weights, but a weight’s size depends on the feature’s units: a feature measured in millimetres has a weight $1000$ times smaller than the same feature in metres, so the penalty hardly touches it. For one centred feature, ridge keeps the fraction $\sum x^2/(\sum x^2+\lambda)$ of the plain weight. In a run on made-up data with $\lambda=100$, a feature with standard deviation $1$ (so $\sum x^2$ is about $100$) keeps $0.481$ of its weight, and the same feature multiplied by $1000$ keeps $1.0000$. So standardize first (P3.A11), and fit the scaler on the training data only.
+
+**Choose λ on held-out data.** Training error is lowest at $\lambda=0$ (the table above), so $\lambda$ must be chosen on a validation set or by cross-validation (P3.A4): try values on a log scale, such as $10^{-4},10^{-3},\dots,10^{2}$, because the useful range spans orders of magnitude, and keep the best. A test set is touched once, at the end. scikit-learn has `RidgeCV` and `LassoCV` for this.
+
+**Bias and variance.** P3.A5 explains the trade-off: a flexible model has low bias and high variance. A larger $\lambda$ moves a fit along that trade-off, toward more bias and less variance. The cell below refits the polynomial on $2000$ fresh noisy copies of the same problem, with noise standard deviation $0.35$ that we chose.
+
+<CodeRunner client:visible title="Try it: bias and variance of ridge" code={`
+import numpy as np
+
+# Bias and variance of ridge: refit on 2000 fresh noisy copies of the same 8-point problem (true line 1 + 2x)
+rng = np.random.default_rng(0)
+x = np.linspace(-1, 1, 8)
+F = np.vander(x, 8, increasing=True)                    # degree-7 polynomial features
+x_test = np.linspace(-1, 1, 201)
+F_test = np.vander(x_test, 8, increasing=True)
+truth = 1 + 2 * x_test
+P = np.diag([0.0] + [1.0] * 7)                          # the intercept is not penalised
+Y = 1 + 2 * x + rng.normal(0, 0.35, size=(2000, 8))     # 2000 data sets, noise standard deviation 0.35
+
+print("lambda   bias^2  variance  total")
+for lam in [0, 1e-3, 1e-1, 1, 10]:
+    if lam == 0:
+        M = np.linalg.inv(F)                            # exact interpolation (F is square here)
+    else:
+        M = np.linalg.solve(F.T @ F + lam * P, F.T)     # w = M y for every data set
+    pred = (Y @ M.T) @ F_test.T                         # 2000 fitted curves on the test grid
+    bias2 = np.mean((pred.mean(axis=0) - truth) ** 2)
+    var = np.mean(pred.var(axis=0))
+    print(f"{lam:<8g} {bias2:6.4f}  {var:8.4f}  {bias2 + var:6.4f}")
+`} />
+
+```text
+lambda   bias^2  variance  total
+0        0.0001    0.2671  0.2672
+0.001    0.0001    0.0905  0.0905
+0.1      0.0040    0.0462  0.0502
+1        0.0994    0.0290  0.1284
+10       0.5660    0.0176  0.5836
+```
+
+From $\lambda=0$ to $\lambda=0.1$ the variance falls from $0.267$ to $0.046$ while the squared bias rises by only $0.004$. Beyond that the bias grows faster than the variance falls, and the total error has its minimum near $\lambda=0.1$ in this made-up setup.
+
+<Misconception>
+It is tempting to think that “ridge removes useless features, just like lasso”. Ridge shrinks every weight, and a weight is generally not exactly $0$ however large $\lambda$ gets (in the path above, all five weights are non-zero at $\lambda=200$). Only the L1 penalty switches weights off exactly. A tiny ridge weight can still be ranked or thresholded afterwards, but that is a separate step.
+</Misconception>
+
+<Misconception>
+It is tempting to think that “weight decay and L2 regularization are the same thing in every optimizer”. They are the same update for plain gradient descent, as shown above. For Adam, the penalty’s gradient gets rescaled with the other gradients, while decoupled weight decay (AdamW) shrinks the weights directly, so the two behave differently (P4.13, P4.17).
+</Misconception>
+
+<Misconception>
+It is tempting to think that “a bigger $\lambda$ is a safer model”. Too large a $\lambda$ underfits: in the polynomial table, $\lambda=100$ has an error against the true line of $1.200$, worse than $\lambda=0.1$ ($0.010$) and also worse than $\lambda=0$ ($0.897$). The best $\lambda$ is in the middle, and validation data finds it.
+</Misconception>
+
+<Depth>
+<Tab name="Intuition">
+
+Picture a rubber band tying each weight to $0$. The data pull each weight toward its favourite value, and the band pulls it back. A stiff band (large $\lambda$) wins over weak evidence. L2 is a band that gets stiffer the further it stretches, so it always gives a little and no weight is pinned to $0$. L1 is a band with a constant pull of strength $\lambda$ however small the weight, so a weight whose evidence is weaker than $\lambda$ cannot escape $0$: that is the corner.
+
+</Tab>
+<Tab name="Math">
+
+Ridge: $J=\lVert\mathbf{y}-\mathbf{X}\mathbf{w}\rVert^2+\lambda\lVert\mathbf{w}\rVert^2$, solution $(\mathbf{X}^\top\mathbf{X}+\lambda\mathbf{I})\mathbf{w}=\mathbf{X}^\top\mathbf{y}$, with $\lambda=\sigma^2/\tau^2$ for Gaussian noise $\sigma$ and prior $\tau$. In the SVD, each direction is scaled by $\sigma_i^2/(\sigma_i^2+\lambda)$.
+
+Lasso: $J=\tfrac12\lVert\mathbf{y}-\mathbf{X}\mathbf{w}\rVert^2+\lambda\lVert\mathbf{w}\rVert_1$. One weight or orthonormal columns: $w=\mathrm{sign}(z)\max(|z|-\lambda,0)$. Coordinate descent: $w_j\leftarrow\mathrm{soft}(\mathbf{x}_j^\top\mathbf{r},\lambda)/\lVert\mathbf{x}_j\rVert^2$ with $\mathbf{r}$ the residual with feature $j$ left out. All weights are $0$ iff $\lambda\ge\max_j|\mathbf{x}_j^\top\mathbf{y}|$. Laplace prior with scale $\beta$ gives $\lambda=\sigma^2/\beta$ in this form.
+
+Elastic net: $\tfrac12\lVert\mathbf{y}-\mathbf{X}\mathbf{w}\rVert^2+\lambda_1\lVert\mathbf{w}\rVert_1+\tfrac{\lambda_2}{2}\lVert\mathbf{w}\rVert^2$; for orthonormal columns $w_j=\mathrm{soft}(z_j,\lambda_1)/(1+\lambda_2)$.
+
+Constraint form: minimize $L(\mathbf{w})$ subject to $R(\mathbf{w})\le t$; for convex $L$ and $R$, each $\lambda>0$ has a matching $t$. Weight decay: $\mathbf{w}\leftarrow(1-\eta\lambda)\mathbf{w}-\eta\nabla L$ for the penalty $\tfrac\lambda2\lVert\mathbf{w}\rVert^2$.
+
+</Tab>
+<Tab name="Code">
+
+```python
+import numpy as np
+
+def ridge(X, y, lam):
+    return np.linalg.solve(X.T @ X + lam * np.eye(X.shape[1]), X.T @ y)   # solve, do not invert
+
+def soft(z, lam):
+    return np.sign(z) * np.maximum(np.abs(z) - lam, 0.0)
+
+print(soft(np.array([3.0, 0.8, -2.0]), 1.0))      # [ 2.  0. -1.]
+```
+
+For real work use `sklearn.linear_model.Ridge`, `Lasso`, `ElasticNet` (and the `CV` versions) after a `StandardScaler`, remembering the `alpha` scalings above. Neural-network libraries have a `weight_decay` argument in their optimizers (P4.13, P4.17).
+
+</Tab>
+</Depth>
+
+<GoDeeper title="Why ridge is a smooth shrink and a truncated SVD is a cliff">
+
+The pseudo-inverse (P1.B13) keeps a direction in full or drops it, depending on whether its singular value is above a cutoff. Ridge multiplies direction $i$ by $\sigma_i^2/(\sigma_i^2+\lambda)$, which falls smoothly from near $1$ to near $0$ as $\sigma_i^2$ drops below $\lambda$. For the example above, $\sigma^2=70$ and $\lambda=1$ gives $70/71=0.986$. It is a soft version of the same idea: trust the directions the data pin down and distrust the ones it does not.
+
+</GoDeeper>
+
+<GoDeeper title="Other ways to regularize, and where they appear">
+
+A penalty is one form of regularization. Others limit what the model can fit without touching the loss: stopping training early, dropout, data augmentation and smaller models. P4.17 covers the neural-network versions and P4.18 augmentation. The penalties of this lesson also apply beyond linear regression: add $\lambda\lVert\mathbf{w}\rVert^2$ to the loss of logistic regression (P3.A7) or of a neural network. There the problem has no closed form and is solved by gradient descent, where the penalty becomes the weight decay above.
+
+</GoDeeper>
+
+## Try it
+
+The three cells above are the practical part. In the first, change `lam` and watch the test error against the true line fall, and rise again. In the path cell, add `130` and `133` to the list of `lam` values: lasso is all zeros at $133$, but at $130$ the weight of feature 1 is still $0.075$. In the third, compare the variance column with the bias column. In the widget, find a setting where L1 does not land on an axis, and one where L2 does.
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'Which penalty can make a fitted weight exactly $0$, and why?',
+    options: ['L1: its graph has a corner at $0$, so a weight with weak evidence stays there', 'L2: it squares the weights, which pushes the smallest ones to $0$', 'Both, if $\\lambda$ is large enough, because both pull toward $0$', 'Neither: a weight only becomes $0$ when its feature is deleted by hand'],
+    answer: 0,
+    explain: 'The L1 penalty $\\lambda|w|$ has a constant slope $\\lambda$ on each side of $0$, so a weight stays at $0$ while the data’s pull on it is no larger than $\\lambda$. The L2 penalty is a smooth bowl, and its slope $2\\lambda w$ vanishes at $0$, so any small pull moves the weight a little and the solution is $z/(1+\\lambda)$, which is $0$ only when $z=0$. A large L2 strength shrinks all weights toward $0$ without reaching it, and lasso does remove features without any hand deletion.'
+  },
+  {
+    q: 'Why is $\\mathbf{X}^\\top\\mathbf{X}+\\lambda\\mathbf{I}$ invertible for every $\\lambda>0$, even when two columns of $\\mathbf{X}$ are copies?',
+    options: ['Every eigenvalue of $\\mathbf{X}^\\top\\mathbf{X}$ is at least $0$, and adding $\\lambda\\mathbf{I}$ raises each by $\\lambda$, so all are at least $\\lambda>0$', 'Because the matrix is symmetric, and every symmetric matrix is invertible', 'Because $\\lambda\\mathbf{I}$ is invertible, and a sum of an invertible and a non-invertible matrix is always invertible', 'Because the extra term makes the columns of $\\mathbf{X}$ different from each other'],
+    answer: 0,
+    explain: 'For the matrix of P1.B9 the eigenvalues go from $0$ and $70$ to $1$ and $71$, and a matrix with no zero eigenvalue is invertible. Symmetry alone is not enough: $\\begin{pmatrix}14&28\\\\28&56\\end{pmatrix}$ is symmetric and has no inverse. A sum of an invertible matrix and a singular one can be singular (for example $\\mathbf{I}$ plus the singular matrix $-\\mathbf{I}$ is the zero matrix), so that rule is false, and the columns of $\\mathbf{X}$ are not changed at all.'
+  },
+  {
+    q: 'The plain least-squares weights for an orthonormal design are $z=(2.5,0.4)$. What does lasso with $\\tfrac12\\lVert\\mathbf{y}-\\mathbf{X}\\mathbf{w}\\rVert^2+\\lambda\\lVert\\mathbf{w}\\rVert_1$ and $\\lambda=1$ give?',
+    options: ['$(1.5,\\;0)$', '$(1.25,\\;0.2)$', '$(1.5,\\;-0.6)$', '$(2.5,\\;0.4)$'],
+    answer: 0,
+    explain: 'Soft-thresholding subtracts $\\lambda=1$ from the size: $2.5$ becomes $1.5$, and $0.4$ is smaller than $1$ so it becomes exactly $0$. The pair $(1.25,0.2)$ is what ridge gives, $z/(1+\\lambda)$ for each weight. The pair $(1.5,-0.6)$ subtracts $1$ without stopping at $0$, flipping the sign of the small weight. The unchanged pair would be the case $\\lambda=0$.'
+  },
+  {
+    q: 'A feature is converted from metres to millimetres (every value is $1000$ times larger). With the same $\\lambda$ in ridge regression, what happens to its penalty?',
+    options: ['Its fitted weight is about $1000$ times smaller, so the penalty shrinks it much less in relative terms', 'Nothing: ridge is not affected by the units of a feature', 'Its weight is shrunk much more, because the feature’s values are larger', 'Ridge refuses to fit, because the features no longer have the same length'],
+    answer: 0,
+    explain: 'The model needs a $1000$ times smaller weight to make the same prediction, and the penalty on a tiny weight is tiny, so the fit is hardly shrunk (the cell above shows the kept fraction going from $0.481$ to $1.0000$). The result does depend on units, which is why features are standardized first (P3.A11). Larger feature values mean a smaller weight, not a larger one, and the fit does not fail.'
+  },
+  {
+    q: 'You have $N=50$ examples and want the lasso loss $\\tfrac12\\lVert\\mathbf{y}-\\mathbf{X}\\mathbf{w}\\rVert^2+\\lambda\\lVert\\mathbf{w}\\rVert_1$ with $\\lambda=10$ from scikit-learn’s `Lasso`. Which `alpha` do you pass?',
+    options: ['$0.2$, because `Lasso` divides the squared error by $2N$ and so $\\alpha=\\lambda/N$', '$10$, because `alpha` is the same as $\\lambda$', '$500$, because the penalty is multiplied by $N$', '$0.1$, because $\\alpha=\\lambda/(2N)$'],
+    answer: 0,
+    explain: 'scikit-learn minimizes $\\tfrac{1}{2N}\\lVert\\mathbf{y}-\\mathbf{X}\\mathbf{w}\\rVert^2+\\alpha\\lVert\\mathbf{w}\\rVert_1$. Multiplying by $N$ gives $\\tfrac12\\lVert\\cdot\\rVert^2+N\\alpha\\lVert\\mathbf{w}\\rVert_1$, so $\\lambda=N\\alpha$ and $\\alpha=10/50=0.2$. Passing $10$ would be a penalty $50$ times too strong. The values $500$ and $0.1$ come from multiplying where one should divide, or from dividing by the extra $2$ that is already cancelled by the $\\tfrac12$.'
+  },
+]} />
+
+## Exercises
+
+1. Minimize $(w-4)^2+\lambda w^2$ for $\lambda=3$. What is $w$, and what fraction of $4$ is it? <Answer>$w=4/(1+3)=1$, a quarter of the unpenalized weight $4$. In general $w=z/(1+\lambda)$.</Answer>
+2. Soft-threshold $z=(3,-0.5,1.2)$ with $\lambda=1$. <Answer>$(2,0,0.2)$: subtract $1$ from the size of $3$ and $1.2$, and $0.5$ is below $1$ so it becomes $0$.</Answer>
+3. Weight decay: with $\eta=0.1$, $\lambda=0.5$ and a loss gradient of $0$, what is a weight of $2$ after one step and after ten steps? <Answer>Each step multiplies by $1-\eta\lambda=0.95$. After one step $1.9$, after ten steps $2\cdot0.95^{10}=1.197$.</Answer>
+4. A lasso problem has $\mathbf{X}^\top\mathbf{y}=(40,-15,5)$. For which $\lambda$ are all weights exactly $0$? <Answer>For $\lambda\ge\max_j|\mathbf{x}_j^\top\mathbf{y}|=40$ (in the $\tfrac12$ form of this lesson). Below $40$ the solution is not all zeros.</Answer>
+5. Five targets $y=(9,10,11,10,10)$ are fitted by a constant $b$ with the penalty $\lambda b^2$ on the bias. Find $b$ for $\lambda=5$ and say what is wrong with it. <Answer>$b=\sum y/(N+\lambda)=50/10=5$, half the mean $10$, so every prediction is off by about $5$ with no benefit. The bias is left out of the penalty.</Answer>
+6. Show that the one-weight ridge problem $(w-3)^2+\alpha w^2$ with $\alpha=0.5$ has the same answer as minimizing $(w-3)^2$ under $|w|\le2$, and find the constraint’s multiplier. <Answer>The penalty answer is $3/1.5=2$. The unconstrained best $3$ is outside $|w|\le2$, so the constraint is active at $w=2$, with multiplier $\mu=(3-2)/2=0.5=\alpha$ (the recipe of P1.F7).</Answer>
+
+**Next:** P3.A7 turns the same penalties to classification with logistic regression, P3.A11 covers feature scaling and data leakage, and P4.17 returns to weight decay inside neural networks.
