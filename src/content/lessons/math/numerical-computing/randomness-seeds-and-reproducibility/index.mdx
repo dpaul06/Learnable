@@ -1,0 +1,434 @@
+---
+id: P1.G3
+title: Randomness, seeds and reproducibility
+description: Computers make random-looking numbers with a formula and a starting number, the seed. Learn how that works, how to repeat a run exactly, why GPU runs can still differ, and why the spread between seeds is real information.
+minutes: 40
+difficulty: 1
+prerequisites: [P1.D9, P1.D12]
+whyItMatters:
+  summary: "Almost every step of training uses random numbers, so the same code gives different results unless you control them. Seeds let you repeat an experiment exactly, and the spread across seeds tells you which differences between models are real."
+  uses:
+    - text: "Mini-batch gradient descent shuffles the data and draws batches at random. With a recorded seed you can replay the same sequence of batches to find a bug."
+      lesson: P1.F4
+    - text: "Weights start as random numbers, so two runs of the same network start at different points of the loss landscape and can end at different accuracies."
+      lesson: P4.12
+    - text: "A claim like “model B beats model A” needs several seeds each, reported as a mean and a spread, and not one lucky run."
+      lesson: P1.D13
+    - text: "A language model picks its next token by drawing a random number, so the same prompt can give different text, and a fixed seed makes the draw repeatable."
+      lesson: P10.A5
+objectives:
+  - Explain what a pseudo-random number generator is, run a small one by hand, and say what a period is and how a weak generator shows its weakness
+  - State what a seed does and does not guarantee, and create and pass around a NumPy generator object instead of using hidden global state
+  - Give independent random streams to parallel workers without copying one generator or adding 1 to a seed
+  - List where randomness enters machine-learning training and what to seed and record to repeat a run
+  - Explain why a seeded GPU run can still change (floating-point addition order, cuDNN choices) and what the fixes cost
+  - Report results over several seeds as a mean and a spread
+summary:
+  - "A pseudo-random number generator (PRNG) is a deterministic rule: a state goes in, a number and the next state come out. The seed sets the first state, so the same seed gives the same sequence and a new seed gives a new one."
+  - "A tiny generator, $x_{n+1}=(5x_n+3)\\bmod 16$ from $7$, runs $7,6,1,8,11,10,5,\\dots$ and repeats after 16 steps (its period). Weak generators show patterns: its lowest bit alternates $1,0,1,0$."
+  - "NumPy's `np.random.default_rng(seed)` makes a generator object (PCG64 by default). Python's `random` and the legacy `np.random.seed` use the Mersenne Twister and hidden global state. Prefer an explicit generator that you pass to the code that needs it."
+  - "The same seed repeats a run only with the same library version, platform and sequence of calls. Copies of one generator give identical streams, so give parallel workers streams made with `SeedSequence.spawn` (or `rng.spawn`), and never `seed + worker_id`."
+  - "Randomness in ML: initial weights, shuffling and mini-batches, dropout, data augmentation, train and validation splits, bagging, hyperparameter search and sampling tokens from a language model. Seed each library you use and record versions and settings."
+  - "GPU runs can differ even with a seed: floating-point addition is not associative, parallel sums add in an order that can change between runs, and cuDNN may pick different algorithms. PyTorch has switches for deterministic algorithms, which are often slower."
+  - "Different seeds give different results. That spread is real information: run several seeds, report the mean and the spread, and never pick the seed that gives the answer you like."
+reviewed: 2026-12-01
+---
+import SeedReplayBox from '../../../../../widgets/numerical/SeedReplayBox.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+You train a small classifier twice with the same code. The first run reaches $0.8155$ accuracy on a test set of 2000 examples. The second reaches $0.7955$. Nothing is broken. The only difference is the **seed**, the number that sets the random choices inside the run: the starting weights and the order in which the examples are visited. (The code cell at the end of this lesson makes exactly these two runs.)
+
+Randomness is everywhere in machine learning, and it creates two opposite problems. You want to **repeat** a run exactly, to find a bug or to check a claim. And you want to know whether a difference between two models is **real**, or only the luck of one run. Seeds help with both, and this lesson shows what they do and where they stop.
+
+## What “random” means for a computer
+
+A computer follows instructions, and the same instructions on the same input give the same output. It cannot throw dice. What it can do is run a **pseudo-random number generator** (PRNG): a rule that takes a number called the **state** and produces the next state and an output number. The outputs look like independent draws, although they come from a formula. P1.D9 introduced this; here we open the box.
+
+The starting state is the **seed**. Everything after it is fixed. Think of a recipe that turns one number into a long scrambled list: give the recipe the same starting number and you get the same list, give it another and you get a different list. The picture breaks in one place: a good recipe does not scramble by hand-picked tricks, it is built so that the list passes many statistical tests for randomness.
+
+## A generator you can run by hand
+
+The simplest classic rule is the **linear congruential generator** (LCG). Take the remainder after division ($\bmod$) of a linear function of the state:
+
+$$
+\begin{aligned}
+x_{n+1}&=(a\,x_n+c)\bmod m,\\
+u_n&=\frac{x_n}{m}.
+\end{aligned}
+$$
+
+Here $u_n$ is the output, a number in $[0,1)$. Choose $a=5$, $c=3$, $m=16$ and the seed $x_0=7$. Then
+
+- $x_1=(5\cdot7+3)\bmod16=38\bmod16=6$,
+- $x_2=(5\cdot6+3)\bmod16=33\bmod16=1$,
+- $x_3=(5\cdot1+3)\bmod16=8$,
+- $x_4=(5\cdot8+3)\bmod16=43\bmod16=11$.
+
+Carrying on gives $7,6,1,8,11,10,5,12$, then $15,14,9,0,3,2,13,4$ and then $7$ again. The outputs are $7/16=0.4375$, $6/16=0.375$, $1/16=0.0625$, and so on. Every number from $0$ to $15$ appears exactly once, and then the whole list repeats. The length of the cycle before it repeats is the **period**: here $16$. Start from $x_0=3$ instead and you land inside the same cycle, at another place: $3,2,13,4,7,\dots$.
+
+<KeyIdea>
+A PRNG is a deterministic rule. The state decides the next number and the next state, so the seed decides the whole sequence. Because the state can only take finitely many values, every PRNG eventually repeats: its period is how long it takes.
+</KeyIdea>
+
+This toy generator is also a good example of how a generator can be **weak**.
+
+- **A short period.** With $m=16$ only 16 numbers come out before the cycle repeats. A real generator needs a period far larger than the number of draws a program will make.
+- **Patterns in the low bits.** The lowest bit of the output alternates $1,0,1,0,\dots$, so the numbers are odd, even, odd, even. Anyone using “is the number odd?” as a coin flip would get a perfectly regular pattern.
+- **A bad choice of constants.** With $a=4$, $c=2$, $m=16$ and $x_0=1$ the sequence is $1,6,10,10,10,\dots$: it gets stuck at $10$ for ever.
+- **Hidden structure in a large LCG.** RANDU was a widely used LCG with $x_{n+1}=65539\,x_n\bmod 2^{31}$. Every output satisfies $x_{n+2}=6x_{n+1}-9x_n \pmod{2^{31}}$, so points built from consecutive triples fall on only 15 planes in 3D, according to the usual account of the generator (Marsaglia, 1968). The second code cell below checks the relation.
+
+Modern generators keep the state-in, number-out idea but use a much larger state and scramble the output. Two you will meet:
+
+- **PCG64**, the default of NumPy's `np.random.default_rng`, with a period of $2^{128}$ (NumPy documentation).
+- **The Mersenne Twister**, used by Python's `random` module (period $2^{19937}-1$, from the Python documentation) and by NumPy's older, legacy interface.
+
+A period of $2^{128}$ is about $3\times10^{38}$. A program that draws a billion numbers per second would not get through it in the age of the universe, so the period is never the practical limit for ML. The quality of the numbers and the care taken with seeds are.
+
+## The widget: run the program again
+
+Press **Run the program** several times with the seed on. Then switch to **Without a seed**. Each run draws five numbers and then shuffles six letters, which is a small version of “draw random numbers, then shuffle the data”.
+
+<Figure caption="A list of runs of the same small program. With a seed, every run starts from the same state, so it prints the same five numbers and the same shuffled letters, and a green tag says which earlier run it repeats. Without a seed, every run starts from a fresh random state and the rows differ. The tick box makes the program draw one extra number first. Number and letter rows come from a small generator for the browser (mulberry32), not from NumPy.">
+  <SeedReplayBox client:visible />
+</Figure>
+
+Things to try, all read from the widget's own generator:
+
+- **Seed 42, defaults.** The first run gives $0.601, 0.448, 0.852, 0.670, 0.175$ and the letters `EAFCBD`. Press **Run the program** again: the same row comes back, tagged as the same as run 1. That is what “reproducible” means.
+- **Change the seed to 7.** The numbers become $0.012, 0.062, 0.977, 0.699, 0.521$ and the letters `DEBAFC`. A different seed gives a different stream.
+- **Seed 42 with the extra draw.** The numbers become $0.448, 0.852, 0.670, 0.175, 0.527$: the same stream, shifted by one place, because one number was used up. The letters change to `CAFEDB`. The result depends on the **order of the calls**, and not only on the seed. Adding one random call at the start of a program changes everything after it.
+- **Without a seed.** Every row is different, and a repeated row would be a very unlikely coincidence, because the seed is a random 32-bit number.
+
+## What a seed promises, and what it does not
+
+A seed gives a **repeatable** sequence. It does not make the numbers less random in a statistical sense (P1.D9). Four conditions matter.
+
+- **Same seed, same code path.** The generator is only consistent if the program makes the same calls in the same order. In NumPy, calling `rng.random()` five times is not guaranteed to give the same numbers as `rng.random(5)`, according to the NumPy compatibility notes.
+- **Same library version and platform.** NumPy's documentation promises the same stream for the same seed on the same build of NumPy, in the same environment, on the same machine. Across versions the stream of a `Generator` may change. The legacy `RandomState` is frozen, which is its reason to exist. PyTorch's documentation says that fully reproducible results are not guaranteed across releases, individual commits or platforms.
+- **Different seeds, different streams.** Seeds $0$ and $1$ are unrelated in practice: NumPy mixes the seed thoroughly before it starts, so nearby seeds do not give similar streams.
+- **A seed is not a tuning knob.** Trying seeds until one gives the best number is a form of cheating that P1.D9 warned about and the last section returns to.
+
+## Use a generator object, not hidden global state
+
+There are two ways to ask NumPy for random numbers.
+
+```python
+rng = np.random.default_rng(0)   # preferred: an explicit generator object
+rng.random(3)
+
+np.random.seed(0)                # legacy: reseeds one hidden, global generator
+np.random.rand(3)
+```
+
+The first line creates a **generator object** (a PCG64 by default) that you own. You pass it to every function that needs randomness, and each object keeps its own state. The second way uses one global generator shared by the whole program, including any library you import. The NumPy documentation says that this global state means “results will change as the code changes”, and it describes the older `RandomState` interface as frozen legacy (a Mersenne Twister), kept for code that needs the old streams. For new code, NumPy points to `Generator`. Python's built-in `random` module also has one global Mersenne Twister, seeded with `random.seed(...)`.
+
+With an explicit generator, the data-order stream and the weight-initialization stream can be two separate objects. Then changing how many numbers one part draws does not shift the other part, which is the problem the extra-draw tick box above showed.
+
+## Many streams for many workers
+
+Training often runs in parallel: several data-loading workers, several experiments at once, several machines. Each needs its own random numbers, and they must not repeat each other.
+
+Two traps:
+
+- **Copying one generator.** A worker that starts with a copy of the same generator state draws exactly what its siblings draw. In the first code cell below, three copies of one generator each give $0.805, 0.808$: three identical “random” workers.
+- **Adding 1 to a seed.** Giving worker $i$ the seed `root_seed + i` is marked unsafe in the NumPy documentation: a run with another root seed gets overlapping sets of worker seeds, so two experiments that you meant to be independent share streams.
+
+The recommended tool is `SeedSequence.spawn`, or `rng.spawn(k)` (NumPy 1.25 or newer; `SeedSequence.spawn` also works on older versions), which makes $k$ child generators from one parent. NumPy's documentation says these children are independent with very high probability, and that you can spawn from a child again. The streams depend on the parent seed, so one root seed in your record still reproduces everything. Another option from the documentation is a list seed such as <code style="overflow-wrap:anywhere">default_rng([worker_id, root_seed])</code>.
+
+## True randomness, and why a PRNG is not for secrets
+
+Sometimes you want numbers nobody can predict, not even by knowing the algorithm. Operating systems collect unpredictable events from the hardware and make them available: in Python, `os.urandom` gives random bytes, and the `secrets` module is the tool for passwords and tokens. The Python documentation says that the generators in `random` should not be used for security purposes and points to `secrets`.
+
+Machine learning wants the opposite: numbers that are fast, statistically good, and **repeatable**. So training uses PRNGs, and you may use OS randomness once to pick a fresh seed when you do not care about repeating the run (record the seed it gave you).
+
+## Where randomness enters training
+
+| Where | What is random | Lesson |
+|---|---|---|
+| Weight initialization | The starting weights | P4.12 |
+| Shuffling, mini-batches | The order of the examples and which ones form a batch | P1.F4 |
+| Dropout | Which units are switched off at each step | P4.17 |
+| Data augmentation | Which flips, crops or colour changes are applied | P4.18 |
+| Train and validation splits | Which examples are held out | P3.A4 |
+| Bagging and random forests | The bootstrap samples of the data | P3.B4 |
+| Hyperparameter search | Which settings are tried | P4.23 |
+| Text generation | Which token is drawn from the model's probabilities | P10.A5 |
+
+Every row is a place where two runs can part. Mini-batch sampling is also the Monte Carlo estimate of the gradient in P1.F4.
+
+## How to repeat a run
+
+1. **Seed every source of randomness you use.** Python's `random`, NumPy, and the framework. In PyTorch, `torch.manual_seed(seed)` seeds the generators of all devices, CPU and CUDA. PyTorch's notes also show seeding Python's `random` and NumPy, because custom code can use them. A NumPy `Generator` object is not seeded by `np.random.seed`: seed it where you create it.
+2. **Pass generators explicitly** and keep separate ones for separate jobs (data order, initialization, augmentation).
+3. **Handle data-loader workers.** PyTorch's notes say to use `worker_init_fn` and a seeded `generator` for `DataLoader` so that the workers' randomness is reproducible.
+4. **Record what you need to replay the run.** The seed, the library versions, the hardware, and the settings. A seed without the version it was used with may not reproduce anything.
+5. **Save the seed with the result.** A result with no seed on record cannot be replayed.
+
+## Why a GPU run can still differ
+
+Suppose all the seeds are set and the program is identical. On a GPU the loss curve can still change between two runs. The cause is not the random-number generator.
+
+**Floating-point addition is not associative.** Computer numbers have limited precision (P1.G1), so each addition rounds. Adding the same numbers in a different order can round differently:
+
+```python
+(0.1 + 0.2) + 0.3    # 0.6000000000000001
+0.1 + (0.2 + 0.3)    # 0.6
+```
+
+The difference is tiny in one sum. A big sum has many roundings, and the third code cell shows that a million 32-bit numbers can give visibly different totals depending on the order and the method of adding.
+
+**Parallel sums choose their order at run time.** A GPU adds up a large array with thousands of threads, each making a partial sum that is then combined. If the combining order can change from run to run (for example when threads add into the same memory location), then the rounding changes too, and the result is not bit-for-bit repeatable. PyTorch's documentation lists operations that are nondeterministic on the GPU, and deterministic mode can raise an error for them. The thread explanation above is this lesson's own.
+
+**The library may choose differently.** NVIDIA's cuDNN library, which PyTorch uses for convolutions, has several algorithms for the same operation. PyTorch's notes say that setting <code style="overflow-wrap:anywhere">torch.backends.cudnn.benchmark = False</code> makes cuDNN choose its algorithm deterministically, possibly at reduced performance, while `True` may improve speed when you do not need the same results across runs. Even then, the selected algorithm may itself be nondeterministic unless <code style="overflow-wrap:anywhere">torch.backends.cudnn.deterministic = True</code> or <code style="overflow-wrap:anywhere">torch.use_deterministic_algorithms(True)</code> is set.
+
+**Small differences can grow.** A last-digit difference does not stay a last-digit difference through thousands of training steps. A study of neural-network training (Summers and Dinneen, 2021) reports that even a one-bit change in the initial parameters can lead to models that converge to very different values, so nondeterminism on the GPU has an effect similar to changing the seed.
+
+### The fix and its price
+
+<code style="overflow-wrap:anywhere">torch.use_deterministic_algorithms(True)</code> asks PyTorch to use deterministic algorithms where they exist and to raise an error for an operation that has none (with `warn_only=True` it warns instead). PyTorch's notes also say that deterministic operations are often slower, so the speed of a single run can drop. The trade-off is yours: turn determinism on while you debug or when you need an exact replay, and weigh the cost for long training runs. PyTorch also says results can differ between CPU and GPU even with the same seed.
+
+## Different seeds are information
+
+Go back to the two runs at the top. If the accuracy changes by two points between seeds, then a new method that gains one point on one seed has shown nothing yet. The right habit has four steps.
+
+1. **Run several seeds** (five or ten, more for small differences) with the same settings.
+2. **Report the mean and the spread**, for example the standard deviation $s$ or the range, as in P1.D12. The fourth code cell below runs five seeds: accuracies $0.8155, 0.7955, 0.8215$, $0.829$ and $0.837$, mean $0.8197$, sample standard deviation $0.0158$.
+3. **Compare methods over the same seeds** and use the interval ideas of P1.D13 before calling one better.
+4. **Never search for a lucky seed.** Over 30 seeds the same model scored between $0.7955$ and $0.837$. Setting the best seed of one method against the worst seed of another would show a gap of more than 4 points that comes from luck alone.
+
+Record the seed you used, say that you used several, and show the spread. Fixing a single seed for a paper is fine for repeating that exact number, and says nothing about whether the method works in general.
+
+<Depth>
+<Tab name="Intuition">
+
+A seed is the page number where you start reading a very long book of scrambled digits. Same page, same digits. Give each worker its own starting page, picked by mixing the root seed with the worker's number, so the passages almost surely never overlap (that is what spawning does). On a GPU, even with the same page, the arithmetic that uses the digits can be done in a different order, and a different order of additions gives a slightly different total.
+
+</Tab>
+<Tab name="Math">
+
+A PRNG is a map $s_{n+1}=T(s_n)$ on a finite set of states with an output function $u_n=g(s_n)$. Finite states mean that the sequence eventually enters a cycle, and the cycle length is the **period**. The LCG has $T(x)=(ax+c)\bmod m$ and period at most $m$. The Hull and Dobell theorem gives the condition for full period $m$: $c$ and $m$ share no prime factor, $a-1$ is divisible by every prime factor of $m$, and by 4 if $m$ is. For $a=5$, $c=3$, $m=16$ both hold, and the code cell confirms that all 16 values appear.
+
+Rounding: in floating point, $\mathrm{fl}(a+b)=(a+b)(1+\delta)$ with $\lvert\delta\rvert\le\varepsilon$, the machine epsilon (P1.G1). Each addition adds its own $\delta$, and a different order gives a different sequence of $\delta$ values, so $\mathrm{fl}\big((a+b)+c\big)\ne\mathrm{fl}\big(a+(b+c)\big)$ in general.
+
+</Tab>
+<Tab name="Code">
+
+```python
+import random
+import numpy as np
+import torch
+
+def set_seed(seed: int) -> np.random.Generator:
+    random.seed(seed)                      # Python's random module
+    np.random.seed(seed)                   # legacy global NumPy generator, in case a library uses it
+    torch.manual_seed(seed)                # CPU and all CUDA devices
+    return np.random.default_rng(seed)     # an explicit generator for your own code
+
+rng = set_seed(0)
+
+# To ask PyTorch for deterministic algorithms (an error is raised for an operation that has none):
+torch.use_deterministic_algorithms(True)
+torch.backends.cudnn.benchmark = False
+```
+
+The PyTorch lines are for your own machine or a Colab notebook, not for the in-browser cells of this page. For spawning streams in plain NumPy:
+
+```python
+children = np.random.default_rng(12345).spawn(4)   # four independent generators
+```
+
+</Tab>
+</Depth>
+
+<GoDeeper title="Counter-based generators and the order of calls">
+
+Some modern generators (for example Philox, which NumPy offers as a bit generator and which GPU random-number libraries also use) are built so that the number at position $k$ of a stream can be computed directly from the seed and $k$, without computing the earlier ones. That helps parallel code: each thread computes its own part of the stream, and the result does not depend on the order in which the threads run. It is one way to make randomness on a GPU reproducible even when the work is split differently.
+
+</GoDeeper>
+
+<GoDeeper title="Why a very long period is not enough">
+
+A period of $2^{128}$ says the sequence does not repeat soon, and nothing about whether it looks random. RANDU has a period of exactly $2^{29}$ for odd seeds and still fails because its outputs lie on a few planes. Real generators are tested with batteries of statistical tests, and their authors publish the results. For machine learning, the standard generators of NumPy and PyTorch are far more than good enough, and the practical risk comes from reusing streams, as in the section on workers.
+
+</GoDeeper>
+
+## Try it: same seed, same result
+
+The first cell shows the basic facts with NumPy: same seed, different seed, the order of calls, the legacy interface, spawning, and the copy trap.
+
+<CodeRunner client:visible title="Try it: seeds, generator objects and independent streams" code={`
+import copy
+import random
+import numpy as np
+
+a = np.random.default_rng(0).random(3)
+b = np.random.default_rng(0).random(3)
+c = np.random.default_rng(1).random(3)
+print("seed 0      :", np.round(a, 3))
+print("seed 0 again:", np.round(b, 3))
+print("seed 1      :", np.round(c, 3))
+print("same seed same numbers?", np.array_equal(a, b), "| seed 1 equal to seed 0?", np.array_equal(a, c))
+
+# One generator keeps going; the order of the calls matters
+rng = np.random.default_rng(0)
+print("first call, second call:", np.round(rng.random(3), 3), np.round(rng.random(3), 3))
+rng = np.random.default_rng(0)
+rng.random()                                  # one extra draw
+print("after one extra draw    :", np.round(rng.random(3), 3))
+
+# The legacy global interface and Python's random: other generators, other numbers
+np.random.seed(0)
+print("legacy np.random.seed(0):", np.round(np.random.rand(3), 3))
+random.seed(0)
+print("python random.seed(0)   :", [round(random.random(), 3) for _ in range(3)])
+
+# Parallel workers: copies are identical, spawned children are not
+parent = np.random.default_rng(5)
+copies = [copy.deepcopy(parent) for _ in range(3)]
+print("three copies :", [np.round(g.random(2), 3).tolist() for g in copies])
+kids = np.random.default_rng(12345).spawn(3)
+print("three spawned:", [np.round(g.random(2), 3).tolist() for g in kids])
+print("default generator:", type(np.random.default_rng(0).bit_generator).__name__)
+`} />
+
+With NumPy 2.2.1 the cell prints $0.637, 0.27, 0.041$ twice for seed $0$ and $0.512, 0.95, 0.144$ for seed $1$, the order-of-calls lines $0.017, 0.813, 0.913$ for the second call and $0.27, 0.041, 0.017$ after the extra draw, $0.549, 0.715, 0.603$ for the legacy seed $0$, $0.844, 0.758, 0.421$ for Python's `random`, three identical copies $0.805, 0.808$, and three different spawned pairs. If the browser's NumPy is another version, some of these values may differ; what stays true is that equal seeds give equal rows and the three copies give identical rows. **Challenge:** compare `default_rng(0).random(3)` with three separate calls of `rng.random()`. On the machine used for this lesson they match, although the NumPy documentation does not promise it. Why is it safer not to rely on that?
+
+The second cell runs the toy LCG, checks its period, shows the lowest-bit pattern, and checks the RANDU relation.
+
+<CodeRunner client:visible title="Try it: a linear congruential generator and its weaknesses" code={`
+def lcg(a, c, m, x, n):
+    out = [x]
+    for _ in range(n):
+        x = (a * x + c) % m
+        out.append(x)
+    return out
+
+seq = lcg(5, 3, 16, 7, 17)
+print("x_n         :", seq)
+print("all 16 values appear once in a cycle:", sorted(seq[:16]) == list(range(16)))
+print("lowest bit  :", [v % 2 for v in seq])
+print("outputs u   :", [v / 16 for v in seq[:4]])
+print("bad constants a=4, c=2:", lcg(4, 2, 16, 1, 9))
+
+# RANDU: x_(n+1) = 65539 x_n mod 2^31 satisfies x_(n+2) = 6 x_(n+1) - 9 x_n mod 2^31
+x, r = 1, []
+for _ in range(1000):
+    x = (65539 * x) % 2 ** 31
+    r.append(x)
+print("RANDU first values:", r[:3])
+print("relation holds for every step:", all((r[i + 2] - 6 * r[i + 1] + 9 * r[i]) % 2 ** 31 == 0 for i in range(998)))
+
+# Try: change the seed (the first value of lcg), or a to 3, and look at the cycle length.
+`} />
+
+The third cell shows that the order of adding changes the result.
+
+<CodeRunner client:visible title="Try it: adding the same numbers in a different order" code={`
+import numpy as np
+
+print((0.1 + 0.2) + 0.3, "versus", 0.1 + (0.2 + 0.3))
+print((1e16 + 1) - 1e16, "versus", (1e16 - 1e16) + 1)
+
+rng = np.random.default_rng(0)
+a = (rng.normal(size=1_000_000) * 1000).astype(np.float32)     # a million 32-bit numbers
+orders = {"as generated": a, "reversed": a[::-1], "shuffled": rng.permutation(a), "sorted": np.sort(a)}
+print("64-bit reference total:", round(float(np.sum(a.astype(np.float64))), 2))
+for name, v in orders.items():
+    print(f"{name:13s} np.sum: {np.sum(v):.2f}   one after another: {np.cumsum(v)[-1]:.2f}")
+`} />
+
+With NumPy 2.2.1 the first lines print $0.6000000000000001$ versus $0.6$ and $0.0$ versus $1.0$. The 64-bit reference is $998570.65$. `np.sum` gave $998570.69$, $998570.44$, $998570.75$ and $998514.50$ for the four orders, and adding one after another gave $998599.31$, $998528.94$, $998541.31$ and $1013485.38$. The exact digits can change with the NumPy version, but the totals are not all equal, and adding in sorted order one after another is far off. Floating-point details are in P1.G1.
+
+The fourth cell trains the tiny classifier of the hook with several seeds. The data are fixed, and only the starting weights and the order of the examples change with the seed.
+
+<CodeRunner client:visible title="Try it: the same model, different seeds" code={`
+import numpy as np
+
+drng = np.random.default_rng(123)                      # fixed data, made once
+def make(n):
+    y = drng.integers(0, 2, n)
+    X = drng.normal(size=(n, 2)) + np.where(y[:, None] == 1, 1.0, -1.0) * np.array([0.8, 0.5])
+    return X, y
+Xtr, ytr = make(30)
+Xte, yte = make(2000)
+
+def sigmoid(z):
+    return 1 / (1 + np.exp(-z))
+
+def train(seed, epochs=3, eta=1.0):
+    rng = np.random.default_rng(seed)                  # this seed controls the start and the order
+    w = rng.normal(scale=0.5, size=2)
+    b = 0.0
+    for _ in range(epochs):
+        for j in rng.permutation(len(ytr)):            # one example at a time, in a shuffled order
+            g = sigmoid(Xtr[j] @ w + b) - ytr[j]
+            w = w - eta * g * Xtr[j]
+            b = b - eta * g
+    return ((sigmoid(Xte @ w + b) > 0.5) == yte).mean()
+
+print("seed 0 twice:", train(0), train(0))
+accs = np.array([train(s) for s in range(5)])
+print("five seeds  :", accs)
+print(f"mean {accs.mean():.4f}, sample sd {accs.std(ddof=1):.4f}, range {accs.min()} to {accs.max()}")
+many = np.array([train(s) for s in range(30)])
+print(f"30 seeds    : mean {many.mean():.4f}, sd {many.std(ddof=1):.4f}, range {many.min()} to {many.max()}")
+`} />
+
+With NumPy 2.2.1 it prints $0.8155$ twice, then the five accuracies $0.8155, 0.7955, 0.8215$, $0.829$ and $0.837$ with mean $0.8197$ and sample standard deviation $0.0158$, and for 30 seeds a mean of $0.8226$, a standard deviation of $0.012$ and a range from $0.7955$ to $0.837$. A different NumPy version may give other digits. **Challenge:** change `epochs` to 30 and `eta` to 0.1. Does the spread across seeds grow or shrink?
+
+<Misconception>
+“Setting the seed makes the results correct, or at least the same everywhere.” A seed makes a run repeatable under conditions: the same library version, platform and sequence of calls, and on a GPU the deterministic settings. It says nothing about whether the result is good. And fixing one seed hides the run-to-run spread without removing it.
+</Misconception>
+
+<Misconception>
+“If I set `np.random.seed(0)`, everything in my program is seeded.” It seeds only the legacy global NumPy generator. A generator made with `np.random.default_rng()` is separate, and so are Python's `random` and the framework's generators, each of which needs its own seed.
+</Misconception>
+
+<Misconception>
+“Adding 1 to the seed for each worker gives independent streams.” NumPy's documentation marks `root_seed + worker_id` as unsafe because two runs with different root seeds then share worker seeds. Use `spawn`.
+</Misconception>
+
+<Quiz questions={[
+  {
+    q: 'A program calls `rng = np.random.default_rng(7)` and then draws numbers. Which statement is correct?',
+    options: ['Running it again on the same machine with the same NumPy version gives the same numbers, provided the sequence of calls is the same', 'The numbers are not statistically random, because they come from a formula', 'The same seed gives the same numbers on every NumPy version, for ever', 'A different seed gives the same numbers shifted by one place'],
+    answer: 0,
+    explain: 'A seed fixes the whole sequence, so a repeated run with the same library build and the same calls repeats it. Pseudo-random numbers pass statistical tests of randomness, so being made by a formula does not make them statistically poor. NumPy documents that a Generator stream may change between versions, and a different seed starts an unrelated stream, not a shifted copy.',
+  },
+  {
+    q: 'The generator $x_{n+1}=(5x_n+3)\\bmod16$ has $x_0=2$. What are $x_1$, $x_2$, $x_3$?',
+    options: ['$13$, $4$, $7$', '$13$, $5$, $12$', '$10$, $3$, $2$', '$13$, $13$, $13$'],
+    answer: 0,
+    explain: '$5\\cdot2+3=13$; $5\\cdot13+3=68$ and $68\\bmod16=4$; $5\\cdot4+3=23$ and $23\\bmod16=7$. The other triples come from forgetting the remainder step, or from using the wrong constants.',
+  },
+  {
+    q: 'Four data-loading workers each receive a copy of the same generator object. What happens?',
+    options: ['They draw identical numbers, so their augmentations are not independent', 'They draw four independent streams, because each worker has its own process', 'They draw the same numbers only if the seed is a multiple of 4', 'Each worker\'s stream is the previous worker\'s stream shifted by one place'],
+    answer: 0,
+    explain: 'A copy carries the same state, and the next number depends only on the state, so every copy produces the same sequence. Separate processes do not change that. The seed value does not matter, and there is no shifting between copies. The fix is to spawn children from one parent with `SeedSequence.spawn`.',
+  },
+  {
+    q: 'All seeds are set, the code is identical, and two GPU training runs still end with slightly different losses. Which explanation fits?',
+    options: ['Floating-point addition is not associative, and a parallel sum can add in an order that changes from run to run', 'The seed is ignored on a GPU, so the weights start differently', 'The GPU stores numbers as integers, which are rounded differently', 'Python\'s `random` module is not available on a GPU'],
+    answer: 0,
+    explain: 'Each addition rounds, so a different order of the same numbers can give a slightly different total, and parallel reductions or library algorithm choices can change the order between runs. The seed still sets the starting weights. GPUs use floating-point numbers for training, and Python code runs on the CPU in any case.',
+  },
+  {
+    q: 'A new method scores $0.84$ on seed 0 and the baseline scores $0.83$ on seed 0, and across seeds each method varies by about $0.02$. What is the best next step?',
+    options: ['Run both methods on several seeds and compare the means with their spreads', 'Report the method as better, since $0.84$ is above $0.83$', 'Search for the seed where the gap is largest and report that seed', 'Switch to the legacy `np.random.seed` so that the result is repeatable'],
+    answer: 0,
+    explain: 'A gap of $0.01$ is smaller than the seed-to-seed variation of $0.02$, so one seed cannot tell the methods apart. Several seeds with their mean and spread can. Picking the seed with the largest gap is cherry-picking, and the legacy interface does not change how large the variation is.',
+  },
+]} />
+
+## Exercises
+
+1. Run the generator $x_{n+1}=(5x_n+3)\bmod16$ from $x_0=2$ for three steps. <Answer>$x_1=13$, $x_2=(65+3)\bmod16=4$, $x_3=(20+3)\bmod16=7$. This is the same cycle as the one from $7$ in the lesson, entered at another place: $\dots,2,13,4,7,\dots$.</Answer>
+2. The generator $x_{n+1}=(4x_n+2)\bmod16$ starts at $x_0=1$. What happens, and what does it show? <Answer>It gives $1,6,10,10,10,\dots$, because $4\cdot10+2=42$ and $42\bmod16=10$. The sequence is stuck at one value, a period of 1: the constants matter, and a rule that looks random can be useless.</Answer>
+3. A generator uses a state of 32 bits and every state can occur. What is the largest possible period? <Answer>$2^{32}=4{,}294{,}967{,}296$, because the sequence must repeat once a state repeats. At a billion draws per second this is used up in about four seconds, which is why modern generators use far more state, such as the $2^{128}$ period of PCG64.</Answer>
+4. A teammate gives worker $i$ the seed `42 + i`. Another teammate runs the same job with root seed 43. What goes wrong, and what should be done? <Answer>Worker 1 of the first run (seed 43) and worker 0 of the second run (seed 43) have the same seed, so their streams are identical although the two experiments were meant to be independent. Use <code style="overflow-wrap:anywhere">np.random.default_rng(root_seed).spawn(k)</code> to make the worker generators.</Answer>
+5. Five seeds give accuracies $0.8155, 0.7955, 0.8215$, $0.829$ and $0.837$. Give the mean and the range. <Answer>The mean is $0.8197$ and the range is $0.7955$ to $0.837$, a width of $0.0415$. The standard deviation is $0.0158$. A difference between two methods smaller than about this spread needs more seeds or a proper interval (P1.D13) before it is believed.</Answer>
+6. In floating point, $(0.1+0.2)+0.3\ne0.1+(0.2+0.3)$. Name two reasons that this matters for a GPU run with all seeds set. <Answer>Parallel sums add partial results in an order that may change from run to run, so the roundings change and the total can differ in its last digits. Library algorithm choices (such as the cuDNN algorithm for a convolution) can also change the order of the arithmetic. Small differences can then grow over thousands of training steps.</Answer>
+7. Which would you use to generate a password reset token: `random.random()` or the `secrets` module? <Answer>The `secrets` module. The Python documentation says the generators of `random` should not be used for security, because their output is meant to be fast and repeatable, and not unpredictable to an attacker.</Answer>
+
+**Next:** P1.G4 counts how the cost of an algorithm grows with the size of its input. P1.D13 gives the tools to decide when a difference between seeds or models is real, and P1.F4 shows the random mini-batches that make gradient descent stochastic.
