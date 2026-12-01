@@ -1,0 +1,566 @@
+---
+id: P3.A11
+title: Features, scaling and data leakage
+description: Turn raw columns into numbers a model can use. Build a few features, rescale them with standardization, min–max or robust scaling, encode categories with one-hot codes, and learn the leaks (a feature built from the answer, preprocessing fitted on test rows, duplicates, groups and time) that make a test score too good to be true.
+minutes: 45
+difficulty: 2
+prerequisites: [P3.A1, P3.A2, P2.5, P1.D12]
+whyItMatters:
+  summary: "A model only sees the numbers you give it, so how you build, scale and encode them decides what it can learn, and one careless step can leak the answer into training and make a useless model look excellent."
+  uses:
+    - text: "k-nearest neighbors predicts from distances, so a feature measured in big numbers (dollars) drowns one measured in small numbers (years) unless the features are rescaled."
+      lesson: P3.B1
+    - text: "The penalty of ridge and lasso treats every weight alike, so it only means the same thing for every feature when the features are on a common scale."
+      lesson: P3.A6
+    - text: "Cross-validation and the final test only estimate real performance if every fitted step, scaling and encoding included, is learned inside each training fold."
+      lesson: P3.A4
+    - text: "A neural network trains faster with standardized inputs, and normalization layers repeat the same operation between layers."
+      lesson: P4.19
+objectives:
+  - Build simple features (ratios, logs of skewed values, interactions, parts of a date) and say which of them a model can and cannot find by itself
+  - Standardize, min–max scale and robust scale a column by hand, choose between them, and say when scaling matters (distance methods, gradient descent, penalties) and when it does not (trees)
+  - Encode categories with one-hot and ordinal codes, avoid the dummy trap, handle new categories and many categories, and say how target encoding leaks and how out-of-fold encoding fixes it
+  - Define data leakage, tell target leakage, contamination and time leakage apart, spot them, and prevent them by splitting first and fitting every learned step inside a pipeline
+summary:
+  - "A feature is one number about an example. Models do arithmetic, so text and categories must become numbers, and a feature must be something you will know at the moment you predict. A few standard moves: a ratio, the log of a right-skewed value, a product of two features, the parts of a date."
+  - "Scaling puts features on comparable sizes. Standardization is (x − mean) / std, min–max is (x − min) / (max − min), robust scaling is (x − median) / IQR. It matters for distances (k-NN), for gradient descent (a stretched bowl needs a tiny step), and for penalties (a weight is per unit of its feature). Trees do not care."
+  - "Fit the scaler on the training rows only and reuse the same numbers on validation, test and live data. With training mean 5 and std 2, a test value of 11 becomes 3, while statistics from train and test together would give 2.11."
+  - "One-hot encoding makes one 0/1 column per category. With an intercept, all the columns together add to the intercept column, so drop one (the dummy trap). Use ordinal codes only for categories with a real order. Plan for new categories at prediction time. Target encoding replaces a category by its mean label and leaks unless it is computed out of fold."
+  - "A leak is information that will not exist when the model is used, or test information that reaches training. Kinds: target leakage (a feature built from the outcome, like the Titanic boat column), contamination (preprocessing or feature selection on all rows, duplicates, one patient on both sides) and time leakage (the future reaches the past)."
+  - "Selecting the 10 best of 1000 noise features on all 100 rows and then splitting gave 0.788 test accuracy on coin-flip labels; selecting on the training rows gave 0.494. The cure is to split first and put every fitted step in a pipeline, so each training fold fits its own numbers."
+reviewed: 2026-12-02
+---
+import FeaturesScalingDistance from '../../../../../widgets/ml/FeaturesScalingDistance.svelte';
+import FeaturesLeakPuzzles from '../../../../../widgets/ml/FeaturesLeakPuzzles.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+A classmate shows a model that predicts who survived the Titanic with 97% accuracy on held-out passengers. A second model, built from the same passenger table, reaches 82%. Nothing is wrong with the arithmetic in either. One of them has been given something it should not have, and the other has not. By the end of this lesson you will know which kind of thing that is, and how to catch it before anyone is fooled.
+
+This lesson is about the step between a table of raw data and a model: turning columns into **features**, putting them on sensible scales, turning categories into numbers, and doing all of it without letting information leak from the data you will be judged on into the data you learn from. P3.A1 put “features” in the pipeline and said the split comes first. Here we see what goes on inside that Features box, and why the order matters.
+
+## What a feature is, and a few you can build
+
+A **feature** is one number about an example that the model is allowed to use. The feature vector $\mathbf{x}$ of P3.A1 is a list of them, and the data matrix $\mathbf{X}$ has one column per feature. Two rules decide whether a column is a good feature.
+
+1. **It must be a number.** A model does arithmetic. Text, colours and categories are turned into numbers first (the encodings below).
+2. **It must be known when you predict.** If the value would only exist after the outcome, it is not a feature but a leak (later in this lesson).
+
+Choosing and building features is **feature engineering**. Deep networks learn many features for themselves (Part 4), but with a table of columns, a few hand-made features often help more than a fancier model. Four standard moves:
+
+- **A ratio.** A house’s area and its number of rooms say little together; the area per room says how spacious the rooms are. A model that adds features, like linear regression (P3.A2), cannot divide them for you.
+- **A log for a right-skewed value.** Incomes in thousands, $20,\ 25,\ 30,\ 35,\ 40,\ 45,\ 50$ and one at $1000$, have mean $155.6$ and median $37.5$. On a $\log_{10}$ scale the seven ordinary values run from $1.30$ to $1.70$ and the large one becomes $3.00$. The jump from $50$ to $1000$ is $31.7$ times the jump from $20$ to $50$ in raw units ($950$ against $30$), and $3.3$ times on the log scale ($1.30$ against $0.40$). Equal steps now mean equal *factors*, which is how many quantities behave (P1.D12). The log needs positive values, so $\log(1+x)$ is common when zeros occur.
+- **An interaction.** The product $x_1x_2$ lets a linear model say “the effect of $x_1$ depends on $x_2$”, for example that an extra room is worth more in a large house. A weighted sum alone cannot say that.
+- **Parts of a date.** A timestamp such as 2026-12-02 14:30 is not a useful number by itself. Its parts are: month $12$, weekday Wednesday, hour $14$, weekend or not. Which parts help depends on the problem: sales depend on the weekday, electricity use on the hour.
+
+<GoDeeper title="Cyclic features: the hour that wraps around">
+
+Hour $23$ and hour $0$ are one hour apart, but as plain numbers they are $23$ apart. A common fix is to place the hour on a circle with two features, $\sin(2\pi h/24)$ and $\cos(2\pi h/24)$. Then hours $23$ and $0$ are $0.26$ apart (straight-line distance), and hours $0$ and $12$ are $2.0$ apart, the full diameter. The same trick suits weekdays, months and wind direction. Tree models (P3.B3) can often manage with the plain number, because they cut it into ranges.
+
+</GoDeeper>
+
+Engineered features follow the same rules as any other: compute them from information available at prediction time, and if building one needs a number learned from data (an average, a vocabulary), learn it from the training rows only. The titles hidden in the Titanic names (“Mr”, “Miss”, “Master”) are a feature of this kind, extracted in an exercise of P2.5.
+
+## Scaling
+
+### Why scale: three reasons
+
+Features come in different units. Age is in tens, income in tens of thousands. Many methods quietly assume the numbers are comparable, and three of them break in a way you can compute.
+
+**Distances.** In P1.B4 Alice is 25 and earns 50 000, Bob is 60 and earns 50 500, and Carol is 26 and earns 60 000. The Euclidean distances from Alice are $501.2$ to Bob and $10\,000.0$ to Carol. A 35-year age gap hardly registers beside a 500-dollar income gap, only because dollars are bigger numbers than years. After rescaling both features to similar ranges the distances become $0.700$ and $0.102$, and Carol, a year older than Alice, is the near neighbour. Any method built on distance (k-NN in P3.B1, k-means in P3.C1) has this problem, and so does PCA (P3.C3), which looks for the directions of most variance and finds them in whichever feature has the biggest numbers.
+
+**Gradient descent.** A feature with big values makes the loss change fast when its weight moves, so the loss bowl is steep in that direction and flat in the others (P1.C5, P1.F3). The step size must be small enough for the steep direction, so the flat directions crawl. In the first cell of *Try it* two features, a house area (50 to 150) and a room count (1 to 5), give a loss bowl whose curvatures along its three main directions (the Hessian eigenvalues of P1.C8; the third direction is the bias) are $0.094$, $4.38$ and $23\,452$. The largest stable step is $\eta<8.5\times10^{-5}$, and at $\eta=0.00008$ it takes $9506$ steps to get within 1% of the best loss. After standardizing both features the three curvatures are $1.90$, $2.00$ and $2.10$, a nearly round bowl, the limit is $\eta<0.95$, and $\eta=0.5$ takes $2$ steps. (P3.A2 saw the same effect from only centring $x$.) Standardizing cannot remove correlation between features, which still tilts the bowl. Features built as powers of $x$ (P3.A3) differ a lot in size and are strongly correlated, so centre and scale $x$ before building the powers.
+
+**Penalties.** A weight is “per unit of its feature”: the same relation gives a weight $1000$ times larger for a length in metres than in millimetres. A penalty such as ridge’s $\lambda\sum w^2$ (P3.A6) cannot tell the two apart, so it punishes the metre feature far more. In the same cell, with $\lambda=1$ on made-up data, the ridge slope per metre is $1.477$ when the feature is in metres and $3.014$ (the unpenalized least-squares value) when it is in millimetres. One $\lambda$ only means one thing when the features share a scale.
+
+### See it: who is nearest?
+
+The widget has five known people (the training rows) and a new person, Alice. Choose how the two features are scaled and see who is nearest. Alice is transformed with numbers learned from the five training rows only, which is the rule of the next sections.
+
+<Figure caption="Age and income for five training people and a new person, Alice (age 25, income 50 000). Four buttons choose the scaling: raw, standardized, min–max or robust. The scaled coordinates of each person and the distance from Alice are shown as numbers and bars, and the nearest person is marked with the word “nearest” and a green border. In the raw numbers Bob (60, 50 500) is the nearest, 501.2 away, because 500 dollars outweigh 35 years. With any of the three scalers, Carol (26, 60 000) is the nearest.">
+  <FeaturesScalingDistance client:visible />
+</Figure>
+
+### Three scalers
+
+Each scaler learns two numbers per feature from the training rows and then applies them as $(x-\text{centre})/\text{scale}$.
+
+- **Standardization** (the $z$-score of P1.D12): $z=\dfrac{x-\mu}{\sigma}$, with $\mu$ the training mean and $\sigma$ the training standard deviation. The result has mean $0$ and standard deviation $1$ on the training rows.
+- **Min–max scaling:** $\dfrac{x-x_{\min}}{x_{\max}-x_{\min}}$. The training rows land in $[0,1]$.
+- **Robust scaling:** $\dfrac{x-\text{median}}{Q_3-Q_1}$, the median and the interquartile range (P1.D12).
+
+On the training column $2,\ 4,\ 4,\ 4,\ 5,\ 5,\ 7,\ 9$ the mean is $5$, the deviations are $-3,\ -1,\ -1,\ -1,\ 0,\ 0,\ 2,\ 4$ and the squares add to $32$, so the variance is $32/8=4$ and $\sigma=2$. Standardized, the column is $-1.5$, then $-0.5$ three times, then $0$ twice, then $1$ and $2$. Min–max uses $x_{\min}=2$ and range $7$. Robust uses median $4.5$ and quartiles $4$ and $5.5$ (NumPy’s default rule; other tools differ slightly), so the IQR is $1.5$.
+
+Which one? Use **standardization** as the default, especially for methods that assume features are roughly centred (linear models, neural networks, PCA). Use **min–max** when a bounded range is natural, such as pixel values from 0 to 255, and the data has no extreme values. A single outlier sets the maximum and squeezes the rest: for P1.D12’s values $2,\ 3,\ 3,\ 5,\ 7,\ 8,\ 30$ the six ordinary values land between $0$ and $0.21$. Use **robust** scaling when outliers are present, because the median and IQR hardly move for them: in the same data the robust value of $2$ is $-0.67$ and that of $30$ is $5.56$, so the ordinary values keep their spread and the outlier stays visibly far away. None of them changes the *shape* of a distribution, so a skewed feature stays skewed; take the log first if you want that fixed.
+
+A word on names: “normalization” is used loosely. It can mean min–max scaling, standardization, or (in scikit-learn’s `Normalizer`) rescaling each *row* to length 1. Batch and layer normalization in neural networks (P4.19) standardize activations. When you read the word, check the formula.
+
+### When scaling does not matter
+
+- **Decision trees and forests** (P3.B3) ask whether a feature is above or below a threshold. Rescaling a feature moves the thresholds with it and leaves the order of the examples alone, so the splits and the tree are essentially unchanged.
+- **Plain linear regression** gives the same fitted predictions on rescaled features, because the weights absorb the units (P3.A2). Only the numbers in the weights change. With a penalty, as above, the scale does matter.
+- **A 0/1 column** from one-hot encoding is already on a small, comparable scale; scaling it is optional.
+
+<GoDeeper title="Sparse data, constant columns and the n versus n minus 1 choice">
+
+Subtracting a mean turns the many zeros of a sparse matrix (for example word counts) into non-zeros and can make it huge. For sparse data, divide by the scale and skip the centring (in scikit-learn, set `with_mean=False`, or use `MaxAbsScaler`). A **constant column** has standard deviation $0$, so $z$ would be $0/0$; scikit-learn leaves its scale at $1$ and the column becomes all zeros, and in NumPy you add a tiny `eps` to the divisor (P2.3). NumPy’s `std` and scikit-learn’s scalers divide by $n$, while many statistics tools divide by $n-1$ (as P1.D12 does), so state which one you use.
+
+</GoDeeper>
+
+## Fit on the training data only
+
+A scaler has two jobs. **Fit** learns numbers from data (the mean and standard deviation). **Transform** applies them. The rule:
+
+> Fit on the training rows. Transform the training, validation, test and live rows with those same numbers.
+
+Take the training column above, with mean $5$ and $\sigma=2$, and two test values, $3$ and $11$. Transformed with the training numbers they become $-1$ and $3$. Min–max gives $0.143$ and $1.286$. The second is outside $[0,1]$, and that is fine: it only says the value is above anything seen in training. Robust scaling gives $-1$ and $4.33$.
+
+Now the tempting mistake: compute the mean and standard deviation of train and test together. They become $5.4$ and $2.65$, and the test values become $-0.90$ and $2.11$. The test rows have helped decide how the training rows are scaled, so some information about the test set has leaked into training. For a scaler this particular leak is usually small. The habit matters, because the same slip with feature selection, imputation or target encoding can be large, as we will see.
+
+Two consequences follow. Scaled test data will *not* have exactly mean $0$ and standard deviation $1$, and they should not. (In the Titanic pipeline below, the scaled test ages have a mean of $-0.03$, not $0$.) And the numbers must travel with the model: at prediction time a new passenger is scaled with the training mean and standard deviation, not with her own batch’s.
+
+## Encoding categories
+
+A model needs numbers, so a category such as the Titanic port of embarkation (S, C or Q) must be encoded. There are two kinds of category: **nominal** (no order: port, colour, country) and **ordinal** (a real order: small, medium, large).
+
+### One-hot encoding
+
+One-hot encoding makes one 0/1 column per category. A passenger who embarked at S becomes $(\text{C},\text{Q},\text{S})=(0,0,1)$, one from C becomes $(1,0,0)$. Exactly one column is $1$ in each row, which makes no category look bigger or closer to another. `pd.get_dummies` in P2.5 did this.
+
+**The dummy trap.** With a bias (an intercept column of ones, P3.A2), the one-hot columns add to $1$ in every row, so together they equal the intercept column. That is a copied feature: $\mathbf{X}^\top\mathbf{X}$ is singular and the weights are not unique. For $K$ categories plus an intercept there are $K+1$ columns of rank $K$. In the first cell of *Try it*, an intercept and 3 port columns give 4 columns of rank 3, and dropping one port column gives 3 columns of rank 3. The fix is to drop one category (`drop_first=True` in pandas, `drop="first"` in scikit-learn); that category becomes the baseline that the intercept describes, and each remaining weight is the difference from it. A penalized model (P3.A6) or a tree does not need this, since the penalty picks one solution.
+
+### Ordinal codes
+
+For an ordered category, integer codes keep the order: small, medium, large become $1,\ 2,\ 3$. This is only right if the steps are roughly equal, since the codes claim that large is as far above medium as medium is above small. Do not use integer codes for nominal categories. Coding S, C, Q as $0,\ 1,\ 2$ says that C is between S and Q and that Q is twice as far from S as C is, which k-NN or a linear model would then believe.
+
+### New categories at prediction time
+
+The test or live data can hold a category the training data never had, such as a port “X”. A default scikit-learn `OneHotEncoder` raises an error. Two common choices are `handle_unknown="ignore"`, which encodes the unseen category as all zeros, and grouping rare categories into one “other” column (the options `min_frequency` and `infrequent_if_exist`). Beware of a clash: with `drop="first"`, the dropped category is also all zeros, so it cannot be told from an unseen one (the second static block below shows this).
+
+### Many categories
+
+A zip code or a user ID can have thousands of values. One column each is wasteful and most columns are rarely $1$. Options, from simplest:
+
+- **Group the rare ones** into “other” and keep the common ones.
+- **Target encoding:** replace each category by the mean of the label among the training rows in that category (with some shrinking towards the overall mean for small categories). It gives one dense column, and it **leaks**: each training row’s own label is part of its category’s mean. In the extreme, if every row has its own ID, the encoding of a row is its own label. In the third cell of *Try it*, 200 rows with their own ID and coin-flip labels give a correlation of $1.0$ between the naive encoding and the label, a perfect feature for nothing. The fix is **out-of-fold** encoding: split the training rows into folds, and encode each fold with the means computed from the other folds, so no row sees its own label. For the unseen IDs the encoding falls back to the overall mean of the other folds, which is the honest answer, since the label carries no information about a random ID. scikit-learn’s `TargetEncoder` does this inside `fit_transform` (see the static block below).
+- **Learned embeddings** (P4.21) give each category a short vector learned during training, the usual choice for very large vocabularies. A **hashing** trick, which maps each category to one of a fixed number of columns, is a cheaper alternative.
+
+### Missing values, briefly
+
+P2.5 covers the choices: drop the row or column, fill, or fill and add a “was missing” flag. The new point here is the order. A fill value (the median, the most common category) is a number learned from data, so compute it on the training rows and reuse it, exactly like a scaler. P2.5’s training median age was $28.25$, and the test rows’ own median would have been $27.0$. Some tree libraries accept missing values directly (P3.B5).
+
+## Data leakage
+
+### The rule
+
+**Data leakage** is information in the training or evaluation process that will not be available when the model is used, or information from the test data that reaches the training. Either way the test score overstates what you will get in practice. One question catches most cases: *at the moment of prediction, will this value exist, and is it made without looking at the answer or at the test rows?*
+
+Three kinds are worth naming. The puzzles below use these labels.
+
+- **Target leakage:** a feature built from the outcome or from its consequences.
+- **Contamination:** test information reaches training (also called train–test leakage).
+- **Time leakage:** the future reaches the past.
+
+### Target leakage
+
+P2.5 found two columns in the Titanic file that should not be features. Passengers with a lifeboat number in `boat` survived $98.1\%$ of the time ($486$ passengers) and those without $2.8\%$ ($823$ passengers), because the column records the boat that survivors left in. All $121$ passengers with a `body` number died. Both record what happened *after* the outcome.
+
+What does that do to a model? In the static scikit-learn block below, one logistic regression with seven honest columns scores $0.817$ on 328 held-out passengers. Add a single column saying whether `boat` is filled in, and the same model scores $0.973$. That is the gap between the two classmates at the start of this lesson. The second number is useless for the real question, because before the event there is no boat.
+
+The same pattern appears in business data: the number of collection calls made after a loan went overdue, a “cancellation processed” flag in data used to predict who will cancel a subscription, a file name that was assigned after the images were sorted by class. A small simulation (the fourth cell of *Try it*, made-up data) has three weak real features and a “refund” column that equals the label $97\%$ of the time. Without the refund column, test accuracy is $0.614$. With it, $0.976$. If the refund is unknown when the prediction is made and is filled with $0$, the accuracy is $0.477$, no better than a coin flip.
+
+### Contamination
+
+Here no feature is a copy of the answer. Instead, test information slips into what the model learns.
+
+- **Preprocessing fitted on all rows.** A scaler, an imputer, a PCA or a vocabulary fitted before the split. Usually small for a scaler, as above.
+- **Feature selection on all rows.** The big one. Take $100$ rows and $1000$ features of pure noise, with coin-flip labels, so nothing can be learned and honest accuracy is $50\%$. Pick the $10$ features most related to the label using all $100$ rows, then split into 60 training and 40 test rows and fit a nearest-centroid classifier (it gives each test row the class whose training rows have the closer average). Averaged over 200 repetitions, the test accuracy is $0.788$. With the features chosen on the 60 training rows only, it is $0.494$. With so many features and so few rows, some look related to the labels by chance, and including the test rows in the choice makes the test rows agree with them.
+- **Duplicates across the split.** If the same row appears in both training and test sets, the model is graded on something it has memorized. The test set also counts fewer independent examples than it seems: if $1000$ test rows are $100$ different rows copied ten times, then at an accuracy of $0.8$ the true standard error is $0.040$, not the $0.0126$ the formula gives (P1.D13).
+- **Group leakage.** Several rows come from the same source: photos of one patient, sentences of one author, readings from one machine. A random split puts the same source on both sides, and the model can learn to recognize the source instead of the concept. Keep each group on one side (group splits, P3.A4).
+- **Time leakage.** Data that arrive in time order, such as sales by week, should be split by time: train on the past, test on the future. A random split lets the model train on weeks that sit on both sides of a test week, which the real forecast never has. The same slip happens inside a feature, for example a “7-day average” that includes the following days.
+
+<GoDeeper title="Other places where learned steps leak">
+
+Anything that learns from data before the split counts: oversampling the rare class before splitting (P3.A10), a PCA or an embedding fitted on all rows (P3.C3), imputing with a model trained on all rows, or choosing a threshold or a hyperparameter by looking at the test score (P3.A4, P4.23). Many of these look harmless because no label is visible, yet they still let the test rows shape the model. The test is an honest estimate only if it is used once, at the end.
+
+</GoDeeper>
+
+### Spot the leak
+
+Eight short scenarios. Pick the best description, and read the explanation. Each answer follows from the rule above: will the value exist at prediction time, and did test information shape the model?
+
+<Figure caption="Eight scenarios, each with four possible answers: no leak, target leak, contamination, or time leak. After you choose, the answer locks, the right option is marked with a tick and the wrong one you chose with a cross, and a short explanation appears. Numbered buttons jump between scenarios and show which were answered correctly. The page keeps a running score, and Start over clears it.">
+  <FeaturesLeakPuzzles client:visible />
+</Figure>
+
+### Spotting a leak in your own project
+
+A leak rarely announces itself. Habits that catch it:
+
+1. **Be suspicious of a result that is too good.** Compare with a simple baseline and with what is believable for the problem. A jump from $0.82$ to $0.97$ from one new column deserves a question.
+2. **Look at which feature carries the model.** In the refund simulation the fitted weight on the refund column is $0.905$, against $0.007$ to $0.026$ for the three real features (printed by the fourth cell of *Try it*). One feature that dominates is worth an explanation.
+3. **Write down, for each feature, when it is known and how it is made.** A table with a “known at prediction time?” column is boring and effective.
+4. **Check the split:** count duplicate rows and see whether any ID, patient or user appears on both sides.
+5. **Shuffle the labels** and run the whole procedure. An honest pipeline then scores near chance. The selection example above is exactly this: its labels are coin flips, and the leaky procedure still scores $0.788$.
+6. **Watch the live result.** A model that was brilliant in testing and poor in use is the classic symptom (monitoring is P12.5).
+
+### The fix: split first, then use a pipeline
+
+Split the data **before** any step that learns from it. Then put every learned step (imputer, scaler, encoder, feature selection) together with the model in a **pipeline**, so that calling `fit` on the training rows fits all of them on those rows alone, and calling `predict` applies the stored numbers to new rows. In cross-validation (P3.A4), the pipeline is refitted inside every fold, so each fold’s scaler and encoder see only that fold’s training part. For grouped or time-ordered data use a group split or a split by time. The code block below does all of this for the Titanic table.
+
+## Where the pieces go in scikit-learn
+
+The following blocks are static, because scikit-learn is not available in the in-browser runner. Their output is from a local run (scikit-learn 1.8.0, with the Titanic file of P2.5). Everything runnable on this page uses only NumPy.
+
+```python
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+df = pd.read_csv("titanic.csv")
+df["pclass"] = df["pclass"].astype(str)        # a category, not a number
+df["boat_given"] = df["boat"].notna().astype(int).astype(str)   # the leak
+y = df["survived"]
+numeric = ["age", "fare", "sibsp", "parch"]
+categorical = ["sex", "embarked", "pclass"]
+
+def make_model(cat_columns):
+    prep = ColumnTransformer([
+        ("num", Pipeline([("fill", SimpleImputer(strategy="median")),
+                          ("scale", StandardScaler())]), numeric),
+        ("cat", Pipeline([("fill", SimpleImputer(strategy="most_frequent")),
+                          ("onehot", OneHotEncoder(handle_unknown="ignore"))]),
+         cat_columns),
+    ])
+    return Pipeline([("prep", prep), ("clf", LogisticRegression(max_iter=1000))])
+
+honest = numeric + categorical
+X_tr, X_te, y_tr, y_te = train_test_split(
+    df, y, test_size=0.25, random_state=0, stratify=y)
+
+model = make_model(categorical)
+model.fit(X_tr[honest], y_tr)          # every fitted step sees training rows only
+print("test accuracy:", round(model.score(X_te[honest], y_te), 3))
+folds = StratifiedKFold(5, shuffle=True, random_state=0)
+print("5-fold accuracy:", cross_val_score(model, df[honest], y, cv=folds).mean().round(3))
+
+leaky = make_model(categorical + ["boat_given"])
+leaky.fit(X_tr[honest + ["boat_given"]], y_tr)
+print("with the boat leak:", round(leaky.score(X_te[honest + ["boat_given"]], y_te), 3))
+```
+
+```text
+test accuracy: 0.817
+5-fold accuracy: 0.784
+with the boat leak: 0.973
+```
+
+`ColumnTransformer` applies one recipe to the numeric columns (fill with the training median, then standardize) and another to the categorical ones (fill with the most common value, then one-hot encode), and `Pipeline` chains the preparation to the classifier. The preparation gives 12 columns for the 7 raw ones: the four numbers plus two sex columns, three port columns and three class columns. The age scaler learned a mean of $29.59$ and a standard deviation of $13.14$ from the training rows. The $0.817$ and the $0.784$ differ because one split is a noisy estimate, which is a good reason for the cross-validation of P3.A4. (`cross_val_score` refits the whole pipeline in every fold, which is how the preprocessing stays inside each fold.)
+
+The encoders and the target encoder, on small made-up inputs:
+
+```python
+from sklearn.preprocessing import OneHotEncoder, TargetEncoder
+
+ports = pd.DataFrame({"port": ["S", "C", "S", "Q"]})
+new = pd.DataFrame({"port": ["C", "X"]})        # "X" was never seen
+
+enc = OneHotEncoder(handle_unknown="ignore").fit(ports)
+print(enc.categories_[0], enc.transform(new).toarray().tolist())
+enc = OneHotEncoder(drop="first", handle_unknown="ignore").fit(ports)
+print("drop first:", enc.transform(new).toarray().tolist())
+
+ids = pd.DataFrame({"id": np.arange(200).astype(str)})   # one ID per row
+y = np.random.default_rng(0).integers(0, 2, 200)         # coin-flip labels
+te = TargetEncoder(cv=5, random_state=0)
+print("fit, then transform:", np.corrcoef(te.fit(ids, y).transform(ids)[:, 0], y)[0, 1].round(2))
+print("fit_transform:      ", np.corrcoef(te.fit_transform(ids, y)[:, 0], y)[0, 1].round(2))
+```
+
+```text
+['C' 'Q' 'S'] [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+drop first: [[0.0, 0.0], [0.0, 0.0]]
+fit, then transform: 1.0
+fit_transform:       -0.02
+```
+
+With `drop="first"` the category C is the baseline, so C and the unseen X both become $(0,0)$. For the target encoder, `fit(...).transform(...)` on the training rows is the leaky version (correlation $1.0$ with the label), and `fit_transform` uses the cross-fitting of the out-of-fold idea (correlation near $0$). Use `fit_transform` on the training rows and `transform` on new rows.
+
+<Misconception>
+It is tempting to think that standardizing a feature makes its distribution bell-shaped and tames its outliers. It only shifts and divides, so the shape is untouched. Standardizing the skewed incomes above (mean $155.6$, standard deviation $319.3$) puts the seven ordinary values between $-0.42$ and $-0.33$, squeezed together, and the large one at $2.64$. Taking $\log_{10}$ first and then standardizing spreads the ordinary ones from $-0.81$ to $-0.02$ and leaves the large one at $2.57$, still the biggest. Fix the shape with a transform such as the log, then scale.
+</Misconception>
+
+<Misconception>
+It is tempting to think that a leak always shows up as an absurdly high score. A big leak often does, like the Titanic boat column. A small one (a scaler fitted on all rows) hardly moves the score, and a leak can sit inside a model whose score looks only decent. A suspicious score is a prompt to look, not a test. The reliable check is about the process: for every learned step, which rows did it see, and for every feature, would it exist at prediction time?
+</Misconception>
+
+<Depth>
+<Tab name="Intuition">
+
+Think of a school exam. If the questions leak into the revision notes, the marks are high and prove nothing about what students learned. A leak is any way for the exam to reach the notes: the answer printed beside the question (target leakage), notes written after reading the whole exam paper (contamination), or notes copied from next year’s course (time leakage). The analogy breaks in that students know when they cheat, while a data pipeline leaks silently, which is why the habits (split first, use a pipeline) matter more than good intentions.
+
+Scaling is choosing the unit of measure so that no feature shouts louder than the others for no reason. Measuring a person’s height in millimetres and age in years would make height look 1000 times more important to a ruler (distance), a hill-walker (gradient descent) and a tax collector (a penalty on weights).
+
+</Tab>
+<Tab name="Math">
+
+Scalers on a training column with mean $\mu$, standard deviation $\sigma$, minimum $x_{\min}$, maximum $x_{\max}$, median $m$ and quartiles $Q_1,Q_3$:
+
+$$z=\frac{x-\mu}{\sigma},\qquad \frac{x-x_{\min}}{x_{\max}-x_{\min}},\qquad \frac{x-m}{Q_3-Q_1}.$$
+
+Multiplying feature $j$ by $c_j$ divides its weight by $c_j$ and turns the Hessian of the squared loss, $\frac2N\mathbf{X}^\top\mathbf{X}$, into $\mathbf{C}\,\frac2N\mathbf{X}^\top\mathbf{X}\,\mathbf{C}$ with $\mathbf{C}=\mathrm{diag}(c_j)$, so the curvature along that weight is multiplied by $c_j^2$. Standardized features have diagonal entries equal to $2$, which is why the bowl becomes round when the features are uncorrelated.
+
+One-hot columns $\mathbf{d}_1,\dots,\mathbf{d}_K$ satisfy $\sum_k\mathbf{d}_k=\mathbf{1}$, the intercept column, so $\mathrm{rank}\,[\mathbf{1},\mathbf{D}]=K$, not $K+1$.
+
+Target encoding of category $c$ with smoothing: $\dfrac{n_c\,\bar y_c+s\,\bar y}{n_c+s}$, where $n_c$ is the number of training rows in $c$, $\bar y_c$ their mean label, $\bar y$ the overall mean and $s$ a smoothing weight. Out of fold, $\bar y_c$ and $n_c$ for a row come from the other folds.
+
+</Tab>
+<Tab name="Code">
+
+The model above is a pipeline: `ColumnTransformer` for the per-column recipes and `Pipeline` for the chain. A fitted `StandardScaler` stores `mean_` and `scale_`; `OneHotEncoder` stores `categories_`. Calling `fit` on the whole pipeline passes the training rows through each step in turn, and `predict` or `score` applies the stored numbers. Nothing is learned from the test rows.
+
+In NumPy the same idea is two lines: compute `mean = X_train.mean(axis=0)` and `std = X_train.std(axis=0)` once, then use `(X - mean) / std` for every set.
+
+</Tab>
+</Depth>
+
+## Try it
+
+Four short NumPy cells reproduce the numbers of this lesson. All data are made up and the random generators are seeded. The first scales a column from the training numbers, shows the leaky alternative and repeats the Alice, Bob and Carol distances of P1.B4. The second shows why scaling helps gradient descent and the ridge penalty. The third shows the dummy trap and the out-of-fold idea for target encoding. The fourth builds the two leaks: a target leak and feature selection on all rows.
+
+<CodeRunner client:visible title="Try it: scale with the training numbers" code={`
+import numpy as np
+
+train = np.array([2, 4, 4, 4, 5, 5, 7, 9.0])
+test = np.array([3, 11.0])
+
+mean, std = train.mean(), train.std()
+print("train mean, std:", mean, std)
+print("standardized train:", (train - mean) / std)
+print("standardized test: ", (test - mean) / std)
+
+lo, hi = train.min(), train.max()
+print("min-max test:      ", ((test - lo) / (hi - lo)).round(4))
+
+q1, med, q3 = np.percentile(train, [25, 50, 75])
+print("median, IQR:", med, q3 - q1)
+print("robust test:       ", ((test - med) / (q3 - q1)).round(4))
+
+# the leaky way: the statistics come from train and test together
+both = np.concatenate([train, test])
+print("leaky mean, std:", both.mean(), round(both.std(), 4))
+print("leaky test z:   ", ((test - both.mean()) / both.std()).round(4))
+
+# Alice, Bob and Carol from P1.B4: (age, income)
+people = {"Alice": (25, 50000), "Bob": (60, 50500), "Carol": (26, 60000)}
+a, b, c = (np.array(people[n], float) for n in ("Alice", "Bob", "Carol"))
+print("raw distances:       Bob", round(np.linalg.norm(a - b), 1),
+      " Carol", round(np.linalg.norm(a - c), 1))
+lo = np.array([20, 20000.0])             # assumed smallest values
+span = np.array([50, 100000.0])          # assumed ranges
+a, b, c = ((v - lo) / span for v in (a, b, c))
+print("min-max distances:   Bob", f"{np.linalg.norm(a - b):.3f}",
+      " Carol", f"{np.linalg.norm(a - c):.3f}")
+`} />
+
+<CodeRunner client:visible title="Try it: why scaling helps descent and the penalty" code={`
+import numpy as np
+np.set_printoptions(suppress=True)
+
+rng = np.random.default_rng(0)
+n = 200
+size = rng.uniform(50, 150, n)                  # square metres
+rooms = rng.uniform(1, 5, n)
+price = 2.0 * size + 30 * rooms + rng.normal(0, 20, n)   # made-up prices
+X = np.column_stack([size, rooms])
+Z = (X - X.mean(axis=0)) / X.std(axis=0)
+
+def steps_to_converge(features, eta, max_steps=200000):
+    A = np.column_stack([features, np.ones(n)])           # add the bias column
+    best = np.linalg.lstsq(A, price, rcond=None)[0]
+    target = 1.01 * np.mean((A @ best - price) ** 2)      # within 1% of the best loss
+    w = np.zeros(3)
+    for step in range(1, max_steps + 1):
+        w -= eta * (2 / n) * A.T @ (A @ w - price)
+        loss = np.mean((A @ w - price) ** 2)
+        if loss > 1e12:
+            return "diverged"
+        if loss < target:
+            return step
+    return "not there after %d steps" % max_steps
+
+for name, F in (("raw", X), ("standardized", Z)):
+    A = np.column_stack([F, np.ones(n)])
+    lam = np.linalg.eigvalsh((2 / n) * A.T @ A)
+    print(name, "curvatures:", lam.round(3), " stable eta <", "%.3g" % (2 / lam.max()))
+
+print("raw, eta 0.00008:        ", steps_to_converge(X, 0.00008))
+print("raw, eta 0.0002:         ", steps_to_converge(X, 0.0002))
+print("standardized, eta 0.5:   ", steps_to_converge(Z, 0.5))
+
+# The same ridge penalty, but a feature measured in metres or in millimetres
+m = rng.uniform(1.5, 2.0, 50)
+y = 3 * m + rng.normal(0, 0.1, 50)
+def ridge_slope(x, y, lam):
+    xc, yc = x - x.mean(), y - y.mean()                   # the bias is not penalized
+    return (xc @ yc) / (xc @ xc + lam)
+print("least squares, per metre:   ", round(ridge_slope(m, y, 0.0), 3))
+print("ridge lam=1, x in metres:   ", round(ridge_slope(m, y, 1.0), 3))
+print("ridge lam=1, x in mm, per m:", round(1000 * ridge_slope(1000 * m, y, 1.0), 3))
+`} />
+
+<CodeRunner client:visible title="Try it: the dummy trap and out-of-fold target encoding" code={`
+import numpy as np
+
+# 1. The dummy trap: an intercept column plus one 0/1 column per category
+port = np.array(["S", "C", "S", "Q", "S", "C"])
+onehot = np.array([[p == c for c in ("C", "Q", "S")] for p in port], float)
+ones = np.ones((len(port), 1))
+print("each row of the one-hot columns sums to", onehot.sum(axis=1))
+with_all = np.hstack([ones, onehot])
+dropped = np.hstack([ones, onehot[:, 1:]])
+print("intercept + 3 dummies: columns", with_all.shape[1],
+      " rank", np.linalg.matrix_rank(with_all))
+print("intercept + 2 dummies: columns", dropped.shape[1],
+      " rank", np.linalg.matrix_rank(dropped))
+
+# 2. Target encoding of an ID column: 200 rows, each with its own ID, coin-flip labels
+rng = np.random.default_rng(0)
+y = rng.integers(0, 2, 200).astype(float)
+naive = y.copy()                      # mean label of each ID = that row's own label
+print("naive encoding, correlation with y:", round(np.corrcoef(naive, y)[0, 1], 3))
+
+folds = np.arange(200) % 5            # 5 folds
+out_of_fold = np.empty(200)
+for k in range(5):
+    out_of_fold[folds == k] = y[folds != k].mean()   # an unseen ID gets the overall mean of the other folds
+print("out-of-fold encoding: values from", out_of_fold.min().round(3), "to", out_of_fold.max().round(3))
+print("fraction of labels equal to 1:", y.mean())
+`} />
+
+<CodeRunner client:visible title="Try it: a target leak and a selection leak" code={`
+import numpy as np
+
+def fit(X, y):                                   # least squares with a bias
+    A = np.column_stack([X, np.ones(len(X))])
+    return np.linalg.lstsq(A, y, rcond=None)[0]
+
+def accuracy(X, y, w):
+    A = np.column_stack([X, np.ones(len(X))])
+    return np.mean(((A @ w) > 0.5) == y)
+
+# 1. Target leak: 3 weak real features, and "refund" copies the label 97% of the time
+rng = np.random.default_rng(1)
+y = rng.integers(0, 2, 2000)
+real = rng.normal(size=(2000, 3)) + 0.35 * y[:, None]
+refund = np.where(rng.random(2000) < 0.03, 1 - y, y).astype(float)
+with_leak = np.column_stack([real, refund])
+tr, te = slice(0, 1000), slice(1000, 2000)       # first half trains, second half tests
+
+w = fit(real[tr], y[tr])
+print("without refund, test accuracy:", accuracy(real[te], y[te], w))
+w = fit(with_leak[tr], y[tr])
+print("with refund,    test accuracy:", accuracy(with_leak[te], y[te], w))
+print("weights (3 real, refund, bias):", w.round(3))
+unknown = with_leak[te].copy()
+unknown[:, 3] = 0                                # after deployment the refund is not known yet
+print("refund unknown at prediction: ", accuracy(unknown, y[te], w))
+
+# 2. Contamination: choose 10 features out of 1000 pure-noise ones, labels are coin flips
+def top_k(X, y, k):
+    Xc, yc = X - X.mean(axis=0), y - y.mean()
+    score = np.abs(Xc.T @ yc) / np.linalg.norm(Xc, axis=0)
+    return np.argsort(score)[-k:]
+
+def nearest_centroid(Xtr, ytr, Xte, yte):
+    c0, c1 = Xtr[ytr == 0].mean(axis=0), Xtr[ytr == 1].mean(axis=0)
+    pred = ((Xte - c1) ** 2).sum(axis=1) < ((Xte - c0) ** 2).sum(axis=1)
+    return np.mean(pred == yte)
+
+rng = np.random.default_rng(0)
+leaky, honest = [], []
+for repeat in range(200):
+    X = rng.normal(size=(100, 1000))             # 100 rows, 1000 noise features
+    y = rng.integers(0, 2, 100)                  # the label is a coin flip
+    order = rng.permutation(100)
+    train, test = order[:60], order[60:]
+    cols = top_k(X, y, 10)                       # LEAK: uses all 100 rows
+    leaky.append(nearest_centroid(X[train][:, cols], y[train], X[test][:, cols], y[test]))
+    cols = top_k(X[train], y[train], 10)         # honest: training rows only
+    honest.append(nearest_centroid(X[train][:, cols], y[train], X[test][:, cols], y[test]))
+print("features chosen on all rows:       ", round(np.mean(leaky), 3))
+print("features chosen on training rows:  ", round(np.mean(honest), 3))
+`} />
+
+## Exercises
+
+1. Using the training column $2,\ 4,\ 4,\ 4,\ 5,\ 5,\ 7,\ 9$ (mean $5$, $\sigma=2$, min $2$, max $9$, median $4.5$, IQR $1.5$), scale a new test value of $8$ with each of the three scalers. <Answer>Standardized: $(8-5)/2=1.5$. Min–max: $(8-2)/7=0.857$. Robust: $(8-4.5)/1.5=2.333$.</Answer>
+2. For P1.D12’s values $2,\ 3,\ 3,\ 5,\ 7,\ 8,\ 30$ (median $5$, quartiles $3$ and $7.5$), compute the min–max and robust values of $2$ and of $30$. Which scaler keeps the ordinary values spread out? <Answer>Min–max, with $x_{\min}=2$ and $x_{\max}=30$: $0$ and $1$, and the other six values fall between $0$ and $0.214$. Robust, with IQR $4.5$: $(2-5)/4.5=-0.667$ and $(30-5)/4.5=5.556$, while the others spread from $-0.444$ to $0.667$. Robust scaling keeps the ordinary values spread out.</Answer>
+3. A column has 5 categories, and the model is linear regression with an intercept and no penalty. How many dummy columns should you make, and what is the rank of the full set of 5 dummies plus the intercept? <Answer>Make 4, dropping one as the baseline. The 5 dummies add up to the intercept column, so the 6 columns have rank 5, and $\mathbf{X}^\top\mathbf{X}$ would be singular.</Answer>
+4. A one-hot encoder was fitted on ports S, C, Q with `handle_unknown="ignore"`. What does a new passenger from port X become, and what does the model predict for her? <Answer>$(0,0,0)$. All three port columns are $0$, so the port contributes nothing and the model predicts from the intercept and her other features. The model is told nothing about her port, which is better than an error but is not a real encoding of X.</Answer>
+5. Label each case as no leak, target leakage, contamination or time leakage. (a) Predicting whether a user clicks an ad, using the number of purchases the user makes in the 7 days after the ad was shown. (b) A sensor reading every second for a day, split into training and test seconds at random. (c) The median used to fill missing ages comes from the training rows only. <Answer>(a) Target leakage: the purchases come after, and may be caused by, the click. (b) Time leakage: neighbouring seconds are nearly identical, so test seconds sit between training seconds; split by time. (c) No leak, the correct procedure.</Answer>
+6. Place hours on a circle with $(\sin(2\pi h/24),\cos(2\pi h/24))$. Why is that better than the plain number $h$ for a method that uses distances, and how far apart are hours $0$ and $12$? <Answer>With the plain number, hour $23$ and hour $0$ are $23$ apart although they are one hour apart in real life. On the circle they are $0.26$ apart. Hours $0$ and $12$ are opposite points, a distance of $2.0$ (the diameter).</Answer>
+7. In the selection experiment, why does the honest procedure sit near $0.5$, and what would it have to do to beat $0.5$ by a lot? <Answer>The labels are coin flips and the features are noise, so nothing in the training rows predicts the test labels, and the expected accuracy is $0.5$. To do better, the data would have to contain a real relation between the features and the label.</Answer>
+
+<Quiz questions={[
+  {
+    q: 'A pipeline will standardize a feature and then train a model. Which procedure is correct?',
+    options: [
+      'Compute the mean and standard deviation on the training rows, and use those same two numbers to scale the training, validation and test rows',
+      'Compute the mean and standard deviation separately on each set, so that every set ends up with mean 0 and standard deviation 1',
+      'Compute the mean and standard deviation on all the rows, then split into training and test sets',
+      'Skip scaling the test rows, because they are not used for learning',
+    ],
+    answer: 0,
+    explain: 'The numbers are learned once from the training rows and then reused. Scaling each set with its own statistics gives the same raw value different scaled values in different sets, so the model would see inputs on a different scale from the one it was trained on. Computing them on all rows lets the test rows influence the training, which is contamination. And leaving the test rows unscaled gives the model inputs it was never trained on.',
+  },
+  {
+    q: 'A decision tree (P3.B3) is trained on a column in dollars, and then again on the same column standardized. What is the most accurate expectation?',
+    options: [
+      'The tree is essentially the same, because it only compares each feature with a threshold',
+      'The standardized tree is much more accurate, because trees need features on equal scales',
+      'The standardized tree is much faster to train, because the numbers are smaller',
+      'The dollar tree fails to train, because its numbers are too large',
+    ],
+    answer: 0,
+    explain: 'Rescaling a feature by a positive factor and shifting it keeps the order of the examples, and the split of a tree depends only on that order, so the splits are the same and the thresholds move along with the data. Equal scales matter for distances, gradient steps and penalties, not for threshold tests. Speed does not depend on how large the numbers are, and large numbers do not stop a tree from training.',
+  },
+  {
+    q: 'A linear regression with an intercept uses all three one-hot columns for the port (C, Q, S) and has no penalty. What goes wrong?',
+    options: [
+      'The three columns add up to the intercept column, so the weights are not unique',
+      'The model cannot make a prediction for ports that were seen in training',
+      'The weights are all forced to be equal',
+      'The test accuracy is guaranteed to be lower',
+    ],
+    answer: 0,
+    explain: 'In every row exactly one of the three columns is 1, so their sum is a column of ones, the intercept. That is a copied feature as in P3.A2: infinitely many weight vectors give identical predictions, and the normal equations have no unique solution. Dropping one category removes the redundancy. Predictions for seen ports are not affected, the weights are not forced equal, and nothing says the test accuracy falls.',
+  },
+  {
+    q: 'A model reaches 99% accuracy on held-out data, far above what a simple baseline gets. What is the best first check?',
+    options: [
+      'For every feature, ask when its value is known and how it is made, looking for anything created after or from the outcome',
+      'Train for more epochs, to see whether the score rises further',
+      'Add more features, since the model clearly has enough capacity',
+      'Make the test set smaller, so that the score is less noisy',
+    ],
+    answer: 0,
+    explain: 'A score far above the baseline is a prompt to look for a leak, and the most common cause is a feature that would not exist at prediction time or that is built from the answer. Training longer and adding features do not address whether the score is trustworthy, and a smaller test set gives a noisier estimate, not a cleaner one.',
+  },
+  {
+    q: 'You replace a category with the mean label of the training rows in that category, using all training rows, and then train on that column. Why is this risky, and what is the remedy?',
+    options: [
+      'Each row’s own label is inside its category’s mean, so the column leaks the label, especially for small categories; compute it out of fold',
+      'Means of labels are not numbers, so the model cannot read the column; use one-hot columns instead',
+      'It makes the column constant for every row; use the median instead',
+      'It changes the test labels; use a bigger test set',
+    ],
+    answer: 0,
+    explain: 'In a category with few rows, the mean is close to those rows’ own labels, and with one row per category it equals the label. The model then looks excellent in training and the column carries little real signal for new categories. Encoding each fold with means from the other folds removes the row’s own label from its feature. Label means are ordinary numbers, the column is not constant, and the test labels are untouched.',
+  },
+]} />
+
+**Next:** this closes the core concepts of Part 3. P3.A4 shows how to split data and cross-validate, including group and time splits, which is the other half of the leakage cure. P3.A6 uses scaled features under L1 and L2 penalties, P3.A10 deals with class imbalance (and oversampling, which must happen after the split), P3.B1 uses distances, and P3.B3 builds trees, which do not care about scale. P4.19 puts standardization inside a network.
