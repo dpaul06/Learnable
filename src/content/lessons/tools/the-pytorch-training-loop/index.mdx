@@ -28,7 +28,7 @@ summary:
   - "An nn.Module registers its layers in __init__ (assigned to self) and describes the computation in forward. Call model(x), not model.forward(x). model.parameters() lists everything the optimizer will update. Layers hidden in a plain Python list are not registered."
   - "A map-style Dataset needs __getitem__ (and __len__ for shuffling and counting). TensorDataset wraps tensors. DataLoader cuts a dataset into batches: shuffle=True for training, not needed for validation; the last batch is smaller unless drop_last=True."
   - "model.train() and model.eval() switch layers such as dropout and batch normalization between training and evaluation behaviour. torch.no_grad() stops PyTorch recording the graph. Validation uses both, and never calls backward or step."
-  - "nn.CrossEntropyLoss takes raw scores (logits) and class indices as Long tensors. Do not apply softmax first. Log loss.item(), not the loss tensor, and weight each batch by its size when averaging."
+  - "nn.CrossEntropyLoss takes raw scores (logits) and, usually, class indices as Long tensors. Do not apply softmax first. Log loss.item(), not the loss tensor, and weight each batch by its size when averaging."
   - "The model and each batch must be on the same device. Move the model with model.to(device) before building the optimizer, and move every batch inside the loop. Save and load parameters with state_dict()."
 reviewed: 2026-12-01
 ---
@@ -87,7 +87,7 @@ These are the numbers of P0.2: the loss $6.000$, then $w=1.5$, $b=0.2$ after the
 
 ## The loop as a picture
 
-<Figure caption="The training loop as nested frames, next to the same loop as code. Pick any step, or use Previous and Next, to highlight its line of code and read what it does. Blue marks forward values, orange marks gradients, green marks the update; each step also carries a text label, so colour is not the only signal. The batch loop is the part you will write most often: five lines, once per batch.">
+<Figure caption="The training loop as nested frames, next to the same loop as code. Pick any step, or use Previous and Next, to highlight its line of code and read what it does. Blue marks forward values, orange marks gradients, green marks the update; each step also carries a text label, so colour is not the only signal. The batch loop is the part you will write most often: five lines, once per batch. The full loop below also adds up the validation loss weighted by batch size.">
 <TrainingLoopDiagram client:visible />
 </Figure>
 
@@ -170,7 +170,7 @@ Sequential parameters: 82
 
 The parts, one by one.
 
-- **`nn.Linear(d_in, d_out)`** computes $\mathbf{W}\mathbf{x}+\mathbf{b}$ for each example (P4.1, P4.5). Its weight has shape `(d_out, d_in)`. Here $2\cdot16+16+16\cdot2+2=82$ parameters.
+- **`nn.Linear(d_in, d_out)`** computes $\mathbf{W}\mathbf{x}+\mathbf{b}$ for each example (P4.1, P4.5). PyTorch stores a batch as rows, so in code it is `x @ W.T + b`. Its weight has shape `(d_out, d_in)`. Here the two layers have $48$ and $34$ parameters, $82$ in all.
 - **`forward`** describes the computation for a batch. The input has a leading **batch dimension**: `x` has shape `(B, 2)`, and the output has shape `(B, 2)`.
 - **Call the model, do not call `forward`.** Write `model(x)`. The call runs `forward` and also does bookkeeping that PyTorch relies on (hooks, for example). Calling `model.forward(x)` directly skips it.
 - **`model.parameters()`** gives every parameter tensor of every registered layer, and `named_parameters()` gives them with names. The optimizer will update exactly these. Each parameter has `requires_grad=True` already (P2.6).
@@ -205,7 +205,7 @@ With the plain list the optimizer would be given no parameters, and nothing woul
 A loss function takes the predictions and the targets and returns one number, the average loss over the batch (P4.6).
 
 - **`nn.MSELoss()`** is the mean squared error, for predicting numbers (regression). Call it as `loss_fn(pred, target)`. The two must have the same shape. If `pred` has shape `(3, 1)` and `target` has shape `(3,)`, PyTorch warns and broadcasts them into a $3\times3$ grid of differences. For the P0.2 data that turns the correct loss $6.0$ into $9.333$, and the model trains toward the wrong thing.
-- **`nn.CrossEntropyLoss()`** is for classification (P1.E3). It takes **raw scores, called logits**, of shape `(B, C)` and **class indices** of shape `(B,)` as targets. It applies log-softmax itself (P1.G2), so you must **not** put a softmax at the end of your model. The class indices must be integers, of type `torch.long` (64-bit integers).
+- **`nn.CrossEntropyLoss()`** is for classification (P1.E3). It takes **raw scores, called logits**, of shape `(B, C)`. The targets are usually **class indices** of type `torch.long` (64-bit integers), shape `(B,)`; float class probabilities of shape `(B, C)` are also accepted. It applies log-softmax itself (P1.G2), so you must **not** put a softmax at the end of your model.
 
 ```python
 logits = torch.tensor([[2.0, 0.5, -1.0], [0.1, 0.2, 3.0]])     # 2 examples, 3 classes
@@ -251,7 +251,7 @@ For each batch:
 4. **`loss.backward()`**: compute the gradient of the loss with respect to every parameter, and **add** it into `.grad`.
 5. **`optimizer.step()`**: use `.grad` to update the parameters.
 
-The order has two rules. `backward` must come after the loss (it needs the recorded graph), and `step` must come after `backward` (it needs the gradients). The third line, `zero_grad`, must run **before `backward`**, and after the previous `step`. Put it first in the batch (as above), or last, after `step`; both work. Put it between `backward` and `step` and you erase the gradient just before it is used. Here is what happens to the P0.2 start $w=1$, $b=0$ after one batch with $\eta=0.05$:
+The order has two rules. `backward` must come after the loss (it needs the recorded graph), and `step` must come after `backward` (it needs the gradients). The third line, `zero_grad`, must run **before `backward`**, and after the previous `step`. Put it first in the batch (as above), or last, after `step`; both work. Put it between `backward` and `step` and you erase the gradient just before it is used. Here is what happens (for plain SGD) to the P0.2 start $w=1$, $b=0$ after one batch with $\eta=0.05$:
 
 | Order | Result after one batch | Why |
 |---|---|---|
@@ -352,9 +352,9 @@ with drop_last=True: 6 batches of 64
 What the arguments do:
 
 - **`batch_size`**: how many examples per batch. The loader stacks the examples into one tensor with a new leading batch dimension: `(64, 2)` and `(64,)`.
-- **`shuffle=True`**: a new random order every epoch. Use it for **training**, so batches are not always the same groups and the order of the data cannot leave a pattern. For validation, shuffling does no harm, but it is not needed: the average over the validation set is the same in any order.
+- **`shuffle=True`**: a new random order every epoch. Use it for **training**, so each epoch sees the examples in a new order, and the model cannot pick up a pattern from the order the data happens to be stored in (for example, all of one class first). For validation, shuffling does no harm, but it is not needed: the average over the validation set is the same in any order.
 - **`drop_last`**: 400 examples do not divide by 64, so the last batch has only $400-6\cdot64=16$. With `drop_last=True` that small batch is thrown away (each epoch drops a different 16 when shuffling). The default keeps it.
-- **`num_workers`**: the default $0$ loads data in the main process. A larger number starts that many helper processes that prepare batches in parallel. It helps when each example is slow to load, such as decoding an image, and it is pointless for small tensors held in memory. (Scripts that use workers may need to be wrapped in `if __name__ == "__main__":` on some systems.)
+- **`num_workers`**: the default $0$ loads data in the main process. A larger number starts that many helper processes that prepare batches in parallel. It helps when each example is slow to load, such as decoding an image, and it is pointless for small tensors held in memory. (On Windows and macOS, worker processes start by re-importing your script, so put the training code under `if __name__ == "__main__":`, or each worker would run it again.)
 - **`generator`**: the random-number generator used for shuffling. Giving it a seeded `torch.Generator` makes the order of batches repeatable (P1.G3). Here is that, with two different epochs:
 
 ```python
@@ -442,7 +442,7 @@ Both losses fall. Note that the train loss is the average **while the model was 
 How to log the loss correctly:
 
 - **Use `loss.item()`**, a plain Python number, not the loss tensor. A tensor that remembers its graph (`total = total + loss`) keeps every batch's graph alive in memory.
-- **Weight by batch size.** The loss of each batch is already an average over that batch, and the last batch can be smaller. Multiply each batch loss by its size, add, and divide by the total number of examples, as the code does. If six batches of $64$ have loss $0.5$ and one batch of $16$ has loss $1.0$, the right average is
+- **Weight by batch size.** The loss of each batch is already an average over that batch, and the last batch can be smaller. Multiply each batch loss by its size, add, and divide by the total number of examples, as the code does. The last batch is also smaller than the others when $N$ is not a multiple of $B$, which matters for layers that use batch statistics; that is one reason people use `drop_last=True`. If six batches of $64$ have loss $0.5$ and one batch of $16$ has loss $1.0$, the right average is
 
   $$
   \frac{6\cdot64\cdot0.5+16\cdot1.0}{400}=0.52,
@@ -463,7 +463,7 @@ xb, yb = xb.to(device), yb.to(device)       # every batch moves
 ```
 
 - For a `Module`, `.to(device)` moves the parameters in place, so you can write `model.to(device)`. For a tensor it returns a **new** tensor, so you must assign it: `xb = xb.to(device)`.
-- Move the model **before** you build the optimizer. The PyTorch documentation asks for this for `.cuda()`, because the optimizer is created from the model's parameters.
+- Move the model **before** you build the optimizer. It is the safe habit: the PyTorch documentation asks for it for `.cuda()`, and in other cases (for example when parameters get replaced) an optimizer built earlier would hold the old tensors. (For a `Module`, `.to(device)` converts the parameters in place, so an earlier optimizer usually still works, but do not rely on it.)
 - If you forget to move the batch, PyTorch raises an error such as `RuntimeError: Expected all tensors to be on the same device, but got mat1 is on cpu, different from other tensors on cuda:0`. The wording varies with the operation. The fix is to move the tensors. In Colab, choose **Runtime, Change runtime type** and pick a GPU; every notebook cell here works on the CPU too.
 - Moving data from the CPU to a GPU takes time. Move once per batch, not once per number, and do not call `.item()` or `.cpu()` on every step unless you need the value.
 
@@ -492,7 +492,7 @@ saved 2653 bytes; keys: ['hidden.weight', 'hidden.bias', 'out.weight', 'out.bias
 restored model gives the same outputs: True
 ```
 
-`map_location="cpu"` loads the tensors onto the CPU even if they were saved from a GPU. Only load files you trust: loading goes through Python's `pickle`, which can run code. Recent PyTorch versions (including 2.9, used here) load with `weights_only=True` by default, which restricts what a file may contain, but the safe habit stays: do not load model files from sources you do not trust. To resume training and not just predict, also save `optimizer.state_dict()` (momentum and similar numbers live there) and the epoch number.
+`map_location="cpu"` loads the tensors onto the CPU even if they were saved from a GPU. Only load files you trust: loading goes through Python's `pickle`, which can run code. PyTorch 2.6 and later (including 2.9, used here) load with `weights_only=True` by default, which restricts what a file may contain, but the safe habit stays: do not load model files from sources you do not trust. To resume training and not just predict, also save `optimizer.state_dict()` (momentum and similar numbers live there) and the epoch number.
 
 </GoDeeper>
 
@@ -511,20 +511,11 @@ Every one of these is a mistake people make once. Each is easy to recognise when
 - **Layers in a plain Python list.** Symptom: `parameters()` is empty; nothing learns. Fix: `nn.ModuleList` or `nn.Sequential`.
 - **Wrong shapes for `MSELoss`.** Symptom: A warning about target size, and a wrong loss value. Fix: Make `pred` and `target` the same shape.
 
-The notebook runs several of these on purpose. Two more numbers, so you can recognise them. Softmax before `CrossEntropyLoss`: for logits $(4,0,0)$ and target class 0 the right loss is $0.036$, but with a softmax applied first the loss is $0.574$, and with 3 classes it can never fall below $\ln\frac{e+2}{e}=0.551$, even for a perfect prediction, because the loss function applies a softmax to the already-softmaxed numbers. And forgetting `eval()`: a model with `Dropout(0.5)` in training mode gives $0.58$ and then $1.815$ for the same input twice, while in evaluation mode it gives $0.436$ both times.
+The notebook runs several of these on purpose. Two numbers, so you can recognise them:
 
-<GoDeeper title="Common interview questions about this loop">
+- **Softmax before `CrossEntropyLoss`.** For logits $(4,0,0)$ and target class 0 the right loss is $0.036$, but with a softmax applied first it is $0.574$. The loss applies softmax a second time to numbers that are already probabilities. For 3 classes it can then never fall below $\ln\frac{e+2}{e}=0.551$, even for a perfect prediction.
+- **Forgetting `eval()`.** A model with `Dropout(0.5)` in training mode gives $0.58$ and then $1.815$ for the same input twice. In evaluation mode it gives $0.436$ both times.
 
-1. **What happens if you do not call `zero_grad()`?** Each `backward()` adds to `.grad`, so the update uses the sum of all gradients since the last clear. (Used on purpose, this is gradient accumulation, P4.15.)
-2. **Does `optimizer.step()` compute the gradients?** No. `loss.backward()` does; `step()` only reads `.grad` and updates the parameters.
-3. **What is the difference between `model.eval()` and `torch.no_grad()`?** `eval()` changes layer behaviour (dropout, batch normalization). `no_grad()` stops the graph from being recorded. They are independent, and validation normally uses both.
-4. **Why call `model(x)` and not `model.forward(x)`?** The call runs `forward` and also the hooks and bookkeeping that PyTorch relies on.
-5. **Why shuffle the training data but not the validation data?** Shuffling gives different batches each epoch for training. The validation average does not depend on order.
-6. **What does `CrossEntropyLoss` expect?** Raw logits of shape `(B, C)` and class indices of type long, shape `(B,)`. It does the softmax inside.
-7. **Why is the last batch smaller, and does it matter?** $N$ is not always a multiple of $B$. It matters for loss logging (weight by batch size) and for layers that use batch statistics, which is why people sometimes use `drop_last=True`.
-8. **Why must you move the model to the device before creating the optimizer?** The optimizer is built from the model's parameters, and the documentation asks for the move to come first.
-
-</GoDeeper>
 
 <GoDeeper title="What this lesson leaves out">
 
@@ -542,7 +533,7 @@ Open the [Colab notebook](https://colab.research.google.com/github/dpaul06/Learn
 - Add `nn.Dropout(0.5)` after the hidden layer of `Net`, then remove the `model.eval()` line and compare the validation accuracy.
 
 <Misconception>
-"`optimizer.step()` computes the gradients." It does not. `loss.backward()` computes them and stores them in each parameter's `.grad`. `step()` only reads them and changes the parameters.
+"`optimizer.step()` computes the gradients." It does not. `loss.backward()` computes them and **adds** them to each parameter's `.grad`; `step()` only reads them and changes the parameters. Forget `zero_grad()` and the sums keep growing.
 </Misconception>
 
 <Misconception>
@@ -576,7 +567,7 @@ Open the [Colab notebook](https://colab.research.google.com/github/dpaul06/Learn
       'Values between 0 and 1 from a sigmoid, because the loss needs bounded inputs',
     ],
     answer: 0,
-    explain: 'CrossEntropyLoss applies log-softmax internally, so raw logits are what it expects. A softmax before it is applied twice, which flattens the loss and stops it reaching 0. The loss takes scores, not one-hot vectors, and it does not need bounded inputs.',
+    explain: 'CrossEntropyLoss applies log-softmax internally, so raw logits are what it expects. A softmax before it is applied twice, which flattens the loss and stops it reaching 0. The model should output scores, not one-hot vectors, and the loss does not need bounded inputs.',
   },
   {
     q: 'At $w=1$, $b=0$ on the P0.2 data, the gradient of the loss with respect to $w$ is $-10$. You call loss.backward() three times in a row with no zero_grad in between. What is w.grad at the end?',
@@ -619,7 +610,7 @@ Open the [Colab notebook](https://colab.research.google.com/github/dpaul06/Learn
 1. A dataset has $N=1000$ examples, the batch size is $32$, and you train for 10 epochs. How many optimizer steps are there with `drop_last=False`, and with `drop_last=True`? <Answer>With `drop_last=False` there are $\lceil1000/32\rceil=32$ batches per epoch (31 of 32 and one of 8), so $320$ steps. With `drop_last=True` there are $31$ batches per epoch, so $310$ steps, and 8 examples are skipped each epoch (a different 8 each time when shuffling).</Answer>
 2. A parameter is $w=2$ with gradient $3$. Plain SGD with $\eta=0.1$ takes one step. What is $w$ after the step? If you had forgotten `zero_grad()` and the same gradient was computed twice, what would $w$ be? <Answer>$w=2-0.1\cdot3=1.7$. With the forgotten clear, `.grad` holds $3+3=6$, so $w=2-0.1\cdot6=1.4$.</Answer>
 3. Is this loop correct? `loss = loss_fn(model(xb), yb); loss.backward(); optimizer.step(); optimizer.zero_grad()`. <Answer>Yes, it works. `zero_grad` only has to run after the previous `step` and before the next `backward`, and here it runs at the end of each batch. (The first batch starts with empty gradients, so nothing is lost.) The loop breaks only if `zero_grad` sits between `backward` and `step`.</Answer>
-4. A classifier has 3 classes and 5 examples. What shape and type must the targets have for `nn.CrossEntropyLoss`, and what shape do the logits have? <Answer>Logits: shape `(5, 3)`, floats. Targets: shape `(5,)` with integers in $\{0,1,2\}$, type `torch.long`.</Answer>
+4. A classifier has 3 classes and 5 examples. What shape and type must the targets have for `nn.CrossEntropyLoss`, and what shape do the logits have? <Answer>Logits: shape `(5, 3)`, floats. Targets, if you give class indices: shape `(5,)` with integers in $\{0,1,2\}$, type `torch.long`. (Float class probabilities of shape `(5, 3)` are also accepted.)</Answer>
 5. Six batches of $64$ have average loss $0.5$ and a seventh batch of $16$ has loss $1.0$. What is the average loss over all $400$ examples, and what do you get if you just average the seven batch losses? <Answer>The weighted average is $\frac{6\cdot64\cdot0.5+16\cdot1.0}{400}=\frac{208}{400}=0.52$. The plain mean of the seven numbers is $\frac{6\cdot0.5+1.0}{7}=0.571$, which gives the small batch too much weight.</Answer>
 6. How many parameters does `nn.Sequential(nn.Linear(10, 5), nn.ReLU(), nn.Linear(5, 1))` have, and how many tensors does `parameters()` return? <Answer>The first layer has $10\cdot5+5=55$, the second has $5\cdot1+1=6$, so $61$ numbers. `ReLU` has no parameters. `parameters()` returns 4 tensors (two weights and two biases).</Answer>
 7. Why can a model that is correct and trained well still give strange validation numbers if you forget `model.eval()`, and which layers would you have to have in the model for it to matter? <Answer>In training mode, dropout still zeroes random values and batch normalization uses the statistics of the current batch, so outputs differ from evaluation behaviour and can change from call to call. A model with only `Linear` and `ReLU` layers is not affected, which is why this bug can hide for a long time.</Answer>
