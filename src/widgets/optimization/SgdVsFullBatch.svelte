@@ -99,7 +99,7 @@
       return { cls: 'good', text: `B = N = ${N}: every batch is the whole data set, so SGD takes exactly the same steps as full-batch gradient descent. The two paths are identical (the pink one is drawn on top of the blue one).` };
     }
     const tail = decay
-      ? ` The step size (shrunk for both methods) has fallen to ${fmt(sgd.etaEnd, 4)}: smaller steps wobble less but also make less progress, so decaying too early can stall a run short of the minimum.`
+      ? ` The step size (shrunk for both methods) has fallen to ${fmt(sgd.etaEnd, 4)}: smaller steps wobble less but also make less progress, so decaying too early makes slow progress and the run may not arrive by the end of training.`
       : (lastS.max - lastS.min < 0.15 * lastS.mean
         ? ' SGD is still travelling along the valley, so it has not reached the minimum yet. Once it arrives, a constant η keeps it wobbling around the minimum instead of settling on it.'
         : ' Once SGD has arrived, a constant η keeps it wobbling around the minimum instead of settling on it.');
@@ -164,6 +164,7 @@
   };
   const xTicks = $derived(niceTicks(0, maxX, 5).filter((t) => t <= maxX));
   const yTicks = [-3, -2, -1, 0, 1, 2];
+  const floorHit = $derived((show !== 'sgd' && full.excess.slice(0, nF).some((v) => v < 10 ** LO)) || (show !== 'full' && sgd.excess.slice(0, nS).some((v) => v < 10 ** LO)));
 
   onMount(() => {
     const readLite = () => { lite = document.documentElement.dataset.lite === 'true'; };
@@ -271,6 +272,7 @@
         {#if show !== 'full'}<polyline class="p-sgd" fill="none" points={line(sgd, nS)} data-testid="sgd-curve-sgd" />{/if}
       </g>
     </svg>
+    {#if floorHit}<p class="floor-note" data-testid="sgd-floor-note">Some points are below 0.001 (the bottom of the chart), so they are drawn on the bottom line.</p>{/if}
   </div>
 
   <div class="readouts two" data-testid="sgd-readouts">
@@ -320,6 +322,7 @@
   .chk { display: inline-flex; align-items: center; gap: 0.45rem; font-size: 0.9rem; min-height: 44px; }
   .chk input { width: 20px; height: 20px; accent-color: var(--accent); }
   .chart-box { margin-top: 0.8rem; }
+  .floor-note { margin: 0.2rem 0.25rem 0; font-size: 0.8rem; color: var(--text-muted); font-style: italic; }
   .chart-title { margin: 0.4rem 0.25rem 0.2rem; font-size: 0.85rem; color: var(--text-muted); }
   .readouts div { overflow-wrap: anywhere; }
 </style>

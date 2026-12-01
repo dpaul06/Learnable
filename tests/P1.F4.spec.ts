@@ -91,7 +91,8 @@ test('P1.F4: decaying the step size lets B = 1 settle', async ({ page }) => {
   expect(await num(t(w, 'sgd-s-dist'))).toBeCloseTo(0.422, 3);
   await t(w, 'sgd-decay').check();
   expect(await num(t(w, 'sgd-s-dist'))).toBeCloseTo(0.014, 3);
-  await expect(t(w, 'sgd-status')).toContainText('stall');
+  await expect(t(w, 'sgd-status')).toContainText('slow progress')
+  await expect(t(w, 'sgd-floor-note')).toBeVisible();
 });
 
 test('P1.F4: the start can be moved by keyboard and both runs follow', async ({ page }) => {
