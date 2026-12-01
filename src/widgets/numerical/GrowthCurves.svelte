@@ -14,7 +14,7 @@
   const n = $derived(nOf(p));
 
   // ---------------------------------------------------------------- plot geometry
-  const padL = 46, padR = 14, padT = 10, padB = 40;
+  const padL = 46, padR = 14, padT = 26, padB = 40;
   let W = $state(360);
   const plotW = $derived(Math.min(W > 60 ? W : 360, 640));
   const H = $derived(Math.round(Math.min(360, Math.max(250, plotW * 0.74))));
@@ -118,7 +118,7 @@
           {/each}
         {/if}
         <text class="axis-label" x={padL + bw} y={H - 4} text-anchor="end">input size n</text>
-        <text class="axis-label" x={padL + 4} y={padT + 12}>cost{scale === 'log' ? ' (log scale)' : ''}</text>
+        <text class="axis-label" x={padL} y={padT - 9}>cost{scale === 'log' ? ' (log scale)' : ''}</text>
       </g>
       <g clip-path="url(#gc-clip)">
         {#each paths as c (c.key)}
