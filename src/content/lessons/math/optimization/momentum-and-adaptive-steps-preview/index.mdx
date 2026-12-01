@@ -1,0 +1,453 @@
+---
+id: P1.F5
+title: Momentum and adaptive steps (preview)
+description: In a long, narrow valley plain gradient descent zig-zags across it and crawls along it. Momentum remembers recent steps, and adaptive methods give every parameter its own step size. A first look at the ideas inside Adam.
+minutes: 30
+difficulty: 2
+prerequisites: [P1.F3, P1.F4, P1.C8]
+whyItMatters:
+  summary: "Loss surfaces often contain long, narrow valleys where plain gradient descent zig-zags and crawls. Momentum and per-parameter step sizes are the two standard remedies, and nearly every deep network is trained with an optimizer built from them."
+  uses:
+    - text: "SGD with momentum and the Adam family are the optimizers most deep networks are trained with. Both are built from the two ideas in this lesson."
+      lesson: P4.13
+    - text: "Valleys with very different curvature in different directions (a large condition number of the Hessian) are what make plain gradient descent slow, and what these methods try to fix."
+      lesson: P1.C8
+    - text: "Large language models are commonly trained with AdamW, an Adam variant, which combines momentum, a separate step size for each parameter and weight decay."
+      lesson: P4.13
+    - text: "Newton's method uses curvature directly to choose the step. Per-parameter step sizes are a much cheaper, rougher stand-in, so the next lesson is a good place to compare them."
+      lesson: P1.F6
+objectives:
+  - Explain why plain gradient descent zig-zags in a narrow valley, and why a bigger learning rate does not fix it
+  - Write the heavy-ball momentum update, run a few steps by hand, and say what β does
+  - Say when momentum helps, when it hurts, and when a momentum step goes uphill
+  - Describe the idea of per-parameter step sizes, and say when it helps and when it does not
+  - Name Nesterov momentum, AdaGrad, RMSProp and Adam, and say what each adds
+summary:
+  - "In a stretched bowl, plain gradient descent must keep η below 2/λmax, set by the steepest direction. It then crawls along the shallow direction, and the number of steps grows roughly in proportion to the condition number κ."
+  - "Heavy-ball momentum keeps a velocity: v ← βv + g, then θ ← θ − ηv. The velocity is a weighted sum of past gradients, with weights 1, β, β², and so on."
+  - "A gradient that keeps its sign builds up the velocity, up to 1/(1 − β) times the gradient (10 times for β = 0.9). A gradient that flips sign every step mostly cancels."
+  - "β = 0 is plain gradient descent. On a quadratic, momentum is stable when 0 ≤ β < 1 and ηλ < 2(1 + β) in every curvature direction λ. Stable is not the same as fast: with a big β the same η can ring and be slower than plain gradient descent."
+  - "A momentum step can overshoot the minimum and can go uphill. To first order it goes downhill exactly when the gradient and the velocity have a positive dot product."
+  - "Adaptive methods divide each coordinate's step by a running scale of its own gradients, so every parameter moves by a similar amount. This works best when the valley lines up with the coordinate axes."
+  - "AdaGrad (2011), RMSProp (about 2012) and Adam (2014) build on this. Adam adds momentum and a correction for its start-up. They still need a learning rate, and with a constant one they hover around the minimum."
+  - "Momentum with a fixed η makes the noise from mini-batches larger, by about 1/(1 − β) in the simple case checked here. Its main gain is speed along the valley. P4.13 gives the full treatment."
+reviewed: 2026-12-01
+---
+import MomentumRavine from '../../../../../widgets/optimization/MomentumRavine.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+Picture a long, narrow valley with steep walls and a nearly flat floor that slopes gently down to a lake. An ant at the top of one wall feels only the slope under its feet. It steps down the steep wall, over-shoots to the other wall, steps back, and creeps along the valley floor a tiny bit each time. A heavy ball dropped in the same place does something different. It rolls across, but its inertia keeps it moving along the valley when the sideways pushes cancel, and it glides toward the lake.
+
+This lesson turns the ball into an algorithm, and then adds a second idea: giving each parameter its own step size. It is a **preview**. P4.13 covers the optimizers used in practice in full.
+
+## The problem: a ravine
+
+P1.F3 ended with the bowl $x^2 + 10y^2$. Its gradient is $(2x, 20y)$. The bowl curves 2 along $x$ and 20 along $y$, so plain gradient descent multiplies $x$ by $1 - 2\eta$ and $y$ by $1 - 20\eta$ at every step. With $\eta = 0.095$ those factors are $0.81$ and $-0.9$: $y$ flips sign every step and shrinks only 10% at a time, while $x$ shrinks 19% at a time.
+
+The same thing happens in any quadratic bowl. P1.C8 showed that the curvature along each eigen-direction of the Hessian is its eigenvalue $\lambda$ (P1.B12 explains eigen-directions). Along a direction with eigenvalue $\lambda$ the error is multiplied by $1 - \eta\lambda$ at every step. That is smaller than 1 in size only if $\eta < 2/\lambda$. So the **steepest** direction, with the largest eigenvalue $\lambda_{\max}$, caps the step size at $\eta < 2/\lambda_{\max}$. The **shallowest** direction, with $\lambda_{\min}$, then shrinks by only $1 - \eta\lambda_{\min}$ per step, which is close to 1.
+
+The ratio $\kappa = \lambda_{\max}/\lambda_{\min}$ is the **condition number**. In this lesson the bowl is $\mathcal{L}(x, y) = x^2 + \kappa y^2$, so the curvatures are $2$ and $2\kappa$, the ratio is $\kappa$, and the limit is $\eta < 1/\kappa$. How many steps does plain gradient descent need? Start at $(-3.5, 1)$, take $\eta = 0.95/\kappa$ (just inside the limit), and count the steps until the loss is below $0.01$ for good:
+
+- $\kappa = 10$ (the bowl of P1.F3): 33 steps.
+- $\kappa = 100$: 186 steps.
+- $\kappa = 1000$: 1870 steps.
+
+For large $\kappa$ the count grows roughly in proportion to $\kappa$.
+
+<KeyIdea>
+In a ravine, the steepest direction sets the largest safe step size, and the shallowest direction then sets how many steps are needed. Raising $\eta$ does not help: above $2/\lambda_{\max}$ the steep direction blows up.
+</KeyIdea>
+
+Look at what the gradient does in the two directions. Across the valley it flips sign at every step. Along the valley it keeps the same sign, but it is small. A method that **remembers recent gradients** could add up the part that keeps its sign and cancel the part that flips. That is momentum.
+
+## Heavy-ball momentum
+
+Let $\mathbf{g} = \nabla\mathcal{L}(\boldsymbol{\theta})$ be the gradient at the current point. Keep a second vector $\mathbf{v}$, the **velocity**, which starts at zero. At every step:
+
+$$
+\begin{aligned}
+\mathbf{v} &\leftarrow \beta\,\mathbf{v} + \mathbf{g},\\
+\boldsymbol{\theta} &\leftarrow \boldsymbol{\theta} - \eta\,\mathbf{v}.
+\end{aligned}
+$$
+
+The number $\beta$ with $0 \le \beta < 1$ is the **momentum coefficient**. A common default is $\beta = 0.9$. That is a habit that works for many networks, not a law. This rule is the **heavy-ball** method of Polyak (1964).
+
+Unroll the first line and the velocity is a weighted sum of all past gradients, the newest first:
+
+$$
+\mathbf{v}_t = \mathbf{g}_t + \beta\,\mathbf{g}_{t-1} + \beta^2\,\mathbf{g}_{t-2} + \cdots
+$$
+
+The weights $1, \beta, \beta^2, \dots$ fade away, so recent gradients count most. With $\beta = 0$ nothing is remembered, $\mathbf{v} = \mathbf{g}$, and this is plain gradient descent from P1.F3.
+
+The ball picture: the gradient is a force that changes the velocity, and $\beta$ says how much of the old velocity is kept at each step. A real ball has friction, and $1 - \beta$ plays that role. The picture breaks in one way: a real ball has a mass and moves smoothly through time, while this algorithm takes discrete jumps, so with a large $\eta$ it can behave in ways a ball would not.
+
+<GoDeeper title="Other ways books write the momentum rule">
+
+Different books write the same idea in different forms. Two common ones:
+
+- $\mathbf{u} \leftarrow \beta\mathbf{u} - \eta\mathbf{g}$, then $\boldsymbol{\theta} \leftarrow \boldsymbol{\theta} + \mathbf{u}$. Here $\mathbf{u} = -\eta\mathbf{v}$, so the sequence of positions is exactly the same, with the same $\eta$ and $\beta$.
+- A moving average: $\mathbf{m} \leftarrow \beta\mathbf{m} + (1 - \beta)\mathbf{g}$, then $\boldsymbol{\theta} \leftarrow \boldsymbol{\theta} - \eta'\mathbf{m}$. Here $\mathbf{m} = (1 - \beta)\mathbf{v}$, so the positions are the same exactly when $\eta' = \eta/(1 - \beta)$. Adam is written this way.
+
+The rule in this lesson, $\mathbf{v} \leftarrow \beta\mathbf{v} + \mathbf{g}$ with $\boldsymbol{\theta} \leftarrow \boldsymbol{\theta} - \eta\mathbf{v}$, is the one the PyTorch documentation gives for `torch.optim.SGD` with momentum, with its default dampening of 0. I checked the three forms on the $\kappa = 10$ bowl: the positions agree to about $10^{-15}$. When you read a paper or compare libraries, check which form is used before you compare learning rates.
+
+</GoDeeper>
+
+### A worked example by hand
+
+Take the bowl of P1.F3, $\mathcal{L} = x^2 + 10y^2$, with gradient $(2x, 20y)$. Start at $(-3.5, 1)$ with $\eta = 0.095$ and $\beta = 0.5$. At the start $\mathbf{v} = (0, 0)$.
+
+**Step 1.** The gradient is $(-7, 20)$. The velocity is $0.5\cdot(0, 0) + (-7, 20) = (-7, 20)$. The point moves to $(-3.5 + 0.095\cdot 7,\ 1 - 0.095\cdot 20) = (-2.835, -0.9)$. This is the same as plain gradient descent, because the first velocity is just the gradient.
+
+**Step 2.** The gradient is $(-5.67, -18)$. The velocity is $0.5\cdot(-7, 20) + (-5.67, -18) = (-9.17, -8)$. The $y$ part of the gradient pushes down, but the remembered velocity pushes up, and they nearly cancel. The point moves to $(-2.835 + 0.871,\ -0.9 + 0.76) = (-1.964, -0.14)$.
+
+**Step 3.** The gradient is $(-3.928, -2.8)$. The velocity is $0.5\cdot(-9.17, -8) + (-3.928, -2.8) = (-8.513, -6.8)$, and the point is $(-1.155, 0.506)$.
+
+Here is the same start under plain gradient descent, which multiplies $x$ by $0.81$ and $y$ by $-0.9$ every step:
+
+- Plain gradient descent after 2 steps: $(-2.296, 0.81)$, loss $11.83$. After 3 steps: $(-1.86, -0.729)$, loss $8.77$.
+- Momentum after 2 steps: $(-1.964, -0.14)$, loss $4.05$. After 3 steps: $(-1.155, 0.506)$, loss $3.89$.
+
+After two steps momentum is much closer to the valley floor ($y$ near 0), and it has moved further along it ($x$ is $-1.96$ instead of $-2.30$). The sideways swing was cut down by the memory, and the steady push along the valley was kept. After 4 steps momentum has loss $0.46$ and plain gradient descent has $6.57$. (All numbers here were computed with code.)
+
+## Why the zig-zag cancels
+
+Two small cases show what the velocity does with a gradient that does not change its size. Take $\beta = 0.9$ and a one-number gradient of size 1.
+
+- **The gradient keeps its sign.** The velocity is $1,\ 1.9,\ 2.71,\ 3.439, \dots$ After $t$ steps it is $(1 - 0.9^t)/(1 - 0.9)$, which climbs toward $1/(1 - \beta) = 10$. It reaches 90% of that after 22 steps. So in a region with a steady slope, momentum ends up taking steps about $1/(1 - \beta) = 10$ times as long as plain gradient descent with the same $\eta$.
+- **The gradient flips sign every step.** The velocity is $1,\ -0.1,\ 0.91,\ -0.181,\ 0.837, \dots$ It never builds up. Its size settles near $1/(1 + \beta) \approx 0.53$.
+
+So the steady component along the valley is boosted by about 10, the flipping component across it by about 0.53, and the ratio is about 19. That is the whole trick. A small cell at the end of the lesson lets you run these two sequences.
+
+## The ravine race
+
+In the widget below, the bowl is $x'^2 + \kappa y'^2$ where $(x', y')$ are the plot's coordinates turned by a tilt you choose. All paths start at the circle. Blue is plain gradient descent, pink is momentum with the same $\eta$. The step size is set as a multiple of $1/\kappa$, so the value 1.00 is exactly the edge where plain gradient descent stops being stable.
+
+<Figure caption="Blue: plain gradient descent (dots). Pink: heavy-ball momentum (squares), same step size. Tick the box to add a third path, an RMSProp-style method (grey, dashed, diamonds) that you meet in the next sections. Press Play, then change β, the step size, the stretch κ and the tilt. Tick the arrows box and move the step slider to compare a gradient step (orange) with the momentum step (pink).">
+  <MomentumRavine client:visible />
+</Figure>
+
+Things to try, all checked against the widget's own rules ("below 0.01 for good" means the loss is under 0.01 at that step and at every step after it):
+
+- **The defaults** ($\kappa = 100$, $\eta = 0.0095$, $\beta = 0.7$, 100 steps). Plain gradient descent zig-zags across the valley and is still at loss $0.264$ after 100 steps. It would need 186. Momentum is below $0.01$ for good from step 47. The first five positions show why: plain gradient descent has $y = 1, -0.9, 0.81, -0.729, \dots$ and momentum has $y = 1, -0.9, -0.52, 0.73, 0.22, \dots$, which wobbles but shrinks faster.
+- **Set $\beta = 0$.** The pink path lies exactly on the blue one: the two methods are then the same numbers.
+- **Raise $\beta$ with the same $\eta$.** For $\beta = 0.9$ it takes 87 steps, and for $\beta = 0.95$ it takes 181, almost as slow as plain gradient descent. At $\beta = 0.99$ it has not settled after 300 steps. A big memory with the same $\eta$ means the ball rings back and forth. Count the "steps that raised the loss": 7 for $\beta = 0.7$ and 16 for $\beta = 0.9$.
+- **Raise the step size.** At 1.05 times $1/\kappa$ plain gradient descent diverges after 25 steps, but momentum with $\beta = 0.7$ is still stable and settles at step 42. At 1.5 plain gradient descent diverges after 4 steps and momentum still settles (step 31). Momentum is stable up to $(1 + \beta)/\kappa = 1.7/\kappa$. At 1.8 both diverge, momentum after 5 steps. The widget stops a path when its loss passes $10{,}000$.
+- **Change the stretch.** With $\eta = 0.95/\kappa$ and $\beta = 0.7$: $\kappa = 10$ needs 33 steps for plain gradient descent and 23 for momentum. $\kappa = 300$ needs 560 against 161.
+- **Tilt the bowl.** Blue and pink follow exactly the same numbers at 45° as at 0° (186 and 47 steps for $\kappa = 100$), only turned. Plain gradient descent and momentum do not care which way the valley points.
+
+## Edge cases and limits
+
+**$\beta = 0$ is plain gradient descent**, as the widget shows.
+
+**When is momentum stable?** On a quadratic, look at one eigen-direction with curvature $\lambda$. The gradient there is $\lambda\theta$, and the update becomes $\theta_{t+1} = (1 + \beta - \eta\lambda)\,\theta_t - \beta\,\theta_{t-1}$. This converges to zero if and only if both of these hold:
+
+$$
+\begin{gathered}
+0 \le \beta < 1,\\
+0 < \eta\lambda < 2(1 + \beta).
+\end{gathered}
+$$
+
+For $\beta = 0$ this is the familiar $\eta\lambda < 2$. A bigger $\beta$ even raises the stable limit of $\eta$. On our bowl that limit is $\eta < (1 + \beta)/\kappa$. For $\kappa = 10$ and $\beta = 0.9$ it is $0.19$, twice the plain limit of $0.1$. I checked it: $\eta = 0.189$ converges and $\eta = 0.191$ blows up.
+
+**Stable is not fast.** On the $\kappa = 10$ bowl with the same $\eta = 0.095$, plain gradient descent needs 33 steps. Momentum with $\beta = 0.5$ needs 12, with $\beta = 0.7$ it needs 23, and with $\beta = 0.9$ it needs 72. A large $\beta$ makes the long-run step in a steady region about $1/(1-\beta)$ times larger, so the same $\eta$ is effectively too big and the path rings. Momentum helps only when $\eta$ and $\beta$ fit each other and the problem. People usually tune them together. Many networks are far more stretched than this bowl, which is one reason a big $\beta$ such as 0.9 often works well there.
+
+**It can overshoot and come back.** Take the one-number bowl $\mathcal{L} = \theta^2$ from P1.F3 (curvature 2), start at $\theta = 3$, and use $\eta = 0.1$, $\beta = 0.9$. Plain gradient descent just multiplies $\theta$ by $0.8$ each step, so it goes $3$, $2.4$, $1.92$, and so on, and never changes sign. Momentum goes $3$, $2.4$, $1.38$, $0.186$, $-0.926$, $-1.741$, $-2.127$, and so on. It passes through the minimum at step 4, swings to $-2.13$, and comes back. It crosses zero again at steps 10, 17 and 24, with shrinking swings.
+
+### Is a momentum step downhill?
+
+P1.C6 gave the test. For a small step in direction $\mathbf{d}$, the loss changes by about $\mathbf{g}\cdot\mathbf{d}$, so the step goes downhill, **to first order**, exactly when that number is negative. A momentum step is $\mathbf{d} = -\eta\mathbf{v}$, so it goes downhill when $\mathbf{g}\cdot\mathbf{v} > 0$. Because $\mathbf{v} = \beta\mathbf{v}_{\text{old}} + \mathbf{g}$, this is
+
+$$
+\mathbf{g}\cdot\mathbf{v} = \lVert\mathbf{g}\rVert^2 + \beta\,\mathbf{g}\cdot\mathbf{v}_{\text{old}}.
+$$
+
+For plain gradient descent only the first term is there, so it is always positive. For momentum the second term can be negative and large, when the old velocity points against the current gradient. In the one-number example above:
+
+- Step 3: $\mathbf{g}\cdot\mathbf{v} = 33.0$. Downhill, and the loss falls from $1.904$ to $0.035$.
+- Step 4: $\mathbf{g}\cdot\mathbf{v} = 4.14$. Still downhill to first order, but the loss rises from $0.035$ to $0.857$. The step is so long that the straight-line estimate fails: it overshot.
+- Step 5: $\mathbf{g}\cdot\mathbf{v} = -15.1$. Uphill even to first order, because the old velocity still points toward the wrong side. The loss rises from $0.857$ to $3.03$.
+- Step 6: $\mathbf{g}\cdot\mathbf{v} = -13.4$, and the loss rises again to $4.52$.
+- Step 7: $\mathbf{g}\cdot\mathbf{v} = 3.33$, and the loss falls again, to $4.20$.
+
+So the loss under momentum is not monotone: it can rise for several steps in a row while the ball swings through the valley. In the widget, tick the arrows box, set $\beta = 0.9$ and slide the step to see steps where the pink arrow's first-order change is positive. Plain gradient descent on a quadratic with $\eta$ below the limit never raises the loss, even while it zig-zags: in every eigen-direction the loss part is multiplied by $(1 - \eta\lambda)^2$, which is below 1.
+
+<GoDeeper title="How much faster can momentum be, at best?">
+
+For a quadratic bowl with curvatures between $\lambda_{\min}$ and $\lambda_{\max}$, Polyak showed that the best constant choice is
+
+$$
+\begin{aligned}
+\eta &= \frac{4}{(\sqrt{\lambda_{\max}} + \sqrt{\lambda_{\min}})^2},\\
+\beta &= \left(\frac{\sqrt{\kappa} - 1}{\sqrt{\kappa} + 1}\right)^2.
+\end{aligned}
+$$
+
+The error then shrinks by a factor $(\sqrt{\kappa} - 1)/(\sqrt{\kappa} + 1)$ per step. The best plain gradient descent shrinks it by $(\kappa - 1)/(\kappa + 1)$. For $\kappa = 100$ these are $0.818$ and $0.980$. To shrink the error by a factor of a million takes about 69 steps with tuned momentum and about 691 without it. The ratio is about $\sqrt{\kappa} = 10$. For $\kappa = 1000$ the ratio is about 32. I checked the rates by computing the spectral radius numerically.
+
+So the step count scales like $\sqrt{\kappa}$ instead of $\kappa$. This is a result for quadratics. For general losses nothing this clean is guaranteed, and for neural networks the benefit is shown by experience, not by this formula.
+
+</GoDeeper>
+
+<GoDeeper title="Nesterov momentum: look ahead first">
+
+Nesterov (1983) changed one thing: evaluate the gradient at the point the velocity is about to carry you to, not at the current point:
+
+$$
+\begin{aligned}
+\mathbf{v} &\leftarrow \beta\mathbf{v} + \nabla\mathcal{L}\big(\boldsymbol{\theta} - \eta\beta\,\mathbf{v}\big),\\
+\boldsymbol{\theta} &\leftarrow \boldsymbol{\theta} - \eta\,\mathbf{v}.
+\end{aligned}
+$$
+
+The idea: if the ball is about to overshoot, the gradient at the look-ahead point already says "turn back", so the correction comes one step earlier. With suitable coefficients it has a better worst-case guarantee than plain gradient descent for smooth convex functions (an error shrinking like $1/k^2$ rather than $1/k$). Libraries often write it in an algebraically rearranged form, and I checked that the form above and the common textbook form give the same positions. P4.13 compares it with the heavy ball in practice. On the $\kappa = 100$ bowl with $\eta = 0.0095$ and $\beta = 0.9$ it does not settle within 300 steps, while the heavy ball settles at step 87, so it is not simply a better version for every setting.
+
+</GoDeeper>
+
+## Momentum and noisy gradients
+
+P1.F4 said that momentum "averages recent gradients", and an average smooths noise. That is true, with a catch. In P1.F4 the mini-batch gradient is the true gradient plus random noise, and with a fixed $\eta$ the path hovers in a noise ball. Momentum averages about the last $1/(1 - \beta)$ gradients, but its sum is also that much bigger. For one parameter in a quadratic bowl, with small $\eta$ and fresh, independent noise at every step, I computed the size of the wobble exactly (and checked it with a seeded simulation of a million steps). Compared with plain SGD at the same $\eta$, the mean squared distance from the minimum is larger by a factor of $1.997$ for $\beta = 0.5$ and $9.98$ for $\beta = 0.9$. These are very close to $1/(1 - \beta) = 2$ and $10$.
+
+So at the same $\eta$, momentum does **not** shrink the hovering. It behaves like plain SGD with a step size of $\eta/(1 - \beta)$. To keep the noise ball the same size you lower $\eta$ by the factor $1 - \beta$, and then what momentum gives you is the faster travel along the valley that this lesson showed. This is the simple case of one bowl direction with independent noise. Real networks are messier.
+
+## Rolling through flat parts and small dips
+
+P1.F2 and P1.F3 showed that gradient descent can crawl across flat regions and settle in the first valley it finds. Momentum can change both, but "can" is the right word.
+
+- **Flat stretch.** On $f(x) = x^4$ from $x = 1$ with $\eta = 0.1$, plain gradient descent is at $x = 0.109$ after 100 steps and $0.035$ after 1000 (the numbers in P1.F3). With $\beta = 0.9$ it passes through zero and is at $|x| = 0.049$ after 100 steps and $0.011$ after 1000.
+- **A shallow valley.** On the two-valley curve $x^4/4 - x^2 + 0.4x$ of P1.F3, from $x = 2$ with $\eta = 0.1$, plain gradient descent settles in the shallow right valley at $x \approx 1.30$. Momentum with $\beta = 0.9$ carries the ball over the hill and ends in the deeper left valley at $x \approx -1.51$. But with $\beta = 0.8$ or less it still ends in the right valley.
+
+So momentum can carry a ball over a bump or across a plateau, and the result depends on $\beta$ and the start. It is not a reliable way to find the best valley.
+
+## Adaptive steps: a step size for each parameter
+
+Momentum fixes the ravine by remembering the past. A second idea attacks the same trouble from another side. In a real model the parameters can have gradients of very different sizes, so one $\eta$ is too big for some and too small for others. What if every parameter had its own step size?
+
+The simplest recipe keeps, for each parameter separately, a running average of its **squared** gradient, and divides that parameter's step by the square root of it. Here is the RMSProp-style version used in the widget. Everything is done one coordinate at a time, and $s$ starts at 0:
+
+$$
+\begin{aligned}
+s &\leftarrow \rho\,s + (1 - \rho)\,g^2,\\
+\theta &\leftarrow \theta - \frac{\eta\, g}{\sqrt{s} + \varepsilon}.
+\end{aligned}
+$$
+
+Here $\rho = 0.9$ sets how long the average remembers, and $\varepsilon$ is a tiny number ($10^{-8}$ here) that keeps the division safe when $s$ is nearly zero. The quantity $\sqrt{s}$ is the typical size of that coordinate's recent gradients. So the step is about $\eta$ times the **direction** of the gradient (its sign), whatever its size. A steep coordinate with big gradients and a shallow coordinate with tiny gradients both move by roughly $\eta$ per step.
+
+On the ravine that is what you want. The gradient $(2x, 2\kappa y)$ is about $\kappa$ times bigger in $y$ than in $x$, yet the first step is $\eta\cdot 3.16$ in each coordinate, because the average starts at zero and so $s$ is $0.1\,g^2$ after the first step. In the widget, tick "Add an RMSProp-style path" with $\kappa = 100$ and $\eta = 0.05$. The first step is $(+0.158, -0.158)$, and the path heads for the valley floor without the sideways swings of plain gradient descent.
+
+Three honest limits:
+
+- **It does not settle with a constant $\eta$.** Since each step has a size of about $\eta$ regardless of how near the minimum is, the path hovers around it. In the widget at $\kappa = 100$, $\eta = 0.05$: the lowest loss in 100 steps is $1.9\times 10^{-5}$, but the loss at step 100 is $0.060$. That is the same hovering as in P1.F4, and one reason learning rates are shrunk over time (P4.14). With a smaller $\eta$, such as 0.02, it hovers lower but is too slow to arrive within 100 steps.
+- **It works best when the valley lines up with the axes.** A per-coordinate rule can only treat the coordinates separately. Tilt the bowl and the valley floor no longer runs along an axis. With the ideal diagonal rescaling (divide each coordinate by the square root of the bowl's curvature along that coordinate), the condition number of the $\kappa = 100$ bowl becomes $1$ at 0°, $26.5$ at 15°, $75.5$ at 30° and $100$ at 45°, where both coordinates have the same curvature (101) and rescaling changes nothing. I computed these with code. A real adaptive method is not exactly this ideal rescaling, but in the widget the grey path ends at loss $0.060$ when the bowl is untilted and $0.396$ at 45° (same $\eta = 0.05$, 100 steps), while the blue and pink paths do not change.
+- **It still needs a learning rate.** It replaces "which $\eta$ fits every parameter" with "which one overall size $\eta$ fits", but you still choose $\eta$, and it changes the result a lot.
+
+A related caution for the next lesson. Dividing a step by the curvature is what Newton's method does (P1.F6), and on a bowl whose axes are the coordinates this is exactly the per-coordinate rescaling above. Adaptive methods divide by the size of recent gradients, not by curvature, so they are only a rough, cheap stand-in.
+
+<GoDeeper title="AdaGrad, RMSProp and Adam: who added what">
+
+- **AdaGrad** (Duchi, Hazan and Singer, 2011) divides each coordinate by the square root of the **sum** of all its past squared gradients. The sum only grows, so steps keep shrinking, which helps convergence and can make training stall.
+- **RMSProp** replaces the sum with the moving average used above. It was introduced in Geoffrey Hinton's lecture notes for his 2012 Coursera course, not in a paper.
+- **Adam** (Kingma and Ba, posted in December 2014, published at ICLR 2015) adds momentum to the gradient and uses an RMSProp-style average of squares, with a correction for the fact that both averages start at zero:
+
+$$
+\begin{aligned}
+\mathbf{m} &\leftarrow \beta_1\mathbf{m} + (1 - \beta_1)\,\mathbf{g},\\
+\mathbf{s} &\leftarrow \beta_2\mathbf{s} + (1 - \beta_2)\,\mathbf{g}^2,\\
+\hat{\mathbf{m}} &= \frac{\mathbf{m}}{1 - \beta_1^{\,t}},\\
+\hat{\mathbf{s}} &= \frac{\mathbf{s}}{1 - \beta_2^{\,t}},\\
+\boldsymbol{\theta} &\leftarrow \boldsymbol{\theta} - \eta\,\frac{\hat{\mathbf{m}}}{\sqrt{\hat{\mathbf{s}}} + \varepsilon}.
+\end{aligned}
+$$
+
+The paper's suggested defaults are $\eta = 0.001$, $\beta_1 = 0.9$, $\beta_2 = 0.999$ and $\varepsilon = 10^{-8}$. At the first step $t = 1$ the correction makes $\hat{\mathbf{m}} = \mathbf{g}$ and $\hat{\mathbf{s}} = \mathbf{g}^2$, so each coordinate moves by almost exactly $\eta$ (I checked this numerically). Without the correction the first steps would be too small, since $\mathbf{m}$ and $\mathbf{s}$ start at zero.
+
+P4.13 covers these in full, including AdamW, which handles weight decay separately and is the variant commonly used for large language models.
+
+</GoDeeper>
+
+## In practice
+
+- **SGD with momentum** and **Adam-family optimizers** are among the most widely used choices for training deep networks. Which one is better depends on the model, the data and the tuning, and practitioners disagree. P4.13 compares them.
+- **Defaults:** $\beta = 0.9$ for momentum is a very common starting value. For Adam the paper's values are $\beta_1 = 0.9$, $\beta_2 = 0.999$, $\varepsilon = 10^{-8}$. Check the defaults of your library: in PyTorch the `momentum` argument of `torch.optim.SGD` is 0 unless you set it.
+- **Everything still needs a learning rate**, and it is usually changed during training (P4.14).
+- **Mini-batch noise** (P1.F4) is there with all of these. The momentum and the per-parameter scaling are applied to the noisy batch gradient.
+
+## The recipe in one place
+
+<Depth>
+<Tab name="Intuition">
+
+A heavy ball in a narrow valley. The sideways pushes alternate, so they cancel in its velocity. The push along the valley keeps the same sign, so it adds up, and the ball speeds up along the valley floor. If it has too much speed (a large $\beta$ with a large $\eta$) it overshoots the bottom and rolls back and forth before it settles.
+
+A per-parameter step size is a different fix: each parameter gets a gain, turned down for parameters that have had big gradients and up for parameters that have had small ones, so all of them move at a similar pace.
+
+</Tab>
+<Tab name="Math">
+
+Heavy ball, with gradient $\mathbf{g}_t = \nabla\mathcal{L}(\boldsymbol{\theta}_t)$ and $\mathbf{v}_0 = \mathbf{0}$:
+
+$$
+\begin{aligned}
+\mathbf{v}_{t+1} &= \beta\,\mathbf{v}_t + \mathbf{g}_t,\\
+\boldsymbol{\theta}_{t+1} &= \boldsymbol{\theta}_t - \eta\,\mathbf{v}_{t+1}.
+\end{aligned}
+$$
+
+- **Unrolled:** $\mathbf{v}_{t} = \sum_{k=0}^{t-1}\beta^k\,\mathbf{g}_{t-1-k}$.
+- **Steady gradient $\mathbf{g}$:** $\mathbf{v}_t = \frac{1 - \beta^t}{1 - \beta}\,\mathbf{g} \to \frac{\mathbf{g}}{1 - \beta}$.
+- **Gradient that flips sign every step:** $\lvert\mathbf{v}\rvert \to \frac{\lvert\mathbf{g}\rvert}{1 + \beta}$.
+- **Quadratic, one direction with curvature $\lambda$:** the characteristic equation is $z^2 - (1 + \beta - \eta\lambda)\,z + \beta = 0$. Both roots lie inside the unit circle exactly when $0 \le \beta < 1$ and $0 < \eta\lambda < 2(1 + \beta)$. When the roots are complex their size is $\sqrt{\beta}$: the error rings and shrinks by $\sqrt{\beta}$ per step.
+- **Downhill test:** to first order the step goes downhill exactly when $\mathbf{g}\cdot\mathbf{v}_{t+1} > 0$.
+
+RMSProp-style, per coordinate: $s \leftarrow \rho s + (1 - \rho)g^2$, $\theta \leftarrow \theta - \eta g/(\sqrt{s} + \varepsilon)$. Its step direction $-\mathbf{g}/(\sqrt{\mathbf{s}} + \varepsilon)$ (elementwise) has a negative dot product with $\mathbf{g}$ whenever $\mathbf{g} \ne \mathbf{0}$, so it is a downhill direction to first order.
+
+</Tab>
+<Tab name="Code">
+
+```python
+import numpy as np
+
+def heavy_ball(grad, theta, eta, beta, steps):
+    v = np.zeros_like(theta)
+    for _ in range(steps):
+        v = beta * v + grad(theta)      # the velocity remembers past gradients
+        theta = theta - eta * v         # beta = 0 gives plain gradient descent
+    return theta
+```
+
+In PyTorch the same rule is a keyword, and Adam is a different class. Adam is written here with the paper's values. P4.13 uses them in a full training loop.
+
+```python
+opt = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
+opt = torch.optim.Adam(model.parameters(), lr=1e-3,
+                       betas=(0.9, 0.999), eps=1e-8)
+```
+
+</Tab>
+</Depth>
+
+<CodeRunner client:visible title="Try it: plain gradient descent, momentum and an RMSProp-style rule" code={`
+import numpy as np
+
+def settle_step(losses, tol=0.01):
+    """First step after which the loss stays below tol (None if it never does)."""
+    above = np.where(np.array(losses) >= tol)[0]
+    if losses[-1] >= tol:
+        return None
+    return int(above[-1]) + 1 if len(above) else 0
+
+def run(method, kappa, steps=2000, eta=None, beta=0.7, eta_a=0.05):
+    h = np.array([2.0, 2.0 * kappa])       # curvatures: loss = x^2 + kappa * y^2
+    eta = 0.95 / kappa if eta is None else eta
+    p = np.array([-3.5, 1.0])
+    v = np.zeros(2)                         # velocity (heavy ball)
+    s = np.zeros(2)                         # running average of g^2 (RMSProp-style)
+    losses = [0.5 * np.sum(h * p * p)]
+    for _ in range(steps):
+        g = h * p                           # gradient of 0.5 * sum(h * p^2)
+        if method == "gd":
+            p = p - eta * g
+        elif method == "momentum":
+            v = beta * v + g
+            p = p - eta * v
+        else:                               # rmsprop-style
+            s = 0.9 * s + 0.1 * g * g
+            p = p - eta_a * g / (np.sqrt(s) + 1e-8)
+        losses.append(0.5 * np.sum(h * p * p))
+    return losses
+
+for kappa in (10, 100):
+    print(f"kappa = {kappa}")
+    for method in ("gd", "momentum", "rmsprop"):
+        k = settle_step(run(method, kappa))
+        print(f"  {method:9s} stays below 0.01 from step:", k if k is not None else "never (within 2000 steps)")
+
+# Try: beta=0.0 (momentum equals gd), beta=0.9, or a different eta_a
+`} />
+
+Now the two velocity sequences from the "zig-zag cancels" section, so you can see the $1/(1 - \beta)$ and $1/(1 + \beta)$ limits appear.
+
+<CodeRunner client:visible title="Try it: the velocity of a steady and a flipping gradient" code={`
+beta = 0.9
+
+v = 0.0
+steady = []
+for t in range(1, 41):
+    v = beta * v + 1.0              # the gradient is always +1
+    steady.append(v)
+
+v = 0.0
+flip = []
+for t in range(1, 41):
+    g = 1.0 if t % 2 == 1 else -1.0  # the gradient alternates +1, -1, +1, ...
+    v = beta * v + g
+    flip.append(v)
+
+print("steady:", [round(x, 3) for x in steady[:5]], "... step 40:", round(steady[-1], 3))
+print("limit 1/(1-beta) =", round(1 / (1 - beta), 3))
+print("flip:  ", [round(x, 3) for x in flip[:5]], "... step 40:", round(flip[-1], 3))
+print("limit 1/(1+beta) =", round(1 / (1 + beta), 3))
+`} />
+
+<Misconception>
+“Momentum always makes training faster.” Only when $\eta$ and $\beta$ fit the problem. On the $\kappa = 10$ bowl with $\eta = 0.095$, momentum with $\beta = 0.9$ needs 72 steps against 33 for plain gradient descent, because the same $\eta$ is effectively about ten times too big in a steady region.
+</Misconception>
+
+<Misconception>
+“Every momentum step goes downhill, like a gradient step.” No. A momentum step follows the velocity, not the gradient. It can overshoot the minimum and raise the loss for several steps in a row, as in the one-number example, even though the long-run trend is down.
+</Misconception>
+
+<Misconception>
+“Adaptive step sizes remove the need to choose a learning rate.” They change what the learning rate means, but you still pick it. With a constant value the path also hovers around the minimum instead of settling.
+</Misconception>
+
+<Misconception>
+“Per-parameter step sizes fix every ravine.” They are designed for valleys that line up with the coordinate axes. In a tilted valley the coordinates are mixed together, and per-coordinate scaling cannot untangle them, as the tilt slider shows.
+</Misconception>
+
+<Quiz questions={[
+  {
+    q: 'In a long narrow valley, why can plain gradient descent not simply use a much bigger learning rate to go faster?',
+    options: ['Beyond about $2/\\lambda_{\\max}$ the steep direction overshoots more each step and diverges', 'A bigger learning rate makes the gradient point the wrong way', 'The shallow direction would then start to zig-zag too', 'Learning rates above 1 are not allowed by the update rule'],
+    answer: 0,
+    explain: 'Along the steepest direction the error is multiplied by $1 - \\eta\\lambda_{\\max}$ per step, and this grows in size once $\\eta$ passes $2/\\lambda_{\\max}$. The gradient still points the right way, the shallow direction is not the one that blows up, and nothing in the rule forbids large values; what matters is the curvature, not the number 1.',
+  },
+  {
+    q: 'In the heavy-ball update $\\mathbf{v} \\leftarrow \\beta\\mathbf{v} + \\mathbf{g}$, $\\boldsymbol{\\theta} \\leftarrow \\boldsymbol{\\theta} - \\eta\\mathbf{v}$, what happens when $\\beta = 0$?',
+    options: ['It is exactly plain gradient descent', 'The parameters never change', 'The velocity grows without limit', 'It becomes Adam'],
+    answer: 0,
+    explain: 'With $\\beta = 0$ the old velocity is forgotten, so $\\mathbf{v} = \\mathbf{g}$ and the step is $-\\eta\\mathbf{g}$. The velocity cannot grow without limit for any $\\beta$ below 1 when the gradient stays bounded, and Adam needs the squared-gradient average as well.',
+  },
+  {
+    q: 'A gradient equals 1 at every step and $\\beta = 0.9$. What does the velocity approach?',
+    options: ['10', '0.9', '1', '0.53'],
+    answer: 0,
+    explain: 'The velocity is $1 + 0.9 + 0.81 + \\cdots$, a geometric sum that approaches $1/(1 - 0.9) = 10$. The value 0.53 is where a gradient that flips sign every step settles, and 1 and 0.9 would mean the old velocity was ignored.',
+  },
+  {
+    q: 'Why does momentum help in a ravine?',
+    options: ['The sideways gradients alternate in sign and cancel in the velocity, while the gradient along the valley keeps its sign and adds up', 'It makes the loss surface rounder', 'It computes the Hessian and divides by it', 'It chooses a different learning rate for each parameter'],
+    answer: 0,
+    explain: 'Momentum only changes how past gradients are combined; it does not change the surface or compute curvature. Dividing by curvature is Newton\'s method (P1.F6), and a separate step size per parameter is the adaptive idea.',
+  },
+  {
+    q: 'A bowl is tilted by 45 degrees so that its long valley runs diagonally. Which statement is right?',
+    options: ['Plain gradient descent and momentum are unaffected by the tilt, but a per-coordinate adaptive method can lose much of its advantage', 'Momentum stops working', 'The adaptive method becomes exactly as good as Newton\'s method', 'Plain gradient descent diverges'],
+    answer: 0,
+    explain: 'Plain gradient descent and heavy ball use the gradient as a whole vector, so turning the bowl just turns their paths. A per-coordinate rescaling can only act along the coordinate axes, so a diagonal valley is out of its reach. The adaptive method is not Newton\'s method, and nothing diverges because of a tilt alone.',
+  },
+]} />
+
+## Exercises
+
+1. With $\beta = 0.9$ and a gradient of 1 at every step, what are the velocities after steps 1, 2 and 3? <Answer>$v_1 = 1$, $v_2 = 0.9\cdot 1 + 1 = 1.9$, $v_3 = 0.9\cdot 1.9 + 1 = 2.71$.</Answer>
+2. In the moving-average form $\mathbf{m} \leftarrow \beta\mathbf{m} + (1 - \beta)\mathbf{g}$, $\boldsymbol{\theta} \leftarrow \boldsymbol{\theta} - \eta'\mathbf{m}$, with $\beta = 0.9$ and $\eta' = 0.5$, which $\eta$ gives the same positions in this lesson's form? <Answer>$\eta = \eta'(1 - \beta) = 0.5 \times 0.1 = 0.05$, since $\mathbf{m} = (1 - \beta)\mathbf{v}$.</Answer>
+3. A bowl has $\kappa = 50$ (curvatures $2$ and $100$). What are the largest stable $\eta$ for plain gradient descent and for momentum with $\beta = 0.9$? <Answer>Plain: $2/\lambda_{\max} = 2/100 = 0.02$. Momentum: $2(1 + 0.9)/100 = 0.038$.</Answer>
+4. A parameter has gradient $g = 3$ at the first RMSProp-style step ($\rho = 0.9$, $s = 0$ before, ignore $\varepsilon$), and another has $g = -0.002$. How big is each step? <Answer>$s = 0.1\,g^2$, so the step is $\eta g/(\sqrt{0.1}\,\lvert g\rvert) = \eta\cdot 3.16$ in size for both: $-3.16\,\eta$ for the first and $+3.16\,\eta$ for the second. The gradients differ by a factor of 1500 and the steps do not.</Answer>
+5. Momentum with $\beta = 0.9$, $\eta = 0.01$ moves along a long, gentle slope where the gradient is steady at 2. After a long time, how far does it move per step, and how far would plain gradient descent move with the same $\eta$? <Answer>Momentum: about $\eta\cdot 2/(1 - 0.9) = 0.2$ per step. Plain: $0.01\cdot 2 = 0.02$. Momentum is ten times faster here.</Answer>
+6. For the bowl with $\kappa = 100$ tilted by 45 degrees, both coordinates have curvature 101 on the diagonal of the Hessian. What does diagonal rescaling do to the condition number? <Answer>Nothing: it stays 100, because every coordinate is divided by the same number. The ravine runs along the diagonal, which no per-coordinate rescaling can see.</Answer>
+
+**Next:** P1.F6 uses curvature itself to choose the step (Newton's method). P4.13 returns to momentum, Nesterov, AdaGrad, RMSProp, Adam and AdamW with full training runs, and P4.14 shows how learning rates are changed during training.
