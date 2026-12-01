@@ -85,9 +85,9 @@
 </script>
 
 <div class="widget" data-testid="ac-root" data-scores={dScores.map((v) => v.toFixed(6)).join(',')}>
-  <div class="widget-row" role="radiogroup" aria-label="Scoring method">
+  <div class="widget-row" role="group" aria-label="Scoring method">
     {#each Object.keys(names) as m (m)}
-      <button type="button" class="btn btn-small" role="radio" aria-checked={method === m} class:active={method === m} data-testid={`ac-${m}`} onclick={() => (method = m as Method)}>{names[m as Method]}</button>
+      <button type="button" class="btn btn-small" aria-pressed={method === m} class:active={method === m} data-testid={`ac-${m}`} onclick={() => (method = m as Method)}>{names[m as Method]}</button>
     {/each}
   </div>
 
@@ -114,7 +114,7 @@
     {/snippet}
   </Plot>
   <p class="widget-hint">
-    <span class="c-value">● normal</span> (made up), <span class="c-second">▲ planted anomaly</span>, <span class="key">◇ flagged</span>. Stronger background shade = a point there would be more unusual than more of the 200 points. The line is the alarm threshold.
+    <span class="c-value">● normal</span> (made up), <span class="c-second">▲ planted anomaly</span>, <span class="key">◇ flagged</span>. Stronger background shade = a point there would score higher than a larger share of the 200 points. The line is the alarm threshold.
   </p>
 
   <div class="widget-controls">

@@ -114,7 +114,7 @@ test('P3.C5: the slider works by keyboard and flagged points get a diamond', asy
   expect(await w.locator('svg polygon.flag').count()).toBe(40);
   await t(w, 'ac-knn').focus();
   await page.keyboard.press('Enter');
-  await expect(t(w, 'ac-knn')).toHaveAttribute('aria-checked', 'true');
+  await expect(t(w, 'ac-knn')).toHaveAttribute('aria-pressed', 'true');
 });
 
 test('P3.C5: the widget fits the screen and each update is quick', async ({ page }) => {
