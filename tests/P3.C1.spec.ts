@@ -116,6 +116,20 @@ test('P3.C1: buttons follow the step order, reset and keyboard work, no NaN show
   expect(await J(w, 'data-init')).toHaveLength(5);
 });
 
+test('P3.C1: keyboard only: Enter on Assign, then Enter again does the Update (focus follows the next step)', async ({ page }) => {
+  const w = await open(page);
+  await t(w, 'km-assign').focus();
+  await page.keyboard.press('Enter');
+  await expect(t(w, 'km-update')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(t(w, 'km-assign')).toBeFocused();
+  await expect(t(w, 'km-iter')).toHaveText('1');
+  expect((await J(w, 'data-hist')).length).toBe(2);
+  await page.keyboard.press('Space');
+  await expect(t(w, 'km-update')).toBeFocused();
+  await expect(t(w, 'km-iter')).toHaveText('2');
+});
+
 test('P3.C1: Play steps by itself and stops at convergence; Lite Mode goes to the end at once', async ({ page }) => {
   const w = await open(page);
   await configure(w, { preset: 'blobs', k: 3, seeding: 'pp', start: 5 });

@@ -2,7 +2,7 @@
   // P3.C1 signature widget: step through k-means (Lloyd's algorithm) on made-up 2-D points. "Assign" gives every point to
   // its nearest centre; "Update" moves every centre to the mean of its points. The WCSS (sum of squared distances to the
   // assigned centre) is shown after every step and never goes up.
-  import { onDestroy } from 'svelte';
+  import { onDestroy, tick as svelteTick } from 'svelte';
   import Slider from '../kit/Slider.svelte';
   import { PRESETS } from './kmeansPresets';
   import { SIDE, initRandom, initPlusPlus, newRun, stepAssign, stepUpdate, nextStep, runToEnd, markerPath, MAX_ITER, type Run } from './kmeansFns';
@@ -64,6 +64,17 @@
   }
   function doUpdate() {
     run = stepUpdate(pts, run);
+  }
+  let assignBtn = $state<HTMLButtonElement | null>(null);
+  let updateBtn = $state<HTMLButtonElement | null>(null);
+  let resetBtn = $state<HTMLButtonElement | null>(null);
+  // A disabled button loses keyboard focus, so move focus to the button for the next step.
+  async function pressed(kind: 'assign' | 'update') {
+    if (kind === 'assign') doAssign();
+    else doUpdate();
+    await svelteTick();
+    const n = nextStep(run);
+    (n === 'update' ? updateBtn : n === 'assign' ? assignBtn : resetBtn)?.focus();
   }
   function tick() {
     const n = nextStep(run);
@@ -150,11 +161,11 @@
   </div>
 
   <div class="widget-row">
-    <button type="button" class="btn btn-small primary" data-testid="km-assign" disabled={next !== 'assign'} onclick={doAssign}>Assign</button>
-    <button type="button" class="btn btn-small primary" data-testid="km-update" disabled={next !== 'update'} onclick={doUpdate}>Update</button>
+    <button type="button" class="btn btn-small primary" data-testid="km-assign" bind:this={assignBtn} disabled={next !== 'assign'} onclick={() => pressed('assign')}>Assign</button>
+    <button type="button" class="btn btn-small primary" data-testid="km-update" bind:this={updateBtn} disabled={next !== 'update'} onclick={() => pressed('update')}>Update</button>
     <button type="button" class="btn btn-small" data-testid="km-play" disabled={next === 'done'} aria-pressed={playing} onclick={togglePlay}>{playing ? 'Pause' : 'Play'}</button>
     <button type="button" class="btn btn-small" data-testid="km-end" disabled={next === 'done'} onclick={toEnd}>Run to the end</button>
-    <button type="button" class="btn btn-small" data-testid="km-reset" onclick={reset}>Reset this start</button>
+    <button type="button" class="btn btn-small" data-testid="km-reset" bind:this={resetBtn} onclick={reset}>Reset this start</button>
   </div>
 
   <div class="readouts two">
