@@ -62,7 +62,6 @@
     if (identical) parts.push('β = 0, so the momentum update is exactly plain gradient descent: the pink path lies exactly on the blue one.');
     // plain GD
     if (gd.diverged) {
-      cls = 'bad';
       parts.push(`Plain GD diverges: η = ${etaTxt} is above its limit 1/κ = ${fmt(1 / kappa, 4)}, and the loss passes 10,000 after ${gd.divergedAt} steps.`);
     } else if (gd.settle !== null) {
       parts.push(`Plain GD (blue) gets below ${TOL} and stays there from step ${gd.settle}.`);
@@ -71,23 +70,27 @@
     }
     if (!identical) {
       const lim = 1 + beta;
-      if (hb.diverged) {
-        cls = 'bad';
+      if (hb.diverged && r < lim - 1e-9) {
+        parts.push(`Momentum's loss passes 10,000 after ${hb.divergedAt} steps, during its start-up swing. η is below its stable limit (1 + β)/κ = ${fmt(lim / kappa, 4)}, so in theory it would still settle, but the swing is too wild to draw, so the path stops.`);
+      } else if (hb.diverged) {
         parts.push(`Momentum diverges: it is stable only for η below (1 + β)/κ = ${fmt(lim / kappa, 4)}, and the loss passes 10,000 after ${hb.divergedAt} steps.`);
       } else if (hb.settle !== null) {
         const cmp = gd.settle === null ? 'while plain GD has not' : hb.settle < gd.settle ? `against ${gd.settle} for plain GD` : hb.settle > gd.settle ? `later than plain GD (${gd.settle}): this β is too big for this η` : 'the same as plain GD';
         parts.push(`Momentum (pink) gets below ${TOL} and stays there from step ${hb.settle}, ${cmp}.`);
-        if (cls === 'ok' && (gd.settle === null || hb.settle < gd.settle)) cls = 'good';
       } else {
         parts.push(`Momentum (pink) is not below ${TOL} within ${N} steps; its loss is ${fl(hb.final)} at the end.${r > lim + 1e-9 ? ' η is above its stable limit (1 + β)/κ, so it would blow up if run longer.' : ''}${near(r, lim) ? ' η is exactly at its limit (1 + β)/κ.' : ''}`);
       }
     }
     if (useRms) {
-      if (rms.diverged) { cls = 'bad'; parts.push('The RMSProp-style path diverged.'); }
+      if (rms.diverged) { parts.push('The RMSProp-style path diverged.'); }
       else if (rms.settle !== null) parts.push(`The RMSProp-style path (grey) gets below ${TOL} and stays there from step ${rms.settle}.`);
       else parts.push(`The RMSProp-style path (grey) ends at loss ${fl(rms.final)} after ${N} steps (lowest ${fl(rms.best)}): with a constant step size it hovers around the minimum at a distance set by its step size η instead of settling.`);
       if (phiDeg !== 0 && phiDeg !== 90) parts.push('The bowl is tilted: blue and pink follow exactly the same numbers as in the untilted bowl, only turned. The grey path is the one that changes.');
     }
+    const bad = (!identical && hb.diverged) || (identical && gd.diverged) || (useRms && rms.diverged);
+    if (bad) cls = 'bad';
+    else if (gd.diverged) cls = 'warn';
+    else if (!identical && hb.settle !== null && (gd.settle === null || hb.settle < gd.settle)) cls = 'good';
     return { cls, text: parts.join(' ') };
   });
 
@@ -153,10 +156,10 @@
 </script>
 
 <div class="widget mr-widget" data-kappa={kappa} data-lite={lite} data-anim={running ? 'running' : 'done'}>
-  <div class="widget-row" role="radiogroup" aria-label="Condition number kappa">
+  <div class="widget-row" role="group" aria-label="Condition number kappa">
     <span class="lab">Stretch <i>κ</i> (steep curvature ÷ shallow):</span>
     {#each KAPPAS as q (q)}
-      <button type="button" class="btn btn-small" role="radio" aria-checked={kappa === q} class:active={kappa === q} data-testid={`mr-kappa-${q}`} onclick={() => { kappa = q; showAll(); }}>{q}</button>
+      <button type="button" class="btn btn-small" aria-pressed={kappa === q} class:active={kappa === q} data-testid={`mr-kappa-${q}`} onclick={() => { kappa = q; showAll(); }}>{q}</button>
     {/each}
   </div>
 

@@ -82,7 +82,7 @@ test('P1.F5: the stretch buttons give the checked step counts', async ({ page })
   await expect(t(w, 'mr-h-settle')).toHaveText('step 161');
   await t(w, 'mr-kappa-1').click();
   await expect(t(w, 'mr-status')).toContainText('round bowl');
-  expect(await t(w, 'mr-kappa-1').getAttribute('aria-checked')).toBe('true');
+  expect(await t(w, 'mr-kappa-1').getAttribute('aria-pressed')).toBe('true');
 });
 
 test('P1.F5: a step size above the limit diverges plain gradient descent, momentum has a higher limit, and the path stays on the plot', async ({ page }) => {
@@ -182,7 +182,7 @@ test('P1.F5: every control works from the keyboard', async ({ page }) => {
   expect(await R(w).inputValue()).toBe('1');
   await t(w, 'mr-kappa-30').focus();
   await page.keyboard.press('Enter');
-  expect(await t(w, 'mr-kappa-30').getAttribute('aria-checked')).toBe('true');
+  expect(await t(w, 'mr-kappa-30').getAttribute('aria-pressed')).toBe('true');
   await t(w, 'mr-rms').focus();
   await page.keyboard.press('Space');
   await expect(t(w, 'mr-path-rms')).toHaveCount(1);
@@ -266,4 +266,21 @@ test('P1.F5: an update stays under 300 ms with the CPU slowed down 4 times', asy
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   console.log('P1.F5 update times at 4x throttle (ms):', times.map((x) => Math.round(x)).join(', '));
   for (const x of times) expect(x).toBeLessThan(300);
+});
+
+test('P1.F5: mixed outcome is not red, and a start-up cut-off below the stable limit is described honestly', async ({ page }) => {
+  const w = await open(page);
+  await R(w).fill('1.05');   // plain GD diverges, momentum (beta 0.7) settles
+  await expect(w.locator('.status')).toHaveClass(/warn/);
+  await expect(t(w, 'mr-h-settle')).toHaveText('step 42');
+  await t(w, 'mr-kappa-300').click();
+  await BETA(w).fill('0.81');
+  await R(w).fill('1.8');   // below (1 + beta) = 1.81, yet the loss passes 10,000 in the first swing
+  await expect(t(w, 'mr-h-settle')).toContainText('diverged after');
+  await expect(t(w, 'mr-status')).toContainText('start-up swing');
+  await expect(t(w, 'mr-status')).not.toContainText('Momentum diverges');
+  await expect(w.locator('.status')).toHaveClass(/bad/);
+  await BETA(w).fill('0.7');
+  await R(w).fill('1.8');   // above 1.7: a true divergence
+  await expect(t(w, 'mr-status')).toContainText('Momentum diverges');
 });
