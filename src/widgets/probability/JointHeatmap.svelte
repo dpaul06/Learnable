@@ -277,12 +277,12 @@
       <!-- right edge: marginal of X (and P(X | Y = column) when conditioning on a column) -->
       <div class="edge right" class:hl={cond?.kind === 'row' && cond.i === i}>
         <div class="line">
-          <span class="bar m" style:width={`calc((100% - 30px) * ${px[i] / rightMax})`}></span>
+          <span class="bar m" style:width={`calc((100% - 38px) * ${px[i] / rightMax})`}></span>
           <span class="num m" data-testid={`px-${i}`}>{f2(px[i])}</span>
         </div>
         {#if cond?.kind === 'col' && slice && slice.denom > 0}
           <div class="line">
-            <span class="bar c" style:width={`calc((100% - 30px) * ${slice.values[i] / rightMax})`}></span>
+            <span class="bar c" style:width={`calc((100% - 38px) * ${slice.values[i] / rightMax})`}></span>
             <span class="num c" data-testid={`cx-${i}`}>{f2(slice.values[i])}</span>
           </div>
         {/if}

@@ -133,7 +133,7 @@
         <line x1={pad.left} x2={pad.left} y1={pad.top} y2={y(0)} />
         {#each yTicks as t (t)}<text x={pad.left - 6} y={y(t) + 4} text-anchor="end">{fmt(t, 0)}</text>{/each}
         {#each xTicks as t (t)}<text x={x(t)} y={y(0) + 21} text-anchor="middle">{fmt(100 * t, 1)}</text>{/each}
-        <text class="title" x={(pad.left + w - pad.right) / 2} y={HT - 5} text-anchor="middle">observed gap, B minus A (accuracy points)</text>
+        <text class="title" x={(pad.left + w - pad.right) / 2} y={HT - 5} text-anchor="middle">gap B − A (accuracy points)</text>
       </g>
       {#each H.centers as c, i}
         {@const x0 = x(c - H.width / 2) + 0.5}
