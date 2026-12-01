@@ -53,7 +53,7 @@
 
   <div class={`verdict ${res.total > 0 ? 'sp' : 'hm'}`} aria-live="polite" data-testid="nb-verdict">
     <div>total log odds = <b data-testid="nb-total">{sgn(res.total)}</b></div>
-    <div>P(spam) = <b data-testid="nb-p">{pct}%</b> → <b data-testid="nb-label">{res.label}</b></div>
+    <div>P(spam) = <b data-testid="nb-p">{pct}%</b> → <b data-testid="nb-label">{res.label}</b>{#if res.label === 'tie'} (no evidence either way){/if}</div>
   </div>
   <p class="widget-hint">Each bar is n × ln[ P(word | spam) / P(word | ham) ], with n the number of times the word occurs and add-α smoothing. Right (pink, plus sign) points to spam, left (blue, minus sign) to ham. Words missing from the 19-word vocabulary are skipped. The counts come from the eight emails of P0.1.</p>
 </div>

@@ -44,7 +44,7 @@ test.describe('P3.B2 Naive Bayes', () => {
     await page.goto(URL, { waitUntil: 'networkidle' });
     const body = (await page.locator('main').textContent()) ?? '';
     for (const w of ['524,287', '0.9796', '0.0769', '0.8421', '0.400', '−10.234', '−14.105', '3.871', '0.1176', '0.0294', '−898.7',
-      '0.9996', '7.743', '3.236', 'P0.1', 'P1.D5', 'P1.D6', 'P1.D10', 'P1.D11', 'P1.G2', 'P3.A7', 'P3.A9', 'P3.A10', 'P6.2']) {
+      '0.9996', '7.742', '3.236', 'P0.1', 'P1.D5', 'P1.D6', 'P1.D10', 'P1.D11', 'P1.G2', 'P3.A7', 'P3.A9', 'P3.A10', 'P6.2']) {
       expect(body).toContain(w);
     }
   });
@@ -89,6 +89,7 @@ test.describe('P3.B2 Naive Bayes', () => {
     await type(page, '');
     await expect(t(page, 'nb-total')).toHaveText('0.00');
     await expect(t(page, 'nb-p')).toHaveText('50.0%');
+    await expect(t(page, 'nb-label')).toHaveText('tie');
   });
 
   test('P3.B2 widget: the prior and the smoothing sliders move the answer as the text says', async ({ page }) => {

@@ -48,5 +48,5 @@ export function score(text: string, alpha: number, priorSpam: number) {
   });
   const prior = logit(priorSpam);
   const total = prior + rows.reduce((s, r) => s + r.contribution, 0);
-  return { rows, prior, total, pSpam: sigmoid(total), label: total > 0 ? 'spam' : 'ham' };
+  return { rows, prior, total, pSpam: sigmoid(total), label: Math.abs(total) < 1e-9 ? 'tie' : total > 0 ? 'spam' : 'ham' };
 }
