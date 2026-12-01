@@ -42,7 +42,7 @@
   );
   const mesh = $derived(meshFor(L));
   const atLow = $derived(Math.abs(f0 - lowValue) < 1e-7);
-  const atFlat = $derived(L.flats.find((q) => Math.abs(q.x - px) < 1e-3 && Math.abs(q.y - py) < 1e-3));
+  const atFlat = $derived(L.flats.find((q) => Math.abs(q.x - px) < 1e-4 && Math.abs(q.y - py) < 1e-4));
   const sym = $derived(L.vz);
 
   const status = $derived.by(() => {
@@ -296,6 +296,7 @@
   function up(e: PointerEvent) { if (drag && e.pointerId === drag.id) drag = null; }
 
   // auto-rotate (only when Lite Mode and reduced motion are both off)
+  $effect(() => { if (!animOK) auto = false; }); // turning Lite Mode off later must not start rotation by itself
   let raf = 0;
   $effect(() => {
     if (!(auto && animOK && view === '3d')) return;
@@ -428,7 +429,7 @@
     {#if view === '3d'}
       Drag the picture sideways to turn it (with a mouse or pen, up and down tilts it; on a touch screen use the Tilt slider, so the page can still scroll). Or focus it and press the arrow keys. The blue dot is your point, with a dashed line down to the floor; markers are drawn on top of the surface, even where a hill hides them. Each axis is scaled to fit: the surface is drawn from {L.vx} = {fmt(L.xr[0])} to {fmt(L.xr[1])} and {L.vy} = {fmt(L.yr[0])} to {fmt(L.yr[1])}.
     {:else}
-      Tap or drag on the map, or use the arrow keys on the point. Thin lines are contour lines ({L.levelsText}); a darker blue is a higher height. Green marks the lowest points; a diamond marks another flat point.
+      Tap or drag on the map, or use the arrow keys on the point. Thin lines are contour lines ({L.levelsText}); a darker blue is a higher height. Green marks the lowest points (for the Saddle, only the lowest inside the box); a diamond marks another flat point.
     {/if}
     {#if !animOK} Lite Mode or reduced motion is on, so nothing turns by itself.{/if}
   </p>
