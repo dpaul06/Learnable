@@ -83,7 +83,7 @@ Every tensor has a **dtype** (the type of its numbers), a **shape** (`a.shape`, 
 | a list with ints and floats | `float32` |
 | a NumPy `float64` array | `float64` (the dtype is kept) |
 
-NumPy's default float is float64; PyTorch's is float32 (`torch.get_default_dtype()`). Neural networks use float32 or smaller because it is faster and uses half the memory, and P1.G1 explains the formats. The difference causes a classic bug, shown at the end of this lesson: mixing a float32 tensor with a float64 one. Use `.float()`, `.double()` or `.to(torch.float32)` to change a dtype.
+NumPy's default float is float64; PyTorch's is float32 (`torch.get_default_dtype()`). Neural networks use float32 or smaller because it is faster and uses half the memory, and P1.G1 explains the formats. The difference causes a classic bug: a float64 NumPy array turned into a tensor and fed to a float32 layer or matrix product raises a dtype error (see the bug list below). Elementwise `+` does not raise; it silently gives float64. Use `.float()`, `.double()` or `.to(torch.float32)` to change a dtype.
 
 Use `.item()` to get a plain Python number out of a one-entry tensor (`loss.item()`), for printing and logging.
 
@@ -175,7 +175,7 @@ RuntimeError: Can't call numpy() on Tensor that requires grad. Use tensor.detach
 [1. 2.]
 ```
 
-The safe habit is `t.detach().cpu().numpy()`: cut it from the graph, move it to the CPU, convert it. (`detach` is explained below.)
+The safe habit is `t.detach().cpu().numpy()`: cut it from the graph, move it to the CPU, convert it. (`detach` is explained below.) The result still shares memory with `t` when `t` is already on the CPU; call `.copy()` (or `.clone()` first) if you will edit it.
 
 ## Devices: CPU, GPU
 
@@ -232,7 +232,7 @@ Read it line by line:
 Three rules summarise what autograd does:
 
 1. **`backward()` is called on a scalar** (one number, usually the loss). That is the "one output, many inputs" case where reverse mode wins (P1.C10). For a non-scalar, see the deeper box.
-2. **Only leaf tensors with `requires_grad=True` get a `.grad`.** The gradient at an in-between value is computed on the way and then thrown away. (If you need one, call `.retain_grad()` on it before `backward()`; asking a non-leaf for `.grad` gives `None` and a warning.)
+2. **Only leaf tensors with `requires_grad=True` get a `.grad`.** The gradient at an in-between value is computed on the way and then thrown away. (If you need one, call `.retain_grad()` on it before `backward()`; asking a non-leaf for `.grad` gives `None` and a `UserWarning`.)
 3. **Only floating-point tensors can require gradients.** `torch.tensor([1, 2, 3], requires_grad=True)` raises "Only Tensors of floating point and complex dtype can require gradients".
 
 You set `requires_grad=True` on the **parameters** (the things you will change), not on the data.
@@ -454,9 +454,9 @@ The central differences give $(-10.0, -4.0)$, the same as autograd and the formu
 - **Training gets worse for no clear reason, no error.** Cause: gradients not reset, so they accumulate. Fix: reset every step (`grad = None`, or `optimizer.zero_grad()` in P2.7).
 - **`.numpy()` raises "Can't call numpy() on Tensor that requires grad".** Cause: the tensor is part of a graph. Fix: `t.detach().cpu().numpy()`.
 - **"Expected all tensors to be on the same device".** Cause: data on the CPU, model on the GPU, or the reverse. Fix: `.to(device)` for both.
-- **dtype error such as "expected both vectors to have same dtype, but found Float and Double".** Cause: float32 mixed with float64, often from a NumPy array. Fix: convert: `.float()` or `.to(torch.float32)`.
+- **dtype error such as "expected both vectors to have same dtype, but found Float and Double"** (also "mat1 and mat2 must have the same dtype" in `nn.Linear`). Cause: a matrix product or layer got float32 and float64, often because a NumPy float64 array was converted. (Elementwise `+` or `*` does not fail: it silently promotes to float64.) Fix: `.float()` or `.to(torch.float32)`.
 - **`backward()` raises "grad can be implicitly created only for scalar outputs".** Cause: the output is not a scalar. Fix: reduce it to a scalar (`.sum()`, `.mean()`), or pass `gradient` (deeper box).
-- **`w.grad` is `None`.** Cause: `w` is not a leaf, or `requires_grad` is off. Fix: create it as a leaf with `requires_grad=True`; do not rebind it with `w = w - ...`.
+- **`w.grad` is `None`.** Cause: `w` is not a leaf, or `requires_grad` is off. Fix: create it as a leaf with `requires_grad=True`; do not rebind it with `w = w - ...` (that also gives a warning).
 - **"Trying to backward through the graph a second time".** Cause: the saved values were freed by the first `backward()`. Fix: rebuild the graph with a new forward pass (deeper box).
 - **"Only Tensors of floating point and complex dtype can require gradients".** Cause: an integer tensor. Fix: use a float tensor.
 
@@ -466,14 +466,6 @@ The central differences give $(-10.0, -4.0)$, the same as autograd and the formu
 
 <Misconception>
 “`backward()` replaces `.grad` with the new gradient.” It **adds** to it. Calling it twice on $t^2$ at 3 gives 12, not 6. That is why every training step starts by resetting the gradients.
-</Misconception>
-
-<Misconception>
-“After `loss.backward()` every tensor in the computation has a `.grad`.” By default only **leaf** tensors that require gradients (the parameters) keep one. The gradient at an in-between value is used and then dropped, unless you ask for `retain_grad()`.
-</Misconception>
-
-<Misconception>
-“`torch.no_grad()` and `.detach()` are the same thing.” `no_grad` is a context: operations inside it are not recorded. `detach` is a method: it cuts one existing tensor out of its graph. They are used for different jobs (evaluation and updates, against freezing or converting a tensor).
 </Misconception>
 
 <Misconception>
@@ -596,35 +588,24 @@ True
 False
 ```
 
-Neither format stores 0.1 exactly, and float32 is off in the eighth digit. In float32, adding $1$ to $10^8$ changes nothing (the gap between neighbouring float32 numbers near $10^8$ is larger than 1); in float64 it does. For the same reason, a gradient computed in float32 differs from the float64 one in its last digits: for the graph at the start of this lesson, float32 gives $2.4623780$ and float64 gives $2.4623779$. That is normal rounding, not a bug. Use float64 for gradient checks and float32 (or smaller, P1.G1) for training.
+Mixing the two behaves differently for different operations:
 
-</GoDeeper>
+```python
+a32 = torch.tensor([1.0, 2.0])
+b64 = torch.tensor([1.0, 2.0], dtype=torch.float64)
+print((a32 + b64).dtype)
+try:
+    torch.ones(2, 2) @ torch.ones(2, 2, dtype=torch.float64)
+except RuntimeError as e:
+    print("RuntimeError:", str(e).split(",")[0])
+```
 
-## Interview questions
+```text
+torch.float64
+RuntimeError: expected m1 and m2 to have the same dtype
+```
 
-Open each one, and try to answer it before you read the answer.
-
-<GoDeeper title="Why do we call zero_grad() every step?">
-
-Because `backward()` adds to `.grad`. Without a reset each step would use the sum of the gradients of all earlier steps.
-
-</GoDeeper>
-
-<GoDeeper title="What is the difference between torch.no_grad() and .detach()?">
-
-`no_grad` is a context manager that stops recording the operations inside it. `detach` returns a tensor, sharing the same memory, that is cut off from the existing graph.
-
-</GoDeeper>
-
-<GoDeeper title="What is the difference between view and reshape? Between from_numpy and tensor?">
-
-`view` always shares memory and needs a compatible layout; `reshape` gives a view when it can and a copy when it must. `from_numpy` shares memory with the array; `torch.tensor` copies.
-
-</GoDeeper>
-
-<GoDeeper title="Why must the loss be a scalar, and which tensors end up with a .grad?">
-
-Reverse mode starts from one output number (P1.C10), so `backward()` is called on a scalar (or given a weighting). Only leaf tensors that require gradients keep their `.grad`.
+Elementwise `+` silently promotes to float64, but the matrix product raises an error. Neither format stores 0.1 exactly, and float32 is off in the eighth digit. In float32, adding $1$ to $10^8$ changes nothing (the gap between neighbouring float32 numbers near $10^8$ is larger than 1); in float64 it does. For the same reason, a gradient computed in float32 differs from the float64 one in its last digits: for the graph at the start of this lesson, float32 gives $2.4623780$ and float64 gives $2.4623779$. That is normal rounding, not a bug. Use float64 for gradient checks and float32 (or smaller, P1.G1) for training.
 
 </GoDeeper>
 
@@ -651,9 +632,9 @@ Reverse mode starts from one output number (P1.C10), so `backward()` is called o
   },
   {
     q: 'Why is the parameter update `w -= eta * w.grad` written inside `with torch.no_grad():`?',
-    options: ['The update must not be recorded in the graph, and PyTorch forbids an in-place change to a leaf that requires gradients outside it', 'It makes the update run faster on a GPU', 'It resets the gradient to zero after the update', 'It converts `w` to float64 so that the update is more exact'],
+    options: ['So the update is not recorded in the graph', 'It makes the update run faster on a GPU', 'It resets the gradient to zero after the update', 'It converts `w` to float64 so that the update is more exact'],
     answer: 0,
-    explain: 'The update is not part of the function being differentiated, so it must stay out of the graph, and an in-place change to a tracked leaf is an error. Speed is a side effect, not the reason. `no_grad` does not reset gradients (that is `grad = None` or `zero_grad`), and it does not change any dtype.',
+    explain: 'The update is not part of the function being differentiated, so it must stay out of the graph, and an in-place change to a tracked leaf is an error. Saving time and memory is a side effect, not the reason. `no_grad` does not reset gradients (that is `grad = None` or `zero_grad`), and it does not change any dtype.',
   },
   {
     q: 'You call `.numpy()` on a tensor with `requires_grad=True` and get an error. What is the standard fix?',
