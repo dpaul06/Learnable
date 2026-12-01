@@ -76,7 +76,7 @@ export function predictGrid(pts: Pt[], k: number, metric: Metric): Int8Array {
   return out;
 }
 
-/** Fraction of `eval` points classified correctly by the `train` set. If `self`, each point may be its own neighbour. */
+/** How many of `evalPts` the `train` set classifies correctly. Passing the training set itself counts each point as its own neighbour. */
 export function accuracy(train: Pt[], evalPts: Pt[], k: number, metric: Metric): { right: number; total: number } {
   let right = 0;
   for (const p of evalPts) if (predictAt(train, p[0], p[1], k, metric) === p[2]) right++;

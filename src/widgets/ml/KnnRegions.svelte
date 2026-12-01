@@ -109,7 +109,7 @@
   const status = $derived.by(() => {
     if (n === 0) return 'No points yet. Add some points of each class, then raise k.';
     if (allMode || kEff >= n) {
-      return `k is the number of points (${n}): every point votes for every spot, so the whole plane gets the class with the most points. Training accuracy is the share of that class.`;
+      return `k is the number of points (${n}): every point votes for every spot, so the whole plane gets the class with the most points (if classes tie, the nearest tied point decides). Training accuracy is the share of that class.`;
     }
     if (kEff === 1) {
       return 'k = 1: each spot copies its single nearest point, so every training point is right about itself (training accuracy 100%, unless two points sit on the same spot with different classes). The boundary is jagged.';
