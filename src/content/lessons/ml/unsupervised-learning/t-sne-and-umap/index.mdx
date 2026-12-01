@@ -1,0 +1,433 @@
+---
+id: P3.C4
+title: t-SNE and UMAP
+description: Draw high-dimensional data as a flat map that keeps neighbours together, even when the data lie on a curve that PCA cannot flatten. See how the perplexity setting changes the picture, and learn the ways these maps are easy to misread.
+minutes: 45
+difficulty: 3
+prerequisites: [P3.C3, P1.E4, P1.F3]
+whyItMatters:
+  summary: "t-SNE and UMAP turn data with hundreds of features into a 2-D map in which near points stay near, so you can look at the structure of a data set, if you know how not to over-read the picture."
+  uses:
+    - text: "Looking at a map of the learned representations of images, text or cells shows whether classes separate and where a model confuses them; the straight-line map of PCA is the first thing to compare with."
+      lesson: P3.C3
+    - text: "The embeddings that neural networks learn for words and images are points in hundreds of dimensions, and they are usually inspected with exactly these maps."
+      lesson: P8.2
+    - text: "A map can suggest groups to confirm with a clustering method, but the groups in the map need checking, not trusting."
+      lesson: P3.C1
+    - text: "The method minimizes a KL divergence by gradient descent, a direct use of two Part 1 ideas."
+      lesson: P1.E4
+objectives:
+  - Explain why PCA fails on data that lie along a curve, and what a neighbour-preserving map tries to do instead
+  - Describe the three steps of t-SNE, the neighbour probabilities with a Gaussian whose width is set by the perplexity, the heavy-tailed Student-t similarities in the map, and the KL divergence that gradient descent reduces, and compute the probabilities for a few points by hand
+  - Describe UMAP as a weighted neighbour graph laid out with attraction along edges and repulsion between other pairs, and name its two main settings
+  - Read a t-SNE or UMAP picture without being fooled by cluster sizes, distances between clusters, noise that looks like clusters, or a single perplexity or seed
+summary:
+  - "PCA draws a straight-line shadow of the data, which squashes data that lie along a curve. t-SNE and UMAP instead try to keep each point's neighbours as neighbours in a 2-D map, bending the data as needed."
+  - "t-SNE turns distances into probabilities: each point spreads a Gaussian over its neighbours, with a width chosen so the effective number of neighbours equals the perplexity. In the map, Student-t similarities have a heavy tail, which gives moderately far points room (the crowding problem). Gradient descent reduces KL(P‖Q)."
+  - "UMAP builds a weighted graph of each point's nearest neighbours (a chosen number of neighbours each) and lays it out in 2-D, pulling connected points together and pushing other points apart; a minimum-distance setting controls how tightly points may pack."
+  - "The picture is not a measurement. Cluster sizes and the gaps between clusters can mean nothing, random noise can form clusters at low perplexity, and the shapes change with perplexity and the random start. Run several settings before believing a feature."
+  - "scikit-learn's TSNE has no transform for new points, and the coordinates are for looking, not for feeding to distance-based methods without care. Scale the features first, consider PCA to about 50 dimensions first, and expect exact t-SNE to cost O(n²) and Barnes–Hut O(n log n)."
+reviewed: 2026-12-02
+---
+import TsnePerplexitySlider from '../../../../../widgets/ml/TsnePerplexitySlider.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+A photo of a handwritten digit is 64 numbers. P3.C3 showed that PCA can squash those 64 numbers to 2 and draw a picture, but the picture of the digits is smeared: the first two components hold only about $28\%$ of the variance, and the ten digits overlap. Another method, **t-SNE**, draws the same digits as mostly separate islands. That is tempting to believe, and it is where the danger starts. This lesson shows how t-SNE and its modern cousin **UMAP** make their maps, and, more important, what in the map you can trust and what you cannot.
+
+## When straight lines are not enough
+
+PCA (P3.C3) casts a shadow of the data on a flat sheet. That works when the data are spread along straight directions. It fails when the data lie along a curve.
+
+Picture a sheet of paper rolled up like a carpet: a **Swiss roll**. Each point on the paper has two coordinates (how far along the sheet, and how far across), but in 3-D the sheet is curled. The data in this lesson are made up: 200 points on such a roll. Neighbours on the paper are close in 3-D. But the roll has layers, and a point on one layer is also close in 3-D to the point directly above it on the next layer, though they are far apart on the paper. PCA's shadow flattens the layers on top of each other. Its first two components keep only about $75\%$ of the variance, and the third direction matters too.
+
+What we want is not a shadow but an **unrolling**: a flat map in which points that were neighbours stay neighbours. That is the idea behind **neighbour-preserving embeddings**. They do not try to keep the straight-line distances between all pairs. They try to keep each point's *nearby* points nearby, bending and stretching the rest as needed. t-SNE and UMAP are the two most used.
+
+## The picture: one data set, many maps
+
+The widget shows stored t-SNE runs on made-up data in 10 dimensions (so you cannot look at the data directly). In the **Three clusters** preset there are three true clusters, drawn with different shapes. A has 60 points and is tight, B has 50 and is medium, C has 40 and is spread out. In the **Pure noise** preset there is nothing to find: 150 points drawn independently, with no structure at all.
+
+<Figure caption="Stored t-SNE maps (scikit-learn, random start) of 150 made-up points in 10 dimensions, for perplexities 2, 5, 10, 30, 50 and 100 and two random starts. In the cluster preset, shapes show the true cluster. The readouts compare the true sizes and distances with the drawn ones, and count the separate groups the eye would see.">
+  <TsnePerplexitySlider client:visible />
+</Figure>
+
+Things to try:
+
+- **Three clusters, perplexity 30.** Three groups appear, as they should. Now read the table. The true spreads of A, B and C are in the ratio $0.42:0.82:1.75$ (scaled to average 1), but in the map they are $1.20:1.02:0.79$: the tight cluster looks the biggest and the spread-out one the smallest. The true distances between the cluster centres are $0.55$ for A–B and about $1.23$ for the other two pairs, but the map draws all three nearly equal ($0.96$, $0.96$, $1.08$).
+- **Slide to perplexity 2.** The three clusters shatter into $11$ small pieces. Slide up to $100$ and the picture changes again.
+- **Pure noise.** At perplexity 2 the map shows $14$ separate groups, although the data contain none. At perplexity 5 it shows 3 or 4, and from 10 up it is a single blob.
+- **Run A or run B.** The runs differ only in the random start. At a good perplexity the picture is similar, but its position, rotation and details change. Compare them before trusting any detail.
+
+The rest of the lesson explains why this happens. The last section turns the results into rules.
+
+## Step 1: probabilities of being neighbours
+
+t-SNE starts in the original space. For every point $i$ it asks: *if I picked a neighbour of $i$ at random, how likely is it to be $j$?* Near points should get a high probability and far points almost none. It uses a bell curve (a Gaussian, P1.D3) centred on $i$:
+
+$$
+\begin{aligned}p_{j\mid i}&=\frac{e^{-d_{ij}^2/2\sigma_i^2}}{\sum_{k\neq i}e^{-d_{ik}^2/2\sigma_i^2}},\\ d_{ij}&=\lVert\mathbf{x}_i-\mathbf{x}_j\rVert.\end{aligned}
+$$
+
+The denominator makes the probabilities for point $i$ add up to $1$. The width $\sigma_i$ belongs to point $i$.
+
+**A small example.** Four made-up points on a line: A at $0$, B at $1$, C at $2.5$, D at $6$. From A the squared distances are $1$, $6.25$ and $36$. Take $\sigma=1$. The weights are $e^{-0.5}=0.6065$ for B, $e^{-3.125}=0.0439$ for C and $e^{-18}\approx0.00000002$ for D. They add up to $0.6505$, so
+
+$$
+\begin{aligned}p_{B\mid A}&=0.9325,\\ p_{C\mid A}&=0.0675,\\ p_{D\mid A}&\approx0.\end{aligned}
+$$
+
+A with $\sigma=1$ essentially knows only B. Make $\sigma$ larger and A listens to more neighbours. That is the role of the next idea.
+
+### Perplexity: how many neighbours to listen to
+
+How wide should the bell curve be? In a dense region a few units is plenty; in a sparse region the nearest point may be far. t-SNE does not pick $\sigma_i$ directly. You set one number for all points, the **perplexity**, and the method searches each point's $\sigma_i$ until that point's distribution has that perplexity.
+
+The perplexity of a probability distribution is $2^{H}$, where $H=-\sum_jp_j\log_2p_j$ is its entropy in bits (P1.E2). It is the **effective number of neighbours**: a distribution that is spread evenly over $k$ points has perplexity exactly $k$, and a distribution with one dominant point has a perplexity near $1$. For A with different widths:
+
+- $\sigma=0.5$: $p=(1,0,0)$, perplexity $1.00$.
+- $\sigma=1$: $p=(0.932,0.068,0)$, perplexity $1.28$.
+- $\sigma=2$: $p=(0.653,0.339,0.008)$, perplexity $1.98$.
+- $\sigma=5$: $p=(0.417,0.376,0.207)$, perplexity $2.88$.
+- Very large $\sigma$: all three about $\tfrac13$, perplexity close to $3$.
+
+So perplexity rises smoothly with $\sigma$ from $1$ to the number of other points, and a binary search finds the $\sigma$ that gives the target. For a target of $2$ the four points get $\sigma$ values of $2.04$, $1.44$, $1.31$ and $2.15$. Isolated points (A and D) get wide curves, points in a crowd get narrow ones. This is why t-SNE copes with data of varying density, and why it later draws dense and sparse clusters at similar sizes.
+
+The perplexity must be smaller than the number of points. The scikit-learn documentation suggests values between $5$ and $50$ and uses $30$ by default; larger data sets usually need a larger value.
+
+### Symmetrizing
+
+$p_{j\mid i}$ and $p_{i\mid j}$ differ, because the two points have different $\sigma$. t-SNE averages them into one number per pair:
+
+$$
+p_{ij}=\frac{p_{j\mid i}+p_{i\mid j}}{2N},
+$$
+
+which makes $p_{ij}=p_{ji}$ and makes all the $p_{ij}$ over all pairs add up to $1$. The $2N$ also guarantees that every point, even an outlier whom nobody lists as a neighbour, has some total pull $\sum_jp_{ij}\ge\frac1{2N}$, so no point is left to wander free. For the four points, $p_{AB}=(0.647+0.574)/8=0.153$, and the largest value is that one; A and D, which are far apart, get $p_{AD}=0.008$.
+
+## Step 2: similarities in the map
+
+Now place the $N$ points at random in 2-D, at positions $\mathbf{y}_i$. We want the map's similarities $q_{ij}$ to match the $p_{ij}$. The map uses a different bell curve, the **Student-t distribution with one degree of freedom** (the same shape as a Cauchy distribution):
+
+$$
+\begin{aligned}q_{ij}&=\frac{w_{ij}}{\sum_{k\neq l}w_{kl}},\\ w_{ij}&=\frac{1}{1+\lVert\mathbf{y}_i-\mathbf{y}_j\rVert^2}.\end{aligned}
+$$
+
+A Gaussian falls off like $e^{-d^2}$, which is extremely fast. This curve falls off like $1/d^2$, which is slow: it has a **heavy tail**. Why use it in the map?
+
+**The crowding problem.** In 10 dimensions a point can have many neighbours at a moderate distance, and still have room for them all, because high-dimensional space has far more room than a flat page. In 2-D there is not enough room around a point to place all its moderate-distance neighbours at the right distances: they get pushed together, and the map collapses into one crowded lump. With a heavy tail, a moderate distance in the original space can be drawn as a larger distance in the map without paying much in similarity, so points have room and clusters can separate. This is why a heavy-tailed $q$ was added to the earlier method, SNE, which used Gaussians in both places.
+
+## Step 3: moving the points
+
+We have two sets of numbers, $P$ from the data and $Q$ from the map. t-SNE measures how far apart they are with the Kullback–Leibler divergence (P1.E4):
+
+$$
+C=\mathrm{KL}(P\,\Vert\,Q)=\sum_{i\neq j}p_{ij}\log\frac{p_{ij}}{q_{ij}}.
+$$
+
+It is $0$ when $Q=P$. This divergence is lopsided, and the lopsidedness shapes the pictures: a pair that is close in the data (large $p_{ij}$) but far in the map (small $q_{ij}$) costs a lot, but a pair that is far in the data and close in the map costs little. So the map works hard to keep neighbours together and is relaxed about pulling non-neighbours apart. That is why **local structure is reliable and global structure is not**.
+
+Then it minimizes $C$ with gradient descent (P1.F3) on the map positions $\mathbf{y}_i$. The gradient has a neat form:
+
+$$
+\frac{\partial C}{\partial\mathbf{y}_i}=4\sum_{j}\big(p_{ij}-q_{ij}\big)\,w_{ij}\,\big(\mathbf{y}_i-\mathbf{y}_j\big).
+$$
+
+Read it pair by pair. If $p_{ij}>q_{ij}$ the points should be closer, and the term acts like a spring that pulls $\mathbf{y}_i$ toward $\mathbf{y}_j$. If $p_{ij}<q_{ij}$ they are too close, and it pushes them apart.
+
+**A hand-sized run.** Put the four points in the map at $0,1,2,3$ on a line (a trial layout). Then $q_{AB}=0.125$, but the data say $p_{AB}=0.153$, so A and B should be closer. And $q_{CD}=0.125$ against $p_{CD}=0.099$: C and D are drawn closer than the data suggest. The cost is $C=0.0544$. One gradient step with learning rate $1$ moves the points to $0.070$, $0.942$, $1.875$ and $3.114$ and lowers the cost to $0.0291$. The first cell below reproduces every number of this lesson's small example.
+
+Two practical tricks matter in real runs.
+
+- **Early exaggeration.** For the first part of the run the $p_{ij}$ are multiplied by a constant (scikit-learn's default is $12$). This makes the attraction strong, so tight clusters form and can slide past each other before the details are worked out.
+- **Many iterations, and a random start.** The cost is not convex, so a run can end in a different place depending on the starting layout, and stopping too early can leave misleading shapes. scikit-learn's default start is a PCA layout, which makes runs repeatable; the widget uses random starts to show that the picture depends on them.
+
+## UMAP in brief
+
+UMAP (McInnes, Healy and Melville, 2018) follows the same plan with different ingredients. The authors describe it as grounded in Riemannian geometry and algebraic topology; at the level of this lesson it works like this:
+
+1. **Build a graph in the original space.** Join each point to its nearest neighbours and give each edge a weight between $0$ and $1$ (a "fuzzy" edge): the closer the neighbour, the nearer to $1$. The number of neighbours is the setting `n_neighbors` (default $15$).
+2. **Lay the graph out in 2-D.** Start from a rough layout and move the points so that the map's own weights match the graph's: connected points attract each other, and other pairs push each other apart. The setting `min_dist` (default $0.1$) is how closely points may be packed in the map; small values give clumpier maps.
+
+The two settings play roles like the perplexity. A small `n_neighbors` stresses fine local detail, and a large one stresses broader structure. The UMAP authors report that its maps are comparable to t-SNE's, preserve more global structure and run faster; that is a claim from the paper. In this lesson, treat UMAP maps with the same caution as t-SNE maps, because they too depend on the settings, and distances between clusters in them also need checking. One practical difference is that the `UMAP` class of the `umap-learn` package has a `transform` method for new points, which the documentation says is slower than other transformers.
+
+## How to misread them
+
+The widget has already shown most of these. The article "How to Use t-SNE Effectively" (Wattenberg, Viégas and Johnson, Distill, 2016) makes the same points with many more examples and is worth reading.
+
+1. **Cluster sizes mean nothing.** t-SNE adapts to the local density, so a dense cluster is expanded and a sparse one shrunk. In the widget the tightest cluster is drawn the biggest. Do not say "cluster C is more varied than A" from the map.
+2. **Distances between clusters may mean nothing.** The gaps depend on the perplexity and the run. The widget draws three nearly equal gaps for clusters whose centres are $0.55$ and $1.23$ apart in the data. Two clusters that are next to each other in the map are not necessarily more alike than two that are far apart.
+3. **Noise looks like clusters.** At low perplexity every point looks at only a few neighbours, and chance neighbours form clumps. The noise preset at perplexity 2 shows $14$ groups, from data with no groups.
+4. **The picture depends on perplexity and the random start.** A single map is one draw from a family. Look at several perplexities (for example 5, 30 and 50) and several seeds, and trust only what survives.
+5. **A map is not a measurement.** Each axis of a t-SNE map has no meaning, and rotating or flipping the picture changes nothing. The only thing to read is who is near whom, locally.
+6. **The map is a one-off.** The basic t-SNE method defines the position of the points it was given and nothing else: scikit-learn's `TSNE` has `fit_transform` but no `transform`, so there is no function that places a new point onto an existing map. To add points you have to run it again, which changes the whole picture, or use a method that learns a mapping (the `UMAP` class of `umap-learn` has one).
+7. **Coordinates are not features.** Treat the two coordinates as a drawing. Distances and sizes in them are distorted, so a distance-based method (P3.B1, P3.C1) fed those coordinates may do worse than on the original data, or give results that change with the seed. If you must cluster or classify, do it on the original or PCA features and use the map to look.
+
+## Using them well
+
+- **Scale first** if the features have different units, as for any distance-based method (P3.A11). The distances in step 1 are computed from the raw numbers.
+- **Consider PCA to about 50 dimensions first** when there are many features. The scikit-learn documentation recommends it for very high-dimensional data: it removes some noise and speeds up the distance computations. It is a speed and noise trade-off, not a rule.
+- **Try several perplexities and seeds,** and run until the picture stops changing. Keep the perplexity below the number of points, and well below the size of the smallest group you hope to see.
+- **Mind the cost.** The exact method compares all pairs, $O(n^2)$ time, and cannot scale to millions of points. scikit-learn's default is the Barnes–Hut approximation, $O(n\log n)$ (`method="exact"` selects the slower exact version). The UMAP authors report that it runs faster.
+- **Use the map to find questions,** not to answer them. A group in the map is a hypothesis to test in the original data.
+
+## In scikit-learn, with real output
+
+scikit-learn is not available in the in-browser runner, so this is a static block with real output from a local run (scikit-learn 1.8). It uses the **digits** data from P3.C3 (1797 images of $8\times8$ pixels), scaled first. `trustworthiness` (from `sklearn.manifold`) scores a map from $0$ to $1$: it is lower when points that are neighbours in the map were not neighbours in the original space. UMAP is not installed on the machine used for this lesson, so no UMAP code or output is shown.
+
+```python
+from sklearn.datasets import load_digits
+from sklearn.decomposition import PCA
+from sklearn.manifold import TSNE, trustworthiness
+from sklearn.preprocessing import StandardScaler
+
+X, y = load_digits(return_X_y=True)
+Xs = StandardScaler().fit_transform(X)
+print("digits:", X.shape)
+
+pca2 = PCA(n_components=2).fit_transform(Xs)
+tsne = TSNE(perplexity=30, random_state=0)
+emb = tsne.fit_transform(Xs)
+print("t-SNE output:", emb.shape)
+print("final KL:", round(tsne.kl_divergence_, 3))
+print("has transform:", hasattr(tsne, "transform"))
+for name, Z in [("PCA", pca2), ("t-SNE", emb)]:
+    tw = trustworthiness(Xs, Z, n_neighbors=10)
+    print("trustworthiness,", name, round(tw, 3))
+
+for seed in (0, 1, 2):
+    e = TSNE(perplexity=30, init="random",
+             random_state=seed).fit_transform(Xs)
+    print("seed", seed, "first point:", e[0].round(1))
+```
+
+```text
+digits: (1797, 64)
+t-SNE output: (1797, 2)
+final KL: 0.837
+has transform: False
+trustworthiness, PCA 0.816
+trustworthiness, t-SNE 0.986
+seed 0 first point: [  4.8 -54.2]
+seed 1 first point: [-43.4  28.6]
+seed 2 first point: [55.4  0.6]
+```
+
+What it shows: the t-SNE map keeps neighbours far better than the PCA map ($0.986$ against $0.816$). `TSNE` has no `transform`. And the same data with three random starts put the first point in three different places: absolute positions mean nothing. (With the default PCA start, the three seeds would give the same map, which is repeatable but not more correct.) The final KL value depends on the perplexity and cannot be compared between maps made with different perplexities.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Think of a crowd photographed from a balcony, then asked to arrange itself in a flat field so that friends stand next to friends. t-SNE gives every person a list of who their friends are (step 1), and then a crowd-wide shuffle moves people so that friends end up close (steps 2 and 3). Because only closeness of friends counts, the final field shows friend groups clearly, but how far one group stands from another, or how big a group's patch is, was never part of the rules. The analogy breaks because real friendship is not a bell curve of distance, and because here the "friends" are points in hundreds of dimensions that nobody can see.
+
+</Tab>
+<Tab name="Math">
+
+$p_{j\mid i}=\dfrac{e^{-\lVert\mathbf{x}_i-\mathbf{x}_j\rVert^2/2\sigma_i^2}}{\sum_{k\ne i}e^{-\lVert\mathbf{x}_i-\mathbf{x}_k\rVert^2/2\sigma_i^2}}$, with $\sigma_i$ chosen so that $2^{H(P_i)}=\text{perplexity}$. $p_{ij}=\dfrac{p_{j\mid i}+p_{i\mid j}}{2N}$. $q_{ij}=\dfrac{(1+\lVert\mathbf{y}_i-\mathbf{y}_j\rVert^2)^{-1}}{\sum_{k\ne l}(1+\lVert\mathbf{y}_k-\mathbf{y}_l\rVert^2)^{-1}}$. Cost $C=\sum_{i\ne j}p_{ij}\log\frac{p_{ij}}{q_{ij}}$ with gradient $4\sum_j(p_{ij}-q_{ij})\,w_{ij}\,(\mathbf{y}_i-\mathbf{y}_j)$, minimized by gradient descent with momentum from a small random start.
+
+</Tab>
+<Tab name="Code">
+
+```python
+import numpy as np
+from sklearn.manifold import TSNE
+
+Z = TSNE(n_components=2, perplexity=30, init="pca",
+         random_state=0).fit_transform(X_scaled)   # (n, 2): no .transform for new rows
+```
+
+The next section runs a small NumPy version, step by step.
+
+</Tab>
+</Depth>
+
+<GoDeeper title="Why the heavy tail gives crowded points room">
+
+Suppose the map used a Gaussian too. In a high-dimensional space, a point's moderately distant neighbours can be very numerous, but in 2-D the area available at a given distance grows only like the distance. To give all of them the right similarity, they would have to be squeezed in near the point, and neighbours of different points would pile on each other. With the Student-t curve, a similarity $q$ that a Gaussian would give to a short distance can be had at a much larger one, since the curve decreases only like $1/d^2$. Moderate-distance pairs can therefore be drawn farther apart at a small cost in $q$, and the crowded centre opens up. It is the reason the cluster separation seen in t-SNE maps appears at all, and it is also why the distances between clusters are stretched in ways that cannot be read back.
+
+</GoDeeper>
+
+<GoDeeper title="The two forces in the gradient">
+
+In the gradient, each pair contributes a force along the line between the two points. The attraction comes from $p_{ij}$ and the repulsion from $q_{ij}$. Early exaggeration multiplies $p_{ij}$, so the pull wins at first and clusters tighten. Later, repulsion spreads the clusters out. UMAP's layout step has the same two kinds of force, which is one reason the two methods give maps of a similar style.
+
+</GoDeeper>
+
+## Try it in NumPy
+
+In the first cell, the four points of the lesson go through every step: the probabilities of point A for several widths, the search for $\sigma_i$ at perplexity $2$, the symmetrized $p_{ij}$, the map's $q_{ij}$, the cost and one gradient step. In the second cell, a short NumPy t-SNE (about 30 lines) maps 200 made-up Swiss-roll points to 2-D, and we compare how many of each point's 10 nearest neighbours survive in the PCA map and in the t-SNE map. It takes a few seconds to run.
+
+<CodeRunner client:visible title="Try it: t-SNE steps on four points" code={`
+import numpy as np
+
+x = np.array([0.0, 1.0, 2.5, 6.0])        # four made-up points on a line (A, B, C, D)
+N = len(x)
+D2 = (x[:, None] - x[None, :]) ** 2        # squared distances
+
+def row(i, sigma):
+    w = np.exp(-D2[i] / (2 * sigma**2))    # Gaussian weight of every other point, seen from point i
+    w[i] = 0.0
+    return w / w.sum()                      # p_{j|i}
+
+def perplexity(p):
+    p = p[p > 0]
+    return 2 ** (-(p * np.log2(p)).sum())
+
+print("point A at different sigma:")
+for s in [0.5, 1, 2, 5, 50]:
+    p = row(0, s)
+    print(f"  sigma={s:<4} p={p.round(3)} perplexity={perplexity(p):.2f}")
+
+def calibrate(i, target):
+    lo, hi = 1e-3, 1e3                      # binary search on sigma (log scale)
+    for _ in range(100):
+        mid = np.sqrt(lo * hi)
+        if perplexity(row(i, mid)) > target: hi = mid
+        else: lo = mid
+    return mid
+
+sigmas = [calibrate(i, 2.0) for i in range(N)]
+print("sigma for perplexity 2:", np.round(sigmas, 3))
+Pc = np.array([row(i, sigmas[i]) for i in range(N)])
+print("p_(j|i), one row per point:\\n", Pc.round(3))
+P = (Pc + Pc.T) / (2 * N)                   # symmetrized
+print("p_ij:\\n", P.round(3), " sum =", P.sum().round(3))
+
+y = np.array([[0.0, 0], [1, 0], [2, 0], [3, 0]])      # a trial 2-D layout: evenly spaced
+d2 = ((y[:, None] - y[None]) ** 2).sum(-1)
+W = 1 / (1 + d2)
+np.fill_diagonal(W, 0)
+Q = W / W.sum()                             # q_ij: Student-t, one degree of freedom
+print("q_ij:\\n", Q.round(3))
+mask = P > 0
+print("KL(P||Q) =", (P[mask] * np.log(P[mask] / Q[mask])).sum().round(4))
+G = 4 * (((P - Q) * W)[:, :, None] * (y[:, None] - y[None])).sum(1)
+print("gradient (x part):", G[:, 0].round(3))
+y_new = y - 1.0 * G                         # one gradient step, learning rate 1
+d2 = ((y_new[:, None] - y_new[None]) ** 2).sum(-1)
+W = 1 / (1 + d2); np.fill_diagonal(W, 0); Q = W / W.sum()
+print("x after one step:", y_new[:, 0].round(3))
+print("KL after one step =", (P[mask] * np.log(P[mask] / Q[mask])).sum().round(4))
+`} />
+
+Change the target perplexity from $2$ to $1.2$ and watch the $\sigma$ values shrink: each point listens to almost only its nearest neighbour. A perplexity of $3$ or more is the most that four points allow, because each point has only three others.
+
+<CodeRunner client:visible title="Try it: PCA or t-SNE on a Swiss roll" code={`
+import numpy as np
+
+def sq_dists(X):
+    s = (X ** 2).sum(1)
+    return np.maximum(s[:, None] + s[None, :] - 2 * X @ X.T, 0)
+
+def affinities(X, perplexity):
+    D, n = sq_dists(X), len(X)
+    P = np.zeros((n, n))
+    target = np.log(perplexity)                  # entropy in nats; perplexity = exp(entropy)
+    for i in range(n):
+        d = np.delete(D[i], i)
+        lo, hi = 1e-10, 1e10                     # search over beta = 1 / (2 sigma^2)
+        for _ in range(60):
+            beta = np.sqrt(lo * hi)
+            w = np.exp(-(d - d.min()) * beta)
+            p = w / w.sum()
+            if -(p * np.log(p + 1e-300)).sum() > target: lo = beta   # too wide: raise beta
+            else: hi = beta
+        P[i, np.arange(n) != i] = p
+    return (P + P.T) / (2 * n)
+
+def tsne(X, perplexity=20, iters=300, lr=50, seed=0):
+    n = len(X)
+    P = affinities(X, perplexity)
+    Y = 1e-2 * np.random.RandomState(seed).randn(n, 2)
+    V = np.zeros_like(Y)
+    gain = np.ones_like(Y)
+    for t in range(iters):
+        ex = 12.0 if t < 100 else 1.0            # early exaggeration for the first 100 steps
+        W = 1 / (1 + sq_dists(Y)); np.fill_diagonal(W, 0)
+        Q = W / W.sum()
+        G = 4 * (((ex * P - Q) * W)[:, :, None] * (Y[:, None] - Y[None])).sum(1)
+        gain = np.where(np.sign(G) != np.sign(V), gain + 0.2, gain * 0.8)   # per-coordinate step sizes
+        gain = np.maximum(gain, 0.01)
+        V = (0.5 if t < 100 else 0.8) * V - lr * gain * G   # gradient descent with momentum
+        Y = Y + V
+    return Y
+
+# made-up Swiss roll: a flat sheet rolled up in 3-D; t is the position along the sheet
+rs = np.random.RandomState(1)
+n = 200
+t = 1.5 * np.pi * (1 + 2 * rs.rand(n))
+X = np.c_[t * np.cos(t), 21 * rs.rand(n), t * np.sin(t)]
+
+Xc = X - X.mean(axis=0)
+_, S, Vt = np.linalg.svd(Xc, full_matrices=False)
+print("PCA explained variance ratios:", (S**2 / (S**2).sum()).round(3))
+Y_pca = Xc @ Vt[:2].T
+Y_tsne = tsne(X, perplexity=20)
+
+def neighbours(A, k=10):
+    D = sq_dists(A); np.fill_diagonal(D, np.inf)
+    return np.argsort(D, axis=1)[:, :k]
+
+def kept(A, B, k=10):                            # share of the k nearest neighbours that stay neighbours
+    a, b = neighbours(A, k), neighbours(B, k)
+    return np.mean([len(set(a[i]) & set(b[i])) / k for i in range(len(A))])
+
+print("neighbours kept, PCA   :", kept(X, Y_pca).round(3))
+print("neighbours kept, t-SNE :", kept(X, Y_tsne).round(3))
+`} />
+
+On the machine used for this lesson, the PCA map keeps $0.602$ of each point's 10 nearest neighbours and the t-SNE map keeps $0.818$. The t-SNE map is better, but still not perfect: it is a sensible rather than an exact unrolling. Change `seed` and `perplexity` and watch the number move.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that “in a t-SNE picture, a bigger cluster is a more varied group, and two clusters that sit close are more alike.” Neither size nor the gap between clusters is part of what the method tries to preserve. Only each point's nearby points are.
+</Misconception>
+
+<Misconception>
+It is tempting to think that “if a map shows clusters, the data contain clusters.” At low perplexity, even pure noise forms clumps, and a single run can mislead. A group is a hypothesis until it survives several perplexities and seeds, and a check in the original data.
+</Misconception>
+
+## Exercises
+
+1. Point A has two neighbours, B and C, both at distance $2$. What are $p_{B\mid A}$ and $p_{C\mid A}$, for any $\sigma$, and what is the perplexity? <Answer>The two weights are equal, so each probability is $0.5$ whatever $\sigma$ is. A distribution spread evenly over two points has perplexity $2$.</Answer>
+2. A distribution is $(0.5,\,0.25,\,0.25)$. Find its perplexity. <Answer>$H=0.5\cdot1+0.25\cdot2+0.25\cdot2=1.5$ bits, so the perplexity is $2^{1.5}=2.83$: between $2$ and $3$ effective neighbours.</Answer>
+3. With $N=4$ points, $p_{B\mid A}=0.647$ and $p_{A\mid B}=0.574$. Find $p_{AB}$. <Answer>$p_{AB}=(0.647+0.574)/(2\cdot4)=1.221/8=0.153$.</Answer>
+4. Three points sit at $0$, $1$ and $2$ on a line in the map. Find $q_{01}$, $q_{12}$ and $q_{02}$. <Answer>The unnormalized values are $(1+1)^{-1}=0.5$ for the two close pairs and $(1+4)^{-1}=0.2$ for the far pair. Over the three pairs they sum to $1.2$ (the formula sums over ordered pairs, but the factor of 2 cancels). So $q_{01}=q_{12}=0.5/1.2=0.417$ and $q_{02}=0.2/1.2=0.167$.</Answer>
+5. You run t-SNE on 5000 points and later receive 10 new points. A colleague suggests calling `transform` on them. What is the problem, and what are two options? <Answer>scikit-learn's `TSNE` has no `transform`, because the method only fixes positions for the points it was given. Options: run t-SNE again on all 5010 points (the whole picture changes), or use a method that learns a mapping that can be applied to new points, such as the `transform` method of UMAP in `umap-learn`, or a learned embedding such as an autoencoder (P8.2).</Answer>
+6. A map shows cluster P twice as wide as cluster Q. Name two reasons this does not mean P is twice as spread out. <Answer>t-SNE adapts to local density, so dense groups are expanded and sparse ones shrunk, and the size also depends on the perplexity and on the run. Both reasons break the link between the drawn size and the real spread.</Answer>
+
+<Quiz questions={[
+  {
+    q: 'What does a perplexity of $30$ tell t-SNE?',
+    options: ['To choose each point’s Gaussian width so that it has about $30$ effective neighbours', 'To stop after $30$ iterations', 'To keep exactly the $30$ nearest points of every point and ignore all others', 'To draw $30$ clusters'],
+    answer: 0,
+    explain: 'Perplexity is $2^H$ for a point’s neighbour distribution, which behaves like the effective number of neighbours, and the method sets each $\\sigma_i$ to match it. It is not an iteration count, it does not cut off the neighbours sharply (the Gaussian gives far points small but nonzero weight), and it does not set the number of clusters.'
+  },
+  {
+    q: 'Why does the map use a heavy-tailed Student-t similarity instead of a Gaussian?',
+    options: ['So that moderately distant points can sit farther apart in the 2-D map, relieving the crowding problem', 'Because the Student-t curve makes the cost function convex', 'Because it makes the picture independent of the random start', 'Because it lets the map preserve all pairwise distances exactly'],
+    answer: 0,
+    explain: 'There is not enough room in 2-D for all of a point’s moderate-distance neighbours at the right distances, and the heavy tail lets them be drawn farther away at little cost. The cost is still not convex, so the start still matters, and the map still cannot preserve all distances.'
+  },
+  {
+    q: 'In a t-SNE map, cluster X looks three times wider than cluster Y. What can you conclude?',
+    options: ['Nothing reliable about their true spreads, since t-SNE adapts to local density and the drawn size changes with the settings', 'X is three times more spread out in the original space', 'Y has three times as many points', 'X is three times farther from the other clusters'],
+    answer: 0,
+    explain: 'Drawn sizes are not a measurement: dense clusters are expanded and sparse ones shrunk, and the picture changes with perplexity. The widget draws the tightest cluster the largest. The map also says nothing reliable about point counts or the gaps between clusters.'
+  },
+  {
+    q: 'You see six tight clumps in a map made at perplexity $2$ from data you believe has no structure. What is the best next step?',
+    options: ['Rerun at several larger perplexities and seeds and see whether the clumps survive', 'Report six clusters, because t-SNE found them', 'Lower the perplexity further to make the clumps clearer', 'Run PCA on the map coordinates to confirm them'],
+    answer: 0,
+    explain: 'Low perplexity makes each point look at few neighbours, and chance neighbours form clumps even in pure noise, as the widget’s noise preset shows. Features that survive other settings deserve a closer look. Lowering the perplexity makes false clumps more likely, and PCA of the map coordinates only re-describes the picture.'
+  },
+  {
+    q: 'You have a trained t-SNE map of $2000$ images and receive one new image. With scikit-learn’s `TSNE`, what happens?',
+    options: ['There is no `transform` to place it; you would have to run t-SNE again on all the images', 'It is placed by calling `transform`, which is fast', 'It is placed by averaging the map coordinates of the whole data set', 'It is placed at the origin of the map'],
+    answer: 0,
+    explain: 'The class offers `fit_transform` only, because t-SNE optimizes the positions of the given points and learns no function from inputs to positions. Re-running changes the whole picture. No averaging or origin rule is part of the method.'
+  },
+]} />
+
+**Next:** P3.C5 uses density and isolation to find anomalies. P3.C1 and P3.C2 group the same kind of unlabelled data, and P8.2 returns to learned, curved codes with autoencoders.
