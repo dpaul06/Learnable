@@ -226,7 +226,7 @@
     <label class="chk"><input type="checkbox" bind:checked={flip} data-testid="kl-flip" /> mislabel 4 training points</label>
     <Plot x={[-LIM, LIM]} y={[-LIM, LIM]} aspect={1} minHeight={230} maxHeight={400} xLabel="x₁" yLabel="x₂"
       pad={{ top: 10, right: 10, bottom: 30, left: 34 }}
-      label={`RBF kernel classifier with gamma ${fmt(gamma, 3)}. Training accuracy ${pct(accTrain)}, test accuracy ${pct(accTest)}.`}>
+      label={`RBF kernel classifier (kernel ridge, λ = 0.1) with gamma ${fmt(gamma, 3)}. Training accuracy ${pct(accTrain)}, test accuracy ${pct(accTest)}.`}>
       {#snippet children(s)}
         {#each cells as c, i (i)}
           <rect class={c.pos ? 'cell-pos' : 'cell-neg'} x={s.sx(c.x - LIM / G)} y={s.sy(c.y + LIM / G)} width={s.sx(c.x + LIM / G) - s.sx(c.x - LIM / G) + 0.5} height={s.sy(c.y - LIM / G) - s.sy(c.y + LIM / G) + 0.5} />
@@ -237,10 +237,13 @@
         {#each trainSet as p, i (i)}
           {#if p.label === -1}<circle class="pin" cx={s.sx(p.x)} cy={s.sy(p.y)} r="4.4" />{:else}<rect class="pout" x={s.sx(p.x) - 3.8} y={s.sy(p.y) - 3.8} width="7.6" height="7.6" />{/if}
         {/each}
+        {#if flip}
+          {#each FLIPPED as k (k)}<circle class="flipring" data-testid="kl-flipring" cx={s.sx(trainSet[k].x)} cy={s.sy(trainSet[k].y)} r="9" />{/each}
+        {/if}
       {/snippet}
     </Plot>
     <p class="widget-hint">
-      Pink region: predicts the inner class. Blue region: predicts the outer class. Filled markers are training points (● inner, ■ outer), hollow markers are test points the model never saw.
+      Thick rings mark the mislabeled points (when the box is ticked). Pink region: predicts the inner class. Blue region: predicts the outer class. Filled markers are training points (● inner, ■ outer), hollow markers are test points the model never saw.
     </p>
     <div class="readouts">
       <div>γ: <b data-testid="kl-gamma">{fmt(gamma, 3)}</b></div>
@@ -268,6 +271,7 @@
   .pout { fill: var(--c-value); stroke: var(--bg-elev); stroke-width: 1.2; }
   .tin { fill: none; stroke: var(--c-second); stroke-width: 1.75; }
   .tout { fill: none; stroke: var(--c-value); stroke-width: 1.75; }
+  .flipring { fill: none; stroke: var(--text); stroke-width: 2.5; }
   .cell-pos { fill: var(--c-value); fill-opacity: 0.17; }
   .cell-neg { fill: var(--c-second); fill-opacity: 0.17; }
 </style>

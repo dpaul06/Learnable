@@ -71,7 +71,10 @@ test('P3.B7: the RBF view matches NumPy kernel ridge regression (lambda 0.1) wit
   await g.fill('0');
   await expect(t(w, 'kl-acc-train')).toHaveText('100%');
   await expect(t(w, 'kl-acc-test')).toHaveText('100%');
+  await expect(t(w, 'kl-flipring')).toHaveCount(0);
   await t(w, 'kl-flip').check();
+  await expect(t(w, 'kl-flipring')).toHaveCount(4);
+  await expect(w.locator('svg[role="img"]').first()).toHaveAttribute('aria-label', /kernel ridge, λ = 0.1/);
   const cases: [string, string, string, string][] = [
     ['-1', '0.1', '93%', '100%'],
     ['1', '10', '100%', '95%'],
