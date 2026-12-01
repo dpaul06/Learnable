@@ -84,7 +84,7 @@
   const ny = (id: number) => 2 + (lay.row.get(id) ?? 0) * rowH + nodeH / 2 + (rowH - nodeH) / 2;
   const nodeLabel = (id: number) => {
     const nd = tree.nodes[id];
-    if (p.done.has(id)) return splitText(nd).replace('x1', 'x₁').replace('x2', 'x₂').replace('<=', '≤').replace(/(\d+\.\d)\d$/, '$1');
+    if (p.done.has(id)) return splitText(nd).replace('x1', 'x₁').replace('x2', 'x₂').replace('<=', '≤');
     return nd.a > 0 && nd.b > 0 ? `A${nd.a} B${nd.b}` : nd.a > 0 ? `A${nd.a}` : `B${nd.b}`;
   };
 

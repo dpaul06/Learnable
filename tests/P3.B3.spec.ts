@@ -155,6 +155,14 @@ test.describe('P3.B3 Decision trees', () => {
     }
   });
 
+  test('P3.B3 widget: node labels show two decimals, not truncated ones', async ({ page }) => {
+    await widget(page);
+    const labels = (await page.locator('[data-testid^="tc-node-"] text').allTextContents()).map((x) => x.trim());
+    expect(labels).toContain('x₁ ≤ 4.95');
+    expect(labels).toContain('x₂ ≤ 4.90');
+    expect(labels).not.toContain('x₁ ≤ 4.9');
+  });
+
   test('P3.B3 widget: node labels fit inside their boxes', async ({ page }) => {
     await widget(page);
     const bad = await page.evaluate(() => {
