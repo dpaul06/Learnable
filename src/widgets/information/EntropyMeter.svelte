@@ -111,6 +111,9 @@
     const tail = q < 0.5 ? `The curve is symmetric: swapping heads and tails (p and 1 − p) gives the same H.` : `The curve is symmetric: H(${q}) equals H(${fmtS(1 - q)}).`;
     return `H(${q}) = ${h} bits. A skewed coin is easier to predict than a fair one, so its average surprise is lower. ${tail}`;
   });
+
+  // With more than 5 bars the labels sit close together on a phone, so they use 2 decimals.
+  const fmtProb2 = (v: number) => { if (v <= 1e-12) return '0'; const t = String(+v.toFixed(2)); return t === '0' ? '<0.01' : t; };
 </script>
 
 <div class="widget em" data-panel={panel} data-h={String(H)} data-k={String(k)}>
@@ -139,7 +142,7 @@
         {/each}
         {#each p as v, i (i)}
           <rect class="bar" class:drag={dragIdx === i} class:zero={v <= EPS} x={cx(i) - cw * 0.35} y={v <= EPS ? bottom - 2 : sy(v)} width={cw * 0.7} height={v <= EPS ? 2 : v * (bottom - PAD.top)} />
-          <text class="pl" x={cx(i)} y={sy(v) - 5} text-anchor="middle">{fmtProb(v)}</text>
+          <text class="pl" x={cx(i)} y={sy(v) - 5} text-anchor="middle">{k > 5 ? fmtProb2(v) : fmtProb(v)}</text>
           <text class="let" x={cx(i)} y={CH - 6} text-anchor="middle">{LETTERS[i]}</text>
         {/each}
         <rect class="grab" data-testid="em-grab" x={PAD.left} y={PAD.top - 12} width={plotW} height={bottom - PAD.top + 12}
