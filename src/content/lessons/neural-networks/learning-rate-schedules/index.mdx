@@ -1,0 +1,387 @@
+---
+id: P4.14
+title: Learning-rate schedules
+description: The best learning rate is not the same at the start and at the end of training. Compare constant, step, exponential, cosine, warmup and one-cycle schedules, and find a starting rate with the learning-rate range test.
+minutes: 40
+difficulty: 2
+prerequisites: [P1.F3, P1.F4, P4.13]
+whyItMatters:
+  summary: "A learning rate that is right for the first hundred updates is usually too big for the last hundred. A schedule changes the rate over time, and it is one of the cheapest settings to improve a training run."
+  uses:
+    - text: "Large language models are trained with a warmup followed by a slow decay, so reading a training recipe means reading its schedule."
+      lesson: P10.B2
+    - text: "Training with large batches needs a larger learning rate and a gradual start, which is where warmup came from."
+      lesson: P4.15
+    - text: "A loss curve that is noisy, flat or exploding often points at the learning rate or its schedule."
+      lesson: P4.22
+    - text: "Searching for good hyperparameters starts with the learning rate, and the range test narrows that search cheaply."
+      lesson: P4.23
+objectives:
+  - Say why a constant learning rate leaves SGD wobbling, and why a very small one is slow, using numbers
+  - Write step, exponential, cosine, warmup plus cosine and one-cycle schedules and compute their value at a given update
+  - Explain what warmup is for, and what is and is not known about why it helps
+  - Run a learning-rate range test and pick a peak rate from it, knowing what the test cannot tell you
+  - Use PyTorch schedulers in the right order and say whether to step them per update or per epoch
+summary:
+  - "A constant step size makes SGD hover in a noise ball whose size grows with $\\sqrt{\\eta}$, while a tiny step is slow. A schedule starts large for speed and ends small to settle."
+  - "Step decay multiplies the rate by a factor such as $0.1$ at fixed points. Exponential decay shrinks it by a constant factor per update. Cosine follows half a cosine wave from the peak down to a final value."
+  - "Warmup raises the rate linearly from a small value to the peak over the first updates. It is common with large batches, with Adam and in transformers. The reasons are partly understood and partly proposed."
+  - "Warmup plus cosine decay is a common default for modern training runs. One-cycle goes up for the first 30 percent and then down, with the rate starting at one twenty-fifth of its peak."
+  - "The learning-rate range test grows the rate exponentially for a short run. Pick a peak well below the rate where the loss is lowest, because the loss turns up soon after."
+  - "Adaptive optimizers still need a schedule, because their step is still about $\\eta$. Decay is not free: on a short run a decayed rate can end higher than a smaller constant one."
+  - "In PyTorch call “optimizer.step()” first and “scheduler.step()” after it, and match the call to the unit the schedule counts in: per update or per epoch."
+reviewed: 2026-12-02
+---
+import LrScheduleDesigner from '../../../../widgets/neural-networks/LrScheduleDesigner.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+A driver does not use one speed for a whole trip. On the highway she goes fast to cover distance. Near the parking space she slows down, because at high speed she would overshoot it. Training a network has the same two jobs: cover a lot of ground at the start, and place the parameters precisely at the end.
+
+The speed in training is the **learning rate** $\eta$ (P1.F3). So far it was one number, picked once. A **learning-rate schedule** is a rule that gives $\eta_t$, the rate for update number $t$. Where the analogy breaks: a driver sees the parking space, but the optimizer cannot see how close it is. A schedule is a plan made before training starts, from the length of the run and from experience.
+
+## Why one rate is not enough
+
+P1.F4 showed that a mini-batch gradient is the true gradient plus noise, and that with a constant $\eta$ the parameters hover in a **noise ball** around the minimum instead of settling. Take its one-parameter model: a bowl with curvature $\lambda = 1$, and noise in each step with variance $1$. The distance $d$ from the minimum then follows $d_{t+1} = (1-\eta)\,d_t - \eta\,\xi_t$, and once it has settled its spread is
+
+$$
+\text{standard deviation of } d = \sqrt{\frac{\eta}{2-\eta}}.
+$$
+
+This is the formula of the P1.F4 Go-deeper box with $\lambda = 1$ and noise variance $1$. The numbers:
+
+- $\eta = 0.1$: spread $0.229$.
+- $\eta = 0.01$: spread $0.071$.
+- $\eta = 0.001$: spread $0.022$.
+
+A ten times smaller rate gives about $\sqrt{10} \approx 3.2$ times less wobble. So the end of training wants a small $\eta$.
+
+The start wants the opposite. Begin $5$ units from the minimum with no noise, and each step multiplies the distance by $1-\eta$. After 50 steps the distance is $5\times 0.9^{50} = 0.026$ with $\eta = 0.1$, but $5\times 0.99^{50} = 3.03$ with $\eta = 0.01$: the small rate has barely started. Large $\eta$ is fast and wobbly, small $\eta$ is quiet and slow, so a schedule goes large first and small later.
+
+P1.F4 also showed the cost of shrinking too fast: on its example (batch 4, $\eta = 0.06$, 40 epochs) the decayed run ended $0.507$ from the minimum and the constant run $0.079$ away. A schedule is a design decision with a downside in both directions. The noise ball is one reason to decay. Warmup, below, is a different reason to change $\eta$, at the very start.
+
+## The menu of schedules
+
+Each schedule below gives $\eta_t$ for update $t = 0, 1, 2, \dots$ out of $T$ updates in total. The peak rate is $\eta_0$, and a final rate $\eta_{\text{end}}$ is where decay stops.
+
+**Step decay.** Multiply by a factor $\gamma$ (often $0.1$) every $s$ updates or epochs:
+
+$$
+\eta_t = \eta_0\,\gamma^{\lfloor t/s \rfloor}.
+$$
+
+It is simple, and it was a common recipe in image-classification training. The rate sits flat and then drops suddenly, which shows as a staircase in the loss curve.
+
+**Exponential decay.** A smooth version of the same idea, with a constant factor per update. Choosing the factor so that the rate arrives at $\eta_{\text{end}}$ after $T$ updates gives
+
+$$
+\eta_t = \eta_0\left(\frac{\eta_{\text{end}}}{\eta_0}\right)^{t/T}.
+$$
+
+**Inverse-time and inverse-square-root decay.** The rate $\eta_t = \eta_0/(1+kt)$ has the $c/t$ shape that satisfies the Robbins–Monro conditions of P1.F4. A slower fall, $\eta_t \propto 1/\sqrt{t}$, was used in the original transformer (Vaswani and others, 2017): the rate rose linearly for $4000$ warmup updates and then decreased in proportion to the inverse square root of the update number. Their formula was $d_{\text{model}}^{-0.5}\cdot\min(t^{-0.5},\ t\cdot 4000^{-1.5})$, with Adam settings $\beta_2 = 0.98$ and $\varepsilon = 10^{-9}$. For $d_{\text{model}} = 512$ it peaks at $7.0\times 10^{-4}$ at update $4000$ and is half of that, $3.5\times 10^{-4}$, at update $16000$. This shape has no fixed end, so it suits a run whose length is not known in advance.
+
+**Cosine annealing.** Follow half a cosine wave from the peak down to a final value:
+
+$$
+\begin{aligned}
+\eta_t &= \eta_{\text{end}} \\
+&\quad + \tfrac{1}{2}\,(\eta_0 - \eta_{\text{end}})\left(1 + \cos\frac{\pi t}{T}\right).
+\end{aligned}
+$$
+
+The rate falls slowly at first, fastest in the middle and slowly again at the end, and it is exactly half-way, $\eta_0/2$ when $\eta_{\text{end}} = 0$, at $t = T/2$. The cosine form comes from Loshchilov and Hutter (SGDR, arXiv 2016, ICLR 2017). Their paper also proposed **warm restarts**: after a cycle of $T_i$ updates the rate jumps back to the peak and a new cosine cycle starts, usually a longer one. In PyTorch, `CosineAnnealingWarmRestarts(T_0=10, T_mult=2)` multiplies the cycle length by $T_{\text{mult}}$, so the restarts fall at updates $10$, $30$ and $70$.
+
+**Linear warmup.** Start small and raise the rate linearly to the peak over the first $w$ updates, then hand over to another schedule:
+
+$$
+\eta_t = \eta_0\,\frac{t+1}{w}\qquad (t < w).
+$$
+
+Why do this? Two explanations have support, and the picture is not settled:
+
+- **Early gradients can be large and the network changes fast.** Goyal and others (2017) argued that the rule “scale $\eta$ with the batch size” (P4.15) assumes the gradient barely changes between nearby steps, and that this fails at the start of training, when the network changes rapidly. They raised the rate in a straight line over the first 5 epochs, from $0.1$ to $3.2$ for a batch of 8192, and found that a flat low rate followed by a sudden jump could make the training error spike.
+- **Adam's statistics start poor.** Liu and others (2019) proposed that the adaptive step size of Adam has a very large variance in the first updates, because its squared-gradient average rests on few gradients, and that warmup acts as a way to reduce it. This is an explanation offered with evidence, not a closed question.
+
+Warmup is not a cure for a bad rate, and a small network may not need it. In the widget's model it is not needed to keep training stable: it only delays the first progress.
+
+**Warmup plus cosine.** Warmup up to the peak, then a cosine down to a small final value, is a common default for modern training runs. As one documented example, GPT-3 (Brown and others, 2020) used a linear warmup over the first 375 million tokens and a cosine decay down to 10 percent of the peak over 260 billion tokens, after which training continued at 10 percent.
+
+**One-cycle.** Smith and Topin (2017, “super-convergence”) used a single cycle: the rate rises to a large peak and then falls, in one pass through the training. PyTorch's `OneCycleLR` has these defaults: start at $\eta_0/25$, rise along a cosine for the first 30 percent of the updates, then fall along a cosine to $\eta_0/25/10^4$. By default it also moves the momentum the other way, from $0.95$ down to $0.85$ at the peak and back, which the widget does not copy. Smith and Topin reported much faster training on some image tasks. Whether it helps on a given problem is something to test.
+
+Here are three shapes side by side for $\eta_0 = 0.1$ over $T = 100$ updates. The step decay drops by $0.1$ every $30$ updates, and the other two end at $0.001$ (exponential) and $0$ (cosine). The last row is the formula's value at $t = T$, which is one past the final update.
+
+| $t$ | step | exponential | cosine |
+|---|---|---|---|
+| 0 | 0.1 | 0.1 | 0.1 |
+| 25 | 0.1 | 0.0316 | 0.0854 |
+| 50 | 0.01 | 0.01 | 0.05 |
+| 75 | 0.001 | 0.00316 | 0.0146 |
+| 100 | 0.0001 | 0.001 | 0 |
+
+Two more tools are worth knowing by name. **Linear decay** to zero is another common ending. **ReduceLROnPlateau** is the one schedule that looks at the loss: PyTorch's version multiplies the rate by $0.1$ when a monitored number (such as the validation loss) has not improved for 10 checks, by default.
+
+## The schedule designer
+
+The widget trains one fixed small network (2-8-1 tanh, 200 points in an XOR pattern, plain SGD, batches of 8, 300 updates) with the schedule you build. The network and data are those of the P4.13 cell, with a little less overlap between the blobs. The upper chart is $\eta_t$ and the lower one is the loss on all 200 points. A dashed grey line shows a constant rate equal to the peak, for comparison.
+
+<Figure caption="Pick a schedule and its settings. The top chart is the learning rate at each update, the bottom chart is the loss of a small network trained with it. The dashed grey line is the loss with a constant rate equal to the peak. The second mode runs the learning-rate range test: the rate grows by a fixed factor per update and the chart shows the loss against it. The model, the data and the order of batches are fixed, so every run can be repeated exactly.">
+  <LrScheduleDesigner client:visible />
+</Figure>
+
+Things to try, with the widget's fixed settings (final $\eta$ $0.001$, warmup $30$ updates, step drop every $100$ updates):
+
+- **A peak that is too big.** Constant at $\eta = 3$ ends at loss $0.289$, its lowest value on the way was $0.185$, and its last 50 values spread with a standard deviation of $0.047$. Step decay ends at $0.170$, cosine at $0.152$ and one-cycle at $0.142$, each with a spread of $0.001$ or less. Not every decay helps: exponential ends at $0.301$ and warmup plus cosine at $0.193$.
+- **A good peak.** At $\eta = 1$ constant ends at $0.160$ with a spread of $0.017$, cosine at $0.164$, warmup plus cosine at $0.152$ and step at $0.193$. The final losses are close, and decay mainly removes the wobble. Warmup is not needed here: the loss falls below $0.5$ at update $45$ with warmup and at update $32$ without it.
+- **A peak that is too small.** At $\eta = 0.3$ constant ends at $0.180$, cosine at $0.306$ and step at $0.405$. At $\eta = 0.03$ nothing has trained: every schedule ends between $0.65$ and $0.68$, close to the starting loss of $0.697$. Decay shrinks a rate that was already modest, so on a short run it costs progress. A schedule does not rescue a poor peak.
+- **The floor.** A 3000-update cosine run from $0.3$ down to $0$ ends at $0.119$, so about $0.12$ is as low as this network goes, because the blobs overlap.
+- **Range test.** The loss is lowest, $0.356$, at $\eta = 5.8$ and goes above $1$ at $\eta = 7.3$. The suggestion, a tenth of the lowest-loss rate, is $0.58$.
+
+## The learning-rate range test
+
+How do you pick the peak in the first place? Leslie Smith's *Cyclical Learning Rates* (arXiv 2015, WACV 2017) describes a short run with the rate increasing, to find sensible bounds for it. The abstract describes the increase as linear. Many tools now grow the rate by a constant **factor** (exponentially) so that every decade of rates gets equal attention:
+
+1. Start from a fresh model and a tiny rate such as $10^{-4}$.
+2. Run a few hundred updates, multiplying $\eta$ by a fixed factor each time, up to something like $10$. The widget uses 150 updates, a factor of about $1.08$ per update.
+3. Record the loss after each update and plot it against $\eta$.
+4. The loss is flat while $\eta$ is too small, falls, reaches a low point, and then rises and blows up.
+5. Choose a peak well below the rate where the loss is lowest. A common rule of thumb is a tenth of it. Some guides pick the rate where the loss falls fastest instead.
+
+Why below the lowest point? In the sweep the rate rises every update, so the loss at a rate has had little time to settle, and a rate that works for a 150-update sweep can still be too big for a run of 15,000 updates. The numbers show how loose the test is: with a sweep of 200 updates instead of 150 (same range) the lowest-loss rate moves from $5.8$ to $2.8$. The test gives the right order of magnitude, not an exact answer. In the widget the curve stays flat until $\eta$ is about $1$, because this network starts on a plateau, so at the suggested $0.58$ the sweep's loss has not fallen yet. A constant $\eta = 0.58$ for 300 updates still ends at $0.152$. A sweep shows how the loss responds as $\eta$ rises, not what a long run would reach. Check the suggested peak with a real short run.
+
+## Interactions
+
+- **Batch size (P4.15).** A larger batch has less noise and tolerates a larger $\eta$. The rule of Goyal and others, scale $\eta$ in proportion to $B$, was paired with a warmup, as above. When the batch size changes, the number of updates per epoch changes too, so a schedule counted in epochs and one counted in updates stop agreeing.
+- **Adam (P4.13).** Adam does not remove the need for a schedule. With a steady gradient its step is about $\eta$, so $\eta_t$ directly sets how far each parameter moves. In AdamW the decay is $\eta_t\lambda$ per update, so a schedule scales the weight decay too.
+- **The run length.** Cosine, one-cycle and step decay need $T$ in advance. If you stop early, the rate was still large. Inverse-square-root decay and a constant rate do not have this problem.
+
+## Schedules in PyTorch
+
+Schedulers live in `torch.optim.lr_scheduler`. A scheduler wraps an optimizer and changes the `lr` stored in it each time you call `scheduler.step()`. The order matters: call `optimizer.step()` first and `scheduler.step()` after it. In the other order PyTorch warns that it will skip the first value of the schedule.
+
+The second choice is the **unit**. `StepLR(step_size=3)` drops the rate after every 3 calls of `scheduler.step()`. Called once per epoch, that is every 3 epochs. Called once per batch, it is every 3 updates. Smooth schedules (cosine, one-cycle, warmup) are normally stepped once per update, and `OneCycleLR` expects that. `ReduceLROnPlateau` is stepped with the monitored value, `scheduler.step(val_loss)`.
+
+<Depth>
+<Tab name="Intuition">
+
+A schedule trades speed for precision on a timetable. Early on, big steps cover ground, and the noise matters little because you are far from the minimum and the true gradient is large. Late in training the true gradient can be small next to the noise, so smaller steps are needed to average the noise out. Warmup protects the very first updates, when the network and the optimizer's statistics are least settled. The range test is a cheap experiment to learn how big a step the loss tolerates.
+
+</Tab>
+<Tab name="Math">
+
+With $T$ updates, peak $\eta_0$, final rate $\eta_{\text{end}}$ and update number $t = 0, \dots, T-1$:
+
+- **Constant:** $\eta_t = \eta_0$.
+- **Step:** $\eta_t = \eta_0\,\gamma^{\lfloor t/s\rfloor}$.
+- **Exponential:** $\eta_t = \eta_0\,(\eta_{\text{end}}/\eta_0)^{t/T}$.
+- **Cosine:** $\eta_t = \eta_{\text{end}} + \tfrac12(\eta_0 - \eta_{\text{end}})(1 + \cos(\pi t/T))$.
+- **Warmup plus cosine:** $\eta_t = \eta_0 (t+1)/w$ for $t < w$, then the cosine with $t$ replaced by $t - w$ and $T$ by $T - w$.
+- **One-cycle (PyTorch defaults):** with $u = 0.3T - 1$, rise from $\eta_0/25$ to $\eta_0$ along a cosine for $t \le u$, then fall along a cosine to $\eta_0/(25\cdot 10^4)$ at $t = T-1$.
+- **Inverse square root (Vaswani and others):** $\eta_t = d_{\text{model}}^{-1/2}\min(t^{-1/2},\ t\,w^{-3/2})$, with $w = 4000$.
+- **Noise ball (one parameter):** spread $=\sqrt{\eta/(2-\eta)}$ for curvature $1$ and noise variance $1$.
+- **Range test:** $\eta_i = \eta_{\text{lo}}\,(\eta_{\text{hi}}/\eta_{\text{lo}})^{i/(n-1)}$ for $i = 0, \dots, n-1$.
+
+</Tab>
+<Tab name="Code">
+
+PyTorch schedulers on a dummy optimizer (momentum SGD, peak $0.1$, 100 updates). The program prints the rate that the update would use, at four update numbers (run locally with PyTorch 2.9.1):
+
+```python
+import torch
+from torch import nn
+from torch.optim import lr_scheduler as S
+
+model = nn.Linear(2, 1)
+
+def lrs(make, steps=100):
+    opt = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+    sched = make(opt)
+    out = []
+    for t in range(steps):
+        out.append(opt.param_groups[0]["lr"])  # rate of this update
+        opt.step()                             # first the optimizer ...
+        sched.step()                           # ... then the scheduler
+    return out
+
+warm = 10
+make = {
+    "StepLR(30, 0.1)":   lambda o: S.StepLR(o, step_size=30, gamma=0.1),
+    "CosineAnnealingLR": lambda o: S.CosineAnnealingLR(o, T_max=100),
+    "OneCycleLR":        lambda o: S.OneCycleLR(o, max_lr=0.1,
+                                                total_steps=100),
+    "LambdaLR warmup":   lambda o: S.LambdaLR(
+        o, lambda t: (t + 1) / warm if t < warm else 1.0),
+}
+at = [0, 30, 60, 99]
+print("update", *[f"{t:>7}" for t in at])
+for name, f in make.items():
+    L = lrs(f)
+    print(f"{name}")
+    print("      ", *[f"{L[t]:7.4f}" for t in at])
+```
+
+```text
+update       0      30      60      99
+StepLR(30, 0.1)
+         0.1000  0.0100  0.0010  0.0001
+CosineAnnealingLR
+         0.1000  0.0794  0.0345  0.0000
+OneCycleLR
+         0.0040  0.0999  0.0589  0.0000
+LambdaLR warmup
+         0.0100  0.1000  0.1000  0.1000
+```
+
+`LambdaLR` multiplies the starting rate by the number that the function returns, which is how a warmup is written by hand. A warmup followed by a cosine can be built from `LinearLR` and `CosineAnnealingLR` joined by `SequentialLR`. `OneCycleLR` reaches its peak of $0.1$ at update $29$ (30 percent of $100$, minus one), so the $0.0999$ at update $30$ is just past the top.
+
+</Tab>
+</Depth>
+
+## A schedule by hand
+
+Peak $\eta_0 = 0.1$, a warmup of $w = 10$ updates and a cosine over the remaining $90$ updates, ending at $0$.
+
+- Update $0$: $0.1\cdot 1/10 = 0.01$.
+- Update $4$: $0.1\cdot 5/10 = 0.05$.
+- Update $9$: $0.1\cdot 10/10 = 0.1$, the peak.
+- Update $10$: the cosine starts, with $t - w = 0$, so the rate is $0.1$ again.
+- Update $55$: $t - w = 45$, which is half of $90$, so the rate is $0.1\cdot\tfrac12\,(1+\cos(\pi/2)) = 0.05$.
+- Update $99$: $t - w = 89$, so the rate is $0.05\,(1+\cos(89\pi/90)) = 3.0\times 10^{-5}$.
+
+## Try it: four schedules, two peaks
+
+This cell trains the same network as the widget with constant, step, cosine and warmup-plus-cosine schedules, at a peak of $1.0$ and at a peak of $3.0$. It prints the final loss and the wobble: the standard deviation of the loss over the last 50 updates. It runs in about a second. Change the peaks, the warmup length or the final rate, or add an exponential schedule.
+
+<CodeRunner client:visible title="Try it: four schedules, two peaks" code={`
+import numpy as np, math
+
+# The made-up data of P4.13: four blobs in an XOR pattern.
+rng = np.random.default_rng(0)
+centers = np.array([[1, 1], [-1, -1], [1, -1], [-1, 1]], float)
+labels = np.array([0, 0, 1, 1])
+idx = rng.integers(0, 4, 200)
+X = np.round(centers[idx] + 0.5 * rng.standard_normal((200, 2)), 4)
+y = labels[idx].astype(float)
+r = np.random.default_rng(1)
+P0 = [np.round(0.5 * r.standard_normal((2, 8)), 4), np.zeros(8),
+      np.round(0.5 * r.standard_normal(8), 4), np.zeros(())]
+
+def loss_grad(params, xb, yb):
+    """Mean cross-entropy of a 2-8-1 tanh network, and its gradients."""
+    W1, b1, w2, b2 = params
+    h = np.tanh(xb @ W1 + b1)
+    z = h @ w2 + b2
+    p = 1 / (1 + np.exp(-z))
+    L = np.mean(np.maximum(z, 0) - z * yb + np.log1p(np.exp(-abs(z))))
+    dz = (p - yb) / len(yb)
+    dh = np.outer(dz, w2) * (1 - h ** 2)
+    return L, [xb.T @ dh, dh.sum(0), h.T @ dz, dz.sum()]
+
+T, B = 300, 8                       # updates, batch size
+
+def train(lr_at):
+    """Plain SGD. lr_at(t) is the rate for update t."""
+    params = [p.copy() for p in P0]
+    losses = [loss_grad(params, X, y)[0]]
+    for t in range(T):
+        i = (np.arange(B) + t * B) % 200          # batches in order
+        g = loss_grad(params, X[i], y[i])[1]
+        for k in range(4):
+            params[k] = params[k] - lr_at(t) * g[k]
+        losses.append(loss_grad(params, X, y)[0])
+    return np.array(losses)
+
+def cosine(t, hi, lo, n):
+    return lo + 0.5 * (hi - lo) * (1 + math.cos(math.pi * t / n))
+
+def schedules(hi):
+    w, lo = 30, 0.001
+    return {
+        "constant": lambda t: hi,
+        "step":     lambda t: hi * 0.1 ** (t // 100),
+        "cosine":   lambda t: cosine(t, hi, lo, T),
+        "warm+cos": lambda t: hi * (t + 1) / w if t < w
+                    else cosine(t - w, hi, lo, T - w),
+    }
+
+for hi in [1.0, 3.0]:
+    print(f"peak eta {hi}: final, wobble")
+    for name, f in schedules(hi).items():
+        L = train(f)
+        print(f"  {name:9s} {L[-1]:.3f}  {L[-50:].std():.3f}")
+`} />
+
+Running the code gives this (on the machine used for this lesson):
+
+```text
+peak eta 1.0: final, wobble
+  constant  0.160  0.017
+  step      0.193  0.000
+  cosine    0.164  0.000
+  warm+cos  0.152  0.000
+peak eta 3.0: final, wobble
+  constant  0.289  0.047
+  step      0.170  0.000
+  cosine    0.152  0.000
+  warm+cos  0.193  0.001
+```
+
+What to notice, and what not to conclude:
+
+- **A constant rate keeps wobbling.** At $\eta = 3.0$ its last 50 losses spread with a standard deviation of $0.047$, and every decayed schedule has $0.001$ or less.
+- **The best schedule depends on the peak.** At $1.0$ warmup plus cosine is lowest and the four finals lie within $0.04$. At $3.0$ cosine is lowest, and warmup plus cosine ends behind step decay.
+- **These are one seed on a small made-up problem.** The gap between $0.152$ and $0.289$ says how the rules behave here, not which one wins on a real network.
+
+<Misconception>
+“Adam sets its own step size, so it needs no schedule.” Adam divides each step by a running size of the gradient, so its step is about $\eta$ for every parameter (P4.13). The rate $\eta$ is still chosen, and a constant one leaves the parameters moving at a scale set by it. Large transformer training runs that use Adam or AdamW still use warmup and decay, as the GPT-3 recipe above shows.
+</Misconception>
+
+<Misconception>
+“Decaying more is always better.” In the widget at a peak of $0.3$, constant ends at $0.180$, while cosine ends at $0.306$ and step decay at $0.405$. The decayed runs spent their later updates at rates too small to make progress in 300 updates. Decay trades progress for settling, and whether it pays depends on the peak and the run length.
+</Misconception>
+
+<Misconception>
+“The range test finds the best learning rate.” It finds the rate where the loss is lowest during a fast sweep, and the best rate for a long run is often lower. In the widget the lowest point is at $5.8$, far above the rates that train well: a constant $\eta = 3$ ends at $0.289$ with a spread of $0.047$, while $\eta = 1$ ends at $0.160$. Use the test to choose an order of magnitude, then confirm with a short run.
+</Misconception>
+
+<Quiz questions={[
+  {
+    q: 'In the one-parameter noise model, the rate is cut from $0.1$ to $0.01$. What happens to the spread of the parameter around the minimum once it has settled?',
+    options: ['$0.229$ becomes $0.071$, about $\\sqrt{10}$ times less', '$0.229$ becomes $0.023$, ten times less', 'It stays the same, since the noise is the same', 'It rises, since small steps linger near each point'],
+    answer: 0,
+    explain: 'The spread is $\\sqrt{\\eta/(2-\\eta)}$, so it falls with the square root of $\\eta$. A tenfold fall would need the variance to be proportional to $\\eta^2$. The gradient noise is the same, but each step passes on less of it, because the step is multiplied by $\\eta$.',
+  },
+  {
+    q: 'Which statement about warmup is best supported?',
+    options: ['Large-batch training used it to avoid an early spike', 'It gives a lower final loss in every network, because the first updates decide where training ends up', 'Without it training diverges whenever Adam is used, so it is required for that optimizer', 'It replaces decay later in training, since a careful start fixes the result for good'],
+    answer: 0,
+    explain: 'Goyal and others found that a sudden jump after a low rate could make the large-batch training error spike, and a gradual ramp avoided it. In the widget the small network does not need warmup at all: at a peak of $1$ it only delays the first progress. Warmup does not replace decay, since the two address different ends of training.',
+  },
+  {
+    q: 'A cosine schedule has peak $0.1$, final rate $0$ and $T = 100$. What is the rate at $t = 50$?',
+    options: ['$0.05$', '$0.1$', '$0.025$', '$0$'],
+    answer: 0,
+    explain: 'At $t = T/2$ the cosine term is $\\cos(\\pi/2) = 0$, so the rate is $\\tfrac12\\cdot 0.1\\cdot(1+0) = 0.05$. The value $0.1$ is the start, $0$ is the end, and $0.025$ is what you would get by halving twice.',
+  },
+  {
+    q: 'In a range test the loss is lowest at $\\eta = 5.8$. Which peak rate is the better choice for the training run?',
+    options: ['About $0.6$, a tenth of that', '$5.8$ exactly, because that is where the loss was lowest', '$10$, the top of the sweep, since larger rates train faster', '$0.0001$, the bottom of the sweep, because it is the safest'],
+    answer: 0,
+    explain: 'During the sweep the rate rises at every update, so the loss at a rate has had little time to settle. A rate that looks best there is often too big for a long run, and in the widget a constant $\\eta = 3$ already ends with a large wobble. A rate at the bottom of the sweep is safe but so slow that the loss has barely moved.',
+  },
+  {
+    q: 'A training loop calls scheduler.step() before optimizer.step(). What does PyTorch warn about?',
+    options: ['The first value of the schedule is skipped', 'The learning rate is set to zero for the run', 'The scheduler is applied to the wrong optimizer', 'The gradients are accumulated twice per update'],
+    answer: 0,
+    explain: 'PyTorch warns that calling the scheduler first skips the first value of the schedule, so update 0 already uses the value meant for update 1. It does not zero the rate, change the optimizer or touch the gradients.',
+  },
+]} />
+
+## Exercises
+
+1. A step schedule has $\eta_0 = 0.1$ and drops by $0.1$ every $30$ updates. What is the rate at update $75$? <Answer>$\lfloor 75/30\rfloor = 2$ drops, so $0.1\cdot 0.1^2 = 0.001$.</Answer>
+2. A cosine schedule has peak $0.1$, final rate $0$ and $T = 100$. What is the rate at $t = 25$? <Answer>$0.05\,(1+\cos(\pi/4)) = 0.05\cdot 1.7071 = 0.0854$, the value in the table above.</Answer>
+3. A warmup lasts $w = 500$ updates to a peak of $3\times 10^{-4}$, with the rule $\eta_t = \eta_0 (t+1)/w$. What is the rate at update $99$, and at update $499$? <Answer>At update $99$: $3\times 10^{-4}\cdot 100/500 = 6\times 10^{-5}$. At update $499$: $3\times 10^{-4}\cdot 500/500 = 3\times 10^{-4}$, the peak.</Answer>
+4. For the original transformer schedule with $4000$ warmup updates, how does the rate at update $16000$ compare with the peak? <Answer>After the peak the rate is proportional to $t^{-1/2}$, so at four times the update number it is $1/\sqrt{4} = 1/2$ of the peak.</Answer>
+5. An exponential schedule should go from $0.1$ to $0.001$ in $1000$ updates by multiplying by the same factor $\gamma$ at each update. What is $\gamma$? <Answer>$\gamma^{1000} = 0.001/0.1 = 0.01$, so $\gamma = 0.01^{1/1000} = e^{\ln(0.01)/1000} = e^{-0.0046} \approx 0.9954$.</Answer>
+6. A model trains for 10 epochs of 500 batches. `StepLR(step_size=3)` is meant to drop the rate every 3 epochs. After how many updates does the first drop happen if `scheduler.step()` is called once per batch by mistake, and what was intended? <Answer>Called per batch, the first drop comes after 3 updates, since the scheduler counts calls. The intended drop was after 3 epochs, which is $3\cdot 500 = 1500$ updates. Call it once per epoch, or use `step_size=1500` with per-update calls.</Answer>
+
+**Next:** P4.15 looks at batch size and how it interacts with the learning rate, P4.22 uses loss curves to diagnose training, and P4.23 searches over hyperparameters, starting with the learning rate.
