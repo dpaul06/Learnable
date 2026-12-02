@@ -1,0 +1,466 @@
+---
+id: P4.13
+title: Optimizers
+description: Backpropagation gives the gradients. An optimizer decides the step. Compare SGD, momentum, Nesterov, AdaGrad, RMSProp, Adam and AdamW on a loss surface and in a training loop, and see what each one remembers and costs.
+minutes: 40
+difficulty: 2
+prerequisites: [P1.F3, P1.F4, P1.F5, P4.8, P2.7]
+whyItMatters:
+  summary: "Backpropagation only measures the gradient. The optimizer is the rule that turns a stream of noisy gradients into steps, and the choice of rule changes how fast a network trains, how stable it is, and how much memory it needs."
+  uses:
+    - text: "Large language models are commonly trained with AdamW, so its decoupled weight decay is worth understanding exactly."
+      lesson: P4.17
+    - text: "Every optimizer still needs a learning rate, and the rate is usually changed during training."
+      lesson: P4.14
+    - text: "Optimizer state is a large part of training memory: Adam keeps two extra numbers per parameter."
+      lesson: P10.B4
+    - text: "When a loss curve is flat, noisy or exploding, the optimizer and its settings are among the first things to check."
+      lesson: P4.22
+objectives:
+  - Write the update rules of SGD, momentum, Nesterov, AdaGrad, RMSProp, Adam and AdamW in the form PyTorch uses
+  - Say what each optimizer remembers between steps, and how much memory that costs
+  - Explain Adam's bias correction and why AdaGrad’s step shrinks forever
+  - Explain why L2 in the gradient and decoupled weight decay differ for Adam but not for SGD
+  - Choose a reasonable first optimizer, and say what the choice does not settle
+summary:
+  - "An optimizer takes the mini-batch gradient $\\mathbf{g}$ and returns a step. The backward pass is the same for all of them. Only the step rule and the state it keeps change."
+  - "Momentum keeps one velocity per parameter. AdaGrad, RMSProp and Adam divide each parameter's step by a running size of its own gradients. Adam does both and corrects the start-up bias of its two averages."
+  - "AdaGrad's sum of squares only grows, so its steps shrink for ever. RMSProp and Adam use a moving average, so they can recover."
+  - "For plain SGD, L2 in the gradient and weight decay are the same update. For Adam the L2 term is rescaled like any other gradient, so AdamW shrinks the weights directly instead."
+  - "Adam keeps two extra numbers per parameter, momentum one. For a model with $10^9$ fp32 parameters that is 8 GB and 4 GB on top of 4 GB of weights."
+  - "No optimizer wins everywhere. AdamW with a tuned learning rate is a common first choice for transformers, and SGD with momentum is still common for some vision models. Each needs its own learning rate."
+reviewed: 2026-12-02
+---
+import OptimizerRace from '../../../../widgets/neural-networks/OptimizerRace.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+P4.8 ended with a weight update: find each weight's gradient, then move it a little against the gradient. Nothing says that the step has to be just $-\eta\mathbf{g}$. The gradients are the same measurements whatever you do with them. What you do with them is the **optimizer**, and it has a large effect on how a network trains.
+
+P1.F5 gave a first look at the ideas: remember past gradients (momentum), and give every parameter its own step size (AdaGrad, RMSProp, Adam). This lesson uses them as a neural-network trainer would. It keeps the same notation and settings, compares the seven standard rules in one race, adds weight decay, and counts what each one costs in memory.
+
+## What an optimizer is
+
+Training repeats three steps (P4.8): a forward pass, a backward pass, and an update. The backward pass gives the mini-batch gradient $\mathbf{g}_t = \nabla_{\boldsymbol{\theta}}\mathcal{L}_B(\boldsymbol{\theta}_t)$ computed on a batch of $B$ examples. P1.F4 showed that this gradient is the true gradient plus noise. An **optimizer** is the rule for the update:
+
+$$
+\boldsymbol{\theta}_{t+1} = \boldsymbol{\theta}_t - \text{step}(\mathbf{g}_t,\ \mathbf{g}_{t-1},\ \dots)
+$$
+
+The step may depend on past gradients too, so many optimizers keep **state**: extra numbers stored for every parameter, updated at every step. In PyTorch (P2.7) this is the object that you create once, `torch.optim.…(model.parameters(), …)`, and whose `step()` method applies the rule to the gradients that `loss.backward()` just left in each parameter. Swapping the optimizer changes one line of the loop.
+
+This lesson follows PyTorch's forms of the update rules, since that is what you will run. They match P1.F5 where P1.F5 wrote them, with $\beta$ called the momentum coefficient and RMSProp's averaging constant called $\rho$. All operations on vectors are elementwise, one parameter at a time, as in P1.F5.
+
+## The race
+
+Every optimizer below starts from the same point (the ring) and sees the same gradients, so the trails differ only because of the step rule. Press **Play** and watch, then read the seven rules one at a time.
+
+<Figure caption="Seven optimizers race from one start on a made-up loss surface. Each trail has its own colour, marker and dash pattern, and the list under the map says which is which. Press a name to hide or show its trail. Pick a surface, press Play, then change one optimizer's learning rate, switch gradient noise on, or move the AdamW decay λ. The default learning rates were chosen by hand for each surface, so this is a picture of how the rules behave, not a ranking.">
+  <OptimizerRace client:visible />
+</Figure>
+
+Things to try, all with the widget's default settings ("within 0.05" is the readout's last column):
+
+- **Ravine** (the $\kappa = 100$ bowl of P1.F5, loss $x^2 + 100y^2$). Plain SGD with $\eta = 0.0095$ is still at loss $0.123$ after 120 steps. Momentum with the same $\eta$ is within $0.05$ of the bottom from step 73, and the adaptive rules are there between step 12 and step 48. RMSProp gets within $0.05$ at step 39 and then ends at $0.226$: with a constant $\eta$ it hovers, as P1.F5 showed.
+- **Nesterov on the ravine.** Its default is $\eta = 0.005$. Select Nesterov under "Learning rate of" and raise it to $0.0095$, the value that suits SGD and momentum: the trail leaves the map at step 19. P1.F5 found the same limit for this form.
+- **Saddle.** The start is almost on the saddle's ridge, so the gradient in $y$ is tiny. After 10 steps $y$ is $0.026$ for SGD and $0.48$ for Adam: dividing by the size of the gradient makes the small gradient count.
+- **Plateau.** AdaGrad gets within $0.05$ at step 23. The other six need between 66 and 82 steps. Momentum overshoots the lowest point on the flat left side, because on a flat region it keeps its speed.
+- **Banana.** Adam ends at $3.3\times10^{-7}$ and AdamW ends at $0.0098$, because AdamW's decay pulls the weights toward $0$ while the lowest point is at $(1, 1)$. Set the AdamW decay $\lambda$ to $0$ and its trail lies exactly on Adam's.
+- **Gradient noise on** (the same seeded noise for every optimizer, standing in for mini-batches). On the ravine SGD ends at loss $2.1$ and the other six end between $0.097$ and $0.36$. Noise makes every trail hover, and a smaller $\eta$ makes the hovering smaller, as in P1.F4.
+
+## SGD
+
+The plain rule from P1.F3 and P1.F4, with the mini-batch gradient:
+
+$$
+\boldsymbol{\theta} \leftarrow \boldsymbol{\theta} - \eta\,\mathbf{g}.
+$$
+
+It keeps no state. Its one setting is the learning rate $\eta$, and the best $\eta$ depends on the curvature of the loss, which is not known in advance. In a ravine it has to use a small $\eta$ because of the steepest direction (P1.F5), and then it crawls along the valley. In PyTorch, always set `lr` yourself: the library's default for `torch.optim.SGD` (0.001 in PyTorch 2.9) is a placeholder, not a good value for your model.
+
+## Momentum and Nesterov
+
+PyTorch's `torch.optim.SGD(…, momentum=μ)` keeps one buffer $\mathbf{b}$, the same as P1.F5's velocity $\mathbf{v}$ with $\mu = \beta$:
+
+$$
+\begin{aligned}
+\mathbf{b} &\leftarrow \mu\,\mathbf{b} + \mathbf{g},\\
+\boldsymbol{\theta} &\leftarrow \boldsymbol{\theta} - \eta\,\mathbf{b}.
+\end{aligned}
+$$
+
+The buffer starts as $\mathbf{b} = \mathbf{g}$ at the first step, which is the same as starting from zero. All of the P1.F5 facts carry over. With a steady gradient the buffer grows to $\mathbf{g}/(1-\mu)$, so steps along a steady slope are about $1/(1-\mu)$ times longer, and a gradient that flips sign cancels. With $\mu = 0.9$ that is a factor of 10. Because the steps are longer, a rate that suits plain SGD can be too big for momentum on a different problem, and the other way round. In the race both use $\eta = 0.0095$ on the ravine, and momentum is the one that reaches the bottom.
+
+**Nesterov** momentum, `nesterov=True`, changes the step to use the new buffer once more:
+
+$$
+\begin{aligned}
+\mathbf{b} &\leftarrow \mu\,\mathbf{b} + \mathbf{g},\\
+\boldsymbol{\theta} &\leftarrow \boldsymbol{\theta} - \eta\,(\mathbf{g} + \mu\,\mathbf{b}).
+\end{aligned}
+$$
+
+This looks different from P1.F5's look-ahead form, where the gradient is computed at $\boldsymbol{\theta} - \eta\beta\mathbf{v}$. It is the same method written for a different variable. The parameter that PyTorch stores is P1.F5's look-ahead point, so the gradient PyTorch computes at the stored parameter is already the look-ahead gradient. Running both on the $\kappa = 100$ bowl with $\eta = 0.005$ and $\beta = 0.9$ gives the same points, to $4\times10^{-16}$ over 60 steps. (PyTorch requires `momentum` above 0 and no dampening for Nesterov.) The effect is that the correction for an overshoot arrives one step sooner. Whether that helps on a real network depends on the problem.
+
+## AdaGrad: add up all the squares
+
+**AdaGrad** (Duchi, Hazan and Singer, 2011) keeps, for each parameter, the **sum** of its squared gradients, and divides the step by its square root:
+
+$$
+\begin{aligned}
+G &\leftarrow G + g^2,\\
+\theta &\leftarrow \theta - \frac{\eta\,g}{\sqrt{G} + \varepsilon}.
+\end{aligned}
+$$
+
+PyTorch uses $\varepsilon = 10^{-10}$ here. A parameter with large gradients gets a small step, and one with rare, small gradients gets a large one. This suits problems where some features appear rarely.
+
+The weakness is in the word *sum*. $G$ only grows, so the step only shrinks. Take a gradient that is $1$ at every step. After $t$ steps $G = t$, so the step is $\eta/\sqrt{t}$:
+
+- step 1: $\eta$,
+- step 4: $0.5\,\eta$,
+- step 100: $0.1\,\eta$,
+- step 10,000: $0.01\,\eta$.
+
+Even if the gradients later become small and the parameter should move again, $G$ remembers every old gradient for ever. This is why the shrinking can stall a long training run. The original paper analyses convex online problems, where the shrinking step is part of the guarantee.
+
+## RMSProp: forget the old squares
+
+**RMSProp** replaces the sum by a moving average, the rule of P1.F5:
+
+$$
+\begin{aligned}
+s &\leftarrow \rho\,s + (1-\rho)\,g^2,\\
+\theta &\leftarrow \theta - \frac{\eta\,g}{\sqrt{s} + \varepsilon}.
+\end{aligned}
+$$
+
+It was introduced in the slides of Geoffrey Hinton's 2012 Coursera course, not in a paper, so you cite the course. This lesson uses $\rho = 0.9$ as P1.F5 did and $\varepsilon = 10^{-8}$. PyTorch's own default for the averaging constant, called `alpha`, is $0.99$, and its default learning rate is $0.01$.
+
+The difference from AdaGrad shows when the gradients change size. Let a gradient be $1$ for 100 steps and then drop to $0.1$. Measured as a fraction of $\eta$, the step is $0.1$ for both at step 100. Then AdaGrad's step falls to $0.01$ and stays there, because $G$ still holds the 100 big gradients. RMSProp's step is $0.105$ right after the drop and rises to $0.277$ by step 120 as the average forgets the big gradients. RMSProp can recover. AdaGrad cannot.
+
+## Adam: momentum plus a step size per parameter
+
+**Adam** (Kingma and Ba, posted December 2014, published at ICLR 2015) combines both ideas. It keeps a moving average $\mathbf{m}$ of the gradient (momentum) and a moving average $\mathbf{s}$ of its square (RMSProp), and divides one by the root of the other. For step number $t = 1, 2, \dots$:
+
+$$
+\begin{aligned}
+\mathbf{m} &\leftarrow \beta_1\mathbf{m} + (1-\beta_1)\,\mathbf{g},\\
+\mathbf{s} &\leftarrow \beta_2\mathbf{s} + (1-\beta_2)\,\mathbf{g}^2,\\
+\hat{\mathbf{m}} &= \frac{\mathbf{m}}{1-\beta_1^{\,t}},\qquad
+\hat{\mathbf{s}} = \frac{\mathbf{s}}{1-\beta_2^{\,t}},\\
+\boldsymbol{\theta} &\leftarrow \boldsymbol{\theta} - \eta\,\frac{\hat{\mathbf{m}}}{\sqrt{\hat{\mathbf{s}}} + \varepsilon}.
+\end{aligned}
+$$
+
+The defaults are $\eta = 10^{-3}$, $\beta_1 = 0.9$, $\beta_2 = 0.999$ and $\varepsilon = 10^{-8}$, the same in the paper and in PyTorch. Here $\beta_2 = 0.999$ means the average of squares remembers about the last $1/(1-\beta_2) = 1000$ steps, and $\beta_1 = 0.9$ means the gradient average remembers about 10.
+
+**The correction.** Both averages start at $0$, so in the first steps they are too small. Take a gradient $g = 2$ at every step:
+
+- step 1: $m = 0.1\cdot 2 = 0.2$ and $s = 0.001\cdot 4 = 0.004$. The corrected values are $\hat m = 0.2/0.1 = 2$ and $\hat s = 0.004/0.001 = 4$, the true values. The step is $\eta\cdot 2/\sqrt{4} = \eta$.
+- steps 2 to 5: the corrected values stay $2$ and $4$, so every step is $\eta$.
+
+Without the correction the ratio is wrong. Both $m$ and $s$ are too small, but $s$ is much more so, because $1-\beta_2$ is only $0.001$, and $s$ sits under a square root. The uncorrected step $m/\sqrt{s}$ would be $3.16\,\eta$ at step 1, $6.5\,\eta$ at step 10, and it only returns to $1.03\,\eta$ around step 3000. So the correction mainly protects the first steps from being far too long.
+
+**What size is an Adam step?** For a steady gradient it is about $\eta$ whatever the size of the gradient. For a gradient that is pure noise with no steady sign it is smaller: $\hat m$ averages the noise toward zero while $\sqrt{\hat s}$ keeps the noise size, and a simulation of independent noise gives a root-mean-square ratio of $0.229$, matching $\sqrt{(1-\beta_1)/(1+\beta_1)}$. So Adam moves fast where the gradient has a consistent sign and slowly where it is mostly noise. One parameter with gradient $3$ and one with gradient $-0.002$ both take steps of size $\eta$ in the first step. For $\eta = 0.1$, SGD would move them by $0.3$ and $0.0002$.
+
+Like momentum, Adam's step does not point along $-\mathbf{g}$, so an individual step can raise the loss (P1.C6, P1.F5). Adam is also not a second-order method. It divides by a running size of *gradients*, not by curvature (P1.F5, P1.F6).
+
+## AdamW: decay the weights directly
+
+**Weight decay** pulls every weight toward zero, so that large weights are discouraged (P3.A6, P4.17). For plain SGD there are two ways to write it, and they are the same update. Add $\lambda\boldsymbol{\theta}$ to the gradient (an L2 penalty $\tfrac{\lambda}{2}\lVert\boldsymbol{\theta}\rVert^2$), or shrink the weights by a factor each step:
+
+$$
+\begin{aligned}
+\boldsymbol{\theta} &\leftarrow \boldsymbol{\theta} - \eta(\mathbf{g} + \lambda\boldsymbol{\theta})\\
+&= (1-\eta\lambda)\,\boldsymbol{\theta} - \eta\,\mathbf{g}.
+\end{aligned}
+$$
+
+In Adam they are different. If you add $\lambda\boldsymbol{\theta}$ to the gradient, it goes into $\mathbf{m}$ and $\mathbf{s}$ and is divided by $\sqrt{\hat{\mathbf{s}}}$ like any other gradient, so the strength of the decay depends on the size of that parameter's gradients. **AdamW** (Loshchilov and Hutter, posted November 2017, published at ICLR 2019, as "Decoupled Weight Decay Regularization") applies the decay outside the adaptive step:
+
+$$
+\begin{aligned}
+\boldsymbol{\theta} &\leftarrow (1-\eta\lambda)\,\boldsymbol{\theta},\\
+\boldsymbol{\theta} &\leftarrow \boldsymbol{\theta} - \eta\,\frac{\hat{\mathbf{m}}}{\sqrt{\hat{\mathbf{s}}} + \varepsilon}
+\end{aligned}
+$$
+
+with $\mathbf{m}$ and $\mathbf{s}$ computed from the loss gradient alone. The two lines are one PyTorch step.
+
+**An example with numbers.** Two parameters both sit at $\theta = 2$. Let $\lambda = 0.1$ and $\eta = 0.01$, and let the loss gradient be steady: $-0.1$ for parameter A and $-10$ for parameter B (negative means the loss wants $\theta$ to grow). Running Adam for many steps with these steady gradients and then taking one step gives:
+
+- **Without decay**: both parameters move by $+0.01$. Adam ignores the size of the gradient.
+- **L2 inside Adam**: the gradient Adam sees is $-0.1 + 0.2 = +0.1$ for A and $-10 + 0.2 = -9.8$ for B. A moves by $-0.01$: the penalty won and reversed the step. B moves by $+0.01$, exactly as if there were no penalty at all, because $0.2$ is small next to $9.8$.
+- **AdamW**: the decay is $\eta\lambda\theta = 0.002$ for both. Both move by $+0.01 - 0.002 = +0.008$.
+
+So with L2 in Adam the same $\lambda$ regularizes A strongly and B almost not at all, and which is which depends on the gradient history. With AdamW every weight is pulled the same fraction. (This used constant gradients to keep the arithmetic clear. Real gradients are noisy, so the effect is less clean.) The paper reports that decoupling made Adam's generalization better, and AdamW is the common choice when Adam is used with weight decay. In PyTorch, `Adam(weight_decay=λ)` adds $\lambda\boldsymbol{\theta}$ to the gradient (L2) and its default is $0$, while `AdamW` decays directly and its default is $0.01$.
+
+## What the state costs
+
+Each rule keeps different numbers for every parameter:
+
+- **SGD**: none.
+- **Momentum and Nesterov**: one buffer, the size of the parameters.
+- **AdaGrad and RMSProp**: one buffer (the sum or average of squares).
+- **Adam and AdamW**: two buffers, $\mathbf{m}$ and $\mathbf{s}$, plus a step counter.
+
+For a model with $10^9$ parameters in fp32 (4 bytes each, P1.G1), the weights are 4 GB. Their gradients are another 4 GB. Momentum adds 4 GB and Adam adds 8 GB, so Adam training holds $4 + 4 + 8 = 16$ GB before it stores any activations. Real training setups often keep extra copies, such as higher-precision weights when the model itself is in 16-bit, and P10.B4 counts the total. The point here is that the choice of optimizer is also a memory choice: Adam's state costs twice the weights.
+
+## Which one should I use?
+
+There is no optimizer that is best for every problem, and the gap between them depends a lot on how well each learning rate is tuned. These are common habits, not rules:
+
+- **AdamW** with a tuned learning rate and a schedule (P4.14) is a common first choice for transformers and large language models. The paper's $\eta = 10^{-3}$ is a starting point, and good values for a particular model are often different.
+- **SGD with momentum** (often $\mu = 0.9$) is still common for some image models, and it needs less memory. People disagree about when it generalizes better than Adam, and the answer depends on the model and the tuning.
+- **Why Adam is often easier to get working.** Its step for each parameter is about $\eta$ whatever the size of that parameter's gradient. In a network the gradients of different layers can differ in size by large factors, and one SGD rate has to suit all of them. Adam's per-parameter scaling relieves that, which is a reason it is a popular default. It is not a guarantee of a better result.
+- **Adam still needs help.** A constant learning rate leaves it hovering (P4.14), and exploding gradients are handled separately (P4.16).
+- **Tune the learning rate first.** The "Try it" cell below shows that the best learning rate is different for each optimizer, and that at one shared rate they can look very different.
+
+## The recipe in one place
+
+<Depth>
+<Tab name="Intuition">
+
+An optimizer is a rule for turning noisy gradient arrows into steps. Momentum adds memory of the direction, so the steady part builds up and the zig-zag cancels. Adaptive rules add memory of the gradient's *size*, so every parameter moves at a similar pace. Adam has both memories. AdamW additionally shrinks the weights by a fixed fraction each step, outside the adaptive rule, so that the shrinking does not depend on gradient size.
+
+</Tab>
+<Tab name="Math">
+
+With gradient $\mathbf{g}_t$ at step $t$ (elementwise operations, state starting at $\mathbf{0}$):
+
+- **SGD:** $\boldsymbol{\theta} \leftarrow \boldsymbol{\theta} - \eta\mathbf{g}$.
+- **Momentum:** $\mathbf{b} \leftarrow \mu\mathbf{b} + \mathbf{g}$; $\boldsymbol{\theta} \leftarrow \boldsymbol{\theta} - \eta\mathbf{b}$.
+- **Nesterov:** the same $\mathbf{b}$; $\boldsymbol{\theta} \leftarrow \boldsymbol{\theta} - \eta(\mathbf{g} + \mu\mathbf{b})$.
+- **AdaGrad:** $\mathbf{G} \leftarrow \mathbf{G} + \mathbf{g}^2$; $\boldsymbol{\theta} \leftarrow \boldsymbol{\theta} - \eta\mathbf{g}/(\sqrt{\mathbf{G}} + \varepsilon)$, with $\varepsilon = 10^{-10}$.
+- **RMSProp:** $\mathbf{s} \leftarrow \rho\mathbf{s} + (1-\rho)\mathbf{g}^2$; $\boldsymbol{\theta} \leftarrow \boldsymbol{\theta} - \eta\mathbf{g}/(\sqrt{\mathbf{s}} + \varepsilon)$.
+- **Adam:** $\mathbf{m}, \mathbf{s}$ as above, $\hat{\mathbf{m}} = \mathbf{m}/(1-\beta_1^t)$, $\hat{\mathbf{s}} = \mathbf{s}/(1-\beta_2^t)$; $\boldsymbol{\theta} \leftarrow \boldsymbol{\theta} - \eta\hat{\mathbf{m}}/(\sqrt{\hat{\mathbf{s}}} + \varepsilon)$.
+- **AdamW:** first $\boldsymbol{\theta} \leftarrow (1-\eta\lambda)\boldsymbol{\theta}$, then the Adam step with the loss gradient only.
+- **Why bias correction:** $\mathbb{E}[\mathbf{m}_t] = (1-\beta_1^t)\,\mathbb{E}[\mathbf{g}]$ for a steady gradient, so dividing by $1-\beta_1^t$ removes the start-up shrinkage. The same holds for $\mathbf{s}$ with $\beta_2$.
+- **Gradient noise only:** for independent noise with standard deviation $\sigma$, $\mathrm{Var}(m) = \tfrac{1-\beta_1}{1+\beta_1}\sigma^2$ in the long run.
+
+</Tab>
+<Tab name="Code">
+
+The update rules in NumPy, for one parameter array `p` with gradient `g` (the optimizer class in the "Try it" cell is the same idea):
+
+```python
+# Adam, one step (t = 1, 2, ...); m and s start as zeros
+m = 0.9 * m + 0.1 * g
+s = 0.999 * s + 0.001 * g * g
+mh = m / (1 - 0.9 ** t)
+sh = s / (1 - 0.999 ** t)
+p -= lr * mh / (np.sqrt(sh) + 1e-8)
+# AdamW: before the lines above, add  p *= 1 - lr * wd
+```
+
+In PyTorch, swapping the optimizer is one line. The program below creates each optimizer, takes one step on a made-up batch, and counts the extra numbers each one stores (run locally with PyTorch 2.9.1):
+
+```python
+import torch
+from torch import nn
+
+torch.manual_seed(0)
+model = nn.Sequential(nn.Linear(2, 8), nn.Tanh(), nn.Linear(8, 1))
+n = sum(p.numel() for p in model.parameters())
+print("parameters:", n)
+
+x, y = torch.randn(32, 2), torch.rand(32, 1).round()
+opts = {
+    "SGD":          torch.optim.SGD(model.parameters(), lr=0.1),
+    "SGD+momentum": torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9),
+    "Nesterov":     torch.optim.SGD(model.parameters(), lr=0.1,
+                                    momentum=0.9, nesterov=True),
+    "RMSprop":      torch.optim.RMSprop(model.parameters(), lr=0.01),
+    "Adam":         torch.optim.Adam(model.parameters(), lr=1e-3),
+    "AdamW":        torch.optim.AdamW(model.parameters(), lr=1e-3,
+                                      weight_decay=0.01),
+}
+for name, opt in opts.items():
+    opt.zero_grad()
+    loss = nn.functional.binary_cross_entropy_with_logits(model(x), y)
+    loss.backward()
+    opt.step()                       # the first step creates the state
+    extra = sum(t.numel() for s in opt.state.values()
+                for k, t in s.items() if k != "step")
+    print(f"{name:13s} {extra:3d} extra floats")
+
+first = next(iter(model.parameters()))
+print(sorted(opts["Adam"].state[first]))
+```
+
+```text
+parameters: 33
+SGD             0 extra floats
+SGD+momentum   33 extra floats
+Nesterov       33 extra floats
+RMSprop        33 extra floats
+Adam           66 extra floats
+AdamW          66 extra floats
+['exp_avg', 'exp_avg_sq', 'step']
+```
+
+With 33 parameters, momentum keeps 33 extra numbers and Adam keeps 66, the same ratio as the $10^9$ example. The names `exp_avg` and `exp_avg_sq` are $\mathbf{m}$ and $\mathbf{s}$.
+
+</Tab>
+</Depth>
+
+## Try it: the same network, five optimizers
+
+A small network (2 inputs, 8 tanh units, 1 output) is trained on 200 made-up points in an XOR pattern: four noisy blobs, where the two on one diagonal are class 0 and the two on the other are class 1. Backpropagation is written by hand, mini-batches have 32 points, and each optimizer runs 200 steps at each of five learning rates. The table shows the loss on all 200 points after the last step. The cell runs in a few seconds. You can change the rates, or add `"nesterov"` or `"adagrad"` to the code.
+
+<CodeRunner client:visible title="Try it: five optimizers, five learning rates" code={`
+import numpy as np
+
+# Made-up data: four blobs in an XOR pattern (class 1 on the diagonal).
+rng = np.random.default_rng(0)
+centers = np.array([[1, 1], [-1, -1], [1, -1], [-1, 1]], float)
+labels = np.array([0, 0, 1, 1])
+idx = rng.integers(0, 4, 200)
+X = centers[idx] + 0.6 * rng.standard_normal((200, 2))
+y = labels[idx].astype(float)
+
+def init():
+    r = np.random.default_rng(1)
+    return [0.5 * r.standard_normal((2, 8)), np.zeros(8),
+            0.5 * r.standard_normal(8), np.zeros(())]
+
+def loss_grad(params, xb, yb):
+    """Mean cross-entropy of a 2-8-1 tanh network, and its gradients."""
+    W1, b1, w2, b2 = params
+    h = np.tanh(xb @ W1 + b1)
+    p = 1 / (1 + np.exp(-(h @ w2 + b2)))
+    L = -np.mean(yb * np.log(p + 1e-12) + (1 - yb) * np.log(1 - p + 1e-12))
+    dz = (p - yb) / len(yb)
+    dh = np.outer(dz, w2) * (1 - h ** 2)
+    return L, [xb.T @ dh, dh.sum(0), h.T @ dz, dz.sum()]
+
+class Opt:
+    def __init__(self, params, name, lr, wd=0.01):
+        self.name, self.lr, self.wd, self.t = name, lr, wd, 0
+        self.a = [np.zeros_like(p) for p in params]   # first buffer
+        self.b = [np.zeros_like(p) for p in params]   # second buffer
+
+    def step(self, params, grads):
+        self.t += 1
+        n, lr, t = self.name, self.lr, self.t
+        for i, (p, g) in enumerate(zip(params, grads)):
+            if n == "sgd":
+                p -= lr * g
+            elif n == "momentum":
+                self.a[i] = 0.9 * self.a[i] + g
+                p -= lr * self.a[i]
+            elif n == "rmsprop":
+                self.a[i] = 0.9 * self.a[i] + 0.1 * g * g
+                p -= lr * g / (np.sqrt(self.a[i]) + 1e-8)
+            else:                                     # adam or adamw
+                if n == "adamw":
+                    p *= 1 - lr * self.wd             # decoupled decay
+                self.a[i] = 0.9 * self.a[i] + 0.1 * g
+                self.b[i] = 0.999 * self.b[i] + 0.001 * g * g
+                mh = self.a[i] / (1 - 0.9 ** t)
+                sh = self.b[i] / (1 - 0.999 ** t)
+                p -= lr * mh / (np.sqrt(sh) + 1e-8)
+
+def train(name, lr, steps=200):
+    params = init()
+    opt = Opt(params, name, lr)
+    order = np.random.default_rng(5)
+    for _ in range(steps):
+        b = order.choice(200, 32, replace=False)  # a mini-batch of 32
+        opt.step(params, loss_grad(params, X[b], y[b])[1])
+    return loss_grad(params, X, y)[0]
+
+rates = [0.003, 0.01, 0.03, 0.1, 0.3]
+names = ["sgd", "momentum", "rmsprop", "adam", "adamw"]
+print("loss after 200 steps; columns:")
+print("         ", " ".join(f"{r:<5}" for r in rates))
+best = {}
+for name in names:
+    losses = [train(name, r) for r in rates]
+    best[name] = rates[int(np.argmin(losses))]
+    print(f"{name:9s}", " ".join(f"{v:5.3f}" for v in losses))
+print("best rate on this grid:")
+for name in names:
+    print(f"  {name:9s} {best[name]}")
+`} />
+
+Running the code gives this table (on the machine used for this lesson):
+
+```text
+loss after 200 steps; columns:
+          0.003 0.01  0.03  0.1   0.3  
+sgd       0.691 0.681 0.668 0.581 0.334
+momentum  0.669 0.598 0.360 0.257 0.243
+rmsprop   0.608 0.302 0.258 0.274 0.288
+adam      0.602 0.296 0.252 0.244 0.229
+adamw     0.603 0.297 0.253 0.239 0.275
+best rate on this grid:
+  sgd       0.3
+  momentum  0.3
+  rmsprop   0.03
+  adam      0.3
+  adamw     0.1
+```
+
+What to notice, and what not to conclude:
+
+- **At one shared rate the optimizers look very different.** At $0.01$, SGD is still at $0.681$ (a coin flip would give $0.693$), while the adaptive rules are near $0.30$.
+- **The best rate differs.** RMSProp's best on this grid is $0.03$, and its loss gets worse at $0.3$. SGD's best is at the edge of the grid, so a larger rate than $0.3$ might do better. The grid is the same for all five, which is not the same as fair tuning.
+- **The overlap of the blobs sets a floor.** The best losses are all close to $0.23$ to $0.26$, because points from different classes overlap. A single seed on a small made-up problem tells you how the rules behave, not which one is better in general.
+- **AdamW and Adam are close here.** With $\lambda = 0.01$ and 200 steps the decay is small, since each step only shrinks the weights by $\eta\lambda$, at most $0.003$ for $\eta = 0.3$.
+
+<Misconception>
+“Weight decay and L2 regularization are the same in every optimizer.” They are the same update for plain SGD. In Adam the L2 term enters the gradient and is divided by the root of the squared-gradient average, so its strength depends on the parameter's gradient history. In the example above, the same $\lambda$ reversed the step of one parameter and did nothing to the other. AdamW decays every weight by the same fraction.
+</Misconception>
+
+<Misconception>
+“Adam is better than SGD with momentum.” Neither is better everywhere. Both need a tuned learning rate, and which one trains or generalizes better depends on the model, the data and the tuning. In the table above, the best losses of momentum, RMSProp, Adam and AdamW lie between $0.229$ and $0.258$ once each gets a good rate, and SGD is behind only because its grid stops too early.
+</Misconception>
+
+<Misconception>
+“The optimizer's memory is small next to the model's.” Momentum stores one extra number per parameter and Adam stores two. For fp32 Adam that is twice the size of the weights, and training also stores gradients and activations.
+</Misconception>
+
+<Quiz questions={[
+  {
+    q: 'For which optimizer are L2 regularization in the gradient and decoupled weight decay the same update?',
+    options: ['Plain SGD', 'Adam', 'RMSProp', 'AdaGrad'],
+    answer: 0,
+    explain: 'For plain SGD, $-\\eta(\\mathbf{g} + \\lambda\\boldsymbol{\\theta})$ equals shrinking by $1-\\eta\\lambda$ and then stepping. In Adam, RMSProp and AdaGrad the added $\\lambda\\boldsymbol{\\theta}$ is divided by a running size of the gradients, so the two versions differ.',
+  },
+  {
+    q: 'A gradient is 1 at every step. How does the AdaGrad step change over time?',
+    options: ['It shrinks like $1/\\sqrt{t}$, because the sum of squares keeps growing', 'It stays constant at $\\eta$, because the gradient never changes size', 'It grows steadily, because the sum of squares keeps getting larger', 'It shrinks for a while, then comes back, because old gradients are eventually forgotten'],
+    answer: 0,
+    explain: 'After $t$ steps the sum is $t$, so the step is $\\eta/\\sqrt{t}$: $0.1\\eta$ at step 100. The step stays constant at $\\eta$ for Adam with a steady gradient, and the forgetting belongs to RMSProp and Adam, whose averages drop old values.',
+  },
+  {
+    q: 'Why does Adam divide $\\mathbf{m}$ and $\\mathbf{s}$ by $1-\\beta_1^t$ and $1-\\beta_2^t$?',
+    options: ['Both averages start at zero and are too small at first, the second by more, so early steps would be far too long', 'To make the learning rate decrease automatically as training goes on', 'To keep the weights small, in the same way that weight decay does', 'To make the small constant $\\varepsilon$ in the denominator unnecessary'],
+    answer: 0,
+    explain: 'With a steady gradient the corrected values equal the true ones from step 1, so the step is $\\eta$. Without it the step is $3.16\\eta$ at step 1. The correction does not decay the learning rate, shrink the weights (that is weight decay) or remove the need for $\\varepsilon$, which guards against division by zero.',
+  },
+  {
+    q: 'A model has $10^9$ parameters in fp32. How much extra memory does the Adam state need, beyond the weights and gradients?',
+    options: ['8 GB', '4 GB', '16 GB', '2 GB'],
+    answer: 0,
+    explain: 'Adam keeps two buffers, $\\mathbf{m}$ and $\\mathbf{s}$, each the size of the weights: $2\\times 4$ GB $= 8$ GB. A single 4 GB buffer is momentum or RMSProp, and 16 GB is the total of weights, gradients and Adam state, not the extra for the state.',
+  },
+  {
+    q: 'Which statement about choosing an optimizer is best supported?',
+    options: ['Each optimizer needs its own learning rate, so a comparison at one shared rate can mislead', 'Adam always reaches a lower loss than SGD with momentum on every problem', 'AdaGrad is the best choice for long training runs because its steps shrink', 'Nesterov momentum is better than plain momentum for every learning rate'],
+    answer: 0,
+    explain: 'In the table of this lesson the best rate differs from optimizer to optimizer, and at a shared rate of $0.01$ SGD barely trained. No optimizer wins everywhere, AdaGrad\'s shrinking step can stall long runs, and Nesterov with the same rate can even diverge where plain momentum settles (the ravine race).',
+  },
+]} />
+
+## Exercises
+
+1. A parameter has a steady gradient of $4$. With AdaGrad ($\varepsilon$ ignored), what is the step size in units of $\eta$ at step 1, and at step 16? <Answer>The sum of squares is $16t$, so the step is $\eta\cdot 4/\sqrt{16t} = \eta/\sqrt{t}$. At step 1 it is $\eta$ and at step 16 it is $\eta/4 = 0.25\eta$. The size of the gradient cancels.</Answer>
+2. At the first Adam step, a parameter has gradient $g = 5$. Find $m$, $s$, $\hat m$, $\hat s$ and the step (ignore $\varepsilon$). <Answer>$m = 0.1\cdot 5 = 0.5$ and $s = 0.001\cdot 25 = 0.025$. Then $\hat m = 0.5/0.1 = 5$ and $\hat s = 0.025/0.001 = 25$. The step is $\eta\cdot 5/\sqrt{25} = \eta$.</Answer>
+3. With momentum $\mu = 0.9$ and a steady gradient of $2$, the buffer approaches what value, and what step does $\eta = 0.01$ give? <Answer>$\mathbf{b} \to 2/(1-0.9) = 20$, so the step is $0.01\cdot 20 = 0.2$ per step, ten times the plain SGD step of $0.02$.</Answer>
+4. One weight has $\theta = 3$, $\eta = 0.1$ and $\lambda = 0.5$. How much does the AdamW decay line move it? What would the L2 term add to the gradient? <Answer>The decay multiplies $\theta$ by $1-\eta\lambda = 0.95$, so $\theta$ becomes $2.85$, a move of $-0.15$. The L2 term would add $\lambda\theta = 1.5$ to the gradient before Adam rescales it.</Answer>
+5. Using the memory rule of this lesson, how much memory does the optimizer state need for a model with $3\times 10^8$ fp32 parameters, with SGD plus momentum and with Adam? <Answer>One fp32 buffer is $3\times10^8\times 4 = 1.2$ GB, so momentum needs $1.2$ GB and Adam needs $2.4$ GB.</Answer>
+6. In the race on the ravine, Nesterov at $\eta = 0.0095$ leaves the map while momentum at the same rate settles. What does this say about copying a learning rate from one optimizer to another? <Answer>A rate that is stable for one rule can be too big for another, even a close relative. The stable range depends on the rule (for Nesterov in this form it is narrower than for the heavy ball, as P1.F5 found), so each optimizer's rate has to be tuned or checked separately.</Answer>
+
+**Next:** P4.14 changes the learning rate during training (warmup, decay, cosine), P4.16 handles exploding gradients with clipping, and P4.17 returns to weight decay with dropout and early stopping.
