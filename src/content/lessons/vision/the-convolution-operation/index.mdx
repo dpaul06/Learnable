@@ -1,0 +1,471 @@
+---
+id: P5.2
+title: The convolution operation
+description: How a small grid of weights, the kernel, slides over an image and takes a dot product at every position to make a feature map. The hand calculation, the output size, the bias, cross-correlation versus true convolution, weight sharing and the parameter count against a dense layer, translation equivariance and where it breaks at the border, and the gradient of the kernel. Three widgets let you edit a kernel, shift an object and pick a kernel entry.
+minutes: 40
+difficulty: 2
+prerequisites: [P5.1, P1.B3, P4.5, P4.8]
+whyItMatters:
+  summary: "A convolution applies the same small set of weights at every position of an image, which gives a layer that finds a pattern wherever it appears with a handful of learned numbers instead of hundreds of thousands. Every convolutional network is built from this one operation."
+  uses:
+    - text: "Hand-made kernels for blurring, sharpening and finding edges are convolutions, and they are the first layer of many vision pipelines."
+      lesson: P5.3
+    - text: "A convolutional network stacks learned kernels, so the first layers learn edge and colour detectors on their own."
+      lesson: P5.7
+    - text: "Looking at what trained kernels respond to shows what a CNN has learned."
+      lesson: P5.8
+    - text: "The same slide-and-multiply over a sequence is a one-dimensional convolution, used for time series and audio."
+      lesson: P6.13
+objectives:
+  - Compute a feature map by hand with a sliding kernel, and state its size as $H-k+1$ by $W-k+1$ for valid mode with stride 1
+  - Explain why deep learning libraries compute a cross-correlation, what flipping the kernel would change, and why it does not matter for a learned kernel
+  - Count the parameters of a convolution and of a dense layer on the same image, and explain locality and weight sharing
+  - State translation equivariance, show where it breaks at the border, and write the gradient of the loss with respect to the kernel
+summary:
+  - "A convolutional layer slides a $k\\times k$ kernel over the image. At each position it multiplies the window and the kernel element by element, adds the nine (or $k^2$) products and a bias, and writes the sum into the feature map. This is a dot product of the window with the kernel (P1.B3)."
+  - "In valid mode with stride 1 the map has $(H-k+1)\\times(W-k+1)$ entries, because the window must fit inside the image. Padding and stride change this (P5.4)."
+  - "What PyTorch calls convolution does not flip the kernel, which makes it a cross-correlation. True convolution rotates the kernel by 180 degrees first. For a learned kernel the two give the same family of functions, so the library skips the flip."
+  - "Locality (each output sees only a $k\\times k$ patch) and weight sharing (the same kernel at every position) give $k^2+1$ learned numbers for one kernel with a bias: 10 for a $3\\times3$ kernel, against 530,660 for a dense layer from $28\\times28$ pixels to a $26\\times26$ map."
+  - "Shifting the input shifts the feature map by the same amount (translation equivariance), except where part of the response falls over the border. The gradient of the kernel is the input cross-correlated with the upstream gradient: each kernel entry adds up the contributions from every position where it was used."
+reviewed: 2026-12-03
+---
+import ConvolutionSlider from '../../../../widgets/vision/ConvolutionSlider.svelte';
+import ConvolutionShift from '../../../../widgets/vision/ConvolutionShift.svelte';
+import ConvolutionKernelGrad from '../../../../widgets/vision/ConvolutionKernelGrad.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+A handwritten digit is a grid of 28 by 28 pixels, 784 numbers. A dense layer (P4.5) that turns those 784 numbers into a map of 26 by 26 values has $784\cdot676+676=530{,}660$ learned numbers. Every output has its own weight for every pixel, so it has no idea which pixels are neighbours, and a pattern it learns in one corner is unknown in the other corners.
+
+A convolution gives the same size of map with **10** learned numbers: nine weights in a $3\times3$ grid and one bias. It looks at a small patch at a time and uses the same weights for every patch. This lesson shows how that works on a grid small enough to compute by hand, what the 10 numbers buy and what they cost.
+
+Scope: one grey-scale image (one channel), one kernel, and the simplest way of sliding it. Colour images and many kernels come in P5.5. Padding, stride and dilation are in P5.4. Classic hand-made kernels, such as blurs and edge detectors, are catalogued in P5.3.
+
+## Slide a window, take a dot product
+
+Three words first.
+
+- The **image** is a grid of numbers, one per pixel. To keep the arithmetic small, this lesson uses a $5\times5$ image with values from 0 (dark) to 9 (bright).
+- The **kernel** is a small grid of numbers, here $3\times3$. It is also called a **filter**. In a network its entries are the learned weights.
+- The **window** is a patch of the image with the same size as the kernel.
+
+To compute one output value, place the window on the image, multiply it with the kernel **element by element**, and add the nine products. That sum is the output for that position. Then move the window one pixel and repeat.
+
+Here is the image, and a kernel whose left column is $-1$ and whose right column is $+1$. The kernel is chosen by hand, and is an example of a vertical-edge detector (P5.3 explains why it works).
+
+$$
+\begin{aligned}
+\mathbf{X}&=\begin{pmatrix}1&2&0&8&9\\2&1&1&9&8\\1&0&2&7&9\\2&1&1&9&9\\0&2&1&8&7\end{pmatrix}\\[4pt]
+\mathbf{K}&=\begin{pmatrix}-1&0&1\\-1&0&1\\-1&0&1\end{pmatrix}
+\end{aligned}
+$$
+
+(This $\mathbf{K}$ is the kernel, not the keys of attention in P7.3.) The image is dark on the left (values 0 to 2) and bright on the right (7 to 9), so there is a vertical edge between the third and fourth columns.
+
+**First position.** The window sits on the top-left corner, rows 0 to 2 and columns 0 to 2. Multiply element by element, then add (the zero products are left out of the sum):
+
+$$
+\begin{aligned}
+\text{window}&=\begin{pmatrix}1&2&0\\2&1&1\\1&0&2\end{pmatrix}\\[4pt]
+\text{products}&=\begin{pmatrix}-1&0&0\\-2&0&1\\-1&0&2\end{pmatrix}\\[4pt]
+\text{sum}&=-1-2+1-1+2=-1
+\end{aligned}
+$$
+
+**Second position.** Move one pixel right, to columns 1 to 3. Now the window covers the edge:
+
+$$
+\begin{aligned}
+\text{window}&=\begin{pmatrix}2&0&8\\1&1&9\\0&2&7\end{pmatrix}\\[4pt]
+\text{products}&=\begin{pmatrix}-2&0&8\\-1&0&9\\0&0&7\end{pmatrix}\\[4pt]
+\text{sum}&=-2+8-1+9+7=21
+\end{aligned}
+$$
+
+The first window is flat and dark, so the left and right columns nearly cancel: $-1$. The second window has a dark left column and a bright right column, so the sum is large: $21$. The kernel computes the right column of the window minus the left column.
+
+Slide through all nine positions (three across, three down) and write the sums in a grid. This grid is the **feature map**:
+
+$$
+\mathbf{Y}=\begin{pmatrix}-1&21&23\\-1&23&22\\1&21&21\end{pmatrix}
+$$
+
+The two right-hand columns of the map are large: the kernel responds strongly where it sees dark on the left and bright on the right. The left column is near 0, where the window sees only the flat dark area. The widget lets you step through every position and change the kernel.
+
+<Figure caption="The sliding kernel on the 5 by 5 image. The blue frame is the window at the selected position. Under the image, the left grid is the kernel (edit any number, or pick a preset) and the right grid shows each pixel times its weight, which add up to the output value. Below that is the feature map: tap a cell or use the arrow keys to move the window, or use the previous and next buttons to go through all positions in reading order. The bias button adds one number to every output. The buttons switch between 3 by 3 and 2 by 2 kernels (the map becomes 3 by 3 or 4 by 4), between three small images, and between sliding the kernel as it is and sliding it rotated by 180 degrees.">
+  <ConvolutionSlider client:visible />
+</Figure>
+
+Things to try in the widget. With the vertical-edge preset, step through all nine positions and check them against the map above. Then press the horizontal-edge preset: the map stays between $-2$ and $2$ on the Edge image, because the rows of each window are alike, while on the Plus image the same kernel gives $18$ in the top row of the map, $0$ in the middle row and $-18$ in the bottom row, where the horizontal bar enters and leaves the window. Switch to the $2\times2$ kernel and see the map grow to $4\times4$. Press “Flip the kernel” with the vertical-edge preset and watch every output change sign.
+
+## The rule and the output size
+
+Write $X_{i,j}$ for the pixel in row $i$ and column $j$, counting from 0, and $K_{a,c}$ for the kernel entry in row $a$ and column $c$. For a kernel of size $k\times k$ and a bias $b$, the feature map entry at row $i$ and column $j$ is
+
+$$
+Y_{i,j}=b+\sum_{a=0}^{k-1}\sum_{c=0}^{k-1}K_{a,c}\,X_{i+a,\,j+c}.
+$$
+
+Read it as: take the window whose top-left pixel is $(i,j)$, multiply by the kernel, add everything up, and add the bias. If you list the window and the kernel as two long vectors, the sum is their dot product (P1.B3). A large output means the window points in the same direction as the kernel: it looks like the pattern stored in the kernel.
+
+**Output size.** The window must lie fully inside the image. Its top-left corner can be in row $0,1,\dots,H-k$, which is $H-k+1$ places, and the same holds for the columns. So for an image with $H$ rows and $W$ columns, the map has
+
+$$
+(H-k+1)\times(W-k+1).
+$$
+
+For the example, $5-3+1=3$, so the map is $3\times3$. For a $28\times28$ digit with a $3\times3$ kernel it is $26\times26$, and with a $5\times5$ kernel it is $24\times24$. This way of sliding is called **valid** (the window never leaves the image) with **stride 1** (it moves one pixel at a time). The map is smaller than the image by $k-1$ in each direction. If $k$ is larger than the image there is no valid position at all. P5.4 shows how padding keeps the size, how a larger stride skips positions, and how dilation spreads the kernel out.
+
+Kernels are usually small and odd: $3\times3$ is the common choice, with $5\times5$ and $7\times7$ also used. An odd size has a centre pixel, so an output can be tied to the middle of its window. An even size has no middle pixel, which is why the widget's $2\times2$ kernel is only for seeing the size rule.
+
+**The bias.** A convolution layer has one bias per kernel. The same number is added to every position. Adding a bias of 1 to the example makes the map $\begin{pmatrix}0&22&24\\0&24&23\\2&22&22\end{pmatrix}$: all nine values go up by one.
+
+**What happens after.** The layer's output is passed through an activation such as ReLU (P4.4), value by value, as in a dense layer. People call both the grid of sums and the activated grid a feature map, or an activation map. One kernel gives one map. A layer with many kernels gives many maps, one per kernel (P5.5).
+
+## Cross-correlation or convolution?
+
+The operation above, with the kernel used as it is, is called **cross-correlation**. The **mathematical convolution** of signal processing first rotates the kernel by 180 degrees, which means reversing both its rows and its columns, and then slides it. Write the rotated kernel as $K^{\text{flip}}_{a,c}=K_{k-1-a,\,k-1-c}$. For the example kernel, the rows are identical and the columns swap, so $\mathbf{K}^{\text{flip}}$ has $+1$ on the left and $-1$ on the right, and the map is negated:
+
+$$
+\mathbf{Y}^{\text{flip}}=\begin{pmatrix}1&-21&-23\\1&-23&-22\\-1&-21&-21\end{pmatrix}.
+$$
+
+PyTorch's documentation describes `nn.Conv2d` as the valid 2D cross-correlation operator: the weights are used as stored, with no flip. Despite the name, PyTorch's convolutional layers do not flip the kernel.
+
+**Why the difference does not matter for learning.** The kernel in a network is not chosen by a person. It is learned. If a library flipped the kernel before sliding it, training would simply find the flipped version of the kernel that the no-flip version finds, and the layer would compute the same function. The two conventions describe the same family of functions, and one convention can be rewritten as the other by flipping every kernel. The flip is extra work with no benefit, so libraries leave it out. One reason signal processing uses the flip is that it makes the operation commutative and associative, which helps when you combine filters on paper. A learned layer does not need that.
+
+The difference does matter in one case: when you take a kernel from somewhere else, such as a textbook or a pretrained model that used the other convention. An asymmetric kernel, like the edge detector here, then gives the negative of the expected map.
+
+## Locality and weight sharing
+
+A convolutional layer rests on two ideas:
+
+- **Locality.** Each output depends only on a $k\times k$ window, not on the whole image. Pixels far apart do not interact in one layer.
+- **Weight sharing.** Every position uses the same kernel, so one detector is learned once and looks everywhere.
+
+Count what these save, on a $28\times28$ image mapped to a $26\times26$ output (the size of a valid $3\times3$ convolution):
+
+- **Dense layer** (P4.5): $784\cdot676=529{,}984$ weights and $676$ biases, in total **530,660** learned numbers.
+- **One $3\times3$ kernel** with a bias: $9+1=$ **10** learned numbers.
+
+The kernel is the same size for a $28\times28$ image and for a $1000\times1000$ image. The dense layer grows with the product of the input and output sizes. The work of computing the layer does grow with the image: a convolution needs $9$ multiply-adds for each of the $676$ outputs, $6{,}084$ in all, against $529{,}984$ for the dense layer.
+
+The saving is real, but it is not free. One kernel finds one pattern, so a real layer uses many kernels (P5.5): $32$ kernels on this image are $32\cdot10=320$ learned numbers, which gives $32$ maps. Locality and sharing are also a bet about images: that useful patterns are small and look the same wherever they are. This kind of built-in assumption is called an **inductive bias**. A dense layer can do everything a convolution can, by setting the right weights, and so it is more flexible, but it has to find those weights from data. The convolution starts with the structure built in.
+
+<GoDeeper title="A convolution is a sparse matrix with tied weights">
+
+The linear-algebra map (P1.B15) showed this on four numbers. Take $\mathbf{x}=(3,1,4,1)$ and the one-dimensional kernel $(1,-1)$, slid without flipping. Each output is an entry minus the next one: $(3-1,\ 1-4,\ 4-1)=(2,-3,3)$. As a matrix product:
+
+$$
+\begin{aligned}
+&\begin{pmatrix}1&-1&0&0\\0&1&-1&0\\0&0&1&-1\end{pmatrix}\begin{pmatrix}3\\1\\4\\1\end{pmatrix}\\
+&\quad=\begin{pmatrix}2\\-3\\3\end{pmatrix}
+\end{aligned}
+$$
+
+Each row holds the kernel, moved one place to the right. Most entries are zero, and the non-zero entries are the same two numbers in every row: the layer has 2 learned numbers against the $3\cdot4=12$ of a full matrix.
+
+The $5\times5$ image of this lesson is the same, once you list its 25 pixels row by row. The layer is then a $9\times25$ matrix whose every row has nine non-zero entries, copies of the nine kernel weights, and sixteen zeros. It is a dense layer in which most weights are fixed at zero and the rest are tied together. That is the sense in which a convolution is a special dense layer. Libraries do not build this matrix, because sliding the kernel needs far less memory.
+
+</GoDeeper>
+
+## Translation equivariance
+
+Because the same kernel is used everywhere, moving a pattern in the image moves its response in the feature map by the same amount. This property is called **translation equivariance**: shifting the input and then applying the convolution gives the same result as applying the convolution and then shifting the output.
+
+Try it. A bright L-shaped object sits on a dark $9\times9$ image. The kernel is the vertical-edge kernel of this lesson. The map has a solid $7\times7$ core (the valid positions) and a faded ring around it.
+
+<Figure caption="Move a small bright L around a 9 by 9 image with the arrow buttons. The solid 7 by 7 block of the feature map is what a valid convolution computes. The faded ring is the responses of windows that would hang over the edge of the image, which a valid convolution does not compute. In the middle of the image the whole pattern of responses moves with the L. Near an edge, some responses fall in the ring, marked with a red cross and a dashed frame, and the map no longer holds the whole pattern.">
+  <ConvolutionShift client:visible />
+</Figure>
+
+Three observations from the widget:
+
+- In the middle of the image, the pattern of 14 non-zero values moves exactly as the L moves. From the start, one step up or left, or up to two steps down or right, keeps the ring empty, and none of the response is lost.
+- Move the L to a border. The pattern of responses still moves with it, but some of it lands in the faded ring and is not in the map. On the left edge only 7 of the 14 values remain in the core. Equivariance holds for the response of the whole image, but a valid map stores only the windows that fit.
+- The numbers themselves do not change when the L moves, only their position. The layer detects the same pattern wherever it is.
+
+Equivariance is not **invariance**. Invariant would mean that the map stays the same when the object moves. A convolution layer's map moves with the object. Later layers can turn “where” into “whether”, for example by taking the largest value over a region (pooling, P5.6) or over the whole map, and that is where a network gets close to invariance, not exactly and not by the convolution alone. Equivariance also covers shifts only. Rotating or resizing an object changes its pattern, and a kernel that found the original may not find the rotated one. With a stride larger than 1, only shifts by multiples of the stride keep the exact pattern (P5.4).
+
+## How the kernel is learned: its gradient
+
+A network learns its kernel by gradient descent (P4.8), so we need $\partial L/\partial K_{a,c}$ for a loss $L$. The same kernel entry $K_{a,c}$ was used at every output position. P4.8's rule for a value used in several places is that **the gradients from each use add up**. Let $G_{i,j}=\partial L/\partial Y_{i,j}$ be the gradient that arrives from the layers above, one number per feature-map entry. Entry $K_{a,c}$ multiplies pixel $X_{i+a,\,j+c}$ in output $(i,j)$, so
+
+$$
+\begin{aligned}
+\frac{\partial L}{\partial K_{a,c}}&=\sum_{i,j}G_{i,j}\,X_{i+a,\,j+c},\\
+\frac{\partial L}{\partial b}&=\sum_{i,j}G_{i,j}.
+\end{aligned}
+$$
+
+The first sum has the form of the layer itself: it is the **image cross-correlated with $\mathbf{G}$**, with $\mathbf{G}$ playing the role of the kernel. Its size, $H-(H-k+1)+1=k$, is the size of the kernel, as it must be. The bias gradient is the sum of $\mathbf{G}$ because the bias was added to every output. In the widget below, the gradients are orange (the colour used for gradients everywhere on this site), and the image values are blue.
+
+<Figure caption="The gradient of the kernel. The 3 by 3 orange grid is the gradient of each kernel entry. Choose an entry to see how it is built: the blue frame on the image is the block of pixels that this entry touched, one pixel for each output position, and each term is the upstream gradient (orange, made up for this demonstration) times that pixel (blue). The nine terms add up to the gradient of the entry.">
+  <ConvolutionKernelGrad client:visible />
+</Figure>
+
+The gradient with respect to the **input** is also needed, to pass the gradient on to earlier layers. It is a convolution as well; the box below gives it.
+
+<GoDeeper title="The gradient with respect to the input, and the transposed matrix">
+
+Each input pixel $X_{p,q}$ was used by every window that contains it, so its gradient adds up the contributions $G_{i,j}K_{p-i,\,q-j}$ from all those outputs. This is a cross-correlation of $\mathbf{G}$, padded with zeros by $k-1$ on every side, with the kernel rotated by 180 degrees. For the example image, with $\mathbf{G}=\begin{pmatrix}1&0&-1\\2&1&0\\0&-1&1\end{pmatrix}$ coming from above, this gives a $5\times5$ gradient grid that matches PyTorch's autograd, and the kernel gradient is $\begin{pmatrix}8&2&4\\3&2&4\\3&3&3\end{pmatrix}$ with bias gradient $3$ (the Try it section runs a related check).
+
+In matrix language (the first Go-deeper box), a layer $\mathbf{y}=\mathbf{M}\mathbf{x}$ passes the gradient back as $\mathbf{M}^\top\mathbf{g}$ (P4.8, P1.B10). The transpose of the sliding matrix is again a sliding matrix, with the kernel rotated, which is the same statement. Because the same transposed matrix maps a small map back to a larger image, it is also the idea behind the transposed convolution that upsamples (P5.13).
+
+</GoDeeper>
+
+<GoDeeper title="How libraries compute a convolution">
+
+Sliding a window in a loop is slow in Python and not the way libraries do it. One way, called im2col, copies every window into a column, so that the nine pixels of each window become one column of a matrix, and then multiplies the kernel (as one row of nine numbers) with that matrix. For the example, PyTorch's `unfold` gives a $9\times9$ matrix (nine pixels in each of nine windows), and the product with the flattened kernel gives the same $3\times3$ map as before. Libraries use several algorithms and choose among them depending on the sizes and the hardware. The result is the same as the loop here, up to rounding.
+
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Think of a **stamp** that you press onto every spot of a page, one spot at a time, and at each spot you write down how well the stamp matches what is under it. The stamp is the kernel. It is the same stamp everywhere, so it finds its pattern wherever it appears, and the page of notes is the feature map.
+
+The picture breaks in several places. A stamp is pressed on whole spots, and the kernel slides by one pixel, so neighbouring windows overlap heavily. The match score is a plain dot product, so a bright patch gives a big score with an all-positive kernel, whether or not it has the shape. And one stamp finds one pattern: a layer needs many kernels to see many things.
+
+</Tab>
+<Tab name="Math">
+
+For an image $\mathbf{X}$ of size $H\times W$ and a $k\times k$ kernel $\mathbf{K}$ with bias $b$, the valid, stride-1 cross-correlation is
+
+$$
+Y_{i,j}=b+\sum_{a=0}^{k-1}\sum_{c=0}^{k-1}K_{a,c}\,X_{i+a,\,j+c},
+$$
+
+with $0\le i\le H-k$ and $0\le j\le W-k$. True convolution is the same with $\mathbf{K}$ replaced by $K^{\text{flip}}_{a,c}=K_{k-1-a,\,k-1-c}$; as a formula, $\sum K_{a,c}X_{i+k-1-a,\,j+k-1-c}$.
+
+**Equivariance.** Let $S$ shift an image by one pixel. For windows that stay inside the image on both sides, $Y[S\mathbf{X}]_{i,j}=Y[\mathbf{X}]_{i-1,j}$ for a shift down, because the sum depends on the window's content and not on $(i,j)$.
+
+**Gradient with respect to the kernel.** With $\mathbf{Y}$ the output, $L$ the loss and $G_{i,j}=\partial L/\partial Y_{i,j}$, the chain rule over every output that uses $K_{a,c}$ gives
+
+$$
+\begin{aligned}
+\frac{\partial L}{\partial K_{a,c}}&=\sum_{i,j}\frac{\partial L}{\partial Y_{i,j}}\frac{\partial Y_{i,j}}{\partial K_{a,c}}\\
+&=\sum_{i,j}G_{i,j}\,X_{i+a,\,j+c},
+\end{aligned}
+$$
+
+because $\partial Y_{i,j}/\partial K_{a,c}=X_{i+a,\,j+c}$. Also $\partial Y_{i,j}/\partial b=1$ for every $(i,j)$, so $\partial L/\partial b=\sum_{i,j}G_{i,j}$. The sum is the valid cross-correlation of $\mathbf{X}$ with $\mathbf{G}$.
+
+**Counts.** One kernel with a bias has $k^2+1$ learned numbers whatever the image size, and needs $(H-k+1)(W-k+1)\,k^2$ multiply-adds.
+
+</Tab>
+<Tab name="Code">
+
+A convolution layer in PyTorch, on the example of this lesson. Tensors are $(N,C,H,W)$ here: a batch of 1, one channel. The weight of `nn.Conv2d` has shape $(\text{out channels},\text{in channels},k,k)$.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+x = torch.tensor([[1, 2, 0, 8, 9],
+                  [2, 1, 1, 9, 8],
+                  [1, 0, 2, 7, 9],
+                  [2, 1, 1, 9, 9],
+                  [0, 2, 1, 8, 7]], dtype=torch.float32)
+x = x.reshape(1, 1, 5, 5)             # (N, C, H, W)
+
+conv = nn.Conv2d(in_channels=1, out_channels=1, kernel_size=3)
+with torch.no_grad():
+    conv.weight[:] = torch.tensor([[-1., 0., 1.]] * 3).reshape(1, 1, 3, 3)
+    conv.bias.zero_()
+
+y = conv(x)
+print("input  (N,C,H,W):", tuple(x.shape))
+print("weight (out,in,k,k):", tuple(conv.weight.shape))
+print("output (N,C,H,W):", tuple(y.shape))
+print(y[0, 0].detach().int())
+
+flipped = F.conv2d(x, conv.weight.flip(2, 3))   # rotate kernel by 180
+print("with the kernel flipped:")
+print(flipped[0, 0].detach().int())
+
+print("conv parameters:", sum(p.numel() for p in conv.parameters()))
+print("dense 784 -> 676:", sum(p.numel() for p in nn.Linear(784, 676).parameters()))
+
+G = torch.tensor([[1., 0., -1.], [2., 1., 0.], [0., -1., 1.]])
+y.backward(G.reshape(1, 1, 3, 3))
+print("dL/dK:")
+print(conv.weight.grad[0, 0].int())
+print("dL/db:", conv.bias.grad.item())
+print("x xcorr G:")
+print(F.conv2d(x, G.reshape(1, 1, 3, 3))[0, 0].int())
+```
+
+Output from a local run with PyTorch 2.9.1:
+
+```text
+input  (N,C,H,W): (1, 1, 5, 5)
+weight (out,in,k,k): (1, 1, 3, 3)
+output (N,C,H,W): (1, 1, 3, 3)
+tensor([[-1, 21, 23],
+        [-1, 23, 22],
+        [ 1, 21, 21]], dtype=torch.int32)
+with the kernel flipped:
+tensor([[  1, -21, -23],
+        [  1, -23, -22],
+        [ -1, -21, -21]], dtype=torch.int32)
+conv parameters: 10
+dense 784 -> 676: 530660
+dL/dK:
+tensor([[8, 2, 4],
+        [3, 2, 4],
+        [3, 3, 3]], dtype=torch.int32)
+dL/db: 3.0
+x xcorr G:
+tensor([[8, 2, 4],
+        [3, 2, 4],
+        [3, 3, 3]], dtype=torch.int32)
+```
+
+The layer gives the hand-computed map, the flipped kernel gives its negative, the parameter counts are 10 and 530,660, and autograd's gradient of the kernel equals the image cross-correlated with $\mathbf{G}$.
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The first cell is the hand calculation in NumPy: a loop over positions, with the flipped kernel and a bias. The second checks the parameter counts, the shift rule, and the gradient formula against finite differences on random numbers.
+
+<CodeRunner client:visible title="Slide a kernel by hand" code={`
+import numpy as np
+
+x = np.array([[1, 2, 0, 8, 9],
+              [2, 1, 1, 9, 8],
+              [1, 0, 2, 7, 9],
+              [2, 1, 1, 9, 9],
+              [0, 2, 1, 8, 7]])
+K = np.array([[-1, 0, 1]] * 3)
+
+def correlate(x, K, b=0):
+    """Valid cross-correlation, stride 1 (what nn.Conv2d computes)."""
+    k = K.shape[0]
+    H, W = x.shape
+    out = np.zeros((H - k + 1, W - k + 1))
+    for i in range(H - k + 1):
+        for j in range(W - k + 1):
+            out[i, j] = np.sum(x[i:i + k, j:j + k] * K) + b
+    return out
+
+y = correlate(x, K)
+print(y.astype(int))
+print("size:", x.shape, "->", y.shape)
+print("window (0,0) times K, summed:", np.sum(x[0:3, 0:3] * K))
+print("flipped kernel (true convolution):")
+print(correlate(x, K[::-1, ::-1]).astype(int))
+print("bias 1:")
+print(correlate(x, K, b=1).astype(int))
+`} />
+
+Running the cell prints the map $\begin{pmatrix}-1&21&23\\-1&23&22\\1&21&21\end{pmatrix}$ with size $(5,5)\to(3,3)$, the first window's sum $-1$, the negated map for the flipped kernel, and the map plus one for bias 1. These are the numbers worked out above. Change `K` or `x` and predict the map before you run it.
+
+<CodeRunner client:visible title="Parameters, shifts and the kernel gradient" code={`
+import numpy as np
+
+def correlate(x, K, b=0):
+    k = K.shape[0]
+    H, W = x.shape
+    out = np.zeros((H - k + 1, W - k + 1))
+    for i in range(H - k + 1):
+        for j in range(W - k + 1):
+            out[i, j] = np.sum(x[i:i + k, j:j + k] * K) + b
+    return out
+
+# 1. Parameters: a 28x28 image to a 26x26 map
+n_in, n_out = 28 * 28, 26 * 26
+print("dense layer:", n_in * n_out + n_out, "numbers")
+print("one 3x3 kernel:", 3 * 3 + 1, "numbers")
+
+# 2. Shifting the input shifts the feature map
+Kv = np.array([[-1, 0, 1]] * 3)
+def picture(r, c):
+    img = np.zeros((9, 9))
+    img[r, c] = img[r + 1, c] = img[r + 1, c + 1] = 9   # a small L
+    return img
+y0 = correlate(picture(3, 3), Kv)
+y1 = correlate(picture(3, 4), Kv)           # L moved right by 1
+print("moved right, map moved right:", np.array_equal(y1[:, 1:], y0[:, :-1]))
+print("nonzero values, L in the middle:", np.count_nonzero(y0))
+print("nonzero values, L at the left edge:", np.count_nonzero(correlate(picture(3, 0), Kv)))
+
+# 3. Gradient of the loss with respect to the kernel
+rng = np.random.default_rng(0)
+x = rng.normal(size=(5, 5)); K = rng.normal(size=(3, 3)); b = 0.3
+t = rng.normal(size=(3, 3))
+loss = lambda K, b: 0.5 * np.sum((correlate(x, K, b) - t) ** 2)
+G = correlate(x, K, b) - t                  # dL/dy
+dK = correlate(x, G)                        # x cross-correlated with G
+db = G.sum()
+eps, num = 1e-6, np.zeros((3, 3))
+for a in range(3):
+    for c in range(3):
+        Kp, Km = K.copy(), K.copy()
+        Kp[a, c] += eps; Km[a, c] -= eps
+        num[a, c] = (loss(Kp, b) - loss(Km, b)) / (2 * eps)
+print("max |formula - numeric| for K:", f"{np.abs(dK - num).max():.1e}")
+num_b = (loss(K, b + eps) - loss(K, b - eps)) / (2 * eps)
+print("bias: formula", round(db, 4), "numeric", round(num_b, 4))
+`} />
+
+Running the cell gives: the dense layer has $530{,}660$ numbers and one kernel has $10$; the map of the moved L is the original map moved by one column (`True`); the L in the middle gives 14 non-zero values and the L at the left edge only 7; the kernel gradient from the formula agrees with central finite differences to about $4\times10^{-9}$, and the bias gradient is $7.8358$ both ways. The finite-difference error is a property of the check, and it changes with the random numbers and the step $10^{-6}$.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that a convolutional layer is translation **invariant**, so that it gives the same answer wherever the object is. A single layer is equivariant: its feature map moves with the object (the shift widget shows this). Invariance, to the extent a network has it, comes from later steps such as pooling (P5.6), and it is approximate.
+</Misconception>
+
+<Misconception>
+It is tempting to think that the kernels in a CNN are designed by people, like the edge detector of this lesson. The edge kernel is a hand-made example. In a network the kernel entries are weights, started at random and learned by gradient descent with the gradient of the previous section (P5.7). Hand-made kernels are the subject of P5.3, and P5.8 looks at what learned ones turn out to be.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A $28\\times28$ image goes through one $5\\times5$ kernel, valid mode, stride 1. What is the shape of the feature map?',
+    options: ['$24\\times24$', '$28\\times28$, the same size as the input', '$23\\times23$, because $28-5=23$', '$25\\times25$, because the window needs 4 pixels'],
+    answer: 0,
+    explain: 'The window can start in rows $0$ to $28-5=23$, which is $28-5+1=24$ places, and the same for columns. A map equal to the input in size needs padding, which is the subject of P5.4. Subtracting the kernel size without adding 1 miscounts the starting positions by one. A window of 5 pixels needs 5 rows, not 4, and the rule is $n-k+1$ for $k=5$.'
+  },
+  {
+    q: 'What does the weight of PyTorch\'s `nn.Conv2d` do to the image?',
+    options: ['A sliding sum of products with no rotation of the kernel', 'A sliding sum of products with the kernel rotated by 180 degrees first, as in the signal-processing definition', 'One dot product between the whole flattened image and the flattened kernel', 'A matrix product of the image with the kernel, which requires equal numbers of rows and columns'],
+    answer: 0,
+    explain: 'PyTorch documents the layer as a valid cross-correlation: the kernel is used as stored. Rotating the kernel first is the textbook convolution, which libraries do not do because a learned kernel makes the rotation pointless. A single dot product over the whole image would give one number, not a map. A matrix product is a different operation, with no sliding window.'
+  },
+  {
+    q: 'One $3\\times3$ kernel with a bias is applied to a $100\\times100$ image (valid mode). How many learned numbers does the layer have?',
+    options: ['10', '$98\\times98=9604$, one for each value of the feature map', '$100\\times100=10{,}000$, one for each pixel', '$100\\times100\\times9=90{,}000$, nine for each pixel'],
+    answer: 0,
+    explain: 'The same nine weights and one bias are used at every position, so the count is $3\\cdot3+1=10$, whatever the size of the image. The feature map has $98\\times98=9604$ values, but they are outputs, not parameters. A count that grows with the number of pixels describes a dense layer, which has separate weights for every connection, and is the opposite of weight sharing.'
+  },
+  {
+    q: 'An object in the middle of an image moves 2 pixels to the right. What happens to the feature map of a convolutional layer (valid mode, stride 1)?',
+    options: ['Its pattern of values moves 2 pixels to the right, with the same numbers', 'It stays exactly the same, because the kernel is the same everywhere', 'It changes completely, because the kernel now sits over different pixels', 'It stays in place but every value changes sign'],
+    answer: 0,
+    explain: 'Each output depends only on the content of its window, so moving the content moves the response with it: this is translation equivariance. Staying the same would be invariance, which one layer does not give. The map does not change completely, because the same pattern under the same kernel gives the same numbers in a new place. A sign change comes from rotating the kernel, not from moving the object.'
+  },
+  {
+    q: 'The upstream gradient $\\mathbf{G}=\\partial L/\\partial\\mathbf{Y}$ of a layer with a $3\\times3$ feature map is 1 at every position. What is $\\partial L/\\partial b$ for the layer\'s single bias?',
+    options: ['9, the sum of $\\mathbf{G}$', '1, because there is only one bias', '0, because the bias does not depend on the input', '3, because the kernel is $3\\times3$'],
+    answer: 0,
+    explain: 'The one bias was added to all nine outputs, and the gradients of values used several times add up (P4.8), so $\\partial L/\\partial b=\\sum G_{i,j}=9$. Having a single bias does not mean a single use. The bias gradient does not depend on the image, but it still depends on $\\mathbf{G}$. The kernel size would matter for the kernel gradient, not for the bias gradient.'
+  },
+]} />
+
+## Exercises
+
+1. For the image of this lesson and the horizontal-edge kernel $\begin{pmatrix}-1&-1&-1\\0&0&0\\1&1&1\end{pmatrix}$, what is the output at the window with top-left pixel in row 2 and column 2 (rows 2 to 4, columns 2 to 4)? <Answer>The window is $\begin{pmatrix}2&7&9\\1&9&9\\1&8&7\end{pmatrix}$. The kernel gives the bottom row minus the top row: $(1+8+7)-(2+7+9)=16-18=-2$.</Answer>
+2. An image has 32 rows and 48 columns, and the kernel has 5 rows and 3 columns. What is the size of the valid, stride-1 map? <Answer>The same rule applies in each direction: $32-5+1=28$ rows and $48-3+1=46$ columns, so $28\times46$.</Answer>
+3. Slide a $2\times2$ kernel $\begin{pmatrix}1&2\\3&4\end{pmatrix}$ over the window $\begin{pmatrix}5&6\\7&8\end{pmatrix}$. What are the outputs of cross-correlation and of true convolution? <Answer>Cross-correlation: $5\cdot1+6\cdot2+7\cdot3+8\cdot4=70$. Convolution rotates the kernel to $\begin{pmatrix}4&3\\2&1\end{pmatrix}$ first: $5\cdot4+6\cdot3+7\cdot2+8\cdot1=60$. The two differ, which is why the convention matters when you reuse a kernel written for the other one.</Answer>
+4. A $64\times64$ image goes to a $62\times62$ map. How many learned numbers does a dense layer need, and how many does one $3\times3$ kernel with a bias need? What changes from the $28\times28$ case? <Answer>Dense: $4096\cdot3844+3844=15{,}748{,}868$. One kernel: $10$, the same as before, since the kernel does not depend on the image size. The dense count grows with the product of input and output sizes, and the number of multiply-adds of the convolution grows with the size of the map, $3844\cdot9=34{,}596$.</Answer>
+5. A $3\times3$ image has the values $1$ to $9$ row by row, $\begin{pmatrix}1&2&3\\4&5&6\\7&8&9\end{pmatrix}$. A $2\times2$ kernel gives a $2\times2$ map, and the upstream gradient is $\mathbf{G}=\begin{pmatrix}2&0\\1&-1\end{pmatrix}$. What are the gradient of the kernel and of the bias? <Answer>The kernel gradient is the image cross-correlated with $\mathbf{G}$: entry $(0,0)$ is $2\cdot1+0\cdot2+1\cdot4+(-1)\cdot5=1$, entry $(0,1)$ is $2\cdot2+0\cdot3+1\cdot5+(-1)\cdot6=3$, entry $(1,0)$ is $2\cdot4+0\cdot5+1\cdot7+(-1)\cdot8=7$, and entry $(1,1)$ is $2\cdot5+0\cdot6+1\cdot8+(-1)\cdot9=9$. So $\begin{pmatrix}1&3\\7&9\end{pmatrix}$. The bias gradient is the sum of $\mathbf{G}$, which is $2$.</Answer>
+
+**Next:** P5.3 uses hand-made kernels to blur, sharpen and find edges, and shows what the sums of the weights mean. P5.4 adds padding, stride and dilation to the output-size rule. P5.5 stacks many kernels and many channels.
