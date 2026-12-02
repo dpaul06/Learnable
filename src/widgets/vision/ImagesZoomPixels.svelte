@@ -97,7 +97,7 @@
         : `t[${mode === 'r' ? 0 : mode === 'g' ? 1 : 2}, ${selR}, ${selC}] = ${show(sel[0])}`,
   );
   const lineH = $derived(zoom === 8 ? 24 : 13);
-  const fs = $derived(zoom === 8 ? 17 : 11);
+  const fs = $derived(zoom === 8 ? 17 : asFloat ? 12 : 11);
 </script>
 
 <div class="widget zp-widget">
@@ -153,7 +153,7 @@
     <span class="lbl">or click a pixel</span>
   </div>
 
-  <div class="out">
+  <div class="out" aria-live="polite">
     <p data-testid="zp-pos">Selected: <b>row {selR}</b>, <b>column {selC}</b> (row first, origin top-left)</p>
     <p class="mono" data-testid="zp-code">NumPy: {code}</p>
     <p class="mono" data-testid="zp-tcode">PyTorch: {tcode}</p>
@@ -161,7 +161,7 @@
     <p class="mono" data-testid="zp-shape2">Shape (C, H, W) = {chw}</p>
     <p class="mono" data-testid="zp-mem">{dtype}: {bytes.toLocaleString('en-US')} bytes</p>
   </div>
-  <p class="widget-hint">The picture is made by code, row by row; the numbers are what the computer stores. In Gray, each pixel is round(0.299 R + 0.587 G + 0.114 B). Red, Green and Blue show one channel as a shade of that colour. At 4× and 8× the numbers are written in the cells; with Colour they read top to bottom as R, G, B.</p>
+  <p class="widget-hint">The picture is made by code, row by row; the numbers are what the computer stores. In Gray, each pixel is round(0.299 R + 0.587 G + 0.114 B). Red, Green and Blue show one channel as a shade of that colour. At 4× and 8× the numbers are written in the cells (8× has the larger print, handy on a phone); with Colour they read top to bottom as R, G, B.</p>
 </div>
 
 <style>

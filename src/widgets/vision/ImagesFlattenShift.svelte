@@ -60,7 +60,7 @@
     </div>
     <div>
       <p class="cap">Shifted</p>
-      <div class="g" role="img" aria-label={`The picture shifted by ${shift} columns`}>
+      <div class="g" role="img" aria-label={shift === 0 ? 'The picture, not shifted' : `The picture shifted ${Math.abs(shift)} column${Math.abs(shift) === 1 ? '' : 's'} to the ${shift > 0 ? 'right' : 'left'}`}>
         {#each flatS as v, i (i)}
           <span class="c" class:ink={v === 1}></span>
         {/each}
@@ -87,7 +87,7 @@
     </p>
     <p data-testid="fs-diff">After the shift, <b>{differ}</b> of the 64 entries differ. Of the {inkTotal} ink pixels, <b>{inkBoth}</b> are still on ink.</p>
   </div>
-  <p class="widget-hint">Selected = blue frame, right neighbour = pink frame, neighbour below = green frame, in the original and in the vectors. Pixels past the edge are filled with 0.</p>
+  <p class="widget-hint">Selected = blue frame, right neighbour = pink frame, neighbour below = green frame, in the original and in the vectors. Pixels past the edge are filled with 0. In the vectors the frame is a bar above and below the cell, so ink (dark) and no ink stay visible.</p>
 </div>
 
 <style>
@@ -107,8 +107,8 @@
   .strip { display: grid; grid-template-columns: repeat(64, 1fr); max-width: 100%; }
   .s { height: 30px; border: 1px solid var(--border); border-left-width: 0; background: var(--bg-elev); min-width: 0; }
   .s.edge { border-left: 2px solid var(--text-muted); }
-  .s.sel { box-shadow: inset 0 0 0 4px var(--c-value); }
-  .s.right { box-shadow: inset 0 0 0 4px var(--c-second); }
-  .s.below { box-shadow: inset 0 0 0 4px var(--c-good); }
+  .s.sel { box-shadow: inset 0 5px 0 var(--c-value), inset 0 -5px 0 var(--c-value); }
+  .s.right { box-shadow: inset 0 5px 0 var(--c-second), inset 0 -5px 0 var(--c-second); }
+  .s.below { box-shadow: inset 0 5px 0 var(--c-good), inset 0 -5px 0 var(--c-good); }
   .out p { margin: 0.25rem 0; font-size: 0.9rem; }
 </style>
