@@ -1,0 +1,391 @@
+---
+id: P5.1
+title: Images as tensors
+description: How a picture becomes numbers a network can read. Pixels, channels, the shapes (H, W, C) and (C, H, W), uint8 versus float values, memory size, per-channel normalization, grayscale and HSV, and why flattening an image for an MLP loses the neighbours. A widget lets you zoom into a picture until every pixel shows its numbers.
+minutes: 35
+difficulty: 1
+prerequisites: [P1.B14, P2.2, P4.3]
+whyItMatters:
+  summary: "Every vision model starts from an array of numbers, so you need to know exactly what is in it: its shape, its number type and its value range. A wrong layout, a missing division by 255 or a forgotten normalization is the most common reason a vision model silently fails."
+  uses:
+    - text: "A convolution layer slides a small window over the height and width axes and mixes the channel axis, so it needs to know which axis is which."
+      lesson: P5.2
+    - text: "A network pretrained on ImageNet only works well if your images are scaled and normalized the way its training images were."
+      lesson: P5.10
+    - text: "Flips, crops and colour changes are operations on these arrays, and they must keep the layout and the value range intact."
+      lesson: P4.18
+    - text: "A normalization layer averages over some axes and not others, so you need the axis order to say which."
+      lesson: P4.19
+objectives:
+  - Read a pixel with img[row, col] (row first, origin top-left) and say how many numbers it holds
+  - Give the shape of one image and of a batch in NumPy and PyTorch, and convert between the two layouts with transpose or permute
+  - Convert between uint8 (0 to 255) and float (0 to 1) without overflow, truncation or a factor-255 error, and normalize each channel
+  - Compute grayscale with luma weights and the memory of an image or a batch, and explain why flattening loses neighbours and shifts everything
+summary:
+  - "An image is a grid of pixels, and a colour pixel is three numbers (red, green, blue). Index it with `img[row, col]`: row first, counting from the top-left corner. NumPy, PIL and Matplotlib use $(H,W,C)$; PyTorch stores it as $(C,H,W)$, and a batch as $(N,C,H,W)$."
+  - "Moving between layouts is a permutation of the axes, not a reshape: `transpose(2, 0, 1)` in NumPy and `permute(2, 0, 1)` in PyTorch change $(H,W,C)$ into $(C,H,W)$. A reshape would keep the numbers in the same memory order and scramble the pixels."
+  - "Pixels are `uint8` (0 to 255) or floats (0 to 1). Divide by 255 to convert, and round and clip to go back. Adding to a `uint8` array wraps around ($220+50$ gives $14$), a float image with values up to 255 is 255 times too bright, and casting a 0-to-1 float to `uint8` gives a black image."
+  - "A $224\\times224$ RGB image takes $150{,}528$ bytes as `uint8` and $602{,}112$ as `float32`, and a batch of 32 of them takes about 18.4 MiB. Per-channel normalization is $(x_c-\\mu_c)/\\sigma_c$, with the mean and standard deviation shaped $(3,1,1)$ for a $(C,H,W)$ tensor."
+  - "Grayscale is a weighted sum with the BT.601 luma weights $0.299$, $0.587$, $0.114$, not the plain mean, because green looks brighter than blue. Flattening an image for an MLP keeps all the numbers and forgets which pixels are neighbours; a one-pixel shift moves most of the ink to other positions of the vector. Convolutions (P5.2) fix this."
+reviewed: 2026-12-03
+---
+import ImagesZoomPixels from '../../../../widgets/vision/ImagesZoomPixels.svelte';
+import ImagesFlattenShift from '../../../../widgets/vision/ImagesFlattenShift.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+A picture on a screen looks smooth, but a computer stores it as a table of numbers. Zoom in far enough and the picture disappears: you are left with a grid of tiny squares, and each square holds three numbers. Every model in this part of the course, from the first convolution to the networks that recognize faces and objects, works on that table. This lesson says exactly what is in it.
+
+## A picture is a grid of numbers
+
+A black-and-white image is a matrix of brightness values. The plus sign from P1.B5 is the $3\times3$ matrix with ones in the whole middle row and the whole middle column and zeros in the corners. Each entry is one **pixel** (short for “picture element”). In a **grayscale** image one number per pixel is enough: small means dark, large means bright.
+
+A colour image needs more. Almost every colour image you will meet stores **three numbers per pixel**: how much red, how much green and how much blue light to mix. This is the **RGB** system. Each of the three numbers is a **channel value**, and a whole $H\times W$ grid of one of them is called a **channel**. So a colour image is three grids stacked together: a red channel, a green channel and a blue channel.
+
+The widget below shows a $32\times32$ colour picture drawn by code (a sky, a sun, a house and some grass). At **1×** you see the picture. Press **4×** and the picture is cut to a window of $8\times8$ pixels with the numbers written in each cell. Press **8×** to see a window of $4\times4$ pixels. Then try the other buttons.
+
+<Figure caption="A 32 by 32 colour picture drawn by code. Zoom 1×, 2×, 4× or 8×; from 4× on, each pixel shows its numbers (with Colour they read top to bottom as red, green, blue). Switch between Colour, Gray and one channel, and between uint8 (0 to 255) and float (0 to 1). Click a pixel, press the arrow buttons or use the arrow keys when the picture is focused. Below the picture: the NumPy and PyTorch index of the selected pixel, the shape in both layouts, and the memory in bytes.">
+  <ImagesZoomPixels client:visible />
+</Figure>
+
+Things to try, and what you should see:
+
+1. **Zoom to 4×, Colour.** The pixel at row 14, column 9 is a wall pixel with the numbers $200$, $60$, $50$: a lot of red, a little green and blue. Mixed together, those three give the brick red you see at 1×.
+2. **Switch to Gray.** The same pixel is now one number, $101$, and the shape line loses its last axis.
+3. **Switch to Red, Green and Blue in turn.** Each channel is a grid of its own. The sun is bright in the red and green channels and dark in the blue one, which is why it looks yellow when they are mixed.
+4. **Switch to float.** Every number is divided by 255. The picture does not change; only the way we write the numbers does.
+
+The coordinates deserve a moment, because they are the first thing beginners get wrong. In a picture we say “$x$ goes right and $y$ goes up”. In an image array the **row comes first and rows count downward**, starting from the **top-left corner**. The pixel `img[14, 9]` is in row 14 (the fifteenth row from the top, since we start at 0) and column 9. The shape `(H, W, C)` lists the height first (the number of rows) and then the width (the number of columns). Some libraries break the pattern: Pillow's `image.size` is `(width, height)`, the opposite order of the array shape.
+
+<KeyIdea>
+An image is an array of numbers. A pixel is `img[row, col]` (row first, origin at the top-left), and a colour pixel holds one number per channel.
+</KeyIdea>
+
+## Shapes: $(H,W)$, $(H,W,C)$, $(C,H,W)$, $(N,C,H,W)$
+
+Each axis of the array has a meaning, and the order depends on the library.
+
+| Shape | Meaning |
+|---|---|
+| $(H,W)$ | one grayscale image (NumPy) |
+| $(H,W,C)$ | one image, channels last: expected by NumPy-style code, PIL and Matplotlib |
+| $(C,H,W)$ | one image, channels first: PyTorch |
+| $(N,C,H,W)$ | a batch of $N$ images in PyTorch |
+| $(N,H,W,C)$ | a batch, channels last: NumPy, and Keras by default |
+
+Here $H$ is the height in pixels, $W$ the width, $C$ the number of channels and $N$ the number of images in a batch. A few familiar sizes: an MNIST digit is $28\times28$ with one channel; a CIFAR-10 image (60,000 small colour images in 10 classes) is $32\times32$ with three. In PyTorch a grayscale image is still written with its channel axis, $(1,H,W)$, because the layers expect it. An image with an extra opacity channel (RGBA) has $C=4$, and satellite or medical images can have many more. The word “channel” also reappears inside networks: the outputs of a convolution layer are called channels too (P5.5).
+
+Moving between the two layouts is a **permutation of the axes**, exactly as P1.B14 described. P1.B14 used a batch of 8 colour pictures of $32\times32$ pixels: `x.transpose(0, 3, 1, 2)` in NumPy (or `x.permute(0, 3, 1, 2)` in PyTorch) turns `(8, 32, 32, 3)` into `(8, 3, 32, 32)`, and `transpose(0, 2, 3, 1)` goes back. For one image the same idea is `img.transpose(2, 0, 1)` for $(H,W,C)\to(C,H,W)$ and `chw.transpose(1, 2, 0)` for the way back.
+
+Do not use `reshape` for this. A reshape reads the numbers in their stored order and cuts them into the new shape, so it keeps the **same list** and changes only where the cuts go. The result has the right shape and the wrong pixels: the image looks like noise, and no error tells you. A permutation moves each number to its new place.
+
+PyTorch's `Conv2d` layer expects $(N,C,H,W)$ input, and the Keras `Conv2D` layer takes channels-last input unless its `data_format` setting says otherwise (both documentations say so). Check the layout before you feed data into any layer. One more trap: OpenCV's `imread` returns the three channels in the order **blue, green, red**, not red, green, blue, so a picture loaded with OpenCV looks wrong in Matplotlib until you convert it with `cv2.cvtColor(img, cv2.COLOR_BGR2RGB)`.
+
+## Two ways to write a pixel value: `uint8` and float
+
+A pixel value is stored in one of two forms.
+
+- **`uint8`**: an unsigned integer from 0 to 255, one byte. This is what image files and cameras give you. $0$ is black (or none of that colour) and $255$ is the most of it.
+- **float**: a real number, usually between 0 and 1, usually 4 bytes (`float32`). This is what neural networks want.
+
+To convert, divide by 255: $\text{float}=\text{uint8}/255$. The pixel $(200,100,50)$ becomes $(0.784,0.392,0.196)$. To go back, multiply by 255, **round**, and **clip** to the range 0 to 255 before you cast to `uint8`.
+
+Mixing the two forms is a rich source of silent bugs. Three of them:
+
+- **Overflow.** A `uint8` has only 256 values and arithmetic wraps around. Adding 50 to the values $100$, $200$, $220$ gives $150$, $250$ and **$14$**: $220+50=270$, and $270-256=14$. A “brighter” picture gets dark spots, and nothing raises an error. Do arithmetic in a wider type (`int16` or float) and clip at the end.
+- **255 times too bright.** A float image is expected to lie between 0 and 1. If you pass values from 0 to 255 to a plotting function it clips everything above 1 and shows white; if you pass them to a network trained on 0-to-1 inputs, every input is 255 times too large, and the first layer's outputs are far from anything it was trained on.
+- **Truncation.** Casting a float in $[0,1]$ straight to `uint8` cuts off the fraction: $0.9$ becomes $0$, and only exactly $1.0$ survives, so the picture is black. The fix is `np.round(x * 255).astype(np.uint8)`.
+
+The first cell below runs all three.
+
+<CodeRunner client:visible title="uint8 and float: three traps" code={`
+import numpy as np
+row = np.array([100, 200, 220], dtype=np.uint8)
+print("row        :", row)
+print("row + 50   :", row + 50)
+wide = row.astype(np.int16) + 50
+print("int16 + 50 :", wide)
+print("clipped    :", np.clip(wide, 0, 255).astype(np.uint8))
+
+x = row / 255
+print("row / 255  :", x.round(3), x.dtype)
+f = np.array([0.0, 0.4, 0.9, 1.0])
+print("float -> u8:", f.astype(np.uint8))
+print("rounded    :", np.round(f * 255).astype(np.uint8))
+`} />
+
+Note that dividing by 255 gives a `float64` array, because NumPy keeps 64-bit floats by default. A network wants `float32`, so convert with `astype(np.float32)`.
+
+## How much memory an image takes
+
+The memory of an array is the number of entries times the bytes per entry: $H\cdot W\cdot C\cdot b$, with $b=1$ for `uint8` and $b=4$ for `float32`.
+
+- A $224\times224$ RGB image (the usual input size of many ImageNet models) has $224\cdot224\cdot3=150{,}528$ entries: $150{,}528$ bytes (147 KiB) as `uint8`, and $602{,}112$ bytes (588 KiB) as `float32`.
+- A batch of 32 such images as `float32` takes $32\cdot602{,}112=19{,}267{,}584$ bytes, which is **18.4 MiB** (about 19.3 million bytes), before any layer has computed anything.
+- A single $1920\times1080$ photo as `uint8` has $6{,}220{,}800$ bytes, about 5.9 MiB.
+
+(One MiB is $1024\times1024$ bytes. File sizes you see on disk are much smaller because files are compressed; the array in memory is not. Image file formats are not covered here.) Memory is why networks work on small images such as $224\times224$ and not on full photos, and why datasets are kept as `uint8` and converted to float one batch at a time.
+
+## Normalizing each channel
+
+Pixel values from 0 to 1 are better than 0 to 255, but a network usually learns faster and more reliably when the inputs are also centred near 0 and have a similar spread, the same reason features are scaled in P3.A11 and weights are initialized with care in P4.12. For images we do it **per channel**: subtract the channel's mean $\mu_c$ and divide by its standard deviation $\sigma_c$,
+
+$$
+x'_c=\frac{x_c-\mu_c}{\sigma_c},\qquad c\in\{\text{R},\text{G},\text{B}\},
+$$
+
+where $x_c$ is already a float between 0 and 1. The three channels have different means (the ImageNet values below are $0.485$ for red and $0.406$ for blue), so each gets its own pair.
+
+If your network was **pretrained** on ImageNet, use the preprocessing that goes with its weights. For ResNet-style models the torchvision documentation says that images are resized to 256, centre-cropped to 224, rescaled to 0 to 1, and then normalized with
+
+$$
+\begin{aligned}
+\mu&=(0.485,\,0.456,\,0.406),\\
+\sigma&=(0.229,\,0.224,\,0.225).
+\end{aligned}
+$$
+
+Other models use other sizes with the same mean and standard deviation, so use the preprocessing listed for the exact weights you load. A pretrained model has only ever seen inputs prepared this way, so a different preparation sends it inputs it does not know. If you train from scratch, compute your own $\mu_c$ and $\sigma_c$ over the **training set only** (using the test set would be leakage, P3.A11).
+
+The worked example is our pixel $(200,100,50)$. As floats it is $(0.784,0.392,0.196)$. Normalized with the ImageNet values:
+
+$$
+\begin{aligned}
+x'_\text{R}&=\frac{0.784-0.485}{0.229}=1.307,\\
+x'_\text{G}&=\frac{0.392-0.456}{0.224}=-0.285,\\
+x'_\text{B}&=\frac{0.196-0.406}{0.225}=-0.933.
+\end{aligned}
+$$
+
+For a whole $(C,H,W)$ tensor, the mean and the standard deviation are written as arrays of shape $(3,1,1)$, so that **broadcasting** (P1.B14) stretches each across the height and the width. A mean of shape $(3,)$ would be lined up with the *last* axis, the width, and fail or, worse, give wrong results when the width happens to be 3. For an $(H,W,C)$ array the right shape is $(3,)$, because the channel is the last axis. The second cell checks the shapes, the memory sizes, the transposes, the normalization and the gray values of the next section.
+
+<CodeRunner client:visible title="Shapes, memory, normalization, gray" code={`
+import numpy as np
+rng = np.random.default_rng(0)
+img = rng.integers(0, 256, size=(224, 224, 3), dtype=np.uint8)
+print("HWC     :", img.shape, img.nbytes)
+
+chw = img.transpose(2, 0, 1)      # (H,W,C) -> (C,H,W)
+print("CHW     :", chw.shape)
+print("same pixel:", np.array_equal(img[5, 7], chw[:, 5, 7]))
+
+f = chw.astype(np.float32) / 255  # floats in 0..1
+print("float32 :", f.nbytes, "bytes")
+batch = np.stack([f] * 32)        # (N, C, H, W)
+print("batch   :", batch.shape, batch.nbytes)
+
+mean = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
+std = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
+z = (f - mean) / std              # (3,224,224) - (3,1,1)
+print("z shape :", z.shape)
+
+px = np.array([200, 100, 50], dtype=np.uint8)
+p = px / 255
+print("pixel   :", p.round(3))
+print("norm    :", ((p - mean.ravel()) / std.ravel()).round(3))
+
+w = np.array([0.299, 0.587, 0.114])
+for name, c in [("red", (255, 0, 0)), ("green", (0, 255, 0)), ("blue", (0, 0, 255))]:
+    print(f"{name:5s} gray {np.dot(w, c):6.1f}  mean {np.mean(c):.1f}")
+print("pixel gray:", round(float(np.dot(w, px)), 1))
+`} />
+
+The normalized pixel in the output is the one computed by hand above.
+
+## From colour to gray: luma weights
+
+To turn an RGB pixel into one gray number you could average the three channels. The standard way is a **weighted** sum instead. The weights used for the standard-definition video system called **ITU-R BT.601** are
+
+$$
+Y=0.299\,R+0.587\,G+0.114\,B .
+$$
+
+They add up to 1, so a gray pixel $(v,v,v)$ stays $v$. The quantity $Y$ is called **luma**. The weights are not equal because our eyes are most sensitive to green and least sensitive to blue. Pure green $(0,255,0)$ gives $Y\approx149.7$, pure red $76.2$ and pure blue $29.1$, whereas the plain mean gives $85$ for all three. Our pixel $(200,100,50)$ gives $0.299\cdot200+0.587\cdot100+0.114\cdot50=124.2$, against $116.7$ for the mean. (Pillow's `convert("L")` documents exactly these weights. Torchvision's `rgb_to_grayscale` uses $0.2989$ for red, which differs only in the fourth digit.)
+
+<Misconception>
+It is tempting to think that the gray version of a colour pixel is the average of its red, green and blue values. That gives a pure-blue and a pure-green pixel the same gray, although the green one looks much brighter to a person. Luma weights the channels by how bright they look: green $0.587$, red $0.299$, blue $0.114$.
+</Misconception>
+
+<GoDeeper title="Other weights, luma and gamma">
+
+BT.601 is the standard for standard-definition video. The standard for high-definition video, **ITU-R BT.709**, uses $0.2126$, $0.7152$ and $0.0722$ for red, green and blue; the pixel $(200,100,50)$ then has $Y=117.65$. Libraries differ in which one they use for “gray”, and for a model the difference is small, but it is a reason to convert with the same function in training and in use.
+
+Pixel values in most images are stored with a curve (gamma) applied. Applying the weights directly to those stored values gives **luma**, which is what the formula above computes. The physical brightness, **luminance**, is a weighted sum of linear light, a slightly different number. Most machine learning code uses luma.
+
+</GoDeeper>
+
+## HSV: another way to write a colour
+
+RGB mixes colour and brightness: making a pixel darker changes all three numbers. **HSV** writes the same colour as three other numbers: **hue** (which colour, as an angle around a colour wheel: red $0^\circ$, green $120^\circ$, blue $240^\circ$), **saturation** (from gray, 0, to the pure colour, 1) and **value** (brightness, equal to the largest of $R$, $G$, $B$ scaled to 0 to 1). Python's standard `colorsys` module converts: the pixel $(200,100,50)$ has hue $20^\circ$ (an orange-red), saturation $0.75$ and value $0.784$. Halve all three RGB numbers and only the value halves; the hue and the saturation stay the same. That makes HSV handy for tasks like “find the red things”, because changing only the brightness changes only $V$ (coloured light changes the hue too). Because hue is an angle, red sits at both $0^\circ$ and $360^\circ$, so hue is awkward as a direct network input. Most vision networks simply take RGB and learn what they need.
+
+## Flattening an image for an MLP
+
+The MLP of P4.3 and P4.10 takes one **vector** as input. The obvious way to feed it a picture is to **flatten** it: read the pixels row by row (and channel after channel) into one long list, exactly as P1.B1 did with a $3\times3$ image. A $28\times28$ MNIST digit becomes a vector with 784 entries, a $32\times32$ colour image 3,072, and a $224\times224$ colour image 150,528.
+
+This works for MNIST, but it has two costs, and both lead to the next lesson.
+
+**The parameters explode.** A first layer with 100 hidden units on a flattened $32\times32\times3$ image has $3072\cdot100+100=307{,}300$ parameters. On a flattened $224\times224$ image with 1000 hidden units it has $150{,}528\cdot1000+1000=150{,}529{,}000$, for one layer. Every pixel gets its own weight to every unit.
+
+**The neighbours are lost.** In the vector, pixel $(r,c)$ sits at position $W\cdot r+c$. Its right neighbour is one place away, but its neighbour *below* is $W$ places away, and nothing in the vector, or in the dense layer, knows that these two are close in the picture. The layer treats position 19 and position 27 as unrelated inputs, with unrelated weights. And since each position has its own weights, a **shape that moves by one pixel** looks like a different input. The widget below makes this visible with an $8\times8$ drawing of a “7”.
+
+<Figure caption="An 8 by 8 picture flattened into 64 numbers, row by row (ink is 1). Select a pixel (click, or arrow keys): its right neighbour is 1 place away in the vector and its neighbour below is 8 places away. Shift the picture left or right by up to 2 columns and watch how many of the 64 entries change and how many ink pixels still land on ink.">
+  <ImagesFlattenShift client:visible />
+</Figure>
+
+Shift the “7” one column to the right: **14 of the 64 entries differ**, and of its 18 ink pixels only **11** are still on ink. Shift it by two columns and **26 entries differ** while only **4** ink pixels stay on ink. A dense layer with a separate weight for each position has no way to know that the shifted picture shows the same digit. It has to learn each position separately, from examples of the digit at every position. (Augmentation, P4.18, supplies such examples; it does not remove the cost.)
+
+The fix is to keep the image as a grid and use the same small set of weights at every position. That is a **convolution**, the subject of P5.2. Everything in this lesson (the axes, the channels, the value range) stays the same; only the layers change.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Think of a colour image as **three transparent sheets** stacked on top of each other: one printed with how much red each pixel gets, one with green and one with blue. Each sheet is an ordinary grayscale image. Shine light through all three and the colours mix. In the channels-first layout $(C,H,W)$ you have a stack of three sheets. In the channels-last layout $(H,W,C)$ you have one sheet of pixels, and each pixel holds a little list of three numbers.
+
+The picture breaks down in two places. A real display adds light, while sheets of colour filters would subtract it, so the image of stacked sheets is only a way of seeing the layout and not of mixing colours. And inside a network, “channels” stop meaning colours after the first layer: a channel is simply one grid of numbers (P5.5).
+
+</Tab>
+<Tab name="Math">
+
+Write one image in the NumPy layout as $\mathbf{X}\in\mathbb{R}^{H\times W\times C}$, with entries $X_{r,c,k}$ for row $r$, column $c$, channel $k$ (the values are integers in $\{0,\dots,255\}$ as `uint8` or reals in $[0,1]$ as float). Moving to channels first is the permutation $X'_{k,r,c}=X_{r,c,k}$. The number of entries is $HWC$, and the memory is $HWC\cdot b$ bytes for $b$ bytes per entry.
+
+Flattening maps $\mathbf{X}$ to a vector in $\mathbb{R}^{HWC}$, and a dense first layer with $m$ units has $HWC\cdot m+m$ parameters. For one channel, pixel $(r,c)$ goes to index $Wr+c$, so a shift of the image by $s$ columns moves the index of every pixel by $s$ (except pixels that wrap to another row or leave the image). A weight vector that suits the original picture is then applied to different pixels.
+
+</Tab>
+<Tab name="Code">
+
+The PyTorch version of the preparation steps, using torchvision's transforms. PyTorch is not available in the browser, so this block is not runnable here; its output was produced by a local run with PyTorch 2.9.1 and torchvision 0.24.1.
+
+```python
+import numpy as np
+import torch
+from torchvision.transforms import v2
+
+rng = np.random.default_rng(0)
+arr = rng.integers(0, 256, size=(224, 224, 3), dtype=np.uint8)  # (H, W, C)
+
+t = v2.ToImage()(arr)                        # (C, H, W), still uint8
+print(t.shape, t.dtype)
+t = v2.ToDtype(torch.float32, scale=True)(t)  # divide by 255
+print(t.shape, t.dtype, float(t.max()) <= 1.0)
+
+norm = v2.Normalize(mean=[0.485, 0.456, 0.406],
+                    std=[0.229, 0.224, 0.225])
+z = norm(t)
+print(z.shape)
+
+batch = torch.stack([z] * 32)                # (N, C, H, W)
+print(batch.shape, batch.nelement() * batch.element_size())
+
+hwc = batch[0].permute(1, 2, 0)              # back to (H, W, C)
+print(hwc.shape, hwc.is_contiguous())
+
+print(v2.Grayscale()(t).shape)               # one channel
+```
+
+```text
+torch.Size([3, 224, 224]) torch.uint8
+torch.Size([3, 224, 224]) torch.float32 True
+torch.Size([3, 224, 224])
+torch.Size([32, 3, 224, 224]) 19267584
+torch.Size([224, 224, 3]) False
+torch.Size([1, 224, 224])
+```
+
+`ToImage` turns the $(H,W,C)$ array into a $(C,H,W)$ tensor, and `ToDtype(..., scale=True)` divides integers by 255. After `permute` the tensor is a view of the same memory with its axes swapped, and `is_contiguous()` is `False`: see the Go-deeper box on memory layout.
+
+</Tab>
+</Depth>
+
+<GoDeeper title="Views, contiguity and channels-last memory">
+
+`transpose` in NumPy and `permute` in PyTorch do not copy the data. They return a **view**: the same memory with new rules for stepping through it. The result is no longer stored in the plain row-major order, which NumPy reports as `flags['C_CONTIGUOUS'] == False` and PyTorch as `is_contiguous() == False`. Most operations work on such a view without trouble, but some (for example PyTorch's `.view`) need `.contiguous()` first, which makes a real copy. Separately, PyTorch can store a $(N,C,H,W)$ tensor with its channels last in memory (the “channels-last” memory format) while still reporting the shape $(N,C,H,W)$, because on some hardware that order is faster. That is a performance setting, and it does not change what any indexing expression returns.
+
+</GoDeeper>
+
+<GoDeeper title="Per-image standardization, and other number types">
+
+Instead of dataset-wide statistics, some pipelines **standardize each image** on its own: subtract that image's mean and divide by its standard deviation (over all its pixels, or per channel). This removes differences in overall brightness and contrast between images, and needs no statistics from a dataset. It is a different choice from the per-channel dataset statistics above, and a model should be given the preparation it was trained with. Besides `uint8` and `float32`, you will meet 16-bit integers (some medical and satellite images, with values up to 65,535) and half-precision floats such as `float16` and `bfloat16`, which halve the memory of a `float32` and are used to speed up training.
+
+</GoDeeper>
+
+## Try it in Python
+
+The last cell reproduces the widget. It flattens the $8\times8$ “7” (a list of strings, turned into numbers), looks up the positions of two neighbours and shifts the picture.
+
+<CodeRunner client:visible title="Flatten, neighbours and shifts" code={`
+import numpy as np
+rows = ["01111110", "00000110", "00001100", "00011000",
+        "00110000", "00110000", "00110000", "00000000"]
+g = np.array([[int(ch) for ch in r] for r in rows])   # (8, 8)
+
+def shift_right(a, s):
+    out = np.zeros_like(a)
+    out[:, s:] = a[:, :a.shape[1] - s]
+    return out
+
+v = g.reshape(-1)                  # 64 numbers, row by row
+print("length:", v.size)
+print("pixel (2,3) is entry", 2 * 8 + 3)
+print("below it is entry", 3 * 8 + 3)
+
+for s in (0, 1, 2):
+    w = shift_right(g, s).reshape(-1)
+    same = int(np.sum((v == 1) & (w == 1)))
+    print(f"shift {s}: differ {int(np.sum(v != w)):2d}, "
+          f"ink kept {same:2d} of {int(v.sum())}")
+`} />
+
+The counts match the widget. Change the strings to draw your own picture, or shift it down by changing the code.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to read `img[2, 5]` as “$x=2$, $y=5$”, the way a graph is read. In an image array the first index is the **row**, counted down from the top, and the second is the **column**, counted from the left. So `img[2, 5]` is the pixel in the third row from the top and the sixth column. The array shape follows the same order: height first, then width.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A `uint8` array holds the pixel value $220$. What does `value + 50` give in NumPy, if the result stays a `uint8`?',
+    options: ['$14$', '$270$', '$255$', 'An error is raised, because the sum is over 255'],
+    answer: 0,
+    explain: 'A `uint8` holds only $0$ to $255$, and arithmetic wraps around: $220+50=270$ and $270-256=14$. The value $270$ does not fit in one byte. The value $255$ is what you would get by clipping after computing in a wider type, which is not what the plain addition does. NumPy does not raise an error for this array addition, which is exactly why the bug is silent.',
+  },
+  {
+    q: 'In PyTorch, what is the usual shape of a batch of 16 colour images that are 64 pixels high and 48 pixels wide?',
+    options: ['$(16, 3, 64, 48)$', '$(16, 64, 48, 3)$', '$(3, 16, 64, 48)$', '$(16, 3, 64, 48, 1)$'],
+    answer: 0,
+    explain: 'PyTorch batches are $(N,C,H,W)$: batch size, channels, height, width. The shape with the channels last, $(N,H,W,C)$, is the NumPy and Keras layout. The shape with the batch axis after the channels is not a layout that PyTorch layers expect. The shape with a trailing axis of size 1 has no meaning here.',
+  },
+  {
+    q: 'A float tensor $\\mathbf{x}$ of shape $(3, 224, 224)$ is normalized with a per-channel mean. Which shape of the mean array lets broadcasting subtract the right value from each channel?',
+    options: ['$(3, 1, 1)$', '$(3,)$', '$(1, 1, 3)$', '$(224, 224)$'],
+    answer: 0,
+    explain: 'Broadcasting lines shapes up from the right. A mean of shape $(3,1,1)$ is stretched along the height and the width, and its three values meet the three channels. A mean of shape $(3,)$ would be lined up with the last axis, the width, and fail because $3\\ne224$. The shape $(1,1,3)$ is the right shape for a channels-last array, not this one. A mean of shape $(224,224)$ has no channel axis at all.',
+  },
+  {
+    q: 'A $48\\times48$ grayscale image is flattened into a vector for an MLP. The digit in it moves one pixel to the right. Why can the MLP treat the result as a very different input?',
+    options: ['Ink moves to other positions, and each position has its own weights', 'Shifting a picture changes its pixel values from integers to floating point numbers', 'The flattened vector gets one extra entry for every column the digit moves', 'Flattening sorts the pixels by brightness, so a shift reorders the whole vector'],
+    answer: 0,
+    explain: 'Each ink pixel lands in another position of the vector, and the first layer has a separate weight for every position, so the same shape meets different weights. A shift changes no number type and no vector length: the vector always has $48\\cdot48$ entries. Flattening reads the pixels in a fixed row-by-row order and does not sort them by brightness.',
+  },
+  {
+    q: 'Why does the gray conversion use the weights $0.299$, $0.587$ and $0.114$ and not a plain average of red, green and blue?',
+    options: ['They follow how bright each channel looks, and green looks brightest', 'The weights make the gray image use fewer bytes than the average', 'A plain average of the channels cannot be computed for `uint8` values', 'The weights make the result between 0 and 1, which an average does not'],
+    answer: 0,
+    explain: 'The luma weights give each channel a share that matches how bright it looks to a person: green the most and blue the least. The memory of the gray image is the same whichever weights are used. An average of `uint8` values can be computed. The range of the result is the same for both: the weights add up to 1, so a gray result stays between 0 and 255 for `uint8` input and between 0 and 1 for float input.',
+  },
+]} />
+
+## Exercises
+
+1. Three $1920\times1080$ RGB photos are held in memory as `uint8`. How many bytes is that, and about how many MiB? <Answer>Each photo has $1920\cdot1080\cdot3=6{,}220{,}800$ bytes, so three have $18{,}662{,}400$ bytes, which is about $17.8$ MiB (divide by $1024^2$).</Answer>
+2. The `uint8` array `[250, 10]` gets $+10$ and, separately, $-20$. What are the two results? <Answer>$[4, 20]$ for the addition ($260-256=4$) and $[230, 246]$ for the subtraction ($10-20=-10$, and $-10+256=246$). Both wrap around.</Answer>
+3. A PyTorch tensor has shape $(3,120,160)$. What is the shape of the same image as a NumPy $(H,W,C)$ array, and which call gets it there? <Answer>$(120,160,3)$, with `t.permute(1, 2, 0)` (or `np.transpose(a, (1, 2, 0))` for a NumPy array). A reshape to $(120,160,3)$ would give the right shape and scrambled pixels.</Answer>
+4. A one-channel image has the `uint8` pixel value $191$, a channel mean of $0.5$ and a standard deviation of $0.25$. What is the normalized value? <Answer>First divide by 255: $191/255=0.749$. Then $(0.749-0.5)/0.25=0.996$, about $1$.</Answer>
+5. A flattened $28\times28$ grayscale image feeds a dense layer with 128 units. How many parameters does the layer have? <Answer>$784\cdot128+128=100{,}480$: one weight per input and unit, plus one bias per unit.</Answer>
+6. What is the BT.601 gray value of the pixel $(0,100,200)$, and what does the plain mean give? <Answer>$0.587\cdot100+0.114\cdot200=58.7+22.8=81.5$. The plain mean gives $100$. The blue value counts for little in luma, so the gray is darker than the mean.</Answer>
+
+**Next:** P5.2 introduces the convolution operation, which slides a small set of weights over the picture and so uses neighbours and shifts instead of losing them. P5.3 builds hand-made kernels, P5.4 covers padding and stride, and P5.5 returns to channels: a convolution that mixes the channel axis. The same arrays also appear in augmentation (P4.18) and in normalization layers (P4.19).
