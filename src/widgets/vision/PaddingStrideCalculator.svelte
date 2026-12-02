@@ -51,10 +51,13 @@
 
   const unusedText = $derived.by(() => {
     if (!S.valid || S.unused.length === 0) return '';
-    const idx = S.unused.map((i) => i + 1);
-    const list = idx.length <= 4 ? `row ${idx.join(', ')}` : `${idx.length} rows`;
+    const idx = S.unused;
+    const one = idx.length === 1;
+    const names = idx.length === 2 ? `${idx[0]} and ${idx[1]}` : `${idx.slice(0, -1).join(', ')} and ${idx[idx.length - 1]}`;
+    const list = one ? `row ${idx[0]}` : idx.length <= 4 ? `rows ${names}` : `${idx.length} rows`;
     const tail = S.unused.every((v, i) => v === H - S.unused.length + i);
-    return `${S.unused.length} of the ${H} input rows (and the same columns) are never read: ${list}${tail ? ', the last ones' : ', including some inside the image'}. Rows are counted from 1.`;
+    const where = tail ? (one ? ', the last one' : ', the last ones') : ', including some inside the image';
+    return `${S.unused.length} of the ${H} input rows (and the same columns) are never read: ${list}${where}. Rows are counted from 0.`;
   });
   const errorText = $derived(S.valid ? '' : `PyTorch raises a RuntimeError: the effective kernel (${S.keff} wide) does not fit in the padded input (${G} wide), so the output size would be ${fmtN(S.out)}.`);
   const label = $derived(S.valid
@@ -62,7 +65,7 @@
     : `Input ${H} by ${H} with padding ${p}, kernel ${k}, dilation ${d}: the kernel does not fit, PyTorch raises an error.`);
   const posText = (v: number) => {
     const q = S.valid ? Math.min(v, S.out * S.out - 1) : 0;
-    return `row ${Math.floor(q / Math.max(1, S.out)) + 1}, column ${(q % Math.max(1, S.out)) + 1}`;
+    return `row ${Math.floor(q / Math.max(1, S.out))}, column ${q % Math.max(1, S.out)}`;
   };
 </script>
 
