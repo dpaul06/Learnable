@@ -1,0 +1,486 @@
+---
+id: P5.11
+title: Object detection basics
+description: What an object detector outputs and how it is built and scored. A detection is a box, a class and a score. The box formats and how to convert them, intersection over union (IoU) with its edge cases and why 0.5 is a common threshold, box regression targets measured from an anchor with a log scale for width and height, anchors and how they are labelled positive or negative by IoU, confidence scores, non-maximum suppression (NMS) with its per-class form and its failure on crowds, and the evaluation with precision, recall, average precision, mAP and the PASCAL VOC and COCO conventions. Two widgets let you drag boxes to see the IoU and step through NMS on a drawn scene.
+minutes: 45
+difficulty: 2
+prerequisites: [P5.2, P5.6, P3.A9]
+whyItMatters:
+  summary: "A classifier says what is in a picture. A detector also says where, for every object at once, and the same few tools (boxes, IoU, anchors, NMS and average precision) sit inside most detectors and detection benchmarks."
+  uses:
+    - text: "Every detector family (two-stage, single-shot, transformer) predicts boxes in these formats, is trained with IoU-based matching and is scored with average precision."
+      lesson: P5.12
+    - text: "Instance segmentation (Mask R-CNN) starts from detected boxes and adds a mask inside each one."
+      lesson: P5.13
+    - text: "Open-vocabulary detectors take a text prompt instead of a fixed class list, and still return scored boxes."
+      lesson: P5.14
+objectives:
+  - Say what a detector outputs and convert a box between the three formats, in pixels and normalised
+  - Compute the IoU of two boxes by hand, edge cases included, and say why 0.5 is a common threshold
+  - Compute box regression targets from an anchor, and label anchors positive, negative or ignored
+  - Run greedy NMS by hand and say what the threshold, the per-class form and crowds change
+  - Compute precision, recall and average precision from a ranked list, and tell the VOC and COCO mAP apart
+summary:
+  - "A detector returns a variable-length list of detections, each a box, a class and a score. A box is $(x_1,y_1,x_2,y_2)$, $(x,y,w,h)$ or $(c_x,c_y,w,h)$, in pixels or divided by the image size, with the $y$-axis pointing down, and boxes change with their image when it is flipped or scaled."
+  - "$\\text{IoU}=I/(a_A+a_B-I)$ is 0 with no overlap and 1 for identical boxes, and does not depend on the scale of the picture. Two equal boxes shifted by a third of their width have an IoU of 0.5, a common match threshold."
+  - "A detector regresses a box as offsets from an anchor: $t_x=(x-x_a)/w_a$, $t_y=(y-y_a)/h_a$, $t_w=\\ln(w/w_a)$, $t_h=\\ln(h/h_a)$. In Faster R-CNN an anchor is positive above an IoU of 0.7, negative below 0.3, and ignored between."
+  - "Greedy NMS keeps the best box, removes the boxes whose IoU with it is above a threshold, and repeats, usually per class. It fails when real objects overlap more than the threshold."
+  - "Detections are matched to ground truth in score order, one per object. AP is the area under the precision-recall curve (precision made non-increasing), and mAP averages over classes. VOC uses an IoU of 0.5, and COCO averages over thresholds from 0.50 to 0.95."
+reviewed: 2026-12-03
+---
+import DetectionIouCalc from '../../../../widgets/vision/DetectionIouCalc.svelte';
+import DetectionNmsSteps from '../../../../widgets/vision/DetectionNmsSteps.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+A classifier looks at a street scene and says “car”. Which car? Where? Are there three of them? A detector answers all of that: it returns a box around each object, the class of the object and how sure it is. A car that brakes for a pedestrian needs a box, and not one label per picture.
+
+This lesson teaches the parts that every detector shares: how a box is written, how the overlap of two boxes is measured, how a network predicts a box from a reference box called an anchor, how duplicate boxes are cleaned up, and how the result is scored. How the parts are put into a network (R-CNN, YOLO, SSD, DETR) is the next lesson, P5.12.
+
+## What a detector returns
+
+Three tasks on the same picture, in order of difficulty:
+
+- **Classification** (P4.10): one label for the whole image, “there is a cat”.
+- **Localization**: the image holds one object of a known kind, and the answer is its box.
+- **Detection**: any number of objects of many classes, each with a box.
+
+The output of a detector is a **list of detections**. Each one is
+
+$$
+(\text{box},\ \text{class},\ \text{score}),
+$$
+
+for example $((40,20,120,80),\ \text{dog},\ 0.91)$. The **score** (confidence) is a number between 0 and 1 that says how sure the detector is of this detection. The list has no fixed length: an empty street gives few detections and a crowd gives many, so a detector is not simply a classifier with a bigger output layer. Also, most of a picture is **background**, and most places a detector looks at hold no object. Training and evaluation have to cope with that.
+
+## Boxes: three ways to write the same rectangle
+
+A box is a rectangle with sides parallel to the image edges. Three formats are in use, and mixing them up is a common source of silent bugs. In all of them the image **$y$-axis points down**: $y=0$ is the top row, and a larger $y$ is lower in the picture. So $(x_1,y_1)$ is the top-left corner and $(x_2,y_2)$ the bottom-right one.
+
+- **Corners**, $(x_1,y_1,x_2,y_2)$: the top-left and the bottom-right corner.
+- **Corner and size**, $(x,y,w,h)$: the top-left corner, the width and the height.
+- **Centre and size**, $(c_x,c_y,w,h)$: the middle of the box, the width and the height.
+
+The box with corners $(10,10,50,50)$ has width and height $40$, so it is $(10,10,40,40)$ in the second format and, with centre $(30,30)$, $(30,30,40,40)$ in the third. Back from the centre format, $x_1=c_x-w/2$ and $x_2=c_x+w/2$, and the same for $y$. `torchvision.ops.box_convert` converts between them and calls them `xyxy`, `xywh` and `cxcywh`.
+
+The numbers can be **pixels** or **normalised**: divided by the image width (for $x$ and $w$) or height (for $y$ and $h$), so that they lie between 0 and 1. In an image 200 pixels wide and 100 high, the box $(40,20,120,80)$ has centre $(80,50)$, width 80 and height 60, which is $(0.4,\,0.5,\,0.4,\,0.6)$ normalised. Normalised boxes do not change when the image is resized.
+
+COCO annotation files store $(x,y,w,h)$ in pixels, and YOLO label files the normalised centre format: check a library's format before feeding it boxes.
+
+**Boxes move with their pixels.** When augmenting images (P4.18), the boxes must be changed with them. Flip the $200\times100$ image left to right: a point at horizontal position $x$ goes to $200-x$, so the box $(x_1,x_2)$ becomes $(200-x_2,\,200-x_1)$, and the box above, $(40,20,120,80)$, becomes $(80,20,160,80)$: the two $x$ values swap their roles, and $y$ is unchanged. Scaling multiplies every coordinate by the same factor, and a crop shifts the coordinates and cuts boxes at the border.
+
+## IoU: how much do two boxes agree?
+
+To compare a predicted box with the true box we want a measure that is 1 for a perfect match, 0 for no overlap, and independent of the picture size. **Intersection over union (IoU)**, also called the Jaccard index, does it:
+
+$$
+\begin{aligned}
+\text{IoU}(A,B)&=\frac{\lvert A\cap B\rvert}{\lvert A\cup B\rvert}\\[4pt]
+&=\frac{I}{a_A+a_B-I},
+\end{aligned}
+$$
+
+where $\lvert\cdot\rvert$ is an area, $I$ is the intersection area and $a_A$, $a_B$ are the areas of the two boxes.
+
+The union is not the sum of the two areas, because that counts the shared part twice, so the shared part is subtracted once.
+
+Take $A=(10,10,50,50)$ and $B=(30,10,70,50)$. Each has area $40\cdot40=1600$. For the intersection, take the larger of the left edges and the smaller of the right edges, and the same for the top and bottom:
+
+$$
+\begin{aligned}
+\text{width}&=\min(50,70)-\max(10,30)\\
+&=20,\\
+\text{height}&=\min(50,50)-\max(10,10)\\
+&=40,
+\end{aligned}
+$$
+
+so $I=20\cdot40=800$, the union is $1600+1600-800=2400$, and $\text{IoU}=800/2400=1/3$. If the width or the height comes out as zero or negative, the boxes share no area and the intersection is 0, not a negative number.
+
+## See it: drag two boxes
+
+Drag a box (or a corner dot to resize it), or use the buttons and the arrow keys. The readout under the picture does the arithmetic above with your numbers.
+
+<Figure caption="IoU calculator on a 100 by 100 picture. Box A is blue and solid, box B is pink and dashed, and the green area is their intersection. Drag a box or a corner dot, or use the buttons and arrow keys. The readout shows the areas, the intersection, the union and the IoU. Nothing animates, so Lite Mode shows the same.">
+  <DetectionIouCalc client:visible />
+</Figure>
+
+Things to try:
+
+1. Press **One inside the other**. The small box $(20,20,40,40)$ has area 400 and lies inside $A$ (area 1600), so the intersection is 400, the union is 1600 and the IoU is $0.25$: IoU punishes a box that is much too small. (**Partial overlap** gives the $1/3$ computed above, and **No overlap** and **Touching edges** give 0.)
+2. Press **Shifted by a third**. Two $48\times48$ boxes, one moved sideways by 16 (a third of the width), have an IoU of exactly $0.5$.
+
+### Why 0.5, and what it does not mean
+
+An IoU of 0.5 is the usual line between “a match” and “a miss”. The PASCAL VOC detection challenge counted a detection as correct at an overlap of 50%, and the COCO benchmark reports the same setting as AP at 0.50. It is a convention, and it is looser than it may look: two equal boxes shifted by a third of their width have an IoU of exactly 0.5 and look visibly off. The COCO headline number averages over stricter thresholds too (see the evaluation section).
+
+<KeyIdea>
+IoU is the area both boxes share divided by the area at least one covers. It is 0 with no overlap, 1 for identical boxes, it does not depend on the scale of the picture, and 0.5 is only a convention for “a match”.
+</KeyIdea>
+
+## Box regression: predict offsets from a reference box
+
+How can a network output a box? Outputting the four numbers $(x_1,y_1,x_2,y_2)$ directly works poorly: they are large, and their size depends on the picture and on the object. The detectors of this lesson start from a **reference box** (an anchor, see the next section) and predict a small **correction** to it.
+
+Write the box as centre and size, $(x,y,w,h)$, and the anchor as $(x_a,y_a,w_a,h_a)$. The ground-truth box is $(x^*,y^*,w^*,h^*)$. The four regression targets are
+
+$$
+\begin{aligned}
+t_x&=\frac{x^*-x_a}{w_a},\\[4pt]
+t_y&=\frac{y^*-y_a}{h_a},\\[4pt]
+t_w&=\ln\frac{w^*}{w_a},\\[4pt]
+t_h&=\ln\frac{h^*}{h_a}.
+\end{aligned}
+$$
+
+The network outputs four numbers $(t_x,t_y,t_w,t_h)$ and is trained to match these targets. A box is recovered with $x=x_a+t_xw_a$, $y=y_a+t_yh_a$, $w=w_a e^{t_w}$ and $h=h_a e^{t_h}$. The Faster R-CNN paper (Ren et al., 2015) adopts this parameterisation “following” R-CNN (Girshick et al., 2014), as regression “from an anchor box to a nearby ground-truth box”.
+
+A worked example. The anchor is centred at $(50,50)$ and is $40\times40$. The ground-truth box has centre $(56,47)$, width 50 and height 30. Then
+
+$$
+\begin{aligned}
+t_x&=\frac{56-50}{40}=0.15,\\[4pt]
+t_y&=\frac{47-50}{40}=-0.075,\\[4pt]
+t_w&=\ln\frac{50}{40}=0.223,\\[4pt]
+t_h&=\ln\frac{30}{40}=-0.288.
+\end{aligned}
+$$
+
+Decoding gives back $x=50+0.15\cdot40=56$, $y=50-0.075\cdot40=47$, $w=40e^{0.223}=50$ and $h=40e^{-0.288}=30$.
+
+Why this form?
+
+- **Dividing by the anchor size** makes the targets scale-free: 6 pixels is a large shift for a $40$-pixel anchor and a small one for a $400$-pixel anchor.
+- **The logarithm** keeps the predicted width positive whatever the network outputs, since $e^{t_w}>0$. It also treats growing and shrinking alike: doubling gives $+\ln2=+0.69$ and halving gives $-0.69$.
+
+Faster R-CNN uses a smooth L1 loss on these targets, and only for anchors that are positive (next section), since a background anchor has no object box to move to.
+
+## Anchors: guesses laid over the picture
+
+A detector must answer “is there an object here, and what box?” for every place in the picture. The trick of **anchor-based** detectors is to fix a set of candidate boxes in advance, the anchors, and turn the problem into two questions per anchor: “is an object here?” and “how should this anchor be corrected?”.
+
+Anchors come from the feature map of the CNN (P5.4, P5.6). Each cell of the feature map corresponds to a patch of the image, and at every cell the same set of anchors is centred. In Faster R-CNN (Ren et al., 2015) the set is **3 sizes times 3 aspect ratios**: box areas of $128^2$, $256^2$ and $512^2$ pixels, and aspect ratios 1:1, 1:2 and 2:1, so $k=9$ anchors per cell. For the area $128^2$, the three shapes are $128\times128$, about $91\times181$ and $181\times91$ (width times height; the area stays $16{,}384$ and the ratio is height over width). For a feature map of $40\times60=2400$ cells, which is about the size the paper mentions, the layer has $2400\cdot9=21{,}600$ anchors.
+
+### Which anchors are positive?
+
+For training, every anchor needs a label, and the label comes from the IoU with the ground-truth boxes. Faster R-CNN's rule for its region proposal network:
+
+- **Positive** if its IoU with some ground-truth box is above 0.7, or if it is the anchor with the highest IoU for some ground-truth box (this second rule rescues an object that no anchor overlaps by 0.7).
+- **Negative** if its IoU is below 0.3 for all ground-truth boxes.
+- **Ignored** otherwise. These anchors do not contribute to the training loss.
+
+An example with one ground-truth box $(30,30,90,90)$, which is $60\times60$:
+
+- Anchor $60\times60$ centred at $(60,60)$: IoU $1.00$, **positive**.
+- Anchor $70\times70$ at the same centre: IoU $0.73$, **positive**.
+- Anchor $60\times60$ centred at $(75,60)$ (15 pixels to the right): IoU $0.60$, **ignored**.
+- Anchor $40\times40$ at $(60,60)$ (inside the box): IoU $0.44$, **ignored**.
+- Anchor $120\times120$ at $(60,60)$ (the box inside it): IoU $0.25$, **negative**.
+- Anchor $60\times60$ centred at $(100,100)$: IoU $0.06$, **negative**.
+
+Of these, only the positive anchors learn a box: their targets $(t_x,t_y,t_w,t_h)$ are computed against that ground-truth box. A single object gets several positive anchors, and that is one reason for the duplicates that NMS removes later.
+
+Almost every anchor is negative, so training on all of them would teach the network to say “background” always. Faster R-CNN samples 256 anchors per image for the loss, with up to half of them positive (P5.12 covers other ways to handle the imbalance).
+
+## Scores, and a first clean-up
+
+Every predicted box carries a **score**, usually a probability from a sigmoid or softmax (P3.A7, P3.A8) that the box holds an object of that class. A score is a ranking tool, not automatically a calibrated probability (P3.A10).
+
+A **score threshold** drops boxes the detector hardly believes in. For a display it is set high, to keep the picture clean, and for the evaluation it is set low, because the evaluation below needs the low-scoring boxes too (the torchvision implementation of Faster R-CNN defaults to 0.05). Then **non-maximum suppression** removes duplicates.
+
+## Non-maximum suppression: one box per object
+
+A detector fires several times around one object: the anchors near it are all positive, and each predicts a slightly different box with a high score. **Non-maximum suppression (NMS)** keeps the best and discards the others. The greedy algorithm:
+
+1. Sort the boxes by score, highest first.
+2. Keep the first box. Remove every remaining box whose IoU with it is **above a threshold** (0.5 is a common default).
+3. Take the highest-scoring box that is left, and repeat step 2, until no box is left.
+
+A box that is already removed removes nothing. The threshold decides how much overlap counts as “the same object”: a low one removes aggressively, and a high one lets near-duplicates through.
+
+### Per class, or all classes together
+
+A person on a bicycle has two boxes that overlap a lot and are both right. **Per-class NMS** therefore runs the algorithm separately for each class. **Class-agnostic NMS** mixes all the boxes in one list: it gives one label per place, and it can remove a correct box of another class.
+
+## See it: step through NMS
+
+The picture has four drawn objects, two squares and two circles, and twelve scored boxes, numbered by score (1 is the highest). A box of the circle class is blue, and a box of the square class is pink. Press **Next step** to go through the algorithm: first the best box is kept, then everything that overlaps it too much is removed, and so on.
+
+<Figure caption="NMS step-through on a drawn scene with four objects and twelve scored boxes. Choose per-class or all-class NMS, set the IoU threshold, and press Next step. Kept boxes are thick with a tick, removed boxes are dashed with a cross, and the list shows the IoU of each comparison. The results equal torchvision's nms and batched_nms. Nothing animates, so Lite Mode shows the same.">
+  <DetectionNmsSteps client:visible />
+</Figure>
+
+Things to try:
+
+1. Keep **Per class** and threshold $0.50$, and press **Run to the end**. Seven boxes are kept: the four objects (boxes 1, 2, 3 and 5) and three false boxes (10, 11 and 12). Box 4 (square, 0.81) overlaps box 1 with an IoU of 0.78 and is removed. Switch to **All classes together**: six boxes remain, because box 10, a square-class box on top of the circle (IoU 0.90 with box 3), is removed when the classes are mixed.
+2. Lower the threshold to $0.40$ with **Per class**. Box 5 (the second circle, score 0.79) is removed, because it overlaps box 3 (the first circle) with an IoU of 0.42. Box 8, another box on the second circle, survives for now (its IoU with box 3 is 0.34). At $0.30$ box 8 goes too: the second circle has no box left. That is a real object lost, and it is how **NMS fails on crowds**.
+3. Set the threshold to $0.25$ with **All classes together**. Box 3 (a circle) is removed by box 1 (a square), because the two boxes overlap with an IoU of 0.29, and the other boxes on the first circle (6 and 10) go the same way: a real object is lost to a box of another class.
+
+<KeyIdea>
+NMS keeps the highest-scoring box and removes the boxes whose IoU with it is above a threshold, then repeats. Run it per class so that classes do not suppress each other. It cannot tell a duplicate from a real neighbouring object: it only sees overlap.
+</KeyIdea>
+
+<GoDeeper title="Soft-NMS: lower the score instead of removing">
+
+The failure on crowds comes from the hard decision. Bodla, Singh, Chellappa and Davis proposed **Soft-NMS** (ICCV 2017): a box that overlaps the kept box gets its score decayed as a continuous function of the overlap, so no box is eliminated outright. They report better COCO-style mAP on PASCAL VOC and MS-COCO from this change alone. Some detectors avoid NMS altogether by being trained to produce one box per object (P5.12).
+
+</GoDeeper>
+
+## Evaluating a detector
+
+A detection has a box, a class and a score, so “is it correct?” needs a rule. AP pools the detections of one class over the whole test set. Sort them **from the highest score down** and go through them in that order, each matched against the ground-truth boxes of its own image. The PASCAL VOC rule is:
+
+- A detection is a **true positive (TP)** if its highest-IoU ground-truth box of the same class has an IoU of at least 0.5 (the devkit text says “exceeds”; the edge case rarely matters) and has not been matched yet. **Each ground-truth box can be matched once.**
+- Otherwise it is a **false positive (FP)**, including a second detection of an object that is already matched: the PASCAL VOC development kit counts five detections of one object as one correct detection and four false ones.
+- A ground-truth box with no detection is a **false negative (FN)**.
+
+COCO's rule is close: it matches each detection to the best ground-truth box that is still free, and it has special handling for crowd regions.
+
+Precision and recall are the quantities of P3.A9: $\text{TP}/(\text{TP}+\text{FP})$ and $\text{TP}/(\text{TP}+\text{FN})$, where TP$+$FN is the number of ground-truth boxes. Go down the ranked list and compute both after every detection.
+
+An example. One class, four ground-truth objects, six detections, matched at IoU 0.5 (the code below runs it from the boxes):
+
+| Rank | Score | Hit | Prec. | Recall |
+|---|---|---|---|---|
+| 1 | 0.95 | TP | 1 | 0.25 |
+| 2 | 0.90 | FP | 0.5 | 0.25 |
+| 3 | 0.80 | TP | 0.667 | 0.5 |
+| 4 | 0.70 | TP | 0.75 | 0.75 |
+| 5 | 0.60 | FP | 0.6 | 0.75 |
+| 6 | 0.40 | FP | 0.5 | 0.75 |
+
+Rank 2 is a second box on the object found at rank 1, rank 5 is badly placed and rank 6 sits on no object. The fourth object is never found, so the recall stops at 0.75. The points (recall, precision) trace the **precision-recall curve**, and **average precision (AP)** is the area under it. For detection the curve is first made non-increasing: the precision at recall $r$ is replaced by the largest precision at any recall $r'\ge r$, which removes the zigzag. The precision is then 1 up to a recall of $0.25$, and $0.75$ from there to $0.75$, so
+
+$$
+\begin{aligned}
+\text{AP}&=0.25\cdot1+0.25\cdot0.75\\
+&\quad+0.25\cdot0.75=0.625.
+\end{aligned}
+$$
+
+**Mean average precision (mAP)** is the mean of the APs over the classes: two classes with APs $0.625$ and $0.5$ give $0.5625$. A perfect detector has an AP of 1, and one that finds nothing has 0.
+
+### The two conventions you will meet
+
+- **PASCAL VOC**: IoU threshold 0.5. Since 2010 the AP is the area under the precision-recall curve with the non-increasing precision, as above. Before 2010 it was the average of the precision sampled at the eleven recall values $0,0.1,\dots,1$.
+- **COCO**: the headline AP is averaged over **ten IoU thresholds, 0.50, 0.55, …, 0.95**, and over all classes. The COCO site makes no distinction between AP and mAP and calls this average the most important metric. “AP at 0.50” is the PASCAL VOC metric. COCO also reports AP for small, medium and large objects, and allows at most 100 detections per image. Averaging rewards tight boxes: loose boxes can give a good AP at 0.5 and a poor COCO AP.
+
+With the six detections above, the AP is $0.625$ at an IoU threshold of 0.5 and also at 0.75, but at 0.9 only the first detection is matched and the AP falls to $0.25$. Averaged over the ten thresholds it is $0.5$. When you read “mAP”, check which convention it is: a number at 0.5 and a COCO number are not comparable.
+
+<GoDeeper title="Other ways to sample the precision-recall curve">
+
+The AP of P3.A9 sums $(R_n-R_{n-1})P_n$ with the raw precision, which gives $0.604$ on the example, against $0.625$ with the non-increasing precision. The pre-2010 VOC rule (eleven recall values) gives $0.614$, and COCO samples 101 recall values. A number is only comparable with numbers from the same rule.
+
+</GoDeeper>
+
+## Three views of the same ideas
+
+<Depth>
+<Tab name="Intuition">
+
+IoU is two sheets of paper on a table: how much of the covered table is covered twice. NMS is a crowd of people all pointing at the same bird: the most confident person stays, everyone pointing at almost the same place sits down, and the next most confident person goes on. An anchor is a template held up to the picture: “is something shaped like this here, and how should I stretch and slide it?”
+
+The pictures break: two birds that sit close together look like one to the rule “sit down if you point at nearly the same place”, and one of them is lost.
+
+</Tab>
+<Tab name="Math">
+
+**Average precision.** With the detections sorted by score, $\text{TP}_n$ and $\text{FP}_n$ the cumulative counts, and $G$ ground-truth boxes: $P_n=\text{TP}_n/(\text{TP}_n+\text{FP}_n)$, $R_n=\text{TP}_n/G$. The envelope is $\tilde P_n=\max_{m\ge n}P_m$, and
+
+$$
+\begin{aligned}
+\text{AP}&=\sum_n(R_n-R_{n-1})\,\tilde P_n,\\
+R_0&=0,
+\end{aligned}
+$$
+
+$\text{mAP}=\frac1K\sum_{c=1}^K\text{AP}_c$, and the COCO headline number averages $\text{mAP}$ over the thresholds $0.50,0.55,\dots,0.95$.
+
+</Tab>
+<Tab name="Code">
+
+The helpers of `torchvision.ops` give the same numbers as the widgets and the from-scratch cells below. The code ran locally with PyTorch 2.9.1 and torchvision 0.24.1, and its output is shown as printed. Boxes are $(x_1,y_1,x_2,y_2)$ with shape $(N,4)$. In the output, indices count from 0, and the widget numbers count from 1.
+
+```python
+import torch
+from torchvision import ops
+
+# Boxes are (x1, y1, x2, y2) in pixels, shape (N, 4).
+a = torch.tensor([[10., 10, 50, 50]])
+b = torch.tensor([[30., 10, 70, 50],
+                  [60., 60, 90, 90],
+                  [20., 20, 40, 40]])
+print(ops.box_iou(a, b))
+
+box = torch.tensor([[40., 20, 120, 80]])
+cxcy = ops.box_convert(box, "xyxy", "cxcywh")
+print(cxcy)
+print(cxcy / torch.tensor([200., 100, 200, 100]))
+print(ops.box_convert(cxcy, "cxcywh", "xyxy"))
+
+# Twelve scored boxes of the lesson's scene
+boxes = torch.tensor([
+    [15, 23, 55, 62], [117, 30, 150, 63], [35, 19, 75, 58],
+    [12, 20, 52, 61], [45, 27, 85, 66], [32, 15, 72, 56],
+    [20, 28, 58, 66], [48, 30, 86, 68], [112, 34, 148, 66],
+    [36, 20, 74, 59], [95, 60, 125, 92], [80, 8, 110, 30]]).float()
+scores = torch.tensor([.92, .90, .88, .81, .79, .67,
+                       .58, .52, .46, .35, .31, .22])
+labels = torch.tensor([1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1])
+keep = ops.nms(boxes, scores, 0.5)
+print("all classes:", sorted(keep.tolist()))
+keep = ops.batched_nms(boxes, scores, labels, 0.5)
+print("per class:  ", sorted(keep.tolist()))
+keep = ops.batched_nms(boxes, scores, labels, 0.3)
+print("per class, 0.3:", sorted(keep.tolist()))
+```
+
+Output:
+
+```text
+tensor([[0.3333, 0.0000, 0.2500]])
+tensor([[80., 50., 80., 60.]])
+tensor([[0.4000, 0.5000, 0.4000, 0.6000]])
+tensor([[ 40.,  20., 120.,  80.]])
+all classes: [0, 1, 2, 4, 10, 11]
+per class:   [0, 1, 2, 4, 9, 10, 11]
+per class, 0.3: [0, 1, 2, 9, 10, 11]
+```
+
+`ops.box_iou(a, b)` returns the IoU of every box of `a` with every box of `b`, here $1/3$, 0 and $0.25$. `ops.batched_nms` takes a class label per box and never compares boxes of different labels, which is per-class NMS. The two lists at threshold 0.5 differ by index 9, the square-class box on top of the first circle.
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The two cells need only NumPy: NMS from scratch on the twelve boxes of the widget, and the matching of detections with the average precision.
+
+<CodeRunner client:visible title="Non-maximum suppression from scratch" code={`
+import numpy as np
+
+def iou_matrix(b):
+    """IoU of every box with every other box. b has shape (N, 4), rows (x1, y1, x2, y2)."""
+    x1 = np.maximum(b[:, None, 0], b[None, :, 0]); y1 = np.maximum(b[:, None, 1], b[None, :, 1])
+    x2 = np.minimum(b[:, None, 2], b[None, :, 2]); y2 = np.minimum(b[:, None, 3], b[None, :, 3])
+    inter = np.clip(x2 - x1, 0, None) * np.clip(y2 - y1, 0, None)
+    area = (b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1])
+    return inter / (area[:, None] + area[None, :] - inter)
+
+def nms(boxes, scores, thr):
+    """Greedy NMS: keep the best box, drop boxes with IoU > thr to it, repeat."""
+    iou = iou_matrix(boxes)
+    order = list(np.argsort(-scores))        # highest score first
+    keep = []
+    while order:
+        top = order.pop(0)
+        keep.append(int(top))
+        order = [j for j in order if iou[top, j] <= thr]
+    return sorted(keep)
+
+def nms_per_class(boxes, scores, labels, thr):
+    keep = []
+    for c in np.unique(labels):
+        idx = np.nonzero(labels == c)[0]
+        keep += [int(idx[k]) for k in nms(boxes[idx], scores[idx], thr)]
+    return sorted(keep)
+
+boxes = np.array([
+    [15, 23, 55, 62], [117, 30, 150, 63], [35, 19, 75, 58],
+    [12, 20, 52, 61], [45, 27, 85, 66], [32, 15, 72, 56],
+    [20, 28, 58, 66], [48, 30, 86, 68], [112, 34, 148, 66],
+    [36, 20, 74, 59], [95, 60, 125, 92], [80, 8, 110, 30]], dtype=float)
+scores = np.array([.92, .90, .88, .81, .79, .67, .58, .52, .46, .35, .31, .22])
+labels = np.array([1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1])   # 0 = circle, 1 = square
+
+print("all classes, 0.5:", nms(boxes, scores, 0.5))
+print("per class,   0.5:", nms_per_class(boxes, scores, labels, 0.5))
+print("per class,   0.3:", nms_per_class(boxes, scores, labels, 0.3))
+print("indices count from 0; the widget counts from 1")
+`} />
+
+The cell prints the kept indices of the widget at three settings. Try other thresholds and compare with the widget (add 1 to each index).
+
+<CodeRunner client:visible title="Matching detections and average precision" code={`
+import numpy as np
+
+def iou(a, b):
+    iw = min(a[2], b[2]) - max(a[0], b[0]); ih = min(a[3], b[3]) - max(a[1], b[1])
+    inter = max(0, iw) * max(0, ih)
+    return inter / ((a[2]-a[0])*(a[3]-a[1]) + (b[2]-b[0])*(b[3]-b[1]) - inter)
+
+gt = [(10, 10, 50, 50), (60, 10, 100, 50), (10, 60, 50, 100), (60, 60, 100, 100)]
+dets = [(0.95, (12, 10, 52, 50)), (0.90, (14, 12, 54, 52)), (0.80, (58, 12, 98, 52)),
+        (0.70, (12, 58, 50, 98)), (0.60, (30, 30, 70, 70)), (0.40, (110, 0, 150, 40))]
+
+def match(dets, gt, thr):
+    """Highest score first; a detection is a true positive if its best ground
+    truth has IoU >= thr and is not already taken. Otherwise a false positive."""
+    taken, tp = set(), []
+    for score, box in sorted(dets, reverse=True):
+        ious = [iou(box, g) for g in gt]
+        j = int(np.argmax(ious))
+        if ious[j] >= thr and j not in taken:
+            taken.add(j); tp.append(1)
+        else:
+            tp.append(0)
+    return np.array(tp)
+
+def average_precision(tp, n_gt):
+    ctp = np.cumsum(tp); cfp = np.cumsum(1 - tp)
+    prec = ctp / (ctp + cfp); rec = ctp / n_gt
+    env = np.maximum.accumulate(prec[::-1])[::-1]      # best precision at this recall or higher
+    r = np.concatenate([[0], rec])
+    ap = float(np.sum((r[1:] - r[:-1]) * env))         # area under the stepped curve
+    return ap, prec, rec
+
+tp = match(dets, gt, 0.5)
+ap, prec, rec = average_precision(tp, len(gt))
+print("true positive?", tp)
+print("precision", prec.round(3))
+print("recall   ", rec.round(3))
+print("AP at IoU 0.5:", round(ap, 4))
+
+thresholds = np.arange(0.5, 0.96, 0.05)
+aps = [average_precision(match(dets, gt, t), len(gt))[0] for t in thresholds]
+print("AP at 0.5, 0.75, 0.9:", [round(aps[i], 3) for i in (0, 5, 8)])
+print("mean over 0.50:0.05:0.95:", round(float(np.mean(aps)), 4))
+`} />
+
+The cell prints the true positives (1 marks one), the precision and recall after each detection, an AP of $0.625$ at 0.5, and $0.5$ averaged over the ten thresholds. Move a detection by a few pixels and see which thresholds it breaks.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that all “mAP” numbers mean the same. A VOC mAP uses an IoU of 0.5 and the COCO number averages over 0.50 to 0.95: the same six detections of this lesson score $0.625$ and $0.5$.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'In the Faster R-CNN labelling rule, an anchor has an IoU of 0.45 with its best ground-truth box, and it is not the best anchor for any box. What label does it get?',
+    options: ['Ignored, because it is between 0.3 and 0.7', 'Negative, because it is below 0.5', 'Positive, because it overlaps an object', 'Negative, because it is not the best anchor for any box'],
+    answer: 0,
+    explain: 'Anchors above 0.7 (or the best one per box) are positive, anchors below 0.3 for all boxes are negative, and everything in between is ignored and gives no loss. The option with 0.5 uses the evaluation threshold, which is not the rule for anchors. The option with “overlaps an object” would make nearly every anchor positive. The option about the best anchor invents a rule: being the best anchor for a box makes an anchor positive, and not being it does not make an anchor negative.'
+  },
+  {
+    q: 'An anchor is 40 pixels wide, and the ground-truth box has the same centre and is 80 pixels wide. What is the width target $t_w$?',
+    options: ['$\\ln 2\\approx0.69$, the log of $80/40$', '$1$, because $(80-40)/40=1$', '$40$, because the width grew by 40 pixels', '$2$, because the ratio $80/40$ is 2'],
+    answer: 0,
+    explain: 'The width target is the logarithm of the ratio of widths, $\\ln(80/40)=\\ln2\\approx0.69$. The value 1 applies the centre-style formula, which divides a difference by the anchor size, to the width. The value 40 is the difference in pixels, which has no scale-free meaning. The value 2 is the ratio itself, without the logarithm.'
+  },
+  {
+    q: 'Two real objects of one class have predicted boxes with an IoU of 0.6. Per-class NMS runs with a threshold of 0.5. What happens?',
+    options: ['The lower-scored box is removed, because 0.6 is above 0.5', 'Both boxes stay, because they belong to different objects', 'Both boxes are removed, because they overlap too much', 'The higher-scored box is removed, because NMS drops the first box it meets'],
+    answer: 0,
+    explain: 'NMS keeps the better box and removes every box whose IoU with it is above the threshold, so one real object is lost. NMS cannot see that the boxes belong to different objects, so the option that keeps both is wrong. The highest-scored box of a group is always kept, so the option that removes both boxes and the option that removes the higher-scored one are wrong.'
+  },
+]} />
+
+## Exercises
+
+1. A $300\times200$ image (width times height) has a box with corners $(60,40,180,120)$. Give the box in centre format, in normalised centre format, and after a left-to-right flip of the image (in corner format). <Answer>The centre is $(120,80)$, the width 120 and the height 80, so $(120,80,120,80)$. Normalised: divide the $x$ values by 300 and the $y$ values by 200, which gives $0.4$, $0.4$, $0.4$ and $0.4$. After the flip the new corners are $(300-180,\,40,\,300-60,\,120)=(120,40,240,120)$: $y$ is unchanged, and the two $x$ values swap roles.</Answer>
+2. Four ground-truth objects and four detections, from the highest score, are TP, TP, FP, TP. Compute the precision and recall after each detection and the average precision with the non-increasing precision. <Answer>After the four detections: precision $1,1,2/3,3/4$ and recall $0.25,0.5,0.5,0.75$. The precision made non-increasing: $1,1,0.75,0.75$. The recall rises by $0.25$ at ranks 1, 2 and 4, with the precisions $1$, $1$ and $0.75$, so $\text{AP}=0.25+0.25+0.1875=0.6875$. The raw sum of P3.A9 would use $0.75$ at rank 4 as well, so here the two agree; they differ only when the precision rises after a dip.</Answer>
+3. Four boxes have scores $0.9$, $0.8$, $0.7$, $0.6$, numbered 1 to 4. The IoUs of the pairs are: $(1,2)=0.6$, $(1,3)=0.2$, $(2,3)=0.55$, $(3,4)=0.7$, and every other pair is 0. Run NMS with threshold 0.5. <Answer>Keep box 1. Box 2 has an IoU of 0.6 with it and is removed, box 3 (0.2) and box 4 (0) stay. The next box is 3, which is kept. Box 4 has an IoU of 0.7 with it and is removed. The result is boxes 1 and 3. The pair $(2,3)$ with 0.55 plays no role, because box 2 was already removed and a removed box removes nothing.</Answer>
+
+**Next:** P5.12 puts these parts into detectors, the R-CNN family, YOLO, SSD and DETR, and shows where each of them places the anchors, the matching and the NMS step.
