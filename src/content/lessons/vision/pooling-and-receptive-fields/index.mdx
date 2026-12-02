@@ -1,0 +1,515 @@
+---
+id: P5.6
+title: Pooling and receptive fields
+description: How a CNN shrinks its feature maps and how far each neuron can see. Max and average pooling with the window and stride, the output size, no learned weights, the small shift tolerance of max pooling and where it fails, the gradient of each, global average pooling, and strided convolution as the alternative. Then the receptive field, the recursion that grows it through a stack with the jump, why two 3×3 layers beat one 5×5, how stride, pooling and dilation grow it, and the effective receptive field. A widget draws a stack of layers and highlights what a chosen neuron sees.
+minutes: 40
+difficulty: 2
+prerequisites: [P5.2, P5.4, P4.8]
+whyItMatters:
+  summary: "A convolution looks at a few pixels at a time, yet a network must judge a whole picture. Pooling shrinks the maps, and the receptive field tells how much of the picture one neuron can see, which together decide what a CNN can recognise and what it costs."
+  uses:
+    - text: "A CNN is a stack of convolutions with pooling or strides between them, and the receptive field is how you check that the last layer sees enough of the image."
+      lesson: P5.7
+    - text: "Classic networks differ in kernel sizes, strides, pooling and how they end, so reading them means reading receptive fields and downsampling."
+      lesson: P5.9
+    - text: "Deeper neurons respond to larger patterns because their receptive field is larger, which is what feature visualisation shows."
+      lesson: P5.8
+    - text: "Segmentation networks shrink the image to see context and then grow it back, so they depend on the receptive field and on the downsampling steps."
+      lesson: P5.13
+objectives:
+  - Compute max pooling and average pooling by hand, give the output size for a window and stride, and say why pooling has no parameters
+  - Say what max pooling does and does not do for a shifted input, and where the gradient of max pooling and of average pooling goes
+  - Compute the receptive field of a neuron in a stack of convolution and pooling layers with the recursion $r_\ell=r_{\ell-1}+(k_\ell-1)\,j_{\ell-1}$ and the jump $j_\ell=j_{\ell-1}s_\ell$
+  - Explain why a stack of small kernels, strides, pooling or dilation grows the receptive field, and compare the cost with one large kernel
+summary:
+  - "Pooling replaces each window of a feature map by one number, the maximum or the average. The window size $k$ and stride $s$ (usually $2\\times2$ and 2) give the output size $\\lfloor(H-k)/s\\rfloor+1$ of P5.4 without padding. A pooling layer has no parameters, and acts on each channel on its own."
+  - "Max pooling gives a small tolerance to shifts: a pixel that moves inside its window leaves the output unchanged, while a pixel that crosses a window border changes it. A one-pixel shift of a stroke changed 8 of 16 outputs in the widget. Shifting by the stride moves the output by one cell."
+  - "In the backward pass max pooling sends the whole upstream gradient to the cell that held the maximum and 0 to the others. Average pooling sends $1/k^2$ of it to every cell of the window. Global average pooling averages each channel over the whole map, giving one number per channel."
+  - "A strided convolution can replace pooling. With all weights equal to $1/4$ a $2\\times2$ convolution with stride 2 is average pooling, and with learned weights it learns its own downsampling at the price of $k^2C_{\\text{in}}C_{\\text{out}}+C_{\\text{out}}$ parameters."
+  - "The receptive field of a neuron is the part of the input that can change it. Through a stack it grows by $(k_\\ell-1)\\,j_{\\ell-1}$ at layer $\\ell$, where the jump $j_\\ell=j_{\\ell-1}s_\\ell$ is the number of input pixels between two neighbours of layer $\\ell$. Strides and pooling raise the jump, so they make the field grow faster. Two $3\\times3$ layers see $5\\times5$ with 28% fewer weights than one $5\\times5$ layer. The effective receptive field is smaller than the theoretical one."
+reviewed: 2026-12-03
+---
+import PoolingWindowDemo from '../../../../widgets/vision/PoolingWindowDemo.svelte';
+import PoolingRfStack from '../../../../widgets/vision/PoolingRfStack.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+A neuron in the first layer of a CNN looks at 9 pixels, a $3\times3$ patch. A photo has hundreds of thousands of pixels, and the network has to decide whether it shows a dog. How can a layer that sees 9 pixels at a time lead to an answer about the whole picture?
+
+Two things make it possible. First, the maps shrink as they go deeper, so a later $3\times3$ window covers more of the picture. The shrinking is done by **pooling** (or by a strided convolution). Second, each layer builds on the one before, so what a deep neuron sees is the union of many small views. How much it sees is its **receptive field**. This lesson builds both. It uses the output-size formula of P5.4 and the sliding window of P5.2.
+
+## Pooling: one number for each window
+
+A **pooling layer** slides a window over a feature map like a convolution does, but it does not multiply by weights. It replaces the values in the window by one number.
+
+- **Max pooling** keeps the largest value in the window.
+- **Average pooling** keeps the mean of the values in the window.
+
+Take a $4\times4$ map and a $2\times2$ window that moves 2 pixels at a time (stride 2), so the windows do not overlap:
+
+$$
+\mathbf{X}=\begin{pmatrix}1&3&2&1\\4&6&5&0\\7&2&9&8\\3&1&4&6\end{pmatrix}
+$$
+
+The top-left window holds $1,3,4,6$. Its maximum is 6 and its mean is $14/4=3.5$. The top-right window holds $2,1,5,0$: maximum 5, mean 2. The two windows at the bottom give 7 and 3.25 (left), 9 and 6.75 (right). So
+
+$$
+\begin{aligned}
+\text{max pool}(\mathbf{X})&=\begin{pmatrix}6&5\\7&9\end{pmatrix},\\[4pt]
+\text{avg pool}(\mathbf{X})&=\begin{pmatrix}3.5&2\\3.25&6.75\end{pmatrix}.
+\end{aligned}
+$$
+
+A $4\times4$ map has become $2\times2$: a quarter of the values. PyTorch's `F.max_pool2d` and `F.avg_pool2d` give exactly these numbers.
+
+Four facts about the layer:
+
+- **Window and stride.** The usual choice is a $2\times2$ window with stride 2, which halves the height and the width. In PyTorch the stride is the window size unless you say otherwise.
+- **Output size.** It is the formula of P5.4 with no padding and no dilation, $H_{\text{out}}=\lfloor(H-k)/s\rfloor+1$. A $28\times28$ map with $k=2$, $s=2$ gives $14\times14$. A $7\times7$ map with $k=3$, $s=2$ gives $\lfloor4/2\rfloor+1=3$. When the numerator is not a multiple of the stride, the floor drops the last rows and columns, as in P5.4: a $5\times5$ map with $k=2$, $s=2$ gives $2\times2$ and the last row and column are never read.
+- **No parameters.** The rule is fixed, so there is nothing to learn: `nn.MaxPool2d(2)` has 0 parameters. Pooling saves compute and memory, because every later layer works on a smaller map.
+- **One channel at a time.** A feature map with several channels (P5.5) is pooled channel by channel. The height and width shrink and the number of channels stays the same.
+
+<KeyIdea>
+Pooling shrinks a feature map by replacing each window with one number, the largest (max pooling) or the mean (average pooling). It has a window and a stride but no weights, and its output size follows P5.4: $\lfloor(H-k)/s\rfloor+1$.
+</KeyIdea>
+
+## See it: pool, shift, and watch the gradient
+
+The widget pools a small $8\times8$ image. Pick the image, the kind of pooling, the window and the stride. The output grid shows the result, and you can pick one output cell to see its window (dashed frame) and, for max pooling, the cell that won (the diamond).
+
+<Figure caption="Pooling widget on an 8×8 image with values 0 to 9. Buttons: the image (a stroke or one bright pixel), max or average pooling, window 2×2 or 3×3, stride 1, 2 or 3, and a shift of the image by up to 2 pixels to the left or the right. The left grid is the input (blue shade = value), with the window of the selected output as a dashed frame, a diamond on the maximum of that window for max pooling, and a red cross on any cell that is never read. The right grid is the output; outputs that differ from the unshifted image are marked with a red delta. The second view shows, in orange, the gradient of the sum of all outputs with respect to each input pixel. Nothing animates, so Lite Mode shows the same.">
+  <PoolingWindowDemo client:visible />
+</Figure>
+
+Things to try:
+
+1. Choose **A stroke**, **Max pooling**, $2\times2$, stride 2. The output is $4\times4$. Shift the image right by 1: about half of the outputs change (the readout counts 8 of 16). Shift it by 2, the stride: the readout says the output is the unshifted output moved by one cell.
+2. Choose **One bright pixel**. Shift right by 1: nothing changes (0 of 16), because the pixel stayed inside its window. Shift left by 1 (or right by 2): the bright output jumps to another cell, 2 outputs change.
+3. Switch to **Average pooling** on the stroke and shift by 1: 11 of 16 outputs change. Average pooling is not more tolerant here, because every pixel that crosses a window border changes the averages of two windows.
+4. Press **Gradient of the sum of the outputs** with max pooling, $2\times2$, stride 2: only some pixels are orange 1s and the others are 0. With average pooling every pixel gets 0.25. Both are explained below.
+5. Choose window $3\times3$, stride 2: the output is $3\times3$ and red crosses mark the last row and column, which no window reads (the floor of P5.4).
+
+## What max pooling gives you, and what it does not
+
+Look at the one-pixel example. A bright pixel at column 2 sits in the window of columns 2 and 3. If the pixel moves to column 3, it is still in that window, and the max-pooled output is identical. So the output **tolerates a small shift**: the exact position inside the window stops mattering. That is useful for recognition, because a feature a little to the left or right is still the same feature.
+
+Two limits matter.
+
+- **Only inside the window.** If the pixel crosses a window border, the bright value moves to a neighbouring output cell. On the stroke, a one-pixel shift changed 8 of the 16 outputs of the $2\times2$ max pool. The output is not invariant to shifts. It is invariant to some shifts of some pixels.
+- **A shift by the stride moves the output.** Shifting by exactly the stride (2) moves every output by one cell. This is **equivariance** (P5.2): the map moves with the object. It is the same behaviour as a convolution, now on a coarser grid.
+
+So pooling turns “exactly where” into “roughly where”. Combined with the layers after it, which look at a larger area, this builds a tolerance to small shifts. It does not give invariance to shifts, and it does not give invariance to rotation or size.
+
+<GoDeeper title="Padding, ceil mode and ties in pooling layers">
+
+Pooling layers accept padding, but it is used less than in convolutions, and it behaves differently. For max pooling PyTorch pads with $-\infty$, so a padded cell never wins. For average pooling the padded zeros count by default (`count_include_pad=True`). On the map $\begin{pmatrix}-3&-1\\-2&-4\end{pmatrix}$ with $k=3$, $s=2$, $p=1$, max pooling gives $-1$, average pooling gives $-10/9\approx-1.11$ (the zeros count in the divisor 9), and with `count_include_pad=False` it gives $-2.5$. PyTorch requires the padding to be at most half the window size and raises an error otherwise.
+
+By default the floor is used (`ceil_mode=False`). With `ceil_mode=True` a window that is only partly inside the map still produces an output: a $5\times5$ map with $k=2$, $s=2$ gives $3\times3$ instead of $2\times2$.
+
+When two cells of a window tie for the maximum, the gradient still goes to one cell. In PyTorch 2.9.1 on a CPU it goes to the first of them, reading the window row by row. Ties are common where a ReLU has produced windows of zeros.
+
+</GoDeeper>
+
+## The gradient of pooling
+
+Training sends a gradient back through every layer (P4.8), and pooling has no weights to update, so the question is only how the gradient reaches the input of the layer.
+
+**Max pooling.** The output equals one input cell of the window, so a small change of that cell changes the output by the same amount, and a small change of any other cell changes nothing. The gradient of the output with respect to the input is 1 for the winning cell and 0 for the others. The upstream gradient goes whole to the winner. For the matrix $\mathbf{X}$ above and upstream gradients $0.4$, $-0.2$ (top row) and $0.8$, $0.1$ (bottom row), one for each window, the input gradient has four non-zero entries:
+
+$$
+\begin{pmatrix}0&0&0&0\\0&0.4&-0.2&0\\0.8&0&0.1&0\\0&0&0&0\end{pmatrix}
+$$
+
+The 0.4 sits at the cell that held the 6, the $-0.2$ at the 5, the 0.8 at the 7 and the 0.1 at the 9. Twelve of the 16 cells get nothing: they did not take part in the output. With overlapping windows (stride smaller than the window) one cell can win several windows and collect several gradients. On this $\mathbf{X}$ with $k=3$, $s=1$ the cell holding 9 wins all four windows, and the gradient of the sum of the outputs there is 4.
+
+**Average pooling.** The output is the mean of $k^2$ cells, so each cell moves it by $1/k^2$ of its own change. The upstream gradient is shared equally: each cell of a $2\times2$ window gets a quarter. With the same upstream gradients the input gradient is
+
+$$
+\begin{pmatrix}0.1&0.1&-0.05&-0.05\\0.1&0.1&-0.05&-0.05\\0.2&0.2&0.025&0.025\\0.2&0.2&0.025&0.025\end{pmatrix}
+$$
+
+Both results come from the chain rule of P4.8, and PyTorch's autograd gives the same matrices. Max pooling routes the gradient like a switch, and average pooling spreads it like a sprinkler.
+
+## Global average pooling
+
+The last feature map of a CNN has $C$ channels of size $H\times W$, for instance $64$ channels of $7\times7$. To classify, a layer must turn it into a vector. One way is to flatten it into $64\cdot49=3136$ numbers and use a dense layer (P4.5) to 10 classes, which has $3136\cdot10+10=31{,}370$ parameters.
+
+**Global average pooling** takes the average of each whole channel. It is average pooling with a window as large as the map, so $(C,H,W)=(64,7,7)$ becomes a vector of length 64: one number per channel. The dense layer to 10 classes then has $64\cdot10+10=650$ parameters, about 48 times fewer. (`F.adaptive_avg_pool2d(x, 1)` does it and equals `x.mean((2, 3))`.)
+
+Each number says “how much of this feature is present, on average over the picture”, and it does not depend on where the feature was. Take the maximum over the map instead, and you have global max pooling, which asks “is this feature present anywhere”. P5.7 builds a network that ends this way, and P5.9 shows which famous networks do.
+
+## Strided convolution instead of pooling
+
+P5.4 showed that a convolution with stride 2 also halves the map. So a strided convolution can do the job of pooling, with the difference that its weights are learned.
+
+With a $2\times2$ kernel whose four weights are all $1/4$ and stride 2, a convolution is average pooling (PyTorch confirms the outputs are equal). With other weights, the layer learns its own way of combining the window. The price is parameters and compute: by the formula of P5.4 a $2\times2$ convolution with stride 2 from 64 to 64 channels has $4\cdot64\cdot64+64=16{,}448$ parameters, where pooling has 0. Max pooling cannot be written as a convolution, because taking a maximum is not a weighted sum.
+
+Both are in use. Pooling is cheap and fixed, and a strided convolution is flexible and costs weights. Some networks use one, some use the other, and P5.9 shows examples.
+
+## The receptive field
+
+Pooling shrinks the map. Now the second question: how much of the image does one neuron look at?
+
+The **receptive field** of a neuron is the set of input pixels that can change its value. A neuron in the first layer of a $3\times3$ convolution has a receptive field of $3\times3$: it reads 9 pixels.
+
+Take a second $3\times3$ layer on top. Use one axis (a row) to count. A neuron of layer 2 at position 3 reads layer-1 cells 3, 4 and 5. Layer-1 cell 3 read input pixels 3, 4, 5, and cell 5 read pixels 5, 6, 7. Together the neuron depends on pixels 3 to 7, which is 5 pixels, and in two dimensions $5\times5$. A third $3\times3$ layer gives $7\times7$. With stride 1, each layer adds $k-1$:
+
+$$
+r=1+\sum_{\ell}(k_\ell-1).
+$$
+
+So $r$ grows by 2 per $3\times3$ layer. To see $100$ pixels across, you would need 50 of them. Stride and pooling do better.
+
+### The jump
+
+With a stride, neighbours in a deeper layer are further apart in the picture. Define the **jump** $j_\ell$ as the number of input pixels between two neighbouring cells of layer $\ell$. The input has $j_0=1$. If layer $\ell$ has stride $s_\ell$, moving one cell in layer $\ell$ moves $s_\ell$ cells in layer $\ell-1$, which is $s_\ell\,j_{\ell-1}$ input pixels:
+
+$$
+j_\ell=j_{\ell-1}\,s_\ell .
+$$
+
+Now the field. Layer $\ell$ has window size $k_\ell$ (from now on, a dilated kernel uses its effective size $k_{\text{eff}}=d(k-1)+1$ of P5.4 in place of $k_\ell$). A neuron reads $k_\ell$ cells of layer $\ell-1$, spaced $j_{\ell-1}$ input pixels apart. Each of those cells already has a field of $r_{\ell-1}$ pixels. The first and the last of the $k_\ell$ cells are $(k_\ell-1)\,j_{\ell-1}$ pixels apart, so the union of their fields is $r_{\ell-1}$ plus that distance:
+
+$$
+\begin{aligned}
+r_\ell&=r_{\ell-1}+(k_\ell-1)\,j_{\ell-1},\\
+r_0&=1,\quad j_0=1 .
+\end{aligned}
+$$
+
+<KeyIdea>
+The receptive field grows by $(k_\ell-1)$ steps of the previous layer, and a step of layer $\ell-1$ is $j_{\ell-1}$ input pixels. Strides and pooling raise the jump, so every later layer adds more.
+</KeyIdea>
+
+A worked stack, a $28\times28$ image through convolution $5\times5$, pooling $2\times2$ (stride 2), convolution $5\times5$, pooling $2\times2$. The sizes follow P5.4: $28\to24\to12\to8\to4$. The recursion gives
+
+- layer 1, conv $5\times5$: $r_1=1+4\cdot1=5$, $j_1=1$
+- layer 2, pool $2\times2$, stride 2: $r_2=5+1\cdot1=6$, $j_2=2$
+- layer 3, conv $5\times5$: $r_3=6+4\cdot2=14$, $j_3=2$
+- layer 4, pool $2\times2$, stride 2: $r_4=14+1\cdot2=16$, $j_4=4$
+
+A neuron of the last $4\times4$ map sees $16\times16$ pixels of the $28\times28$ image. The second convolution is also $5\times5$, but it adds 8 pixels, twice as many as the first, because its neighbours are 2 pixels apart. Pooling does not need weights to do this: it only moves the cells further apart. The same arithmetic holds for max pooling, average pooling and convolution, since only the window, the stride and the dilation enter. Padding does not change the size of the field either, but at the border part of it falls outside the image and is cut off.
+
+The recursion gives the field as a width. It describes the extent from the first to the last pixel. A dilated kernel can leave holes in it (the stacked dilations of P5.4 are the example), so the number of pixels that count can be smaller than the width squared. The widget shows both.
+
+## See it: click a neuron
+
+The widget draws the input ($15\times15$) and three layers as grids. Each layer is a convolution, a max pooling or an average pooling, with its window $k$, stride $s$ and (for a convolution) dilation $d$. Pick a neuron in any layer, and every earlier grid highlights the cells that can influence it. The recursion is shown below the controls, with your numbers put in.
+
+<Figure caption="Receptive-field widget. Three layers on a 15 by 15 input, each a convolution, a max pooling or an average pooling with window size k from 1 to 5, stride s from 1 to 3 and (convolutions only) dilation d from 1 to 4, with no padding. Click a cell of layer 1, 2 or 3, focus a grid and use the arrow keys, or use the buttons and the Row and Column sliders. The selected neuron has a dark ring and a solid fill. The cells of earlier layers that can influence it are light blue with a dot, and a dashed frame marks the extent. Above the grids the formula is shown with the numbers put in: the field r and the jump j of every layer up to the selected one. If a layer does not fit, a red message says so. Nothing is animated, so Lite Mode shows the same.">
+  <PoolingRfStack client:visible />
+</Figure>
+
+Things to try:
+
+1. Start with **Conv, pool, conv**. The neuron of layer 3 sees $8\times8$ of the input: $r=3,\ 4,\ 8$ and the jump doubles at the pool. Select a neuron in layer 2: it sees $4\times4$.
+2. Press **Three 3×3 convs**: a layer-3 neuron sees $7\times7$, the width $1+3\cdot2$ of the stride-1 formula.
+3. Press **Stride 2 each time**: the maps are $7\times7$, $3\times3$ and $1\times1$, and the single neuron of layer 3 sees all $15\times15$ pixels. The jump is $2,4,8$, so $r=3,7,15$.
+4. Press **Dilations 1, 2, 4**: three layers of $3\times3$ with no stride see $15\times15$ (it is $3,7,15$). The same stride-1 stack without dilation sees $7\times7$.
+5. Press **Pool first**: a pool at layer 1 sees $2\times2$, but later $3\times3$ layers add 4 per layer, and layer 3 reaches $10\times10$, bigger than three $3\times3$ layers can reach.
+6. From **Stride 2 each time**, set the stride of layer 1 to 3: layer 3 no longer fits and a red message says why (the maps would be 5, 2 and then a $3\times3$ window on a $2\times2$ map).
+
+## Why small kernels in a stack
+
+Two stacked $3\times3$ convolutions see $5\times5$, the same as one $5\times5$ convolution. Three see $7\times7$, like one $7\times7$. Which is cheaper? Take $C$ channels in and out. A $5\times5$ layer has $25C^2$ weights and two $3\times3$ layers have $2\cdot9C^2=18C^2$, which is 28% fewer. A $7\times7$ layer has $49C^2$ and three $3\times3$ layers have $27C^2$, about 45% fewer. With $C=64$, counting biases, three $3\times3$ layers have 110,784 parameters and one $7\times7$ layer has 200,768 (PyTorch confirms both).
+
+This is the argument that Simonyan and Zisserman made for the VGG networks (ICLR 2015): a stack of $3\times3$ layers has the field of a larger kernel with fewer parameters, and it has a non-linearity between the layers, three instead of one for the $7\times7$ case. They also describe it as a constraint on the larger filter, which has to factor through the $3\times3$ filters. The stack and the single kernel have the same field, but they are not the same function. With one channel and no non-linearity, for example, two $3\times3$ layers have 18 free numbers and cannot produce every $5\times5$ kernel, which has 25.
+
+## Growing the field fast
+
+Three ways, and they combine:
+
+- **More layers.** Each $3\times3$ layer with stride 1 adds 2. Slow and linear.
+- **Stride or pooling.** The jump doubles at every stride-2 layer, so each later layer adds more. Four $3\times3$ layers with stride 1 see $9\times9$. With stride 2 in all four they see $31\times31$. A $3\times3$ conv, a pool, a $3\times3$ conv, a pool, a $3\times3$ conv, a pool and a $3\times3$ conv see $38\times38$. The cost is resolution: the maps get smaller, so the position of a feature is known less precisely.
+- **Dilation** (P5.4). A dilated kernel has a larger effective size with the same weights. Three $3\times3$ layers with $d=1,2,4$ see $15\times15$, and in general $d=1,2,4,\dots,2^{L-1}$ gives $2^{L+1}-1$ after $L$ layers, with no loss of resolution. For this choice the stacked taps leave no holes: P5.4 showed that the offsets cover every integer from $-7$ to $7$.
+
+<GoDeeper title="The effective receptive field is smaller than the theoretical one">
+
+The recursion gives the theoretical field: the pixels that *can* change a neuron. Not all of them change it by the same amount. Luo, Li, Urtasun and Zemel (NIPS 2016) studied how strongly each input pixel influences a neuron. They call this the **effective receptive field**, and report that it has a Gaussian distribution and occupies only a fraction of the theoretical field. One way to measure the influence is the gradient of the neuron with respect to each pixel.
+
+A simple case shows why. Stack ten $3\times3$ layers whose weights are all $1/9$, with no non-linearity. The theoretical field is $21\times21$. Along one row the gradient is the 3-tap average $[1/3,1/3,1/3]$ convolved with itself ten times: it peaks at $0.152$ in the middle and falls to $3^{-10}\approx1.7\cdot10^{-5}$ at the outermost pixel. In two dimensions the central $11\times11$ pixels, about 27% of the 441, hold 94% of the gradient, and the central $5\times5$ already hold 44%. The shape is close to a bell curve, because the repeated averaging adds independent steps (the central limit theorem of P1.D8): the profile is the distribution of a sum of ten independent steps of $-1$, 0 or $+1$, with standard deviation $\sqrt{10\cdot2/3}\approx2.6$ pixels.
+
+So a neuron mostly looks at the middle of its theoretical field. With a ReLU and with learned weights the exact shape differs, and the paper's measurements on real networks report the Gaussian distribution too. The practical lesson is to treat the theoretical field as an upper limit and not as the area a neuron really uses.
+
+</GoDeeper>
+
+## Pooling and receptive fields: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Pooling is like making a mosaic. Cover a photo with a grid of tiles and paint each tile in one colour, the brightest spot in it (max pooling) or the average (average pooling). The picture is smaller, and you can still tell what it shows, but not where inside a tile something sat.
+
+The receptive field is like a rumour passing along a chain of people, where each person hears only from three neighbours. After one step you know what three people said, and after ten steps you could have heard from people ten places away. If every second person skipped ahead (a stride), the rumour would cover the distance faster.
+
+The pictures break in two places. A mosaic tile is one colour but still has a place in the picture, while a pooling output forgets where inside the window the value came from. And in a chain, a far person has a weaker say than a near one, which is the effective receptive field of the Go-deeper box: reaching a pixel and being influenced strongly by it are not the same.
+
+</Tab>
+<Tab name="Math">
+
+**Pooling.** For a window $k$ and stride $s$,
+
+$$
+\begin{aligned}
+y^{\max}_{ij}&=\max_{0\le a,b<k}\ x_{is+a,\;js+b},\\
+y^{\text{avg}}_{ij}&=\frac1{k^2}\sum_{a,b=0}^{k-1}x_{is+a,\;js+b},
+\end{aligned}
+$$
+
+with $\lfloor(H-k)/s\rfloor+1$ outputs per axis. **Gradients.** Let $g_{ij}=\partial L/\partial y_{ij}$ be the upstream gradient, let $a(i,j)$ be the position of the maximum of window $(i,j)$, and write $W(u,v)$ for the set of windows that contain the pixel $(u,v)$. Then the first line is for max pooling and the second for average pooling:
+
+$$
+\begin{aligned}
+\frac{\partial L}{\partial x_{uv}}&=\sum_{(i,j):\,a(i,j)=(u,v)}g_{ij},\\
+\frac{\partial L}{\partial x_{uv}}&=\sum_{(i,j)\in W(u,v)}\frac{g_{ij}}{k^2}.
+\end{aligned}
+$$
+
+For max pooling the sum is empty (the gradient is 0) when the pixel wins no window. With stride equal to the window, each pixel is in one window and each sum has at most one term.
+
+**Receptive field.** With $j_0=1$ and $r_0=1$, the recursion $j_\ell=j_{\ell-1}s_\ell$ and $r_\ell=r_{\ell-1}+(k_{\text{eff},\ell}-1)\,j_{\ell-1}$ unrolls to
+
+$$
+\begin{aligned}
+j_\ell&=\prod_{i\le\ell}s_i,\\
+r_L&=1+\sum_{\ell=1}^{L}(k_{\text{eff},\ell}-1)\prod_{i<\ell}s_i .
+\end{aligned}
+$$
+
+The $\ell$th layer adds $(k_{\text{eff},\ell}-1)$ steps of the previous layer, each worth $\prod_{i<\ell}s_i$ input pixels. With stride 1 everywhere the product is 1 and $r_L=1+\sum(k_{\text{eff},\ell}-1)$. **Positions.** With no padding, the neuron at index $t$ of layer $\ell$ reads the cells $ts_\ell+q\,d_\ell$, $q=0,\dots,k_\ell-1$, of layer $\ell-1$, and applying this rule down the stack gives the exact set of input pixels it sees, which is what the widget draws.
+
+**Parameters of the VGG argument** ($C$ channels in and out, biases ignored): $\sum$ of three $3\times3$ layers is $3\cdot9C^2=27C^2$, one $7\times7$ layer is $49C^2$, and $27/49\approx0.55$.
+
+</Tab>
+<Tab name="Code">
+
+PyTorch checks of this lesson, run locally with PyTorch 2.9.1. Shapes are $(N,C,H,W)$.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+x = torch.tensor([[1., 3, 2, 1],
+                  [4, 6, 5, 0],
+                  [7, 2, 9, 8],
+                  [3, 1, 4, 6]]).reshape(1, 1, 4, 4)
+
+print(F.max_pool2d(x, 2).flatten().tolist())
+print(F.avg_pool2d(x, 2).flatten().tolist())
+print("parameters:",
+      sum(p.numel() for p in nn.MaxPool2d(2).parameters()))
+print("default stride:", nn.MaxPool2d(2).stride)
+
+# gradient of max pooling
+xm = x.clone().requires_grad_()
+g = torch.tensor([[[[0.4, -0.2], [0.8, 0.1]]]])
+F.max_pool2d(xm, 2).backward(g)
+print(xm.grad[0, 0])
+
+# global average pooling
+f = torch.randn(1, 64, 7, 7)
+print(F.adaptive_avg_pool2d(f, 1).shape)
+print(torch.allclose(F.adaptive_avg_pool2d(f, 1).flatten(),
+                     f.mean((2, 3)).flatten()))
+
+# a strided convolution can imitate average pooling
+w = torch.full((1, 1, 2, 2), 0.25)
+print(torch.allclose(F.conv2d(x, w, stride=2), F.avg_pool2d(x, 2)))
+print(sum(p.numel() for p in nn.Conv2d(64, 64, 2, stride=2).parameters()))
+
+# receptive field with autograd: conv5, avgpool2, conv5, avgpool2
+net = nn.Sequential(nn.Conv2d(1, 1, 5, bias=False), nn.AvgPool2d(2),
+                    nn.Conv2d(1, 1, 5, bias=False), nn.AvgPool2d(2))
+for conv in (net[0], net[2]):
+    nn.init.constant_(conv.weight, 1.0)
+img = torch.ones(1, 1, 28, 28, requires_grad=True)
+y = net(img)                                  # (1, 1, 4, 4)
+y[0, 0, 1, 2].backward()
+rows, cols = (img.grad[0, 0] != 0).nonzero().T
+print(tuple(y.shape[2:]), rows.min().item(), rows.max().item(),
+      cols.min().item(), cols.max().item())
+```
+
+Output:
+
+```text
+[6.0, 5.0, 7.0, 9.0]
+[3.5, 2.0, 3.25, 6.75]
+parameters: 0
+default stride: 2
+tensor([[ 0.0000,  0.0000,  0.0000,  0.0000],
+        [ 0.0000,  0.4000, -0.2000,  0.0000],
+        [ 0.8000,  0.0000,  0.1000,  0.0000],
+        [ 0.0000,  0.0000,  0.0000,  0.0000]])
+torch.Size([1, 64, 1, 1])
+True
+True
+16448
+(4, 4) 4 19 8 23
+```
+
+The last line says the neuron at row 1, column 2 of the $4\times4$ output has a non-zero gradient on input rows 4 to 19 and columns 8 to 23, which is $16\times16$ and matches the recursion. The start $4=1\cdot j_4$ and $8=2\cdot j_4$ with $j_4=4$. (A max pooling layer would send its gradient to one cell per window, so for a stack that contains max pooling the pixels with a non-zero gradient for one input are fewer than the receptive field, and the field is the union over all inputs. For a check of the recursion, a linear stack like this one is cleanest.) The recursion was also compared with autograd on 100 random three-layer stacks of convolutions, max pools and average pools with window 1 to 5, stride 1 to 3 and dilation 1 to 4 (the set of pixels with a non-zero gradient, collected over many random inputs when there was a max pool, matched in every case).
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The first cell writes pooling from scratch, with the gradient, and shifts one bright pixel. The second finds the receptive field of one neuron by brute force, by adding 1 to each input pixel in turn and seeing whether the output moves, and compares it with the recursion.
+
+<CodeRunner client:visible title="Pooling, its gradient and a shift" code={`
+import numpy as np
+
+def pool2d(x, k=2, s=None, kind="max"):
+    """Pooling with a k x k window and stride s (default s = k), no padding."""
+    s = k if s is None else s
+    n = (x.shape[0] - k) // s + 1                 # the formula of P5.4 with p = 0
+    out = np.zeros((n, n))
+    for i in range(n):
+        for j in range(n):
+            w = x[i*s : i*s + k, j*s : j*s + k]
+            out[i, j] = w.max() if kind == "max" else w.mean()
+    return out
+
+X = np.array([[1, 3, 2, 1],
+              [4, 6, 5, 0],
+              [7, 2, 9, 8],
+              [3, 1, 4, 6]], dtype=float)
+print("max pooling:");  print(pool2d(X, 2, 2, "max"))
+print("avg pooling:");  print(pool2d(X, 2, 2, "avg"))
+
+# gradient of the sum of the outputs w.r.t. the input
+def grad_sum(x, k=2, s=None, kind="max"):
+    s = k if s is None else s
+    n = (x.shape[0] - k) // s + 1
+    g = np.zeros_like(x)
+    for i in range(n):
+        for j in range(n):
+            w = x[i*s : i*s + k, j*s : j*s + k]
+            if kind == "max":
+                a, b = np.unravel_index(np.argmax(w), w.shape)   # first maximum
+                g[i*s + a, j*s + b] += 1
+            else:
+                g[i*s : i*s + k, j*s : j*s + k] += 1 / k**2
+    return g
+
+print("gradient, max:");  print(grad_sum(X, 2, 2, "max"))
+print("gradient, avg:");  print(grad_sum(X, 2, 2, "avg"))
+
+# a shift of one pixel
+img = np.zeros((8, 8)); img[3, 2] = 9           # one bright pixel
+for shift in (0, 1, -1):
+    moved = np.roll(img, shift, axis=1)
+    print("shift", shift, "-> max-pooled column:",
+          np.nonzero(pool2d(moved, 2, 2, "max").any(axis=0))[0])
+`} />
+
+Running the cell gives the matrices of this lesson, and the max-pooled bright pixel stays in output column 1 for shifts 0 and $+1$ and moves to column 0 for the shift of $-1$ (the pixel crosses a window border).
+
+<CodeRunner client:visible title="The receptive field by brute force, and by the recursion" code={`
+import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view as swv
+
+def rf_recursion(layers):
+    """layers: list of (k, s, d). Returns [(r, j), ...] from the input on."""
+    r, j, out = 1, 1, [(1, 1)]
+    for k, s, d in layers:
+        keff = d * (k - 1) + 1
+        r = r + (keff - 1) * j
+        j = j * s
+        out.append((r, j))
+    return out
+
+def forward(x, layers, weights):
+    """Convolutions with the given kernels (valid mode, stride s, dilation d)."""
+    for (k, s, d), w in zip(layers, weights):
+        keff = d * (k - 1) + 1
+        win = swv(x, (keff, keff))[::s, ::s][:, :, ::d, ::d]   # taps of every window
+        x = (win * w).sum(axis=(2, 3))
+    return x
+
+rng = np.random.default_rng(0)
+layers = [(5, 1, 1), (2, 2, 1), (5, 1, 1), (2, 2, 1)]     # conv 5x5, pool 2x2, conv 5x5, pool 2x2
+weights = [rng.random((k, k)) for k, s, d in layers]
+weights[1][:] = 1 / 4                                       # the pooling layers are averages
+weights[3][:] = 1 / 4
+
+x0 = rng.random((28, 28))
+y0 = forward(x0, layers, weights)
+print("output size:", y0.shape)
+
+# Perturb every input pixel in turn: which ones change the output at (1, 2)?
+seen = np.zeros((28, 28), dtype=bool)
+for a in range(28):
+    for b in range(28):
+        x1 = x0.copy(); x1[a, b] += 1.0
+        seen[a, b] = forward(x1, layers, weights)[1, 2] != y0[1, 2]
+rows, cols = np.nonzero(seen)
+print("pixels that matter:", seen.sum())
+print("rows", rows.min(), "to", rows.max(), "| columns", cols.min(), "to", cols.max())
+print("recursion (r, j):", rf_recursion(layers))
+`} />
+
+Running the cell gives an output of $4\times4$, 256 pixels that matter (rows 4 to 19, columns 8 to 23, a $16\times16$ block) and the recursion's last pair $(16,4)$. Change `layers` to try other stacks; a stack with a stride-2 convolution, such as `(3, 2, 1)`, gives the numbers of the widget.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that max pooling makes a network invariant to translation. It tolerates a small shift only while a pixel stays inside its window. In the widget, a one-pixel shift of the stroke changed 8 of the 16 outputs of a $2\times2$ max pooling, and a shift by the stride simply moved the output by one cell. Invariance to larger shifts is only partial and comes from many layers together, not from pooling alone.
+</Misconception>
+
+<Misconception>
+It is tempting to think that a neuron in a CNN sees only as many pixels as its kernel is wide, so that a $3\times3$ layer looks at $3\times3$ pixels. That is true for the first layer only. A neuron of layer 3 reads a $3\times3$ patch of layer 2, whose cells already summarise larger patches, so it can see $7\times7$ (three $3\times3$ layers) or $15\times15$ (with strides), depending on the strides, pooling and dilation below it.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A $2\\times2$ window holds the values $2$, $6$, $4$ and $8$. What do max pooling and average pooling output for it?',
+    options: ['$8$ and $5$', '$8$ and $20$', '$6$ and $5$', '$5$ and $8$'],
+    answer: 0,
+    explain: 'The largest value is 8 and the mean is $(2+6+4+8)/4=5$. The option with $8$ and $20$ adds the four values and forgets to divide by 4. The option with $6$ and $5$ takes the second-largest value instead of the maximum. The option with $5$ and $8$ swaps the two kinds of pooling.'
+  },
+  {
+    q: 'Upstream gradient $1.2$ arrives at a max-pooling output whose window has the values $2$, $6$, $4$ and $8$. How much gradient goes to the cell holding $6$?',
+    options: ['$0$', '$1.2$', '$0.3$', '$0.6$'],
+    answer: 0,
+    explain: 'Max pooling sends the whole gradient to the cell that held the maximum, which is the 8, and zero to the other cells. The value $1.2$ is what the cell with the 8 receives. The value $0.3$ is $1.2/4$, the share of each cell in average pooling. The value $0.6$ comes from neither rule.'
+  },
+  {
+    q: 'A $7\\times7$ map goes through max pooling with a $3\\times3$ window, stride 2 and no padding. What is the output size?',
+    options: ['A $3\\times3$ map', 'A $2\\times2$ map', 'A $4\\times4$ map', 'A $7\\times7$ map'],
+    answer: 0,
+    explain: 'The formula gives $\\lfloor(7-3)/2\\rfloor+1=3$. The size $2$ forgets the $+1$ for the first window. The size $4$ would need a window of 2 and a stride of 2 on an 8-wide map. The option with $7\\times7$ would keep the size, but pooling with a stride above 1 shrinks the map.'
+  },
+  {
+    q: 'Three layers without padding: a $3\\times3$ convolution with stride 1, a $3\\times3$ convolution with stride 2, and a $3\\times3$ convolution with stride 1. How wide is the receptive field of a neuron in the last layer?',
+    options: ['$9\\times9$ pixels', '$7\\times7$ pixels', '$5\\times5$ pixels', '$11\\times11$ pixels'],
+    answer: 0,
+    explain: 'The recursion gives $r_1=3$ with $j_1=1$, then $r_2=3+2\\cdot1=5$ with $j_2=2$, then $r_3=5+2\\cdot2=9$. The value $7$ is what three layers with stride 1 give, and ignores the stride. The value $5$ is the field after the second layer only. The value $11$ is larger than any step of the recursion allows.'
+  },
+  {
+    q: 'One $5\\times5$ convolution (stride 1, $C$ channels in and out) is replaced by two stacked $3\\times3$ convolutions. Which statement is correct?',
+    options: ['Same receptive field, about 28% fewer weights', 'Larger receptive field, and the same number of weights', 'Same receptive field, and the same number of weights', 'Smaller receptive field, and about 28% fewer weights'],
+    answer: 0,
+    explain: 'Two $3\\times3$ layers see $1+2+2=5$ pixels across, like one $5\\times5$ layer, and have $18C^2$ weights against $25C^2$, which is 28% fewer (biases aside). The option with a larger field is wrong because the stack ends at 5, not at 7. The option with the same number of weights ignores that $2\\cdot9\\ne25$. The option with a smaller field is wrong because the two fields are equal.'
+  },
+  {
+    q: 'The last feature map of a network has shape $(C,H,W)=(64,7,7)$. What does global average pooling output?',
+    options: ['One number per channel, shape $(64)$', 'The same shape $(64,7,7)$ with smoothed values', 'One number per position, shape $(7,7)$', 'A single number for the whole image'],
+    answer: 0,
+    explain: 'Global average pooling averages each channel over its whole $7\\times7$ map, so 64 channels give 64 numbers. The option that keeps $(64,7,7)$ describes a local smoothing with stride 1, not a global average. The option with $(7,7)$ would average over the channels, which is a different operation. A single number would also average over channels and discard which feature was present.'
+  },
+]} />
+
+## Exercises
+
+1. A row of 8 pixels is $[0,0,9,0,0,0,0,0]$. Apply max pooling with window 2 and stride 2. Then shift the 9 one pixel to the right and pool again, and then shift the original one pixel to the left and pool again. What happens to the output? <Answer>The original gives $[0,9,0,0]$ (the 9 is in the window of positions 2 and 3). Shifted right by one, the 9 is at position 3, still in the same window, and the output is $[0,9,0,0]$: unchanged. Shifted left by one, the 9 is at position 1, which is in the first window, and the output is $[9,0,0,0]$: the bright output moved. A shift tolerance exists inside a window and breaks at its border.</Answer>
+2. Pool $\begin{pmatrix}2&0&1&3\\5&4&0&2\\1&1&6&2\\0&3&2&7\end{pmatrix}$ with a $2\times2$ window and stride 2, with max and with average. With an upstream gradient of 1 on every output, which input cells receive gradient from max pooling, and what do they get? <Answer>Max pooling gives $\begin{pmatrix}5&3\\3&7\end{pmatrix}$ and average pooling gives $\begin{pmatrix}2.75&1.5\\1.25&4.25\end{pmatrix}$. The maxima are at row 2, column 1 (the 5), row 1, column 4 (the 3), row 4, column 2 (the 3) and row 4, column 4 (the 7), counted from 1. Each receives 1 and the other 12 cells receive 0. With average pooling every cell receives $1/4$.</Answer>
+3. A $13\times13$ map goes through average pooling with window 3 and stride 2. What is the output size, and is any row left out? Repeat for a $14\times14$ map. <Answer>For 13: $\lfloor(13-3)/2\rfloor+1=6$, and $10$ is a multiple of 2, so every row is read (the last window ends at row 13). For 14: $\lfloor11/2\rfloor+1=6$, and the remainder 1 means the last row and column are never read.</Answer>
+4. A network has convolution $3\times3$, convolution $3\times3$, max pooling $2\times2$ with stride 2, convolution $3\times3$, convolution $3\times3$, all other strides 1, no padding. What is the receptive field of a neuron after the last layer? What would it be without the pooling layer? <Answer>$r$: 3, 5, then the pool gives $5+1\cdot1=6$ with $j=2$, then $6+2\cdot2=10$, then $10+2\cdot2=14$. So $14\times14$. Without the pooling layer four $3\times3$ layers give $1+4\cdot2=9$, so the pool adds 5 pixels of field and does it with no weights.</Answer>
+5. With $C=32$ channels in and out, how many weights (biases ignored) does one $7\times7$ convolution have, and how many do three stacked $3\times3$ convolutions have? <Answer>One $7\times7$ layer: $49\cdot32^2=50{,}176$. Three $3\times3$ layers: $3\cdot9\cdot32^2=27{,}648$. The stack has 22,528 fewer weights (45%) for the same $7\times7$ receptive field.</Answer>
+6. Three $3\times3$ convolutions with stride 1 use dilations $1$, $2$ and $3$. What is the receptive field? Does it have holes? <Answer>The effective sizes are 3, 5 and 7, so $r=1+2+4+6=13$. The offsets are sums of one value from each of $\{-1,0,1\}$, $\{-2,0,2\}$ and $\{-3,0,3\}$, and every integer from $-6$ to $6$ appears, so there are no holes in this stack.</Answer>
+
+**Next:** P5.7 puts convolutions, pooling and a classifier into one CNN and trains it on images, where the shapes and receptive fields of this lesson and P5.4 are what you check first.
