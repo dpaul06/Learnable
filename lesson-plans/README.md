@@ -49,7 +49,7 @@ Every published lesson must have a complete plan: `npm run build` fails otherwis
 | Batch size | $B$ |
 | Sequence length, model width | $T$ tokens, $d_{\text{model}}$ |
 | Queries, keys, values | $\mathbf{Q}, \mathbf{K}, \mathbf{V}$; head dimension $d_k$ |
-| Images, convolution | image $\mathbf{X}$ with $H \times W$ pixels and $C$ channels (say whether $(H,W,C)$ or $(C,H,W)$); kernel $\mathbf{K}$ of size $k \times k$ (entries $K_{a,c}$); feature map $\mathbf{Y}$; padding $p$, stride $s$, dilation $d$ (only in Part 5; context separates the kernel $\mathbf{K}$ from attention keys) |
+| Images, convolution | image $\mathbf{X}$ with $H \times W$ pixels and $C$ channels (say whether $(H,W,C)$ or $(C,H,W)$); kernel $\mathbf{K}$ of size $k \times k$ (entries $K_{a,c}$; with channels, $K_{o,c,u,v}$ for output channel $o$, input channel $c$, kernel row $u$ and column $v$, and channel counts $C_{\text{in}}$, $C_{\text{out}}$); feature map $\mathbf{Y}$; padding $p$, stride $s$, dilation $d$ (only in Part 5; context separates the kernel $\mathbf{K}$ from attention keys) |
 | Vocabulary size | $V$ (say "vocabulary size" in text to avoid confusion with values) |
 | Layers | $\ell = 1 \dots L_{\text{layers}}$ (avoid clashing with loss $L$) |
 
