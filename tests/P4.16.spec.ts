@@ -160,3 +160,44 @@ test('P4.16: widget fits a 360 px phone and shows no NaN, and the update is fast
   expect(await w.innerText()).not.toMatch(/NaN|Infinity/);
   expect(errors).toEqual([]);
 });
+
+test('P4.16: an update stays under 300 ms with the CPU slowed 4x at 360 px', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  const w = await open(page);
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
+  const click = (tid: string) => page.evaluate(async (id) => {
+    const btn = document.querySelector(`[data-testid="${id}"]`) as HTMLElement;
+    const t0 = performance.now();
+    btn.click();
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return performance.now() - t0;
+  }, tid);
+  const times: number[] = [];
+  for (const id of ['gf-act-relu', 'gf-skip', 'gf-act-tanh', 'gf-reseed', 'gf-clip']) times.push(await click(id));
+  await setRange(w, 'Depth (layers)', 30); // the deepest stack is the slowest case
+  times.push(await click('gf-act-sigmoid'));
+  console.log('update times at 4x CPU slowdown (ms):', times.map((v) => Math.round(v)).join(', '));
+  expect(Math.max(...times)).toBeLessThan(300);
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+});
+
+test('P4.16: light and dark themes both draw the bars in the gradient colour', async ({ page }) => {
+  for (const theme of ['light', 'dark']) {
+    await page.addInitScript((th) => { try { localStorage.setItem('lml-theme', th); } catch { /* ignore */ } }, theme);
+    await page.goto(URL);
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    const w = page.locator('[data-testid="gf-root"]');
+    await ready(w);
+    const fill = await w.locator('rect.bar').first().evaluate((el) => getComputedStyle(el).fill);
+    const grad = await w.evaluate((el) => {
+      const p = document.createElement('i');
+      p.style.color = getComputedStyle(el).getPropertyValue('--c-grad');
+      document.body.append(p);
+      const c = getComputedStyle(p).color;
+      p.remove();
+      return c;
+    });
+    expect(fill).toBe(grad);
+  }
+});

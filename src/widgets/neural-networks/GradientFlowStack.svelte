@@ -25,6 +25,10 @@
   const lg = (v: number) => (v > 0 ? Math.max(LO, Math.min(HI, Math.log10(v))) : LO);
   const off = (v: number) => v > 0 && (Math.log10(v) < LO || Math.log10(v) > HI);
 
+  // off-scale marker: a small triangle at the foot (too small) or at the top (too large) of the bar
+  const mark = (cx: number, v: number, yLo: number, yHi: number) =>
+    Math.log10(v) > HI ? `M${cx - 3} ${yHi + 9}L${cx + 3} ${yHi + 9}L${cx} ${yHi + 3}Z` : `M${cx - 3} ${yLo - 9}L${cx + 3} ${yLo - 9}L${cx} ${yLo - 3}Z`;
+
   function num(v: number): string {
     if (v === 0) return '0';
     const a = Math.abs(v);
@@ -115,7 +119,7 @@
   </div>
 
   <Plot x={[0.5, depth + 0.5]} y={[LO, HI]} aspect={0.5} minHeight={240} pad={{ top: 12, right: 12, bottom: 28, left: 34 }}
-    label={`Bar chart, log scale. For each of the ${depth} layers, the length of its gradient. The backward pass starts at the output on the right with a gradient of length 1. ${actName}, weight scale ${gain.toFixed(2)}${skip ? ', with skip connections' : ''}${clipOn ? `, clipped to a total length of ${clipC}` : ''}. Layer ${depth}: ${num(last)}. Layer 1: ${num(first)}.`}>
+    label={`Bar chart, log scale. For each of the ${depth} layers, the length of its gradient. The backward pass starts at the output on the right with a gradient of length 1. ${actName}, weight scale ${gain.toFixed(2)}${skip ? ', with skip connections' : ''}${clipOn ? `, clipped to a total length of ${clipC}` : ''}. Layer ${depth}: ${num(last)}.${finished ? ` Layer 1: ${num(first)}.` : ''}`}>
     {#snippet children(s)}
       {@const slot = (s.box.right - s.box.left) / depth}
       {@const bw = Math.max(3, slot * 0.72)}
@@ -124,12 +128,13 @@
         {@const cx = s.sx(l)}
         {#if clipOn && factor < 1 && isShown(l)}
           <rect class="ghost" x={cx - bw / 2} y={s.sy(lg(bars[l - 1]))} width={bw} height={Math.max(1, s.sy(LO) - s.sy(lg(bars[l - 1])))} />
+          {#if off(bars[l - 1])}<path class="offs-ghost" d={mark(cx, bars[l - 1], s.sy(LO), s.sy(HI))} />{/if}
         {/if}
         {#if isShown(l)}
           <rect class="bar" class:front={l === frontLayer && !finished} x={cx - bw / 2} y={s.sy(lg(shownBars[l - 1]))} width={bw}
             height={Math.max(2, s.sy(LO) - s.sy(lg(shownBars[l - 1])))} />
           <circle class="cap" cx={cx} cy={s.sy(lg(shownBars[l - 1]))} r={Math.min(3.2, bw / 2 + 0.5)} />
-          {#if off(shownBars[l - 1])}<path class="offs" d={`M${cx - 3} ${s.sy(LO) - 7}L${cx + 3} ${s.sy(LO) - 7}L${cx} ${s.sy(LO) - 2}Z`} />{/if}
+          {#if off(shownBars[l - 1])}<path class="offs" d={mark(cx, shownBars[l - 1], s.sy(LO), s.sy(HI))} />{/if}
         {:else}
           <rect class="slot" x={cx - bw / 2} y={s.sy(LO) - 2} width={bw} height="2" />
         {/if}
@@ -139,9 +144,9 @@
       {/if}
     {/snippet}
   </Plot>
-  <p class="widget-hint axis-note">Bar height: the length of that layer&#39;s gradient as a power of 10 (the scale reads 0 for length 1, the dotted line where the backward pass starts, and −20 for 10<sup>−20</sup>). Layer 1 is next to the input, the output is on the right, so the pass travels from right to left. A triangle at the foot of a bar means it is off the scale.</p>
+  <p class="widget-hint axis-note">Bar height: the length of that layer&#39;s gradient as a power of 10 (the scale reads 0 for length 1, the dotted line where the backward pass starts, and −20 for 10<sup>−20</sup>). Layer 1 is next to the input, the output is on the right, so the pass travels from right to left. A small triangle at the foot or the top of a bar means the value is off the scale; an outlined triangle marks a dashed bar.</p>
 
-  <ul class="readouts" aria-live="polite">
+  <ul class="readouts">
     <li><span>Layer {depth} (first reached)</span><b class="g" data-testid="gf-last">{num(last)}</b></li>
     <li><span>Layer 1 (last reached)</span><b class="g" data-testid="gf-first">{finished ? num(first) : '…'}</b></li>
     <li><span>Layer 1 ÷ layer {depth}</span><b class="g" data-testid="gf-ratio">{finished ? num(ratio) : '…'}</b></li>
@@ -151,7 +156,7 @@
       <li><span>Scale applied (c ÷ length, at most 1)</span><b class="g" data-testid="gf-fac">{num(cf.factor)}</b></li>
     {/if}
   </ul>
-  <p class="status" data-testid="gf-verdict">{finished ? verdict : 'The gradient is travelling back from the output…'}{#if clipOn && finished}{' '}Clipping changed the total length, not the ratio between layers.{/if}</p>
+  <p class="status" data-testid="gf-verdict" aria-live="polite">{finished ? verdict : 'The gradient is travelling back from the output…'}{#if clipOn && finished}{' '}Clipping changed the total length, not the ratio between layers.{/if}</p>
 
   <details class="tbl-wrap">
     <summary>Show the length at every layer</summary>
@@ -178,6 +183,7 @@
   .ghost { fill: none; stroke: var(--text-muted); stroke-width: 1; stroke-dasharray: 3 2; }
   .slot { fill: var(--c-axis); }
   .offs { fill: var(--text); }
+  .offs-ghost { fill: none; stroke: var(--text); stroke-width: 1.2; }
   .one { stroke: var(--text-muted); stroke-width: 1; stroke-dasharray: 2 3; }
   .front-line { stroke: var(--text-muted); stroke-width: 1; stroke-dasharray: 4 3; }
   .axis-note { margin-bottom: 0.4rem; }
