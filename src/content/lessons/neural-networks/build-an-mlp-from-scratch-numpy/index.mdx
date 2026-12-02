@@ -1,0 +1,564 @@
+---
+id: P4.10
+title: Build an MLP from scratch (NumPy)
+description: Write a complete neural network in about 40 lines of NumPy, with no framework. Initialize it, run the forward pass and keep its values, write the backward pass layer by layer with every shape, check it against finite differences, train it with mini-batch SGD on handwritten digits, and read the learning curves and the confusion matrix.
+minutes: 45
+difficulty: 2
+prerequisites: [P4.5, P4.8, P1.C11, P2.2]
+whyItMatters:
+  summary: "Writing the whole training program once, with no framework, shows that a neural network is a short loop over a few matrix products, and it teaches you the gradient rules, the shapes and the checks that every framework hides."
+  uses:
+    - text: "PyTorch's `loss.backward()` and optimizer replace exactly the backward pass and update written here, so you can tell what a framework does for you and what it cannot."
+      lesson: P2.7
+    - text: "The backward pass is the matrix form of the local rules of backpropagation, applied one layer at a time."
+      lesson: P4.8
+    - text: "The gradient check built here is how you test any hand-written layer, and how an autograd engine is tested."
+      lesson: P4.9
+    - text: "The train, validation and test split and the learning curves are how you decide when a network is ready, and when it is overfitting."
+      lesson: P3.A4
+objectives:
+  - "Write a two-layer ReLU network with softmax and cross-entropy in vectorised NumPy: parameters, a forward pass that stores its values, and a backward pass whose every gradient has the shape of its parameter"
+  - "Derive each line of the backward pass from the dense-layer rules of P1.C11, and trace it on the $3\\to4\\to2$ network of P4.5 with real numbers"
+  - "Check a backward pass with central finite differences, say what size of difference is a pass, and name what can make a correct backward pass fail the check"
+  - "Train with mini-batch SGD, choose settings on a validation set, read learning curves for signs of overfitting, and read a confusion matrix"
+summary:
+  - "**Four functions are the whole network.** `init_params` makes small random weights of shape $(d_{\\text{out}},d_{\\text{in}})$ and zero biases; `forward` computes `X @ W.T + b` and the ReLU and keeps $\\mathbf{X}$, $\\mathbf{Z}_1$ and $\\mathbf{H}$; `backward` returns one gradient per parameter; and a loop subtracts $\\eta$ times each gradient."
+  - "**The backward pass in six lines.** With $\\mathbf{G}_2=(\\mathbf{P}-\\mathbf{Y})/N$: $\\nabla_{\\mathbf{W}_2}\\mathcal{L}=\\mathbf{G}_2^\\top\\mathbf{H}$ and $\\nabla_{\\mathbf{b}_2}\\mathcal{L}$ is the column sums of $\\mathbf{G}_2$; then $\\mathbf{G}_1=(\\mathbf{G}_2\\mathbf{W}_2)\\odot[\\mathbf{Z}_1>0]$, $\\nabla_{\\mathbf{W}_1}\\mathcal{L}=\\mathbf{G}_1^\\top\\mathbf{X}$ and $\\nabla_{\\mathbf{b}_1}\\mathcal{L}$ is the column sums of $\\mathbf{G}_1$. Each gradient has the shape of its parameter."
+  - "**Check, then trust.** Nudge each parameter by $\\pm h$ and compare $(\\mathcal{L}_+-\\mathcal{L}_-)/2h$ with `backward`. With $h=10^{-5}$ a correct backward pass agrees to about $10^{-11}$ on random numbers. A mismatch in the first layer only, with a correct second layer, points at the hidden-layer step."
+  - "**Stable by construction.** Subtract the row maximum before the exponential, and compute the loss from the logits with the log-sum-exp form. The naive softmax of $(1000,1001,1002)$ is all `nan`; the stable one gives $(0.0900,0.2447,0.6652)$."
+  - "**Three data sets, three jobs.** Fit the weights on the training set, choose the learning rate and watch for overfitting on the validation set, and report the test set once. The $64\\to32\\to10$ network reaches $97.8\\%$ ($264$ of $270$) on held-out digit images; the $784\\to128\\to10$ network reaches $97.4\\%$ on the $10{,}000$ MNIST test images."
+  - "**Curves and the confusion matrix.** Training loss keeps falling while validation loss flattens: that gap is overfitting. A confusion matrix shows which digits are mixed up, such as $4$ and $9$ on MNIST."
+reviewed: 2026-12-02
+---
+import MlpDigitPad from '../../../../widgets/neural-networks/MlpDigitPad.svelte';
+import MlpLearningCurves from '../../../../widgets/neural-networks/MlpLearningCurves.svelte';
+import MlpDataRunner from '../../../../widgets/neural-networks/MlpDataRunner.svelte';
+
+P4.5 ran a batch through a network. P4.8 ran one number backward through a network. This lesson puts the two together into a program that **learns**, with no framework: just NumPy and about 40 lines. When it works, you will have a network that reads handwritten digits.
+
+Try it first. Draw a digit in the pad below, or load a test image, and watch ten bars show how sure the network is of each answer. This is the network you will build, with weights found by the training code of this lesson.
+
+<Figure caption="Draw a digit with a finger or mouse (or use the arrow keys and Space to fill blocks, or the Test images buttons: the first held-out image of each digit, and the network misreads the 4). The network sees an 8 by 8 image of counts, and answers with ten probabilities. It is trained on 1,257 images; on 270 held-out images it was right 264 times. Your own drawing is not like the training images in several ways, so wrong answers are normal.">
+  <MlpDigitPad client:visible />
+</Figure>
+
+The rest of the lesson builds that network, one piece at a time. The pieces are the same for any size: the pad's network has 64 inputs, 32 hidden neurons and 10 outputs ($64\to32\to10$), and the same code with 784 inputs and 128 hidden neurons ($784\to128\to10$, the network P4.5 counted) trains on the famous MNIST data in a Colab notebook.
+
+## The data, and the three sets
+
+**Digits in the browser.** The in-browser data is the 8 by 8 digit images that scikit-learn bundles. It is a copy of the test part of the UCI data set “Optical Recognition of Handwritten Digits” (created by E. Alpaydin and C. Kaynak, added to the UCI repository in 1998, licensed CC BY 4.0). People wrote digits on forms (the 1,797 images of scikit-learn's copy come from 13 writers); the 32 by 32 black-and-white bitmaps were divided into 4 by 4 blocks, and each block became the **count** of its black pixels, an integer from 0 to 16. That gives 1,797 images of $8\times8=64$ numbers each, about 180 per digit. The lesson page stores them in a 118 KB text file, so no big download is needed.
+
+**MNIST in Colab.** MNIST has 60,000 training and 10,000 test images of $28\times28=784$ grey pixels. Its file is 11.5 MB, too big for the browser under this site's rules, so the full run is in a [Colab notebook](https://colab.research.google.com/github/dpaul06/Learnable/blob/main/notebooks/P4.10-build-an-mlp-from-scratch-numpy.ipynb) ([source on GitHub](https://github.com/dpaul06/Learnable/blob/main/notebooks/P4.10-build-an-mlp-from-scratch-numpy.ipynb)). The notebook downloads the file itself, uses only NumPy to train, and every number quoted from it below comes from running it.
+
+**Scaling.** Pixel counts $0$ to $16$ are divided by $16$, so every input is between $0$ and $1$. Keeping the inputs in a small range keeps the first layer's outputs, and so the gradients, on a sensible scale.
+
+**Three sets** (P3.A4). We shuffle once with a fixed seed and cut: $1{,}257$ images to **train** (set the weights), $270$ to **validate** (choose the learning rate, watch for overfitting) and $270$ to **test** (look at once, at the end). If you choose settings by looking at the test set, its score is no longer an honest estimate for new data.
+
+<MlpDataRunner client:visible title="Step 1: load the data and split it" code={`import numpy as np
+
+lines = open("digits-8x8.txt").read().split()
+y = np.array([int(l[0]) for l in lines])                       # the digit, 0 to 9
+X = np.array([[int(c, 17) for c in l[1:]] for l in lines]) / 16.0   # 64 pixels, 0..16 -> 0..1
+print("images:", X.shape, " labels:", y.shape)
+print("pixel range:", X.min(), "to", X.max())
+
+rng = np.random.default_rng(0)
+idx = rng.permutation(len(y))                  # one fixed shuffle
+tr, va, te = idx[:1257], idx[1257:1527], idx[1527:]
+X_tr, y_tr = X[tr], y[tr]                      # fit the weights
+X_va, y_va = X[va], y[va]                      # choose settings, watch overfitting
+X_te, y_te = X[te], y[te]                      # touch once, at the end
+print("train", len(tr), " validation", len(va), " test", len(te))
+print("test class counts:", np.bincount(y_te))`} expected={`images: (1797, 64)  labels: (1797,)
+pixel range: 0.0 to 1.0
+train 1257  validation 270  test 270
+test class counts: [31 29 39 22 31 21 28 22 18 29]`} />
+
+## The plan: four functions
+
+The whole program is four short pieces.
+
+1. **Parameters.** $\mathbf{W}_1$ of shape $(d_{\text{hidden}},d_{\text{in}})$, $\mathbf{b}_1$, $\mathbf{W}_2$ of shape $(10,d_{\text{hidden}})$ and $\mathbf{b}_2$. The row-per-neuron layout is the one of P4.5, so a layer is `X @ W.T + b`.
+2. **Forward pass.** Compute the logits, and **keep** $\mathbf{X}$, $\mathbf{Z}_1$ and $\mathbf{H}$, the cache that the backward pass needs (P4.5 explained why).
+3. **Backward pass.** Turn the loss into one gradient for every parameter.
+4. **Update loop.** Cut the training data into mini-batches and subtract $\eta$ times each gradient.
+
+## Parameters: small, random, with a seed
+
+If all weights started equal, every neuron of a layer would get the same gradient and stay a copy of the others, so the start must be random. The scale matters too. We draw each weight from a normal distribution with mean 0 and standard deviation $\sqrt{2/d_{\text{in}}}$ (a He-style scale, common with ReLU) and start every bias at 0. The seed makes the run repeat exactly. P4.12 explains why that scale is a good choice; the experiment at the end of this lesson shows what a bad one does.
+
+The counts follow P4.5: a layer has $d_{\text{in}}d_{\text{out}}+d_{\text{out}}$ parameters. For $64\to32\to10$ that is $2{,}048+32+320+10=2{,}410$. For $784\to128\to10$ it is $100{,}480+1{,}290=101{,}770$, the number of P4.5.
+
+## The forward pass, and keeping the numbers stable
+
+The forward pass is the one of P4.5:
+
+$$
+\begin{aligned}
+\mathbf{Z}_1&=\mathbf{X}\mathbf{W}_1^\top+\mathbf{b}_1,\\
+\mathbf{H}&=\max(\mathbf{Z}_1,0),\\
+\mathbf{Z}_2&=\mathbf{H}\mathbf{W}_2^\top+\mathbf{b}_2,\\
+\mathbf{P}&=\mathrm{softmax}(\mathbf{Z}_2),
+\end{aligned}
+$$
+
+and the loss is the average of $-\ln P_{i,y_i}$ over the batch. Two details make it work for real numbers (P1.G2).
+
+**Subtract the row maximum.** $\mathrm{e}^{z}$ overflows for $z$ above about $709$ in 64-bit floating point. Softmax does not change if every score in a row is shifted by the same number, so we subtract the row's largest score first: the largest exponent is then $\mathrm{e}^0=1$.
+
+**Compute the loss from the logits.** If a class has a tiny probability, $P$ can round to exactly $0$ and $-\ln0$ is infinite. The identity $-\ln P_{y}=-z_y+\ln\sum_j\mathrm{e}^{z_j}$ (P1.C11) avoids this: compute the second term with the maximum subtracted, $\ln\sum_j\mathrm{e}^{z_j}=m+\ln\sum_j\mathrm{e}^{z_j-m}$.
+
+<MlpDataRunner client:visible title="Step 2: parameters, forward pass, loss" code={`def init_params(sizes, seed=0, scale=None):
+    """Small random weights, shape (d_out, d_in); zero biases."""
+    rng = np.random.default_rng(seed)
+    params = []
+    for d_in, d_out in zip(sizes[:-1], sizes[1:]):
+        s = np.sqrt(2.0 / d_in) if scale is None else scale     # He-style scale
+        params.append((rng.normal(0.0, s, (d_out, d_in)), np.zeros(d_out)))
+    return params
+
+def forward(X, params):
+    (W1, b1), (W2, b2) = params
+    Z1 = X @ W1.T + b1                  # (N, d_hidden)
+    H = np.maximum(Z1, 0)               # ReLU
+    Z2 = H @ W2.T + b2                  # (N, 10): the logits
+    return Z2, (X, Z1, H)               # keep what the backward pass needs
+
+def softmax(Z):
+    E = np.exp(Z - Z.max(axis=1, keepdims=True))     # subtract the row maximum
+    return E / E.sum(axis=1, keepdims=True)
+
+def cross_entropy(Z, y):
+    """Mean of -log p[y], straight from the logits (log-sum-exp form)."""
+    m = Z.max(axis=1, keepdims=True)
+    logsum = m[:, 0] + np.log(np.exp(Z - m).sum(axis=1))
+    return (logsum - Z[np.arange(len(y)), y]).mean()
+
+def backward(Z2, y, cache, params):
+    X, Z1, H = cache
+    (W1, b1), (W2, b2) = params
+    N = len(y)
+    G2 = softmax(Z2)                    # (N, 10): P
+    G2[np.arange(N), y] -= 1            # P - Y
+    G2 /= N                             # (P - Y) / N
+    dW2 = G2.T @ H                      # (10, N) @ (N, h)   -> (10, h)
+    db2 = G2.sum(axis=0)                # (10,)
+    G1 = np.where(Z1 > 0, G2 @ W2, 0.0)  # (N, 10) @ (10, h) -> (N, h); only active ReLUs pass it on
+    dW1 = G1.T @ X                      # (h, N) @ (N, d_in) -> (h, d_in)
+    db1 = G1.sum(axis=0)                # (h,)
+    return [(dW1, db1), (dW2, db2)]
+
+def accuracy(Z, y):
+    return (Z.argmax(axis=1) == y).mean()
+
+params = init_params([64, 32, 10])
+print("W1", params[0][0].shape, "W2", params[1][0].shape)
+print("parameters:", sum(W.size + b.size for W, b in params))
+Z2, cache = forward(X_tr[:32], params)
+print("logits for 32 images:", Z2.shape)
+print("loss at the start: %.3f (ln 10 = %.3f)" % (cross_entropy(Z2, y_tr[:32]), np.log(10)))`} expected={`W1 (32, 64) W2 (10, 32)
+parameters: 2410
+logits for 32 images: (32, 10)
+loss at the start: 2.422 (ln 10 = 2.303)`} />
+
+Two checks on the output. The parameter count is $2{,}410$. And the loss before any training is about $2.4$: a network that knows nothing gives each of the 10 digits about $0.1$, and $-\ln0.1=\ln10=2.303$. A start far from $2.3$ (say $13$) is a sign that the initial weights are too large.
+
+The cell below shows why the two details matter.
+
+<MlpDataRunner client:visible title="Why subtract the maximum" code={`Z = np.array([[1000.0, 1001.0, 1002.0]])
+with np.errstate(all="ignore"):              # NumPy would print warnings here
+    naive = np.exp(Z) / np.exp(Z).sum(axis=1, keepdims=True)
+print("naive softmax:", naive)
+print("stable softmax:", softmax(Z).round(4))
+
+Z = np.array([[0.0, 800.0]])                  # the true class (0) has a very low score
+p = softmax(Z)
+print("probability of class 0:", p[0, 0])
+with np.errstate(all="ignore"):
+    print("-log of it:", -np.log(p[0, 0]))
+print("from the logits:", cross_entropy(Z, np.array([0])))`} expected={`naive softmax: [[nan nan nan]]
+stable softmax: [[0.09   0.2447 0.6652]]
+probability of class 0: 0.0
+-log of it: inf
+from the logits: 800.0`} />
+
+The naive softmax of $(1000,1001,1002)$ is `nan`, because $\mathrm{e}^{1000}$ overflows to infinity and $\infty/\infty$ is not a number. The stable one gives $(0.0900,0.2447,0.6652)$, the numbers P1.C11 found for the scores $(1,2,3)$, because shifting every score by the same amount changes nothing. In the second example the true class has a score $800$ below the other, so its probability underflows to $0$ and the loss from probabilities is infinite. The loss from the logits is $800$, the true value.
+
+## The backward pass, layer by layer
+
+P4.8 sent one number backward through a graph, and P1.C11 gave the matrix rules for a dense layer. Here they are, in this lesson's layout (examples as rows, $\mathbf{W}$ of shape $(d_{\text{out}},d_{\text{in}})$, $\mathbf{G}=\nabla_{\mathbf{Z}}\mathcal{L}$ with one row per example). We go from the loss backward, and every gradient has the shape of the thing it is the gradient of.
+
+**Start at the logits.** For softmax with cross-entropy, one example has the gradient $\mathbf{p}-\mathbf{y}$ with respect to its logits (P1.C11, P3.A8), where $\mathbf{y}$ is the one-hot target. The loss is the *average* over $N$ examples, so every row is also divided by $N$:
+
+$$
+\mathbf{G}_2=\nabla_{\mathbf{Z}_2}\mathcal{L}=\frac{\mathbf{P}-\mathbf{Y}}{N}\qquad(N,10).
+$$
+
+In code, this is `P` with $1$ subtracted at each example's true class, then divided by $N$.
+
+**Layer 2** ($\mathbf{Z}_2=\mathbf{H}\mathbf{W}_2^\top+\mathbf{b}_2$). With the dense-layer rules of P1.C11, whose input is $\mathbf{H}$:
+
+$$
+\begin{aligned}
+\nabla_{\mathbf{W}_2}\mathcal{L}&=\mathbf{G}_2^\top\mathbf{H},\\
+\nabla_{\mathbf{b}_2}\mathcal{L}&=\text{column sums of }\mathbf{G}_2,\\
+\nabla_{\mathbf{H}}\mathcal{L}&=\mathbf{G}_2\mathbf{W}_2.
+\end{aligned}
+$$
+
+The shapes are $(10,N)(N,h)=(10,h)$ for the first, $(10,)$ for the second and $(N,10)(10,h)=(N,h)$ for the third. Here $h$ is the number of hidden neurons. The bias is shared by all examples, so its gradient is the sum over the rows.
+
+**The ReLU.** An elementwise function passes the gradient through its slope (P1.C11): $1$ where $\mathbf{Z}_1>0$ and $0$ elsewhere (P4.4). So
+
+$$
+\begin{aligned}
+\mathbf{G}_1&=\nabla_{\mathbf{Z}_1}\mathcal{L}\\
+&=(\mathbf{G}_2\mathbf{W}_2)\odot[\mathbf{Z}_1>0],
+\end{aligned}
+$$
+
+which has shape $(N,h)$.
+
+This is why the forward pass kept $\mathbf{Z}_1$: it says which neurons were active. A neuron that was off for an example passes back nothing for that example. At exactly $\mathbf{Z}_1=0$ the ReLU has a corner; the code uses slope $0$ there, a common convention.
+
+**Layer 1** ($\mathbf{Z}_1=\mathbf{X}\mathbf{W}_1^\top+\mathbf{b}_1$). The same rules with input $\mathbf{X}$:
+
+$$
+\begin{aligned}
+\nabla_{\mathbf{W}_1}\mathcal{L}&=\mathbf{G}_1^\top\mathbf{X},\\
+\nabla_{\mathbf{b}_1}\mathcal{L}&=\text{column sums of }\mathbf{G}_1.
+\end{aligned}
+$$
+
+The shapes are $(h,N)(N,d_{\text{in}})=(h,d_{\text{in}})$ and $(h,)$.
+
+We do not need $\nabla_{\mathbf{X}}\mathcal{L}$: the data is not a parameter. A framework skips it the same way. (If layer 1 were not the first layer, we would compute $\mathbf{G}_1\mathbf{W}_1$ and send it on.)
+
+**The shape check.** Every line has the same pattern: the gradient of a parameter is $\mathbf{G}^\top$ times the layer's *input*, and the gradient sent further back is $\mathbf{G}$ times the layer's weights, with no transpose. If you write the line the other way round, the shapes fail to multiply, or the result is a transposed matrix, which is the error to look for.
+
+### Run it on the network of P4.5
+
+The $3\to4\to2$ network of P4.5 has $N=4$ examples and the true classes $y=(0,1,1,1)$; its loss was $0.4526$. Running it backward gives the matrices below. Check one by hand: example 2 was the one the network got wrong (probability $0.8176$ for class 0, but the true class is 1), so its row of $\mathbf{G}_2$ is $(0.8176,\,0.1824-1)/4=(0.2044,-0.2044)$.
+
+<MlpDataRunner client:visible title="Step 3: the backward pass with numbers" code={`# The 3 -> 4 -> 2 network of P4.5, now run backward.
+np.set_printoptions(suppress=True)
+Xs = np.array([[1, 0, -1], [2, 1, 0], [0, 1, 2], [1, 1, 1]], float)
+W1 = np.array([[1, -1, 0], [0, 1, 1], [1, 1, -1], [-1, 0, 1]], float)
+b1 = np.array([0, 1, -1, 0], float)
+W2 = np.array([[1, 0, 1, -1], [-1, 1, 0, 1]], float)
+b2 = np.array([0, 0.5])
+ys = np.array([0, 1, 1, 1])
+tiny = [(W1, b1), (W2, b2)]
+
+Z2, (_, Z1, H) = forward(Xs, tiny)
+print("loss: %.4f" % cross_entropy(Z2, ys))
+G2 = softmax(Z2); G2[np.arange(4), ys] -= 1; G2 /= 4
+print("G2 = (P - Y) / N, shape", G2.shape)
+print(G2.round(4))
+print("dW2 = G2.T @ H, shape", (G2.T @ H).shape)
+print((G2.T @ H).round(4))
+print("db2 = column sums:", G2.sum(axis=0).round(4))
+G1 = np.where(Z1 > 0, G2 @ W2, 0.0)
+print("G1 = (G2 @ W2) where Z1 > 0, shape", G1.shape)
+print(G1.round(4))
+print("dW1 = G1.T @ X, shape", (G1.T @ Xs).shape)
+print((G1.T @ Xs).round(4))
+print("db1:", G1.sum(axis=0).round(4))`} expected={`loss: 0.4526
+G2 = (P - Y) / N, shape (4, 2)
+[[-0.019   0.019 ]
+ [ 0.2044 -0.2044]
+ [ 0.0001 -0.0001]
+ [ 0.0073 -0.0073]]
+dW2 = G2.T @ H, shape (2, 4)
+[[ 0.1854  0.431   0.3898  0.0001]
+ [-0.1854 -0.431  -0.3898 -0.0001]]
+db2 = column sums: [ 0.1928 -0.1928]
+G1 = (G2 @ W2) where Z1 > 0, shape (4, 4)
+[[-0.0379  0.     -0.019   0.    ]
+ [ 0.4088 -0.2044  0.2044  0.    ]
+ [ 0.     -0.0001  0.     -0.0001]
+ [ 0.     -0.0073  0.      0.    ]]
+dW1 = G1.T @ X, shape (4, 3)
+[[ 0.7796  0.4088  0.0379]
+ [-0.4161 -0.2118 -0.0074]
+ [ 0.3898  0.2044  0.019 ]
+ [ 0.     -0.0001 -0.0002]]
+db1: [ 0.3709 -0.2118  0.1854 -0.0001]`} />
+
+Read the output:
+
+- Each row of $\mathbf{G}_2$ adds up to $0$ (the two probabilities add to $1$, and so do the two entries of the target). Example 2, the wrong one, has the largest entries: it pushes hardest.
+- The two rows of $\nabla_{\mathbf{W}_2}\mathcal{L}$ are exact opposites, because every row of $\mathbf{G}_2$ has the form $(a,-a)$ (a softmax with two classes).
+- In $\mathbf{G}_1$ the zeros are neurons that were off for that example, and the $\mathbf{H}$ of P4.5 had zeros in the same places. Example 3 and 4 pass back almost nothing, because the network was already sure of them.
+- The shapes are $(2,4)$, $(2,)$, $(4,4)$, $(4,3)$ and $(4,)$: the shapes of $\mathbf{W}_2$, $\mathbf{b}_2$, $\mathbf{Z}_1$, $\mathbf{W}_1$ and $\mathbf{b}_1$ as in P4.5.
+
+## Check the backward pass
+
+A backward pass is easy to get subtly wrong: a missing transpose that happens to run, a missing $1/N$, a wrong slope. The standard test needs no theory (P1.F3, P1.C11): for one parameter, nudge it up and down by a small $h$, recompute the loss, and divide the difference by $2h$. That **central difference** is an estimate of the same gradient. Do it for every entry of a small random network and compare with `backward`.
+
+<MlpDataRunner client:visible title="Step 4: gradient check" code={`def numeric_grad(f, A, h=1e-5):
+    """Central differences for every entry of A (A is changed and restored in place)."""
+    G = np.zeros(A.shape)
+    for i in np.ndindex(*A.shape):
+        old = A[i]
+        A[i] = old + h; up = f()
+        A[i] = old - h; down = f()
+        A[i] = old
+        G[i] = (up - down) / (2 * h)
+    return G
+
+r = np.random.default_rng(1)                          # a random tiny network: 3 -> 4 -> 2
+Xr = r.normal(size=(5, 3)); yr = r.integers(0, 2, 5)
+net = [(r.normal(size=(4, 3)), r.normal(size=4)), (r.normal(size=(2, 4)), r.normal(size=2))]
+Z, c = forward(Xr, net)
+grads = backward(Z, yr, c, net)
+loss = lambda: cross_entropy(forward(Xr, net)[0], yr)
+for name, A, g in [("W1", net[0][0], grads[0][0]), ("b1", net[0][1], grads[0][1]),
+                   ("W2", net[1][0], grads[1][0]), ("b2", net[1][1], grads[1][1])]:
+    print(name, "largest difference: %.1e" % np.abs(numeric_grad(loss, A) - g).max())`} expected={`W1 largest difference: 8.6e-12
+b1 largest difference: 8.8e-12
+W2 largest difference: 1.4e-11
+b2 largest difference: 6.3e-12`} />
+
+All four differences are around $10^{-11}$. With $h=10^{-5}$, rounding error and the approximation error of the central difference together leave about that much, so a correct backward pass agrees to roughly $10^{-8}$ or better. A difference of $10^{-2}$ or $10^{-1}$ in some entries means a bug. The pattern tells where: if only the first layer's gradients differ and the second layer's are right, the bug is in the hidden-layer step (the transpose, the ReLU, or $\mathbf{W}_2$).
+
+Use a small network and a few examples: the check costs two forward passes per parameter, which is far too slow for a real model. The notebook runs it on 6 random entries of each parameter of the real $784\to128\to10$ network, with differences of about $10^{-11}$ as well.
+
+<GoDeeper title="When a correct backward pass fails the check: the ReLU corner">
+Run the same check on the $3\to4\to2$ network of P4.5, with its whole-number weights. The gradients of $\mathbf{W}_2$ and $\mathbf{b}_2$ agree to about $10^{-11}$, but the gradients of $\mathbf{W}_1$ and $\mathbf{b}_1$ differ by up to $0.0095$. The reason: that network has several $\mathbf{Z}_1$ entries that are exactly $0$ (look at the table in P4.5). At a corner of the ReLU, nudging a weight up or down moves the output on one side only, so the central difference sees a slope of $0.5$ where the code uses $0$. The backward pass is fine; the check is at a point where the function has no derivative. With random real-valued weights, an exact $0$ almost never happens, which is why the check above uses random numbers.
+</GoDeeper>
+
+## Mini-batch SGD
+
+The update rule is gradient descent (P1.F3): $\theta\leftarrow\theta-\eta\,\nabla_\theta\mathcal{L}$ for every parameter. Using all 1,257 training images for every step is wasteful, and using one image is noisy; the middle way (P1.F4) is a **mini-batch**: shuffle the training set, take 32 images, compute the gradient of their mean loss, and update. One pass over all the data is an **epoch**; with 1,257 images and batches of 32 it is 40 updates (39 of 32 images and one of 9). The shuffle is new every epoch.
+
+The learning rate $\eta=0.5$ was chosen by trying a few values on the validation set (batch size 32 is a common default). Small values learn slowly ($\eta=0.01$ reached $92.6\%$ validation accuracy in 30 epochs) and a large one fails ($\eta=3$ stayed at chance level, $8.9\%$).
+
+<MlpDataRunner client:visible title="Step 5: train the network" code={`import time
+def train(params, X, y, lr=0.5, epochs=30, batch=32, seed=1, log=False):
+    rng = np.random.default_rng(seed)
+    params = [(W.copy(), b.copy()) for W, b in params]
+    history = []
+    for epoch in range(1, epochs + 1):
+        order = rng.permutation(len(y))                    # new shuffle every epoch
+        for s in range(0, len(y), batch):
+            i = order[s:s + batch]
+            Z2, cache = forward(X[i], params)
+            grads = backward(Z2, y[i], cache, params)
+            params = [(W - lr * dW, b - lr * db) for (W, b), (dW, db) in zip(params, grads)]
+        Zt, _ = forward(X_tr, params); Zv, _ = forward(X_va, params)
+        history.append((cross_entropy(Zt, y_tr), cross_entropy(Zv, y_va), accuracy(Zt, y_tr), accuracy(Zv, y_va)))
+        if log and epoch in (1, 2, 3, 5, 10, 20, 30):
+            print("epoch %2d  loss %.3f / %.3f  acc %.3f / %.3f" % ((epoch,) + history[-1]))
+    return params, history
+
+print("epoch   loss (train/val)  acc (train/val)")
+t0 = time.time()
+trained, hist = train(init_params([64, 32, 10]), X_tr, y_tr, log=True)
+print("seconds:", round(time.time() - t0, 1))`} expected={`epoch   loss (train/val)  acc (train/val)
+epoch  1  loss 0.693 / 0.643  acc 0.770 / 0.804
+epoch  2  loss 0.374 / 0.303  acc 0.864 / 0.893
+epoch  3  loss 0.499 / 0.514  acc 0.828 / 0.841
+epoch  5  loss 0.107 / 0.128  acc 0.972 / 0.963
+epoch 10  loss 0.066 / 0.113  acc 0.986 / 0.963
+epoch 20  loss 0.032 / 0.065  acc 0.995 / 0.981
+epoch 30  loss 0.013 / 0.067  acc 0.998 / 0.974
+seconds: 0.1`} />
+
+The accuracy climbs from $80\%$ to about $97\%$ in 30 epochs. The loss does not fall smoothly: at epoch 3 it went up, because $\eta=0.5$ is a large step and a mini-batch gradient is only an estimate. The widget below plots every epoch.
+
+## Learning curves and overfitting
+
+Each epoch we measured the loss and accuracy on the training set and on the validation set. Plotting them is the standard way to see how training went.
+
+<Figure caption="Learning curves of the network above, for all 30 epochs. Solid blue line: training set. Dashed pink line: validation set. Switch between loss and accuracy, and move the epoch slider to read the numbers.">
+  <MlpLearningCurves client:visible />
+</Figure>
+
+What to look for:
+
+- **Both losses fall at first.** The network is learning something that works on images it has not trained on.
+- **A gap opens.** By epoch 30 the training loss is $0.013$ and the validation loss is $0.067$: five times larger. The validation loss improved only slowly after epoch 20 ($0.065$ at epoch 20, its lowest value $0.058$ at epoch 27, $0.067$ at epoch 30) while the training loss kept falling. The network is fitting the training images more closely than it fits new ones: this is **overfitting** (P3.A3).
+- **The signs to watch for:** training accuracy near $100\%$ (here $99.8\%$) and validation accuracy lower and flat ($97.4\%$); validation loss flat or rising while training loss falls. The fixes (stop earlier, weight decay, dropout, more data) belong to P4.17. Here the effect is mild.
+
+The validation curves are also noisy: with only 270 validation images, one image changes the accuracy by $0.4$ percentage points, so small differences between epochs mean little.
+
+## The test set, once, and the confusion matrix
+
+Now we use the test set, once. The **confusion matrix** (P3.A9) counts, for each true digit (row), how often each digit was predicted (column). Correct answers are on the diagonal.
+
+<MlpDataRunner client:visible title="Step 6: test accuracy and the confusion matrix" code={`Zte, _ = forward(X_te, trained)
+print("test accuracy: %.4f (%d of %d)" % (accuracy(Zte, y_te), (Zte.argmax(1) == y_te).sum(), len(y_te)))
+conf = np.zeros((10, 10), int)
+np.add.at(conf, (y_te, Zte.argmax(1)), 1)
+print("rows: true digit, columns: predicted")
+for k in range(10):
+    print("%d |" % k + "".join("%3d" % v for v in conf[k]))`} expected={`test accuracy: 0.9778 (264 of 270)
+rows: true digit, columns: predicted
+0 | 31  0  0  0  0  0  0  0  0  0
+1 |  0 28  0  0  1  0  0  0  0  0
+2 |  0  0 39  0  0  0  0  0  0  0
+3 |  0  0  0 22  0  0  0  0  0  0
+4 |  0  0  0  0 29  0  0  2  0  0
+5 |  0  0  0  0  0 21  0  0  0  0
+6 |  0  1  0  0  0  0 26  0  1  0
+7 |  0  0  0  0  0  0  0 22  0  0
+8 |  0  0  0  0  0  0  0  0 18  0
+9 |  0  0  0  0  0  0  0  0  1 28`} />
+
+The network is right on $264$ of $270$ test images, $97.8\%$. The six mistakes are off the diagonal: two $4$s read as $7$, and one each of $1$ read as $4$, $6$ as $1$, $6$ as $8$ and $9$ as $8$. Two cautions about the number. With 270 test images, a difference of one image is $0.4$ points, and the true accuracy on new images could easily be a point or two away from $97.8\%$. And the split is random over images, so the same writers appear in the training, validation and test sets; handwriting from new people could be harder, as the drawing pad shows.
+
+### What the drawing pad does
+
+When you draw in the pad, it follows the data set's own recipe: you draw on a 32 by 32 bitmap, each 4 by 4 block is replaced by its count of black dots (0 to 16), and the 64 counts divided by $16$ go through exactly the forward pass above, with the weights from Step 5 (rounded to four decimals; the pad's own test checks that its answers equal NumPy's). The small grey picture shows the 64 numbers the network gets. Wrong answers are normal, for good reasons: the images were written on forms by 13 people and normalized by a preprocessing program, while your drawing may be off-centre, too thin or too thick, or a different style (a $7$ with a bar, a $1$ with a flag). The network learned the statistics of its training data, not what a digit *is*.
+
+## The same network on MNIST
+
+The code is the same; only the sizes change: `init_params([784, 128, 10])`. In the Colab notebook, the full run is:
+
+- **Data:** $50{,}000$ training images, $10{,}000$ validation images (held out from the 60,000), and the official $10{,}000$ test images.
+- **Learning rate:** the best of $0.03$, $0.1$ and $0.3$ on the validation set after 3 epochs was $0.1$ ($94.9\%$, against $92.4\%$ and $92.3\%$).
+- **Training:** 15 epochs of batches of 64, which is $782$ updates per epoch. Training accuracy reached $99.2\%$, validation accuracy $97.3\%$. The training loss kept falling ($0.035$ at the end) while the validation loss ended at $0.083$: the same overfitting picture.
+- **Test:** $97.4\%$ ($9{,}743$ of $10{,}000$). The most common confusion was a true $4$ read as $9$ ($18$ times), then a true $5$ read as $3$ ($13$ times) and a true $9$ read as $4$ ($11$ times).
+
+A cell at the end of the notebook computes the gradients of the same loss with PyTorch's automatic differentiation and compares them with `backward`: the largest difference over all four gradient arrays is below $10^{-15}$ (a check done in 64-bit floating point on 8 images).
+
+## What a framework does instead
+
+Everything above is what PyTorch does, minus the typing. This block is shown as text (PyTorch does not run in the browser); its output comes from the notebook run:
+
+```python
+import torch
+tp = [torch.tensor(a, dtype=torch.float64, requires_grad=True)
+      for W, b in params for a in (W, b)]
+W1t, b1t, W2t, b2t = tp
+logits = torch.relu(torch.tensor(Xb) @ W1t.T + b1t) @ W2t.T + b2t
+loss = torch.nn.functional.cross_entropy(logits, torch.tensor(yb))
+loss.backward()                 # replaces our whole backward()
+```
+
+```text
+loss: ours 2.652498, torch 2.652498
+W1 largest difference: 2.8e-17
+b1 largest difference: 2.8e-17
+W2 largest difference: 1.1e-16
+b2 largest difference: 5.6e-17
+```
+
+- `loss.backward()` replaces `backward`: autograd (P2.6) records the forward pass as a graph and applies local rules like the ones above (P4.8, P4.9 builds such an engine).
+- `cross_entropy` takes the logits and combines the softmax and the loss in the stable form of this lesson.
+- An optimizer's `step()` replaces the update line, and `nn.Linear` holds $\mathbf{W}$ with shape `(out, in)` and computes `x @ W.T + b` (P2.6, P2.7).
+- What a framework does *not* do for you: choose the learning rate, split the data, notice overfitting, or tell you that your loss is wrong. Those stay your job.
+
+## Try it: three starts
+
+The start of the weights matters. The cell trains the same network for one epoch from three different scales: the He-style scale of this lesson, a tiny $0.01$ and a large $1.0$.
+
+<MlpDataRunner client:visible title="Step 7: the scale of the starting weights" code={`for name, scale in [("He: sqrt(2/d_in)", None), ("tiny: 0.01", 0.01), ("large: 1.0", 1.0)]:
+    start = init_params([64, 32, 10], scale=scale)
+    Z, _ = forward(X_tr, start)
+    _, h = train(start, X_tr, y_tr, epochs=1)
+    print("%-17s start loss %.2f, after 1 epoch: val acc %.3f" % (name, cross_entropy(Z, y_tr), h[-1][3]))`} expected={`He: sqrt(2/d_in)  start loss 2.32, after 1 epoch: val acc 0.804
+tiny: 0.01        start loss 2.30, after 1 epoch: val acc 0.326
+large: 1.0        start loss 13.65, after 1 epoch: val acc 0.741`} />
+
+The He-style start has a loss near $2.3$ and the best validation accuracy after one epoch ($80.4\%$). The tiny start is also near $2.3$ but learns slowly ($32.6\%$), probably because the signals and gradients are very small. The large start has a first loss of $13.65$, since its logits are far too large, and does worse ($74.1\%$) than the He-style start. This is one run each, with one seed: it shows the effect, it does not measure it. P4.12 explains the scale properly.
+
+Other changes to try: edit `lr` or `batch` in Step 5, remove the `/ N` in `backward` and rerun the gradient check (the difference becomes large), or change the hidden size from 32 to 8 or 128.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Training is a factory with two shifts. In the day shift (forward), raw material flows through two machines and a quality inspector compares the product with the order (the loss). In the night shift (backward), the inspector's note travels back through the machines in reverse order. Each machine uses the note and its own record of what it did that day (the cache) to work out how to adjust its settings. Then everyone adjusts a little and the next day begins. The picture breaks at one point: in a factory you could ask each machine to change one setting and see what happens, but backward is the cheaper way to get all the answers from a single note.
+
+</Tab>
+<Tab name="Math">
+
+For layers $\ell=1,\dots,L$ with $\mathbf{H}_0=\mathbf{X}$, $\mathbf{Z}_\ell=\mathbf{H}_{\ell-1}\mathbf{W}_\ell^\top+\mathbf{b}_\ell$ and $\mathbf{H}_\ell=f_\ell(\mathbf{Z}_\ell)$, define $\mathbf{G}_\ell=\nabla_{\mathbf{Z}_\ell}\mathcal{L}$. For the last layer, with softmax and cross-entropy, $\mathbf{G}_L=(\mathbf{P}-\mathbf{Y})/N$. Going backward,
+
+$$
+\begin{aligned}
+\nabla_{\mathbf{W}_\ell}\mathcal{L}&=\mathbf{G}_\ell^\top\mathbf{H}_{\ell-1},\\
+\nabla_{\mathbf{b}_\ell}\mathcal{L}&=\mathbf{G}_\ell^\top\mathbf{1},\\
+\mathbf{G}_{\ell-1}&=(\mathbf{G}_\ell\mathbf{W}_\ell)\odot f_{\ell-1}'(\mathbf{Z}_{\ell-1}),
+\end{aligned}
+$$
+
+where $\mathbf{1}$ is a column of $N$ ones. The same three lines serve every layer, so a network of any depth is a loop over the layers in reverse. The cost of the backward pass is about two matrix products per layer, each as large as the forward one, so it takes about twice the forward arithmetic.
+
+</Tab>
+<Tab name="Code">
+
+All the code is in the cells above, and a Colab notebook has the MNIST version. The whole network is four functions (`init_params`, `forward`, `backward`, `train`) plus `softmax`, `cross_entropy` and `accuracy`. The lines to keep in mind:
+
+```python
+Z1 = X @ W1.T + b1               # layer 1
+H  = np.maximum(Z1, 0)           # ReLU
+Z2 = H @ W2.T + b2               # layer 2: the logits
+
+G2 = (P - Y) / N                 # P: softmax(Z2), Y: one-hot
+dW2, db2 = G2.T @ H, G2.sum(0)
+G1 = np.where(Z1 > 0, G2 @ W2, 0)
+dW1, db1 = G1.T @ X, G1.sum(0)
+```
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that if the gradient check passes, the network will train well. The check only says that `backward` is the gradient of the loss that `forward` computes. A network with a correct gradient can still train badly because of a poor learning rate, a bad initial scale or the wrong loss. Check the gradient first, then look at the learning curves.
+</Misconception>
+
+<Misconception>
+It is tempting to think that the training accuracy tells you how good the network is. It tells you how well the network has fitted the images it was trained on. Here it reaches $99.8\%$ while the validation accuracy stays near $97\%$, and only data the network has not trained on measures what you care about.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'In the $784\\to128\\to10$ network, a batch has $N=64$ images. What is the shape of $\\nabla_{\\mathbf{W}_1}\\mathcal{L}=\\mathbf{G}_1^\\top\\mathbf{X}$?',
+    options: ['$128\\times784$', '$784\\times128$', '$64\\times128$', '$64\\times784$'],
+    answer: 0,
+    explain: '$\\mathbf{G}_1$ is $64\\times128$, so its transpose is $128\\times64$, and $\\mathbf{X}$ is $64\\times784$. The product is $128\\times784$, the shape of $\\mathbf{W}_1$, as a gradient must be. The shape $784\\times128$ would be the weight layout used by Keras, not by this lesson. The shape $64\\times128$ is the shape of $\\mathbf{G}_1$ itself, and $64\\times784$ is the shape of the data.',
+  },
+  {
+    q: 'A gradient check of a hand-written backward pass shows differences of about $10^{-11}$ for $\\mathbf{W}_2$ and $\\mathbf{b}_2$, but differences of about $0.3$ for $\\mathbf{W}_1$ and $\\mathbf{b}_1$ (random weights, random data). Where is the bug most likely?',
+    options: ['In the step that passes the gradient back through $\\mathbf{W}_2$ and the ReLU', 'In the formula $(\\mathbf{P}-\\mathbf{Y})/N$ for the gradient at the logits', 'In the learning rate of the update loop', 'In the softmax, which should not subtract the row maximum'],
+    answer: 0,
+    explain: 'The second layer\'s gradients are right, so $\\mathbf{G}_2$ and the second layer\'s rules are right. Only the gradients that depend on the hidden-layer step are wrong: the product with $\\mathbf{W}_2$ (a missing or extra transpose), or the ReLU slope. A wrong $(\\mathbf{P}-\\mathbf{Y})/N$ would spoil every gradient, including the second layer\'s. The learning rate is not part of the gradient, and the check does not use it. Subtracting the maximum does not change the probabilities.',
+  },
+  {
+    q: 'You try learning rates $0.03$, $0.1$ and $0.3$ and want to pick one. Which score should decide?',
+    options: ['The accuracy on the validation set', 'The accuracy on the test set', 'The loss on the training set', 'The accuracy on the training set'],
+    answer: 0,
+    explain: 'The validation set exists for choosing settings: it is data the weights were not fitted to, so it is a fair comparison. If you pick by the test score, the test score is no longer an honest estimate for new data, because you have used it to choose. The training loss and accuracy always improve with a larger fit and say little about new data.',
+  },
+  {
+    q: 'A softmax is computed as `exp(z) / exp(z).sum()` and gives `nan` for $\\mathbf{z}=(1000,1001,1002)$. Which change fixes it without changing the probabilities?',
+    options: ['Subtract the largest score from every score first', 'Divide every score by $1000$', 'Add $1000$ to every score before the exponential', 'Take the logarithm of the scores first'],
+    answer: 0,
+    explain: 'Subtracting the same number from every score does not change the softmax, and subtracting the largest one makes the biggest exponent $\\mathrm{e}^0=1$, so nothing overflows. Dividing the scores by $1000$ does change the probabilities, because softmax is not unchanged by scaling. Adding $1000$ makes the overflow worse. The logarithm of scores is meaningless for negative scores and is not the softmax.',
+  },
+  {
+    q: 'During training, the training loss keeps falling, but the validation loss stops improving and then wobbles. What does this show?',
+    options: ['Overfitting is starting: the network fits training images better than new ones', 'The backward pass has a bug that only affects the validation images', 'The learning rate has become zero, so the weights no longer change', 'The validation set is too large to give a useful loss'],
+    answer: 0,
+    explain: 'A growing gap between the training and validation losses is the standard sign of overfitting. A bug in the backward pass would show up in the gradient check and would also stop the training loss from falling. A learning rate of zero would stop the training loss falling too. The size of the validation set affects how noisy the curve is, not whether a gap opens.',
+  },
+]} />
+
+## Exercises
+
+1. How many parameters does a $784\to256\to10$ network have? <Answer>The first layer has $784\cdot256+256=200{,}960$ and the second has $256\cdot10+10=2{,}570$, so the total is $203{,}530$.</Answer>
+2. In the output of Step 3, each row of $\mathbf{G}_2$ adds up to $0$. Explain why this must happen for any network with softmax and cross-entropy. <Answer>A row of $\mathbf{P}$ adds up to $1$ (it is a probability distribution) and a row of the one-hot $\mathbf{Y}$ adds up to $1$ too, so the row of $\mathbf{P}-\mathbf{Y}$ adds up to $0$. It matches the fact that adding the same number to every logit changes nothing, so the loss has no slope in that direction.</Answer>
+3. MNIST has $50{,}000$ training images in the notebook and the batch size is 64. How many updates happen in one epoch? <Answer>$50{,}000=781\cdot64+16$, so there are $781$ full batches and one batch of $16$ images: $782$ updates.</Answer>
+4. A friend removes the division by $N$ in `backward`, so `G2 = P - Y`. The network still trains, but the gradient check fails. What is the relation between the two gradients, and what would change in training? <Answer>Every gradient is $N$ times too large (the loss the code differentiates is $N$ times the mean, the sum of the per-example losses). Training behaves as if the learning rate were $N$ times larger, and then the right learning rate depends on the batch size. The gradient check shows a ratio of exactly $N$ between the analytic and numeric gradients, which is the clue.</Answer>
+5. Add a second hidden layer, $64\to32\to16\to10$. Which lines of the backward pass change, and what is the new pattern? <Answer>The gradient at the logits $\mathbf{G}_3=(\mathbf{P}-\mathbf{Y})/N$ is the same, and each layer repeats the three lines of the Math tab, working back from the last: $\nabla_{\mathbf{W}_3}\mathcal{L}=\mathbf{G}_3^\top\mathbf{H}_2$, then $\mathbf{G}_2=(\mathbf{G}_3\mathbf{W}_3)\odot[\mathbf{Z}_2>0]$ and $\nabla_{\mathbf{W}_2}\mathcal{L}=\mathbf{G}_2^\top\mathbf{H}_1$, then $\mathbf{G}_1=(\mathbf{G}_2\mathbf{W}_2)\odot[\mathbf{Z}_1>0]$ and $\nabla_{\mathbf{W}_1}\mathcal{L}=\mathbf{G}_1^\top\mathbf{X}$. The forward pass must also keep the extra layer's $\mathbf{Z}$ and $\mathbf{H}$.</Answer>
+6. The test accuracy of the digit network is $97.8\%$ on $270$ images. How much does it change if the network gets one more image right? <Answer>One image is $1/270=0.37$ percentage points, so $265$ of $270$ would be $98.1\%$. This is why differences below a point or so between two networks on a test set this small mean little.</Answer>
+
+**Next:** P4.11 shows why networks of this kind can approximate almost any function, P4.12 explains the scale of the starting weights, and P4.13 replaces the plain update rule with better optimizers. P4.9 builds an automatic-differentiation engine, which replaces the hand-written `backward` of this lesson.
