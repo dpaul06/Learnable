@@ -54,9 +54,9 @@
     const idx = S.unused.map((i) => i + 1);
     const list = idx.length <= 4 ? `row ${idx.join(', ')}` : `${idx.length} rows`;
     const tail = S.unused.every((v, i) => v === H - S.unused.length + i);
-    return `${S.unused.length} of the ${H} input rows (and the same columns) are never read: ${list}${tail ? ', the last ones' : ''}. Rows are counted from 1.`;
+    return `${S.unused.length} of the ${H} input rows (and the same columns) are never read: ${list}${tail ? ', the last ones' : ', including some inside the image'}. Rows are counted from 1.`;
   });
-  const errorText = $derived(S.valid ? '' : `PyTorch raises a RuntimeError: the dilated kernel (${S.keff} wide) does not fit in the padded input (${G} wide), so the output size would be ${fmtN(S.out)}.`);
+  const errorText = $derived(S.valid ? '' : `PyTorch raises a RuntimeError: the effective kernel (${S.keff} wide) does not fit in the padded input (${G} wide), so the output size would be ${fmtN(S.out)}.`);
   const label = $derived(S.valid
     ? `Input ${H} by ${H} with padding ${p}, kernel ${k}, stride ${s}, dilation ${d}: output ${S.out} by ${S.out}.${S.unused.length ? ' Some input rows are never read.' : ''}`
     : `Input ${H} by ${H} with padding ${p}, kernel ${k}, dilation ${d}: the kernel does not fit, PyTorch raises an error.`);
@@ -164,7 +164,7 @@
 
   {#if S.valid}
     <p class="widget-hint" data-testid="ps-stats">
-      {#if view === 'reads'}A pixel in a corner of the input is read <b>{S.reads[0] * S.reads[0]}</b> time{S.reads[0] * S.reads[0] === 1 ? '' : 's'}, the most-read pixel <b>{S.maxRead}</b> times.{:else}This position reads <b>{k * k}</b> pixels (the taps), spread over a {S.keff}×{S.keff} window.{/if}
+      {#if view === 'reads'}A pixel in a corner of the input is read <b>{S.reads[0] * S.reads[0]}</b> time{S.reads[0] * S.reads[0] === 1 ? '' : 's'}, the most-read pixel <b>{S.maxRead}</b> times.{:else}This position reads <b>{k * k}</b> cells (the taps; some may be padding zeros), spread over a {S.keff}×{S.keff} window.{/if}
       Weights in the kernel: <b>{S.params}</b>, whatever p, s and d are. Multiply-adds for one input and one output channel: {S.out}×{S.out}×{k}×{k} = <b>{S.macs}</b>.
     </p>
   {/if}

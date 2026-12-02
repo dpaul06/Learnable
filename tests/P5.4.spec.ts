@@ -201,3 +201,27 @@ test('P5.4: Lite Mode shows the same diagram (nothing depends on animation)', as
   await expect(t(w, 'ps-tap').first()).toBeVisible();
   expect(await t(w, 'ps-tap').count()).toBe(9);
 });
+
+test('P5.4: interior gaps are found and described (stride with dilation, stride larger than the kernel, two trailing rows)', async ({ page }) => {
+  const w = await open(page);
+  const setAll = (cfg: number[]) => w.evaluate(async (root, c) => {
+    const labels = ['Input size H', 'Kernel size k', 'Padding p', 'Stride s', 'Dilation d'];
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    labels.forEach((l, i) => {
+      const el = [...root.querySelectorAll('.slider')].find((sl) => sl.querySelector('span')!.textContent === l)!.querySelector('input')!;
+      setter.call(el, String(c[i])); el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await new Promise((r) => setTimeout(r, 0));
+  }, cfg);
+  await setAll([9, 3, 0, 2, 2]);
+  expect(JSON.parse((await w.getAttribute('data-reads'))!)).toEqual([1, 0, 2, 0, 3, 0, 2, 0, 1]);
+  expect(await num(w, 'data-unused')).toBe(4);
+  await expect(t(w, 'ps-unused')).toContainText('inside the image');
+  expect(await w.locator('svg[data-testid="ps-input"] line.xmark').count()).toBe(2 * (81 - 25));
+  await setAll([8, 3, 0, 3, 1]);
+  expect(await num(w, 'data-unused')).toBe(2);
+  await expect(t(w, 'ps-unused')).toContainText('the last ones');
+  await setAll([6, 2, 0, 3, 1]);
+  expect(JSON.parse((await w.getAttribute('data-reads'))!)).toEqual([1, 1, 0, 1, 1, 0]);
+  await expect(t(w, 'ps-unused')).toContainText('inside the image');
+});
