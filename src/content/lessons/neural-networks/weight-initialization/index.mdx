@@ -1,0 +1,395 @@
+---
+id: P4.12
+title: Weight initialization
+description: How to choose the starting weights of a neural network. Why all zeros fails, why weights that are too small or too large make signals vanish or explode layer by layer, and how the variance rules of LeCun, Xavier (Glorot), He (Kaiming) and orthogonal initialization keep the scale steady. A widget shows the activations of a 10-layer network for each choice.
+minutes: 40
+difficulty: 2
+prerequisites: [P4.4, P4.5, P1.D4, P1.D3]
+whyItMatters:
+  summary: "A network starts from random weights, and their size decides whether the signal and the gradient stay a usable size through many layers or shrink to nothing or blow up before training has even begun."
+  uses:
+    - text: "Vanishing and exploding gradients are repeated multiplications by too small or too large factors, and the starting scale of the weights sets those factors."
+      lesson: P4.16
+    - text: "Normalization layers re-scale the activations inside the network, which makes training much less sensitive to the starting scale."
+      lesson: P4.19
+    - text: "Residual connections add a path that carries the signal unchanged, which also helps very deep networks start well."
+      lesson: P4.20
+    - text: "Every PyTorch training script starts from some initialization, so you need to know what the default layers do and when to change it."
+      lesson: P2.7
+objectives:
+  - Explain why all-zero (or all-equal) starting weights fail, using the symmetry argument, and why zero biases are fine
+  - Derive $\mathrm{Var}(z)=n_{\text{in}}\,\mathrm{Var}(w)\,\mathbb{E}[x^2]$ from the rules for the variance of a sum, and use it to see why weights that are too small or too large make signals vanish or explode
+  - State and derive the LeCun, Xavier (Glorot) and He (Kaiming) variances, in normal and uniform form, and choose the right one for tanh and ReLU layers
+  - Explain what orthogonal initialization preserves, and what PyTorch's default layers and initialization functions do
+summary:
+  - "If all the weights of a layer start equal, every hidden unit computes the same value and receives the same gradient, so the units stay identical for the whole of training. Random starting weights break the tie. Biases can start at 0, because each unit's incoming weights already differ."
+  - "A unit that sums $n_{\\text{in}}$ independent terms with zero-mean weights has $\\mathrm{Var}(z)=n_{\\text{in}}\\,\\mathrm{Var}(w)\\,\\mathbb{E}[x^2]$. Each layer therefore multiplies the typical size of the signal by about $\\sqrt{n_{\\text{in}}\\mathrm{Var}(w)}$, so a factor even slightly away from 1 shrinks or grows exponentially with depth. The gradient travelling back behaves the same way."
+  - "Keeping the variance steady gives $\\mathrm{Var}(w)=1/n_{\\text{in}}$ (LeCun). ReLU zeroes half of $z$, so $\\mathbb{E}[\\mathrm{ReLU}(z)^2]=\\tfrac12\\mathrm{Var}(z)$ and the rule becomes $2/n_{\\text{in}}$ (He/Kaiming). Xavier/Glorot balances the forward and backward passes with $2/(n_{\\text{in}}+n_{\\text{out}})$ and suits tanh-like activations."
+  - "A uniform distribution on $[-a,a]$ has variance $a^2/3$, so a target variance $v$ needs $a=\\sqrt{3v}$; for Xavier this is $a=\\sqrt{6/(n_{\\text{in}}+n_{\\text{out}})}$. Orthogonal matrices keep lengths exactly, so orthogonal initialization (with a gain for ReLU) keeps the scale of a linear chain."
+  - "PyTorch's nn.Linear draws weights uniformly from $[-1/\\sqrt{n_{\\text{in}}},\\,1/\\sqrt{n_{\\text{in}}}]$, which has variance $1/(3n_{\\text{in}})$, and its biases are not zero. Normalization layers and residual connections make a network less sensitive to the initialization, not immune to it."
+reviewed: 2026-12-02
+---
+import InitActivationHistograms from '../../../../widgets/neural-networks/InitActivationHistograms.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+Before training starts, every weight needs a value. Does the choice matter? Take a network with 10 layers of 64 ReLU units and feed it the same 128 made-up inputs. Draw the weights from a normal distribution with standard deviation $0.01$, and the standard deviation of the last layer's output is $2.5\times10^{-13}$: nothing is left. With standard deviation $1$ it is $2.5\times10^{7}$: the numbers have exploded. With standard deviation $\sqrt{2/64}=0.177$ it is $0.74$, close to the size of the input. Same network, same data, and only the size of the starting weights changed.
+
+This lesson explains why, and gives the rules (named after LeCun, Glorot and Bengio, He and others) that choose a good size from the shape of each layer.
+
+## First idea: start everything at zero?
+
+The loss is smallest when the weights are good, and zero looks like a neutral place to begin. It fails, and the reason is a symmetry.
+
+Take a tiny network: two inputs, two tanh hidden units, one linear output. The input is $\mathbf{x}=(1,2)$ and the target is $y=1$. The loss is $\tfrac12(\hat y-y)^2$ and every hidden unit has bias 0. Give every weight the same value $0.5$:
+
+- Both hidden units see $z=0.5\cdot1+0.5\cdot2=1.5$, so both output $\tanh(1.5)=0.9051$.
+- The output is $\hat y=0.5\cdot0.9051+0.5\cdot0.9051=0.9051$, and the error is $\hat y-y=-0.0949$.
+- The gradient of the loss with respect to each output weight is $-0.0949\times0.9051=-0.0859$: the same for both units.
+- The gradient with respect to the incoming weights is $(-0.0086,\,-0.0171)$ for both units.
+
+With a learning rate of $0.1$, both units move by the same amount: each incoming weight vector becomes $(0.5009,\,0.5017)$ and each output weight $0.5086$. They are still equal, so the next gradients are equal again. By induction, the two units stay identical at every step. Two hidden units behave as one: the layer's width is wasted.
+
+<KeyIdea>
+If two hidden units start with the same incoming and outgoing weights, they get the same gradient at every step and stay identical. Starting weights must differ from unit to unit. Random values break the tie, which is why this is called symmetry breaking.
+</KeyIdea>
+
+All zeros is the extreme case, and it is worse. With every weight 0, the hidden outputs are 0, so the gradient for each output weight (which is the error times the hidden output) is 0. The output weights are 0, so the gradient for each incoming weight (which passes through them) is also 0. In this example only the output bias moves, from 0 to $0.1$ and then $0.19$, while the hidden layer receives no gradient at any step. With tanh or ReLU, a hidden layer that starts at zero does not learn (with sigmoid the hidden outputs start at 0.5, but equal weights still keep the units identical). If instead the two units start with different incoming weights, such as $(0.5,0.5)$ and $(0.3,-0.2)$, their gradients differ: $(-0.054,-0.108)$ and $(-0.296,-0.591)$, and they can specialise.
+
+Running the code in NumPy gives each of these numbers.
+
+## Small random, large random: scale matters
+
+So draw the weights from a random distribution with mean 0. Now the question is how wide. Two guesses come to mind: small, so the first steps are gentle, or large, so the units are different from each other. Both fail in a deep network, and the numbers in the opening paragraph show how.
+
+A layer multiplies the size of the signal by a factor. Pick a standard deviation of $0.01$ for the weights of a layer with $n_{\text{in}}=64$ inputs. A sum of 64 terms, each about $0.01$ times an input of size 1, has a typical size of about $\sqrt{64}\times0.01=0.08$ (the terms partly cancel, so it grows like the square root, not like 64; P1.D8). Each layer shrinks the signal by about $0.08$, and ten layers shrink it by $0.08^{10}\approx10^{-11}$. With standard deviation $1$ the factor per layer is about $8$, and $8^{10}\approx10^{9}$. ReLU also zeroes the negative half, which lowers the factor, so the measured figures in the opening paragraph are a little different ($10^{-13}$ and $10^{7}$), but the exponential pattern is the same.
+
+The backward pass is the same story. The gradient travelling back through a layer is multiplied by $\mathbf{W}^\top$ (P4.8), so it also shrinks or grows by a factor per layer. A signal of size $10^{-13}$ gives gradients too small to change anything, and a signal of size $10^{7}$ gives enormous updates. This is the problem of vanishing and exploding gradients (P4.16), and a bad starting scale causes it from the first step.
+
+This is also the picture of repeated multiplication from P1.B12: applying a matrix over and over scales a vector by powers of its eigenvalues. A deep network does not reuse one matrix, but the lesson is the same: a factor a little below 1 vanishes, a factor a little above 1 explodes, and the factor has to be close to 1.
+
+## The variance rule
+
+How close to 1 and how to get there? The key fact is the rule for the variance of a sum (P1.D4). A single unit computes
+
+$$
+z=\sum_{i=1}^{n_{\text{in}}} w_i x_i ,
+$$
+
+where $n_{\text{in}}$ is the number of inputs to the unit, called its **fan-in** (it is the $d$ of P1.D4). Suppose the weights are drawn independently of each other and of the inputs, all with mean $0$ and the same variance $\mathrm{Var}(w)$. Then:
+
+1. Each term has mean $\mathbb{E}[w_i x_i]=\mathbb{E}[w_i]\,\mathbb{E}[x_i]=0$.
+2. Each term has variance $\mathrm{Var}(w_i x_i)=\mathbb{E}[w_i^2 x_i^2]=\mathbb{E}[w_i^2]\,\mathbb{E}[x_i^2]=\mathrm{Var}(w)\,\mathbb{E}[x^2]$, using $\mathbb{E}[w_i^2]=\mathrm{Var}(w)$ because the mean is 0.
+3. The variance of a sum of independent terms is the sum of the variances, so
+
+$$
+\mathrm{Var}(z)=n_{\text{in}}\;\mathrm{Var}(w)\;\mathbb{E}[x^2].
+$$
+
+If the inputs also have mean 0, then $\mathbb{E}[x^2]=\mathrm{Var}(x)$ and this is the $\mathrm{Var}(z)=n_{\text{in}}\,\mathrm{Var}(w)\,\mathrm{Var}(x)$ of P1.D4. The version with $\mathbb{E}[x^2]$ is the one we need, because ReLU outputs are not centred on 0.
+
+The example from P1.D4 shows the size of the effect. With $n_{\text{in}}=1000$ inputs of variance 1 and weights of variance 1, the output variance is $1000$. With $\mathrm{Var}(w)=1/1000$ it is $1$. A simulation of 20,000 such units gives $995.4$ and $0.992$ (the second code cell below).
+
+### LeCun: keep the variance steady
+
+For a layer whose activation leaves the value alone, such as the identity, the next layer's input is $z$ itself, so $\mathbb{E}[x^2]=\mathrm{Var}(z_{\text{previous}})$. Keeping the variance equal from layer to layer means $n_{\text{in}}\mathrm{Var}(w)=1$:
+
+$$
+\mathrm{Var}(w)=\frac{1}{n_{\text{in}}}.
+$$
+
+This choice is often called **LeCun initialization**, after advice in LeCun and colleagues' *Efficient BackProp* chapter (1998). For $n_{\text{in}}=64$ it is a standard deviation of $0.125$.
+
+### He (Kaiming): ReLU removes half
+
+ReLU sets every negative $z$ to 0. If $z$ is centred on 0 and symmetric, half of its values are negative, so half of the squared values vanish:
+
+$$
+\mathbb{E}\bigl[\mathrm{ReLU}(z)^2\bigr]=\tfrac12\,\mathbb{E}[z^2]=\tfrac12\,\mathrm{Var}(z).
+$$
+
+The simulation agrees: for $z$ with variance 1, $\mathbb{E}[z^2]\approx1.002$ and $\mathbb{E}[\mathrm{ReLU}(z)^2]\approx0.501$. Put this in the rule: $\mathrm{Var}(z_{\text{next}})=n_{\text{in}}\mathrm{Var}(w)\cdot\tfrac12\mathrm{Var}(z)$. For the variance to stay steady, $\tfrac12 n_{\text{in}}\mathrm{Var}(w)=1$, which gives
+
+$$
+\mathrm{Var}(w)=\frac{2}{n_{\text{in}}}.
+$$
+
+This is **He initialization**, also called **Kaiming initialization**, from He, Zhang, Ren and Sun's 2015 paper *Delving Deep into Rectifiers* (ICCV 2015), which treats ReLU-like activations. The LeCun rule is too small by a factor of 2 in variance for ReLU, and the error compounds: every layer loses half the variance, so after 30 ReLU layers of 256 units the second moment of the signal falls to about $2^{-30}\approx10^{-9}$ of the input's in theory, and the first code cell below measures $2\times10^{-9}$.
+
+### Xavier (Glorot): balance forward and backward
+
+The forward pass wants $n_{\text{in}}\mathrm{Var}(w)=1$. The backward pass has its own condition. The gradient at a layer's input is $\mathbf{W}^\top\boldsymbol{\delta}$, and each of its entries sums over the $n_{\text{out}}$ units that the input feeds (the layer's **fan-out**). If the activation has slope near 1, the same argument gives $\mathrm{Var}(\delta_{\text{previous}})=n_{\text{out}}\mathrm{Var}(w)\,\mathrm{Var}(\delta)$, which wants $\mathrm{Var}(w)=1/n_{\text{out}}$. When $n_{\text{in}}\ne n_{\text{out}}$ both cannot hold. Glorot and Bengio (*Understanding the difficulty of training deep feedforward neural networks*, AISTATS 2010) proposed a compromise:
+
+$$
+\mathrm{Var}(w)=\frac{2}{n_{\text{in}}+n_{\text{out}}}.
+$$
+
+This is **Xavier** or **Glorot initialization** (it is $1/n$ with $n$ the average of fan-in and fan-out). It assumes the activation is roughly linear with slope 1 near 0, as tanh is. When $n_{\text{in}}=n_{\text{out}}=n$ it reduces to $1/n$, the same as LeCun's.
+
+### Normal or uniform?
+
+All these rules fix a **variance**. Any distribution with mean 0 and that variance has the same effect on the first-order argument, so each rule comes in a normal and a uniform form. A uniform distribution on $[-a,a]$ has variance $\frac{(2a)^2}{12}=\frac{a^2}{3}$ (P1.D3). To get a target variance $v$ you need $a=\sqrt{3v}$. For Xavier, $v=2/(n_{\text{in}}+n_{\text{out}})$, so
+
+$$
+a=\sqrt{\frac{6}{n_{\text{in}}+n_{\text{out}}}},
+$$
+
+which is the limit Glorot and Bengio wrote down. For He with the uniform form, $a=\sqrt{6/n_{\text{in}}}$.
+
+### Fan-in or fan-out?
+
+Which count to use for a layer with $n_{\text{in}}=256$ inputs and $n_{\text{out}}=64$ outputs? Here are the numbers for that layer:
+
+- LeCun: variance $1/256=0.0039$, standard deviation $0.0625$.
+- Xavier: variance $2/320=0.00625$, standard deviation $0.0791$, uniform limit $a=0.1369$.
+- He, fan-in mode: variance $2/256=0.0078$, standard deviation $0.0884$.
+- He, fan-out mode: variance $2/64=0.0313$, standard deviation $0.1768$.
+
+Fan-in mode keeps the forward signal steady, and fan-out mode keeps the backward gradient steady. PyTorch's `kaiming_normal_` uses fan-in mode unless you pass `mode="fan_out"`. For a layer that is not square the two modes differ, but for the equal widths of the widget below they coincide. In a convolution layer (Part 5) the fan-in also counts the kernel's positions.
+
+## See it: every layer, every rule
+
+The widget runs a stack of 10 layers of 64 units, forward and backward, on 128 made-up Gaussian inputs, with the starting weights drawn from a seeded random generator in your browser. The small histograms show the activations of each layer. The plot shows the standard deviation of the activations (blue) and of the gradient (orange) layer by layer, on a log scale. The backward gradient starts as random $N(0,1)$ numbers at the last layer, a stand-in for the loss, and goes back to layer 1.
+
+<Figure caption="A 10-layer network with 64 units per layer, run forward and backward. Choose an activation (tanh, ReLU, sigmoid) and a way to draw the starting weights. The small histograms show the activations of each layer, and the plot shows the standard deviation of the activations (blue) and of the gradient (orange) per layer on a log scale. Try ReLU with LeCun and then He, tanh with Large and then Xavier, and Orthogonal with gain 1 and then gain √2.">
+  <InitActivationHistograms client:visible />
+</Figure>
+
+What the default seed shows (running the same algorithm in NumPy reproduces every number):
+
+- **All zero.** The activations are 0 in every layer. With tanh or sigmoid the gradient is 0 in all layers but the last, and with ReLU it is 0 everywhere (the ReLU slope at 0 is taken as 0, as in P4.4). The hidden layers do not move.
+- **Small (standard deviation 0.01).** With ReLU, the activations fall from $0.047$ in layer 1 to $2.5\times10^{-13}$ in layer 10. The histograms are a single bar at 0 and the gradient at layer 1 is $4.5\times10^{-12}$. With tanh the activations fall from $0.08$ in layer 1 to $10^{-11}$.
+- **Large (standard deviation 1).** With ReLU the activations rise to $2.5\times10^{7}$ and the gradient has standard deviation $0.68$ at layer 10 but $4.5\times10^{6}$ at layer 1. With tanh the values cannot explode, so they saturate instead: about $73$ percent of the layer-10 activations are beyond $\pm0.99$, where the slope of tanh is almost 0, and the gradient is large and uneven (std $0.26$ at layer 10, growing to $211$ at layer 1).
+- **ReLU with LeCun versus He.** LeCun leaves the activations at $0.023$ in layer 10, because half the variance is lost at every layer. He keeps them at $0.74$, and the gradient at layer 1 is $0.75$ against $0.68$ at layer 10.
+- **tanh with Xavier.** The activations settle near $0.24$ and the gradient at layer 1 is $0.27$ (against $0.94$ at layer 10). They shrink somewhat, because tanh is only linear for small $z$, but they do not collapse. The Xavier (uniform) and LeCun (normal) variances are equal here, because $n_{\text{in}}=n_{\text{out}}=64$, so the two behave alike.
+- **Sigmoid.** Whatever the initialization, the gradient shrinks by a factor of about $0.2$ to $0.3$ per layer (for LeCun, $5.0\times10^{-7}$ at layer 1 against $0.23$ at layer 10). A sigmoid's slope is at most $\tfrac14$, and its output is centred on $0.5$, not on 0, so the zero-mean assumption of the rule does not hold. No choice of weight variance in this list rescues a deep stack of sigmoids; this is part of why other activations replaced them in hidden layers (P4.4).
+- **PyTorch default.** With ReLU the activations fall to about $10^{-4}$ in layer 10, a factor of about $0.4$ per layer. See the section on defaults below.
+- **Orthogonal.** With gain 1 and ReLU the scale matches LeCun's ($0.023$); with gain $\sqrt2$ it gives $0.75$, close to He's $0.74$. With tanh the results are close to those of LeCun and He at the same variance.
+
+These numbers belong to one seed; draw new random weights to see that the pattern stays while the numbers move (the He stack ends between 0.74 and 1.5 over five seeds).
+
+## Orthogonal initialization
+
+The rules above keep the scale correct on average. There is a sharper idea. An orthogonal matrix $\mathbf{Q}$ satisfies $\mathbf{Q}^\top\mathbf{Q}=\mathbf{I}$ and keeps the length of every vector: $\lVert\mathbf{Q}\mathbf{x}\rVert=\lVert\mathbf{x}\rVert$ (P1.B10). A chain of orthogonal layers therefore keeps the length of the signal exactly, forward, and its transpose keeps the length of the gradient backward.
+
+Compare it with a Gaussian matrix of variance $1/n$. Its squared length is preserved only on average. The second code cell uses 64 units and 50 layers: one starting vector ends up with length $0.76$ after the Gaussian chain, and exactly $1$ after the orthogonal chain. Over 1000 random starting vectors the mean of the squared length is $1.01$, but the lengths themselves range widely: the middle 80 percent lie between $0.29$ and $1.58$. The scale is correct on average and unreliable in a single run.
+
+To draw a random orthogonal matrix, generate a Gaussian matrix and take its QR decomposition (an orthogonalisation, as in P1.B11); the Q factor is orthogonal. For a layer that is not square, the rows (or columns) are made orthonormal. Orthogonal initialization for deep networks was analysed by Saxe, McClelland and Ganguli (arXiv, December 2013; ICLR 2014), who studied deep linear networks and found that random orthogonal starting weights let learning time stop depending on depth.
+
+An orthogonal matrix keeps length for a *linear* map. A nonlinear activation changes the scale, so a **gain** $g$ multiplies the matrix to compensate. PyTorch's `calculate_gain` gives $\sqrt2$ for ReLU (the factor that undoes the loss of half the variance), $5/3$ for tanh and $1$ for sigmoid and for no activation. In the widget the two orthogonal choices use gain 1 and gain $\sqrt2$.
+
+## Biases, defaults and the PyTorch functions
+
+**Biases** are usually started at 0. Symmetry is not a problem for biases, because each unit's incoming weights already differ (see the box below).
+
+**PyTorch's `nn.Linear`** draws its weights uniformly from $[-1/\sqrt{n_{\text{in}}},\,1/\sqrt{n_{\text{in}}}]$. The source code calls `kaiming_uniform_` with the argument $a=\sqrt5$, which works out to exactly this range. The variance is $a^2/3=1/(3n_{\text{in}})$, which is one third of the LeCun value. Its biases are drawn from the same range, so they are not zero. With ReLU this default shrinks the signal at every layer (about $0.4$ per layer in the widget); in a shallow network that does no harm, and normalization layers (P4.19) can compensate, but a deep plain ReLU stack is better served by a deliberate choice.
+
+The functions live in `torch.nn.init`. You pick the rule that matches the activation:
+
+- `xavier_uniform_` and `xavier_normal_` for tanh-like layers.
+- `kaiming_uniform_` and `kaiming_normal_` for ReLU-like layers (pass `nonlinearity="relu"`; they use fan-in mode by default).
+- `orthogonal_` for an orthogonal matrix, with `gain=` from `calculate_gain`.
+- `zeros_` for biases.
+
+**Transformers.** Large language models often use a fixed small standard deviation for all the weight matrices, not a fan-in formula. In OpenAI's released GPT-2 code, the attention and feed-forward weight matrices are drawn from a normal distribution with standard deviation $0.02$ and the biases start at 0. For a layer with 768 inputs, $1/\sqrt{768}\approx0.036$ would be the LeCun value, so $0.02$ is smaller. Networks with normalization layers are less sensitive to the exact scale (P4.19), which is part of why a single constant is workable.
+
+### What normalization and residual connections change
+
+A normalization layer re-scales the activations to a fixed size at each layer, so the scale of the forward signal no longer depends on the product of all the earlier factors; P4.19 shows how. A residual connection adds the layer's input to its output, so the signal and the gradient also have a direct path that does not pass through the weights (P4.20). Both make very deep networks much less sensitive to the initial scale. Neither makes initialization irrelevant: the scale still affects the first steps and how large a learning rate is safe.
+
+### Random, seeded and different every run
+
+The starting weights come from a pseudo-random generator. A fixed seed gives the same starting weights and, on the same software and hardware, the same run (P1.G3). A different seed gives a different start and, because the loss of a neural network is not convex (P1.F2), possibly a different final model (the New start button of P4.3 showed this). The button in the widget does the same: it draws new weights, and the pattern stays but the numbers change.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Think of copying a photograph ten times, each time on a photocopier whose contrast is set a little off. If the contrast is a little low, each copy is washed out, and after ten copies the page is blank. If it is a little high, each copy is darker and the page ends up black. Only a setting very close to correct keeps the picture. A layer's weight scale is the photocopier's contrast, and the variance rule is the correct setting. The analogy breaks in one way: a layer has to keep the signal informative (different units doing different things), not just the same size. That is the other job of random values, and the symmetry argument shows what happens without it.
+
+</Tab>
+<Tab name="Math">
+
+For a unit with $n_{\text{in}}$ independent zero-mean weights,
+
+$$
+\mathrm{Var}(z)=n_{\text{in}}\,\mathrm{Var}(w)\,\mathbb{E}[x^2].
+$$
+
+Requiring the variance of $z$ to stay constant from layer to layer gives:
+
+- LeCun (linear activation): $\mathrm{Var}(w)=\dfrac{1}{n_{\text{in}}}$.
+- He (ReLU): $\mathrm{Var}(w)=\dfrac{2}{n_{\text{in}}}$.
+- Xavier (tanh-like): $\mathrm{Var}(w)=\dfrac{2}{n_{\text{in}}+n_{\text{out}}}$.
+
+Uniform form: $\mathrm{Uniform}(-a,a)$ has variance $a^2/3$, so $a=\sqrt{3\,\mathrm{Var}(w)}$. For Xavier, $a=\sqrt{6/(n_{\text{in}}+n_{\text{out}})}$. Per layer, the signal's standard deviation is multiplied by about $\sqrt{n_{\text{in}}\mathrm{Var}(w)}$ for a linear unit and $\sqrt{n_{\text{in}}\mathrm{Var}(w)/2}$ for ReLU; over $L$ layers this is raised to the power $L$.
+
+</Tab>
+<Tab name="Code">
+
+```python
+import torch
+import torch.nn as nn
+
+torch.manual_seed(0)
+layer = nn.Linear(256, 64)     # weight shape (64, 256)
+print("default  std", round(layer.weight.std().item(), 4),
+      " max", round(layer.weight.abs().max().item(), 4))
+
+nn.init.kaiming_normal_(layer.weight, nonlinearity="relu")
+print("He       std", round(layer.weight.std().item(), 4))
+
+nn.init.xavier_uniform_(layer.weight)
+print("Xavier   max", round(layer.weight.abs().max().item(), 4))
+
+nn.init.orthogonal_(layer.weight)   # rows orthonormal
+print("orth     W W^T = I:",
+      torch.allclose(layer.weight @ layer.weight.T,
+                     torch.eye(64), atol=1e-5))
+nn.init.zeros_(layer.bias)
+print("gain tanh", round(nn.init.calculate_gain("tanh"), 4),
+      " relu", round(nn.init.calculate_gain("relu"), 4))
+```
+
+Output from a local run with PyTorch 2.9.1:
+
+```text
+default  std 0.0361  max 0.0625
+He       std 0.0883
+Xavier   max 0.1369
+orth     W W^T = I: True
+gain tanh 1.6667  relu 1.4142
+```
+
+The default maximum $0.0625$ is $1/\sqrt{256}$, as the source code says, and the He standard deviation is close to $\sqrt{2/256}=0.0884$. To apply a rule to a whole model, write a function and use `model.apply(fn)`.
+
+</Tab>
+</Depth>
+
+<GoDeeper title="Where the variance argument is only approximate">
+
+The rule rests on assumptions: the terms of a sum are independent, the weights have mean 0, and the activation is close to linear or to ReLU. In a real network the inputs to a layer are not exactly independent, because they come from the same earlier layers, and the activations of tanh and sigmoid are only roughly linear near 0. The widget shows the effects: with Xavier and tanh the activation scale still drifts down from $0.63$ to $0.24$ across 10 layers, and for sigmoid no rule keeps the gradient steady. A width of 64 is also small, so the measured std fluctuates from layer to layer around its target (the He stack has values between $0.74$ and $1.07$ across its 10 layers). The rules give the right order of magnitude and remove the exponential trend; they are not a guarantee, and training can adapt afterwards.
+
+</GoDeeper>
+
+<GoDeeper title="Why a Gaussian matrix is less reliable than an orthogonal one">
+
+A random Gaussian matrix with variance $1/n$ has singular values spread between 0 and about 2 (P1.B13). It stretches some directions and shrinks others. A single vector passed through many such matrices has a squared length that is right on average but wanders, as the 50-layer simulation showed: lengths from $0.29$ to $1.58$ for the middle 80 percent of starts. An orthogonal matrix has every singular value equal to 1, so no direction is stretched or shrunk and a chain of them keeps lengths exactly. The advantage is clearest for very deep, nearly linear chains.
+
+</GoDeeper>
+
+## Try it in Python
+
+The first cell passes 200 inputs through 30 ReLU layers of 256 units for four weight scales and prints the root-mean-square size of the last layer. The second checks the variance rule and the factor $\tfrac12$ of ReLU. The third compares Gaussian and orthogonal chains.
+
+<CodeRunner client:visible title="Signal size after 30 ReLU layers" code={`
+import numpy as np
+rng = np.random.default_rng(0)
+n, depth = 256, 30
+x0 = rng.normal(size=(200, n))
+rules = {"std 0.01": 0.01, "std 1": 1.0,
+         "LeCun 1/n": (1/n)**0.5, "He 2/n": (2/n)**0.5}
+print("ReLU, 30 layers of 256 units")
+for name, s in rules.items():
+    a = x0
+    for _ in range(depth):
+        W = rng.normal(size=(n, n))*s
+        a = np.maximum(a @ W.T, 0)
+    print(f"{name:10s} rms = {np.sqrt((a**2).mean()):.3g}")
+`} />
+
+Running the cell gives about $6.7\times10^{-29}$ for standard deviation $0.01$, $2.4\times10^{31}$ for standard deviation $1$, $4.5\times10^{-5}$ for LeCun and $1.4$ for He. Only the He rule keeps the signal near the size of the input.
+
+<CodeRunner client:visible title="The variance rule and the half of ReLU" code={`
+import numpy as np
+rng = np.random.default_rng(1)
+d, N = 1000, 20000
+x = rng.normal(size=(N, d))          # Var(x) = 1
+for name, s2 in [("Var(w) = 1", 1.0), ("Var(w) = 1/d", 1/d)]:
+    w = rng.normal(size=(N, d))*np.sqrt(s2)
+    z = (w*x).sum(axis=1)            # N independent neurons
+    print(f"{name:12s}{z.var():9.3f} (theory {d*s2:g})")
+# ReLU keeps only the positive half of z
+z = rng.normal(size=10**6)           # Var(z) = 1
+print("E[z^2]        =", round((z**2).mean(), 3))
+print("E[ReLU(z)^2] =", round((np.maximum(z, 0)**2).mean(), 3))
+`} />
+
+<CodeRunner client:visible title="Gaussian versus orthogonal, 50 layers" code={`
+import numpy as np
+rng = np.random.default_rng(0)
+n, depth = 64, 50
+v = rng.normal(size=n); v /= np.linalg.norm(v)
+g = o = v.copy()
+for _ in range(depth):
+    G = rng.normal(size=(n, n))/np.sqrt(n)   # Var = 1/n
+    Q, _ = np.linalg.qr(rng.normal(size=(n, n)))
+    g = G @ g
+    o = Q @ o
+print("start length        :", 1.0)
+print("Gaussian, 50 layers :", round(np.linalg.norm(g), 3))
+print("orthogonal, 50 layers:", round(np.linalg.norm(o), 6))
+# many random starts: Gaussian lengths vary a lot
+r = []
+for t in range(1000):
+    u = rng.normal(size=n); u /= np.linalg.norm(u)
+    for _ in range(depth):
+        u = rng.normal(size=(n, n))/np.sqrt(n) @ u
+    r.append(np.linalg.norm(u))
+r = np.array(r)
+print("mean of length^2    :", round((r**2).mean(), 2))
+print("middle 80% of length:", np.round(np.percentile(r, [10, 90]), 2))
+`} />
+
+The second cell prints $995.4$ against the theory value $1000$, $0.992$ against $1$, and $1.002$ and $0.501$ for the ReLU check. The third prints the Gaussian length $0.76$ and the orthogonal length $1$, then the mean squared length $1.01$ and the middle 80 percent range $0.29$ to $1.58$.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that because all-zero weights fail, all-zero biases must fail too. They do not. Symmetry breaks when two units have different incoming weights, and random weights already give each unit a different weighted sum. A bias is one number per unit, so there is nothing for it to be identical to. With random weights and biases at 0, the units get different gradients from the first step, and the biases then move away from 0 as training goes on. That is why zero biases are the usual choice, even though PyTorch's default layers draw their biases at random.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'Every weight of a two-unit hidden layer, including the output weights from it, is set to the same nonzero value, and the biases are 0. What happens in training?',
+    options: ['The two units get the same gradient at every step and stay identical', 'The units drift apart after a few steps because of rounding errors', 'Only the output weights learn, and the hidden units stay at their start', 'The units learn different features because the training examples differ'],
+    answer: 0,
+    explain: 'Both units compute the same value and the loss depends on them only through equal contributions, so they receive equal gradients and are updated by equal amounts; by induction they stay identical, and the layer behaves as one unit. Rounding does not separate them in exact arithmetic, the hidden weights do get gradients (they are just equal), and the examples are the same for both units, so they cannot make the two differ.'
+  },
+  {
+    q: 'A unit has 100 inputs with $\\mathbb{E}[x^2]=1$, and its weights are independent with mean 0 and variance $0.01$. What is $\\mathrm{Var}(z)$ for $z=\\sum_i w_ix_i$?',
+    options: ['$1$, because $100\\times0.01\\times1=1$', '$0.01$, because each weight has that variance', '$100$, because there are 100 terms', '$10$, because the sum of 100 terms grows like the square root of 100'],
+    answer: 0,
+    explain: 'The variance of a sum of independent terms is the sum of the variances, so $\\mathrm{Var}(z)=n_{\\text{in}}\\mathrm{Var}(w)\\mathbb{E}[x^2]=100\\times0.01\\times1=1$. The value 0.01 is the variance of one weight, and 100 would need $\\mathrm{Var}(w)=1$. The square-root growth applies to the standard deviation of a sum whose terms have variance 1, which is the case $\\mathrm{Var}(w)=1$, and here the terms are smaller.'
+  },
+  {
+    q: 'He initialization uses $\\mathrm{Var}(w)=2/n_{\\text{in}}$, twice the LeCun value. Why the factor 2 for ReLU layers?',
+    options: ['ReLU zeroes the negative half, so $\\mathbb{E}[\\mathrm{ReLU}(z)^2]=\\frac12\\mathrm{Var}(z)$ and the weights compensate', 'ReLU has a slope of 2 for positive inputs, so the weights must be larger to match it', 'Larger weights break the symmetry between the units better than small weights do', 'ReLU outputs are always positive, so they must be doubled to centre them around zero'],
+    answer: 0,
+    explain: 'Half of the squared values vanish, so the next layer sees half the variance, and doubling $\\mathrm{Var}(w)$ restores it. The ReLU slope is 1, not 2, for positive inputs. Symmetry is broken by any random draw, whatever its size. Positive outputs are the reason $\\mathbb{E}[x^2]$ is used instead of $\\mathrm{Var}(x)$, but the factor is not a centring correction.'
+  },
+  {
+    q: 'A tanh layer has 256 inputs and 64 outputs. What variance does Xavier (Glorot) initialization give its weights?',
+    options: ['$2/(256+64)=0.00625$', '$2/256=0.0078$', '$1/64=0.0156$', '$0.01^2=0.0001$'],
+    answer: 0,
+    explain: 'Xavier uses both counts: $2/(n_{\\text{in}}+n_{\\text{out}})=2/320=0.00625$. The value $2/256$ is the He rule for ReLU, which uses only the fan-in. The value $1/64$ uses the fan-out only, which would keep the backward pass steady but not the forward one. A fixed standard deviation of 0.01 ignores the layer size, which is exactly what the rules are meant to avoid.'
+  },
+  {
+    q: 'What does an orthogonal matrix $\\mathbf{Q}$ preserve, and why does that help as a starting weight matrix for a deep linear chain?',
+    options: ['It keeps every vector\'s length, so the signal size stays the same', 'It makes all the weights equal, so every unit starts the same and learns the same way', 'It sets half of the outputs to zero, as ReLU does, so the scale halves at every layer', 'It keeps only the mean of the signal, so the variance can then be chosen freely at each layer'],
+    answer: 0,
+    explain: 'For orthogonal $\\mathbf{Q}$, $\\lVert\\mathbf{Q}\\mathbf{x}\\rVert=\\lVert\\mathbf{x}\\rVert$, so a product of orthogonal matrices keeps the length of the signal exactly, forward and backward. Its entries are not equal (equal entries would give the symmetry problem), it does not zero any outputs, and it is lengths, not means, that it preserves.'
+  },
+]} />
+
+## Exercises
+
+1. A weight is drawn uniformly from $[-0.5,0.5]$. What is its variance? What limit $a$ gives a variance of $0.01$? <Answer>$a^2/3=0.25/3=0.0833$. For variance $0.01$, $a=\sqrt{3\times0.01}=\sqrt{0.03}=0.173$.</Answer>
+2. A ReLU layer has 512 inputs and 128 outputs. Give the standard deviation for He (fan-in, normal) initialization and the limit for Xavier (uniform) initialization. <Answer>He: $\sqrt{2/512}=\sqrt{0.0039}=0.0625$. Xavier uniform: $a=\sqrt{6/(512+128)}=\sqrt{0.009375}=0.0968$. (For a ReLU layer the He rule is the matching one; Xavier is computed here only to practise the formula.)</Answer>
+3. A linear stack has 100 units per layer and weights with standard deviation $0.05$. By what factor does each layer scale the signal's standard deviation, and what happens after 10 layers? What standard deviation keeps the factor at 1? <Answer>The factor is $\sqrt{n_{\text{in}}\mathrm{Var}(w)}=\sqrt{100\times0.0025}=0.5$, and $0.5^{10}\approx0.00098$, so the signal falls to about a thousandth. A factor of 1 needs $\mathrm{Var}(w)=1/100$, a standard deviation of $0.1$.</Answer>
+4. The inputs to a ReLU layer with $n_{\text{in}}=64$ have $\mathbb{E}[x^2]=0.5$. The weights have variance $2/64$. Compute $\mathrm{Var}(z)$, then $\mathbb{E}[\mathrm{ReLU}(z)^2]$. <Answer>$\mathrm{Var}(z)=64\times\frac{2}{64}\times0.5=1$. Then $\mathbb{E}[\mathrm{ReLU}(z)^2]=\frac12\times1=0.5$, the same as the input's $\mathbb{E}[x^2]$, so the scale is preserved from layer to layer.</Answer>
+5. Take $\mathbf{Q}=\begin{pmatrix}0&-1\\1&0\end{pmatrix}$ (a quarter turn) and $\mathbf{x}=(3,4)$. Find $\mathbf{Q}\mathbf{x}$ and its length. What are $\mathbf{Q}^{50}\mathbf{x}$ and its length? <Answer>$\mathbf{Q}\mathbf{x}=(-4,3)$, with length $\sqrt{16+9}=5$, the same as $\lVert\mathbf{x}\rVert=5$. Four quarter turns give the identity, so $\mathbf{Q}^{50}=\mathbf{Q}^{2}=-\mathbf{I}$ and $\mathbf{Q}^{50}\mathbf{x}=(-3,-4)$, again of length 5.</Answer>
+
+**Next:** P4.13 covers the optimizers that take the steps from this starting point, P4.16 treats vanishing and exploding gradients in depth, and P4.19 and P4.20 show how normalization layers and residual connections make a deep network easier to start.
