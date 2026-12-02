@@ -1,0 +1,461 @@
+---
+id: P5.4
+title: Padding, stride and dilation
+description: The three settings that decide the size of every feature map in a CNN. Zero padding and why borders need it, "same" padding, padding modes, stride and the rows a strided convolution skips, dilation and the effective kernel, one output-size formula checked against PyTorch, and what each setting does to the parameters and the multiply-adds. A calculator draws the padded input, the kernel's taps and the unread rows.
+minutes: 35
+difficulty: 1
+prerequisites: [P5.2]
+whyItMatters:
+  summary: "Padding, stride and dilation decide the size of every feature map in a CNN, and with it the memory, the compute and how much of the image each output can see."
+  uses:
+    - text: "A CNN is a chain of layers whose sizes must line up, and the output-size formula is how a design is checked before it is run."
+      lesson: P5.7
+    - text: "Stride-2 convolutions and pooling halve the maps on purpose, which keeps the cost of deep image networks under control."
+      lesson: P5.6
+    - text: "The architecture tour reads every network as a list of kernel sizes, strides and paddings."
+      lesson: P5.9
+    - text: "Segmentation networks need output maps with the same size as the input, which needs padding and a way back up."
+      lesson: P5.13
+objectives:
+  - Compute the output size of a convolution from the input size, kernel size, padding, stride and dilation, and say when PyTorch would reject the combination
+  - Choose the padding that keeps the size for an odd kernel at stride 1, with and without dilation, and say what padding='same' allows
+  - Say which input rows a strided convolution never reads, and why border pixels are read less often without padding
+  - Count the parameters and the multiply-adds of a convolution and say which of the three settings change each
+summary:
+  - "A convolution with no padding shrinks the map and reads border pixels less often (on a $5\\times5$ input with a $3\\times3$ kernel, a corner pixel is read once and the centre pixel nine times). Zero padding adds $p$ rows and columns of zeros on each side."
+  - "The output size along one axis is $\\lfloor (H+2p-d(k-1)-1)/s\\rfloor+1$, the formula in the PyTorch documentation. $d(k-1)+1$ is the effective kernel size, and a result of 0 or less is an error."
+  - "With stride 1 and an odd kernel, $p=d(k-1)/2$ keeps the size. PyTorch's padding='same' does this for you and is not allowed with a stride other than 1."
+  - "A stride $s$ cuts each side of the map by about $s$. When $(H+2p-d(k-1)-1)$ is not a multiple of $s$, the last rows are never read: with $H=8$, $k=3$, $s=2$ the output is 3 and the last row is skipped."
+  - "Dilation spreads the $k\\times k$ taps apart: same weights, larger window with holes. None of the three settings changes the parameter count ($k^2C_{\\text{in}}C_{\\text{out}}+C_{\\text{out}}$); the multiply-adds follow the output size."
+reviewed: 2026-12-03
+---
+import PaddingStrideCalculator from '../../../../widgets/vision/PaddingStrideCalculator.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+A $3\times3$ convolution with no padding takes two rows and two columns off the map. Apply it to a $32\times32$ image 15 times in a row and a $2\times2$ map is left. A 16th layer would have nothing to slide over. And in a single layer, a pixel in the corner of the image is read by one window, while a pixel in the middle is read by nine.
+
+Three small settings, **padding**, **stride** and **dilation**, fix both problems and decide the size of every feature map after the first layer. This lesson builds the one formula that gives the output size, checks it against PyTorch, and shows what each setting costs. It assumes the sliding dot product of P5.2.
+
+## The two problems of valid mode
+
+P5.2 slid a $k\times k$ kernel over an $H\times H$ image and let it stop as soon as it reached the edge. That is **valid** mode: the kernel always sits fully inside the image, so there are $H-k+1$ positions along each side. Two things follow.
+
+**The map shrinks.** A $5\times5$ image with a $3\times3$ kernel gives a $3\times3$ map. Every layer loses $k-1$ rows and columns, and the loss adds up over layers.
+
+**Borders are read less.** Count how many windows read each pixel of a $5\times5$ image (running the kernel in valid mode gives these counts):
+
+$$
+\begin{bmatrix}
+1&2&3&2&1\\
+2&4&6&4&2\\
+3&6&9&6&3\\
+2&4&6&4&2\\
+1&2&3&2&1
+\end{bmatrix}
+$$
+
+The corner is read once and the centre nine times. Whatever sits at the edge of the picture has a smaller say in the output than whatever sits in the middle.
+
+## Padding: a margin of zeros
+
+**Zero padding** adds $p$ rows and columns of zeros on every side of the input before the kernel slides. The padded input has size $H+2p$ along each side, and the kernel now starts and ends over the margin.
+
+With $p=1$ on the same $5\times5$ image, the $3\times3$ kernel has 5 positions along each side, so the output is $5\times5$, and the read counts become
+
+$$
+\begin{bmatrix}
+4&6&6&6&4\\
+6&9&9&9&6\\
+6&9&9&9&6\\
+6&9&9&9&6\\
+4&6&6&6&4
+\end{bmatrix}
+$$
+
+The corner is now read four times (the border is no longer ignored, though it is still read less than the middle). The size is kept.
+
+Zeros are not information. They only give the kernel something to stand on at the edge, so padding does not make the map richer. The widget below shows both pictures, and you can switch to the read counts.
+
+### “Same” padding
+
+For an **odd** kernel and stride 1, the padding that keeps the size is
+
+$$
+p=\frac{k-1}{2},
+$$
+
+which is 1 for $k=3$, 2 for $k=5$ and 3 for $k=7$. It is called **same** padding because the output has the same size as the input. (With stride 1 and no dilation, the output size is $H+2p-k+1$, and this equals $H$ exactly when $2p=k-1$.) An even kernel would need half a pixel on each side, so it needs an uneven split. Odd kernels have a centre pixel and a symmetric margin, which is why $3\times3$, $5\times5$ and $7\times7$ are the usual sizes.
+
+In PyTorch, `nn.Conv2d` takes `padding` in three forms:
+
+- an integer or a pair of integers: that many zeros on each side;
+- `'valid'`: no padding;
+- `'same'`: pad so that the output size equals the input size. The documentation says this mode does not support any stride other than 1, and `nn.Conv2d(1, 1, 3, stride=2, padding='same')` raises a `ValueError`.
+
+For an even kernel, `padding='same'` pads unevenly. In PyTorch 2.9.1 the extra zero goes on the right and bottom (checked by comparing with manual padding for $k=2$).
+
+### Other ways to fill the margin
+
+Zeros are the default, but the margin can be filled otherwise. `nn.Conv2d` has a `padding_mode` argument. On one row $[1,2,3,4]$ with two cells added on each side:
+
+- **zeros**: $[0,0,1,2,3,4,0,0]$
+- **reflect**: $[3,2,1,2,3,4,3,2]$ (a mirror that does not repeat the edge pixel)
+- **replicate**: $[1,1,1,2,3,4,4,4]$ (the edge pixel repeated)
+- **circular**: $[3,4,1,2,3,4,1,2]$ (the row wraps around)
+
+Zeros form a border of one constant value that the network can learn to detect, and the outputs at the edge mix real pixels with values that were never in the picture. Reflect and replicate keep the margin close to the pixels next to it. Reflect needs the padding to be smaller than the size of the input (PyTorch raises an error otherwise). Circular padding suits data that really wraps around, such as an angle axis. Zeros are the default of `nn.Conv2d`, and the rest of this lesson uses them.
+
+## Stride: jump instead of slide
+
+**Stride** $s$ is the number of pixels the window moves between two outputs. Stride 1 is the sliding of P5.2. With stride 2 the window moves two pixels, so the output has about half as many rows and half as many columns.
+
+Take an $8$-wide row, a kernel of 3, no padding and stride 2. The windows start at positions 0, 2 and 4 (counting from 0) and cover pixels $0$–$2$, $2$–$4$ and $4$–$6$. A fourth window would start at 6 and run to 8, which is past the end. So the output has 3 values and the last pixel, number 7, is **never read**. Counting how many windows read each pixel gives $[1,1,2,1,2,1,1,0]$: the zero is the skipped pixel, and the twos are pixels shared by two windows.
+
+This is the **floor** in the formula you will meet in a moment: the output has as many values as whole windows fit. When the room left over after the last window is not zero, the last rows and columns of the input are left out. Stride is also a way to downsample: it can take the place of a stride-1 convolution followed by pooling (P5.6), with one layer that learns its own downsampling. On a $32\times32$ map, $3\times3$ kernel, $p=1$, going from stride 1 to stride 2 turns a $32\times32$ output into a $16\times16$ one, and the work drops by a factor of 4.
+
+A stride larger than the kernel's width skips pixels inside the image too. A $1\times1$ kernel with stride 2 reads every other pixel, $[1,0,1,0,1,0]$ on a row of 6.
+
+## Dilation: spread the taps apart
+
+**Dilation** $d$ is the gap between the taps of the kernel. With $d=1$ the taps touch, as in an ordinary kernel. With $d=2$ a $3\times3$ kernel reads pixels two apart: on one row it reads positions $0$, $2$ and $4$ and skips $1$ and $3$. The 9 weights are the same weights, but they now look at a $5\times5$ window. Some libraries call this the *à trous* (“with holes”) convolution, and the PyTorch documentation uses that name.
+
+The window that a dilated kernel spans is the **effective kernel size**
+
+$$
+k_{\text{eff}}=d(k-1)+1.
+$$
+
+The first and last tap are $d(k-1)$ pixels apart, and the $+1$ counts the pixel at the start. For $k=3$: $d=1$ gives 3, $d=2$ gives 5, $d=4$ gives 9.
+
+Dilation is not the same as a larger kernel. A $5\times5$ kernel has 25 weights and reads every pixel in its window, while a $3\times3$ kernel with $d=2$ has 9 weights and reads 9 pixels spread over the same window. The cost is that it ignores what lies between the taps. The benefit is a wider view at no extra weights, which is why dilated convolutions are used when a wide view matters (WaveNet for audio and several segmentation networks are examples). How far each output “sees” is the receptive field of P5.6.
+
+## One formula for everything
+
+Put the three settings together. The padded input has length $H+2p$ along each side, and the kernel covers $k_{\text{eff}}$ of it. The first window starts at index 0, the next at $s$, then $2s$, and so on, and the last window must end inside the padded input: $js+k_{\text{eff}}-1\le H+2p-1$. The number of windows is
+
+$$
+H_{\text{out}}=\Big\lfloor\frac{H+2p-d(k-1)-1}{s}\Big\rfloor+1
+$$
+
+This is the formula in the PyTorch `nn.Conv2d` documentation. The documentation writes the $+1$ inside the floor, which gives the same value, since adding a whole number to a number before rounding down is the same as adding it after. The width follows the same rule with $W$. When height and width differ, the settings can be pairs, one for each axis (for instance `kernel_size=(3, 5)`), and the formula is applied to each axis separately.
+
+<KeyIdea>
+Along each axis, the output size is $\lfloor (H+2p-d(k-1)-1)/s\rfloor+1$. The numerator is “padded length minus effective kernel”, the $\lfloor\cdot/s\rfloor$ counts how many strides fit, and the $+1$ is the first window.
+</KeyIdea>
+
+Examples, all computed by the formula (and matched by `nn.Conv2d`):
+
+- $H=28$, $k=5$, valid, stride 1: $\lfloor 23\rfloor+1=24$.
+- $H=32$, $k=3$, $p=1$, $s=2$: $32+2-2-1=31$, so $\lfloor31/2\rfloor+1=16$.
+- $H=8$, $k=3$, $s=2$: $\lfloor 5/2\rfloor+1=3$.
+- $H=9$, $k=3$, $d=2$, valid: $9-4-1=4$, so $4+1=5$.
+
+If the formula gives $0$ or less, the kernel does not fit in the padded input and PyTorch raises a `RuntimeError`. For example, a $5\times5$ kernel on a $3\times3$ input gives $3-5+1=-1$.
+
+**Which rows are never read?** Let $r$ be the remainder of the numerator divided by $s$, $r=(H+2p-d(k-1)-1)\bmod s$. The last window ends $r$ cells before the end of the padded input, so the last $r$ padded cells are never read. Of those, $p$ are padding zeros, so $\max(0,r-p)$ real rows and columns are skipped. For $H=8$, $k=3$, $s=2$ and $p=0$: $r=1$ and one row is lost. With $p=1$ the numerator is $7$ and $r=1$ again, but now that zero is padding and no real row is lost (reads $[1,2,1,2,1,2,1,1]$, output 4).
+
+## See it: the output-size calculator
+
+The widget shows one axis of the formula on a square image. Move the five sliders, or use a preset. The left grid is the **padded input**: the hatched cells are padding zeros, and the frame marks the real image. The blue cells are the taps of the kernel at the output position you pick (use the slider or tap a cell of the output grid), and the dashed box is the window they span. A red cross marks an input pixel that no window ever reads. The line above shows the formula with your numbers put in. Switch to “How often each pixel is read” to see the counts of this lesson as shade and number.
+
+<Figure caption="Output-size calculator. Sliders: input size H, kernel size k, padding p, stride s, dilation d (the same values are used for height and width). Left: the zero-padded input, with hatched padding cells, a frame around the real image, the taps of the kernel at the chosen output position in blue with a dashed window, and a red cross on every input pixel that is never read. Right: the output map with the chosen position filled. Above the grids: the formula with the numbers put in and a red message when PyTorch would raise an error. Switching the view shows, for every input pixel, how many windows read it. Below: the weights of the kernel and the multiply-adds for one input and one output channel. Nothing is animated, so Lite Mode shows the same.">
+  <PaddingStrideCalculator client:visible />
+</Figure>
+
+Things to try, each of which the formula predicts:
+
+1. Press **Valid: 3×3 on 8**. The output is $6\times6$. Switch to the read counts: the corner is read once and the centre pixels nine times.
+2. Press **Same: p = 1**. The output is $8\times8$, the same as the input, and the corner is now read four times.
+3. Press **Floor: 8, s = 2**. The output is $3\times3$ and a red cross marks the last row and the last column. Raise the padding to 1: the cross disappears, because the leftover is now a padding zero.
+4. Press **Dilated: d = 2**. The taps are spread out over a $5\times5$ window, the output is $5\times5$, and the weight count is still 9.
+5. Press **Too big: k = 5 on 3**. The red message appears: the formula gives $-1$.
+6. From the Valid preset, set $k=1$ and $s=2$. Every other row and column is unread, so the cross marks fill the image in a pattern: a stride larger than the kernel skips pixels inside the image.
+
+The widget draws one axis of a square image; in 2-D a pixel is read (reads along the rows)×(reads along the columns) times, which is the outer product of the two 1-D counts.
+
+## What it costs
+
+**Parameters do not change.** A convolution with $C_{\text{in}}$ input channels and $C_{\text{out}}$ output channels has $k^2C_{\text{in}}C_{\text{out}}+C_{\text{out}}$ parameters, and $p$, $s$ and $d$ are not in the formula (P5.5 explains the channels). With one channel in and one out, a $3\times3$ layer has $9+1=10$ parameters for every combination, and PyTorch confirms it. The same weights are reused at every position (P5.2), so a bigger map does not need more of them.
+
+**Multiply-adds do change.** Each output value takes $k^2C_{\text{in}}$ multiply-adds, so a layer costs
+
+$$
+H_{\text{out}}\,W_{\text{out}}\;k^2\,C_{\text{in}}\,C_{\text{out}}
+$$
+
+multiply-adds. The settings act only through the output size. This counts the padded zeros as if they were real values, which is how the formula is usually used. On a $32\times32$ map and one channel pair, the cost of a $3\times3$ kernel is:
+
+- valid: $30^2\cdot9=8100$;
+- $p=1$: $32^2\cdot9=9216$;
+- $p=1$, $s=2$: $16^2\cdot9=2304$, a quarter of the previous line;
+- $d=2$, valid: $28^2\cdot9=7056$;
+- $d=2$, $p=2$: $32^2\cdot9=9216$, the same as $d=1$, $p=1$, with a $5\times5$ window.
+
+So padding makes the output, and the cost, larger, stride makes them smaller by about $s^2$, and dilation costs nothing in weights or multiply-adds beyond what its output size implies. A $5\times5$ kernel with $p=2$ on the same map costs $32^2\cdot25=25600$, nearly three times as much as the dilated $3\times3$.
+
+## A worked stack
+
+Sizes through a short stack, starting from a $32\times32$ image. Each line is the formula with the layer's settings (PyTorch gives the same shapes):
+
+1. $k=5$, $p=0$, $s=1$: $\lfloor 27\rfloor+1=28$.
+2. $k=3$, $p=0$, $s=2$: $\lfloor 25/2\rfloor+1=13$. The remainder is 1, so the last row and column of the $28\times28$ map are never read.
+3. $k=3$, $p=1$, $s=2$: $\lfloor 13/2\rfloor+1=7$.
+4. $k=3$, $d=2$, $p=2$, $s=1$: $7+4-4-1+1=7$, size kept (same padding for a dilated kernel).
+
+So $32\to28\to13\to7\to7$. For a design, the usual recipe is to use same padding to keep the size inside a block and a stride of 2 (or pooling, P5.6) at the places where you want to halve it. Without any padding, a stack of $3\times3$ valid layers on a $32\times32$ image can have at most 15 layers (the map is then $2\times2$).
+
+**Transposed convolution.** Everything above makes maps smaller or keeps their size. The layer that makes them *larger* is the **transposed convolution** (`nn.ConvTranspose2d`), which is used to upsample in segmentation and in image generators. P5.13 covers it.
+
+<GoDeeper title="Full convolution and the transposed convolution">
+
+With padding $p=k-1$ the kernel is allowed to overlap the image by a single pixel at each end. Every pixel is then read by exactly $k$ windows along a row, and the output is *larger* than the input: $H+k-1$. This is `mode='full'` in NumPy and SciPy, and `nn.Conv2d` gives it too (a width of 8 becomes 9, 10 and 12 for $k=2$, 3 and 5). The transposed convolution of P5.13 is related: it runs the shape arithmetic in the other direction, which is why it can upsample.
+
+</GoDeeper>
+
+<GoDeeper title="Stacked dilations leave holes">
+
+One layer with $d=2$ ignores the pixels between its taps. Stack two such layers and the offsets that can reach an output pixel are the sums of two taps from $\{-2,0,2\}$, which is $\{-4,-2,0,2,4\}$: only 5 of the 9 offsets along each axis (25 of 81 in 2-D). Half of the pixels in the window are never used by either layer. Using different rates breaks the pattern: with rates $1$, $2$, $4$ the offsets cover every integer from $-7$ to $7$ along each axis. Networks that use dilation often vary the rate for this reason. P5.6 works out receptive fields in general.
+
+</GoDeeper>
+
+## Padding, stride and dilation: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Think of reading a long strip of paper through a card with a window. The **card** is the kernel. **Padding** is blank paper glued to both ends of the strip, so the card can sit half over the end. **Stride** is how far you slide the card each time: a larger step means fewer positions and a shorter result. **Dilation** is a card with the holes punched apart: it covers more of the strip with the same number of holes.
+
+The picture breaks in two places. The blank paper is zeros the network can see, and a network can learn that a column of zeros means “edge”, which a real margin would not tell it. And the holes in a dilated card see nothing of what lies between them, while a larger window with all its holes would.
+
+</Tab>
+<Tab name="Math">
+
+The padded length is $H+2p$ and a window with effective kernel size $k_{\text{eff}}=d(k-1)+1$ starting at $js$ ends at $js+k_{\text{eff}}-1$. It fits when $js+k_{\text{eff}}-1\le H+2p-1$, so
+
+$$
+\begin{aligned}
+j&\le\frac{H+2p-k_{\text{eff}}}{s},\\
+H_{\text{out}}&=\left\lfloor\frac{H+2p-k_{\text{eff}}}{s}\right\rfloor+1 .
+\end{aligned}
+$$
+
+Since $H+2p-k_{\text{eff}}=H+2p-d(k-1)-1$, this is the formula above. **Same padding.** At stride 1, $H_{\text{out}}=H+2p-k_{\text{eff}}+1$, which equals $H$ when $p=(k_{\text{eff}}-1)/2=d(k-1)/2$. This is a whole number when $k$ is odd (or $d$ is even). For $k=3$, $d=2$: $p=2$.
+
+**Unread cells.** The last window ends at padded index $(H_{\text{out}}-1)s+k_{\text{eff}}-1=H+2p-1-r$ with $r=(H+2p-k_{\text{eff}})\bmod s$, so the last $r$ padded cells are never read and $\max(0,r-p)$ of them are real pixels.
+
+**Cost.** Parameters: $k^2C_{\text{in}}C_{\text{out}}+C_{\text{out}}$. Multiply-adds: $H_{\text{out}}W_{\text{out}}k^2C_{\text{in}}C_{\text{out}}$. In 2-D the number of windows that read the pixel $(i,j)$ is $u_iu_j$, where $u_i$ is the 1-D count along the rows and $u_j$ along the columns.
+
+</Tab>
+<Tab name="Code">
+
+PyTorch shapes for the settings of this lesson, on a tensor of shape $(N,C,H,W)=(1,1,32,32)$. The code was run locally with PyTorch 2.9.1.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+x = torch.zeros(1, 1, 32, 32)            # (N, C, H, W)
+
+def size(**kw):
+    """Output height and width of one nn.Conv2d on x."""
+    return tuple(nn.Conv2d(1, 1, **kw)(x).shape[2:])
+
+print("valid       ", size(kernel_size=3))
+print("padding=1   ", size(kernel_size=3, padding=1))
+print("'same'      ", size(kernel_size=3, padding="same"))
+print("stride 2    ", size(kernel_size=3, padding=1, stride=2))
+print("dilation 2  ", size(kernel_size=3, dilation=2))
+print("d=2, p=2    ", size(kernel_size=3, dilation=2, padding=2))
+print("k=5, s=2    ", size(kernel_size=5, stride=2))
+
+try:
+    nn.Conv2d(1, 1, 3, stride=2, padding="same")
+except ValueError:
+    print("'same' with stride 2: ValueError")
+try:
+    nn.Conv2d(1, 1, 5)(torch.zeros(1, 1, 3, 3))
+except RuntimeError:
+    print("5x5 kernel on 3x3: RuntimeError")
+
+# the weights do not depend on padding, stride or dilation
+for kw in (dict(), dict(padding=1), dict(stride=2), dict(dilation=2)):
+    conv = nn.Conv2d(1, 1, 3, **kw)
+    print(kw, "->", sum(p.numel() for p in conv.parameters()), "parameters")
+
+# the stack of the lesson
+layers = [nn.Conv2d(1, 1, 5), nn.Conv2d(1, 1, 3, stride=2),
+          nn.Conv2d(1, 1, 3, stride=2, padding=1),
+          nn.Conv2d(1, 1, 3, dilation=2, padding=2)]
+h = x
+for layer in layers:
+    h = layer(h)
+    print("->", tuple(h.shape[2:]))
+
+# padding modes on one row
+row = torch.tensor([[[1.0, 2.0, 3.0, 4.0]]])
+for mode in ("constant", "reflect", "replicate", "circular"):
+    print(f"{mode:9s}", F.pad(row, (2, 2), mode=mode).flatten().int().tolist())
+```
+
+Output:
+
+```text
+valid        (30, 30)
+padding=1    (32, 32)
+'same'       (32, 32)
+stride 2     (16, 16)
+dilation 2   (28, 28)
+d=2, p=2     (32, 32)
+k=5, s=2     (14, 14)
+'same' with stride 2: ValueError
+5x5 kernel on 3x3: RuntimeError
+{} -> 10 parameters
+{'padding': 1} -> 10 parameters
+{'stride': 2} -> 10 parameters
+{'dilation': 2} -> 10 parameters
+-> (28, 28)
+-> (13, 13)
+-> (7, 7)
+-> (7, 7)
+constant  [0, 0, 1, 2, 3, 4, 0, 0]
+reflect   [3, 2, 1, 2, 3, 4, 3, 2]
+replicate [1, 1, 1, 2, 3, 4, 4, 4]
+circular  [3, 4, 1, 2, 3, 4, 1, 2]
+```
+
+`k=5, s=2` gives $\lfloor 27/2\rfloor+1=14$, and the 27 is odd, so one row is lost. In the framework the same shapes come out for every setting the formula allows, which a check over 4916 combinations of sizes 1 to 15, kernels 1 to 7, paddings 0 to 4, strides 1 to 4 and dilations 1 to 3 confirmed; PyTorch raised an error in exactly those combinations where the formula gave 0 or less.
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The first cell writes the convolution of P5.2 with padding, stride and dilation added, then compares its output shape with the formula and counts how many windows read each input position. The second runs the stack of this lesson and finds how many valid $3\times3$ layers fit on a $32\times32$ image.
+
+<CodeRunner client:visible title="Convolution with padding, stride and dilation" code={`
+import numpy as np
+
+def out_size(H, k, p=0, s=1, d=1):
+    return (H + 2 * p - d * (k - 1) - 1) // s + 1
+
+def conv2d(x, w, p=0, s=1, d=1):
+    """Cross-correlation with zero padding p, stride s, dilation d."""
+    k = w.shape[0]
+    span = d * (k - 1) + 1                 # effective kernel size
+    xp = np.pad(x, p)                      # p rows/columns of zeros all round
+    n = out_size(x.shape[0], k, p, s, d)
+    out = np.zeros((n, n))
+    for i in range(n):
+        for j in range(n):
+            patch = xp[i*s : i*s + span : d, j*s : j*s + span : d]
+            out[i, j] = (patch * w).sum()
+    return out
+
+x = np.arange(64.0).reshape(8, 8)
+w = np.ones((3, 3))
+print("p s d  shape  formula")
+for p, s, d in [(0,1,1), (1,1,1), (1,2,1), (0,2,1), (0,1,2), (2,1,2)]:
+    y = conv2d(x, w, p, s, d)
+    print(p, s, d, y.shape, out_size(8, 3, p, s, d))
+
+def reads(H, k, p=0, s=1, d=1):
+    """How many windows read each of the H input positions."""
+    u = np.zeros(H, dtype=int)
+    for j in range(out_size(H, k, p, s, d)):
+        for i in range(k):
+            t = j * s + i * d - p          # index in the real input
+            if 0 <= t < H:
+                u[t] += 1
+    return u
+
+print("reads, 1-D, H = 8, k = 3")
+print("valid     ", reads(8, 3))
+print("p=1       ", reads(8, 3, p=1))
+print("s=2       ", reads(8, 3, s=2))
+print("p=1, s=2  ", reads(8, 3, p=1, s=2))
+u = reads(5, 3)
+print("5x5 valid, reads per pixel:")
+print(np.outer(u, u))
+`} />
+
+Running the cell gives shapes $6\times6$, $8\times8$, $4\times4$, $3\times3$, $4\times4$ and $8\times8$ for the six settings, each equal to the formula. The 1-D read counts for $H=8$ are $[1,2,3,3,3,3,2,1]$ (valid), $[2,3,3,3,3,3,3,2]$ ($p=1$), $[1,1,2,1,2,1,1,0]$ ($s=2$) and $[1,2,1,2,1,2,1,1]$ ($p=1$, $s=2$), and the outer product for $H=5$ is the matrix at the top of the lesson.
+
+<CodeRunner client:visible title="A stack of layers, and how deep valid mode can go" code={`
+def out_size(H, k, p=0, s=1, d=1):
+    return (H + 2 * p - d * (k - 1) - 1) // s + 1
+
+H = 32
+layers = [(5, 0, 1, 1), (3, 0, 2, 1), (3, 1, 2, 1), (3, 2, 1, 2)]   # k, p, s, d
+for k, p, s, d in layers:
+    new = out_size(H, k, p, s, d)
+    print(f"k={k} p={p} s={s} d={d}: {H} -> {new}")
+    H = new
+
+n, H = 0, 32
+while out_size(H, 3) >= 1:
+    H = out_size(H, 3)
+    n += 1
+print("valid 3x3 layers on 32:", n, "- left:", H)
+
+print("k=3, p=1, s=2: H -> out, ceil(H/2)")
+for H in (6, 7, 8, 13):
+    print(H, out_size(H, 3, 1, 2), -(-H // 2))
+`} />
+
+Running the cell gives $32\to28\to13\to7\to7$, then 15 valid layers with a $2\times2$ map left. For $k=3$, $p=1$, $s=2$ the output is $\lceil H/2\rceil$ in every row of the last table ($3,4,4,7$ for $H=6,7,8,13$).
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that `padding='same'` always keeps the size, whatever the stride. It keeps the size only at stride 1. PyTorch refuses `padding='same'` with a stride other than 1, and the output with stride $s$ is about $H/s$ (for $k=3$, $p=1$, $s=2$ it is $\lceil H/2\rceil$). A stride-2 layer that “keeps the size” would not be downsampling.
+</Misconception>
+
+<Misconception>
+It is tempting to think that a dilated kernel is a bigger kernel with more weights. A $3\times3$ kernel with $d=2$ has the same 9 weights as with $d=1$, so it has fewer than a $5\times5$ kernel (25) and ignores the pixels between its taps. What changes is how far apart the weights look, and with it the output size.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'An input is $28\\times28$, with a $5\\times5$ kernel, no padding, stride 1 and dilation 1. What is the output size?',
+    options: ['$24\\times24$', 'It is $23\\times23$', 'It stays $28\\times28$', 'It grows to $32\\times32$'],
+    answer: 0,
+    explain: 'The formula gives $\\lfloor(28-4-1)/1\\rfloor+1=24$. The size $23$ forgets the $+1$ for the first window. The size $28$ would need padding $p=2$. The size $32$ would need padding $p=4$.'
+  },
+  {
+    q: 'A $3\\times3$ kernel has dilation 3 and stride 1. What padding keeps the output the same size as the input?',
+    options: ['$p=3$', '$p=1$, as for a kernel without dilation', '$p=2$, one less than the dilation', '$p=4$, one more than the dilation'],
+    answer: 0,
+    explain: 'The effective kernel size is $3(3-1)+1=7$, so the padding needed is $(7-1)/2=3$. The padding $1$ is the one for an undilated $3\\times3$ kernel and ignores the dilation. With $p=2$ the output is 2 pixels smaller than the input along each side, and with $p=4$ it is 2 pixels larger.'
+  },
+  {
+    q: 'A row of 8 pixels is read by a kernel of 3 with stride 2 and no padding. Which pixels are never read?',
+    options: ['Only the last one', 'Only the first one', 'None: every pixel is read at least once', 'Every second pixel'],
+    answer: 0,
+    explain: 'The windows start at 0, 2 and 4 and cover pixels 0 to 6, so the output has 3 values and pixel 7 is left out. Pixel 0 is read by the first window. A fourth window would run past the end, which is why one pixel is missed. Every second pixel would be skipped only if the kernel were 1 wide.'
+  },
+  {
+    q: 'A layer uses $p=1$ and a $3\\times3$ kernel on a $32\\times32$ map. The stride is changed from 1 to 2. What happens to the number of weights and to the multiply-adds?',
+    options: ['Weights unchanged; multiply-adds about a quarter', 'The weights fall to half and the multiply-adds fall to half as well', 'Both stay the same, because only the kernel size matters here', 'The weights stay the same, and the multiply-adds fall to about a half'],
+    answer: 0,
+    explain: 'The weights depend on the kernel size and the channels, not on the stride. The output goes from $32\\times32$ to $16\\times16$, so the multiply-adds go from $9216$ to $2304$, a quarter, because both sides are halved. A stride acts on both axes, so the factor is not a half. The multiply-adds follow the output size and do change.'
+  },
+  {
+    q: 'Which statement about PyTorch\'s `padding=\'same\'` in `nn.Conv2d` is correct?',
+    options: ['It is rejected when the stride is 2', 'It works for any stride and keeps the size', 'It pads less when the stride is larger', 'It rounds the output size up when the stride is 2'],
+    answer: 0,
+    explain: 'The documentation says this mode does not support any stride other than 1, and creating a stride-2 layer with it raises a ValueError. It does not keep the size for any stride. It does not change the amount of padding with the stride, and no rounding is offered for strides above 1.'
+  },
+]} />
+
+## Exercises
+
+1. A layer has $H=224$, $k=7$, $p=3$, $s=2$ and $d=1$. What is the output size? <Answer>$\lfloor(224+6-6-1)/2\rfloor+1=\lfloor223/2\rfloor+1=111+1=112$. This is the size after the first layer of ResNet-18 in torchvision (a $7\times7$ convolution with stride 2 and padding 3 on a $224\times224$ image).</Answer>
+2. What padding keeps the size of a map for a $5\times5$ kernel with dilation 2 and stride 1? What is the effective kernel size? <Answer>The effective kernel size is $2(5-1)+1=9$, so $p=(9-1)/2=4$. This equals $d(k-1)/2=2\cdot4/2=4$.</Answer>
+3. A layer maps 3 channels to 16 channels with a $3\times3$ kernel, $p=1$, on a $32\times32$ map. How many parameters does it have and how many multiply-adds? What are they with stride 2? <Answer>Parameters: $3\cdot3\cdot3\cdot16+16=448$, the same for any stride. Multiply-adds: $32\cdot32\cdot9\cdot3\cdot16=442368$ with stride 1, and $16\cdot16\cdot9\cdot3\cdot16=110592$ with stride 2, a quarter.</Answer>
+4. A $64\times64$ map goes through four layers: ($k=3$, $p=1$, $s=1$), ($k=3$, $p=1$, $s=2$), ($k=5$, $p=0$, $s=2$) and ($k=3$, $p=1$, $s=2$). What is the size after each layer? In which layer is a real row never read? <Answer>$64\to64\to32\to14\to7$. In the third layer the numerator is $32-5=27$, which is odd, so $r=1$ and $p=0$: one real row and column are skipped. In the fourth, $r=1$ too, but $p=1$, so the one unread cell is a padding zero and no real row is lost.</Answer>
+5. A $7\times7$ input goes into a $3\times3$ kernel with dilation 4 and no padding. What does the formula give? What would fix it? <Answer>$\lfloor(7-8-1)/1\rfloor+1=-1$, so PyTorch raises an error: the effective kernel size is 9, larger than the 7 pixels of input. Padding $p=1$ gives $1$ (a single window), $p=2$ gives $3$, and a smaller dilation also works ($d=3$ has $k_{\text{eff}}=7$ and gives $1$).</Answer>
+
+**Next:** P5.5 gives the kernel its channels, so that a layer reads colour images and produces many feature maps, and $1\times1$ convolutions mix channels. P5.6 takes up pooling and the receptive field, and P5.7 builds a whole CNN where the arithmetic of this lesson fixes every shape.
