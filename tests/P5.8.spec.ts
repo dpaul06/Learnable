@@ -162,3 +162,25 @@ test('P5.8: the optimised-picture widget (Go deeper) shows scores and a verdict'
   await expect(t(root, 'wco-note')).toContainText('within that range');
   expect(errors).toEqual([]);
 });
+
+test('P5.8: the colour scale is shown, and an all-zero random-weights Grad-CAM says so', async ({ page }) => {
+  const w = await open(page);
+  await t(w, 'wcl-view-heat').click();
+  for (const [m, text] of [['saliency', 'largest value'], ['gradcam', 'largest value'], ['occlusion', 'probability falls by 1']] as const) {
+    await t(w, `wcl-m-${m}`).click();
+    await expect(t(w, 'wcl-legend')).toContainText(text);
+  }
+  // find a picture and class for which the random network's Grad-CAM is all zero
+  let found: [number, number] | null = null;
+  ITEMS.forEach((it, p) => it.camR.forEach((c, k) => { if (!found && c.every((v) => v === 0)) found = [p, k]; }));
+  expect(found).not.toBeNull();
+  const [p, k] = found!;
+  await t(w, `wcl-pic-${p}`).click();
+  await t(w, 'wcl-m-gradcam').click();
+  await t(w, 'wcl-random').click();
+  await t(w, `wcl-c-${k}`).click();
+  await expect(t(w, 'wcl-allblack')).toBeVisible();
+  await expect(w).toContainText('Occlusion is switched off for random weights');
+  await t(w, 'wcl-trained').click();
+  await expect(w.locator('[data-testid="wcl-allblack"]')).toHaveCount(0);
+});

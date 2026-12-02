@@ -1,7 +1,7 @@
 """Trains the small CNN of lesson P5.8 (what do CNNs learn?) and exports what the lesson's widget needs.
 
 Run from the repository root:  python3 scripts/p5-8-what-cnns-learn.py
-Needs NumPy and PyTorch (written with PyTorch 2.9.1, CPU only, about one minute).
+Needs NumPy, SciPy and PyTorch (written with PyTorch 2.9.1, CPU only, about one minute).
 
 The data set is made by code (no photos): a 16x16 grey picture holds one 7x7 shape (a plus, a cross, a ring or a
 filled square) at a random place, a dim 2x2 distractor blob that never touches it, and Gaussian noise.
@@ -23,6 +23,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from scipy.stats import spearmanr
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 S = 16                      # picture side
@@ -151,13 +152,12 @@ def share(maps, boxes):
     return float(np.mean(f))
 
 
-def ranks(a):
-    return np.argsort(np.argsort(a))
-
-
 def spearman(a, b):
-    ra, rb = ranks(a.ravel()), ranks(b.ravel())
-    return float(np.corrcoef(ra, rb)[0, 1])
+    """Spearman rank correlation with tied values given their average rank; nan if either map is constant"""
+    a, b = a.ravel(), b.ravel()
+    if a.max() == a.min() or b.max() == b.min():
+        return float("nan")
+    return float(spearmanr(a, b)[0])
 
 
 def optimise(net, cls, steps=400, lam=0.02, seed=0):
@@ -231,9 +231,13 @@ def main():
     print("RANDOM weights: saliency in box %.3f, distractor %.3f; grad-cam in box %.3f, distractor %.3f" %
           (share(sal_r, bte), share(sal_r, dte), share(up_r, bte), share(up_r, dte)))
     print("random weights: pictures whose Grad-CAM is all zero:", int((up_r.reshape(1000, -1).sum(1) == 0).sum()))
-    sp_sal = np.mean([spearman(sal[i], sal_r[i]) for i in range(1000)])
-    sp_cam = np.mean([spearman(up[i], up_r[i]) for i in range(1000)])
-    print("Spearman trained vs random: saliency %.3f, grad-cam %.3f" % (sp_sal, sp_cam))
+    sp_sal = np.array([spearman(sal[i], sal_r[i]) for i in range(1000)])
+    sp_cam = np.array([spearman(up[i], up_r[i]) for i in range(1000)])
+    print("Spearman (ties averaged) trained vs random: saliency %.3f over %d pictures, grad-cam %.3f over %d pictures (rest undefined: constant map)" %
+          (np.nanmean(sp_sal), int((~np.isnan(sp_sal)).sum()), np.nanmean(sp_cam), int((~np.isnan(sp_cam)).sum())))
+    print("exact shares: saliency box %.4f, grad-cam box %.4f" % (share(sal, bte), share(up, bte)))
+    bright = X[:, 0].numpy()
+    print("baseline: raw pixel brightness inside the box %.4f, on the blob %.4f" % (share(bright, bte), share(bright, dte)))
     # randomise only the last (linear) layer
     half = Net().eval()
     half.load_state_dict(net.state_dict())
@@ -242,7 +246,7 @@ def main():
         half.fc.weight.copy_(torch.randn_like(half.fc.weight) * 0.3)
         half.fc.bias.zero_()
     sal_h = saliency(half, X, cls).numpy()
-    print("Spearman trained vs only-last-layer-random: saliency %.3f" % np.mean([spearman(sal[i], sal_h[i]) for i in range(1000)]))
+    print("Spearman trained vs only-last-layer-random: saliency %.3f" % np.nanmean([spearman(sal[i], sal_h[i]) for i in range(1000)]))
 
     # occlusion on all test pictures (trained net): drop when the 7x7 shape box / the 2x2 blob is blanked
     with torch.no_grad():

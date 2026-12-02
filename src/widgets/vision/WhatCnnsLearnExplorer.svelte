@@ -52,6 +52,12 @@
     }
     return out;
   });
+  const barCss = $derived(`linear-gradient(to right, rgb(0,0,0), rgb(${ramp(1, kind).join(',')}))`);
+  const maxLabel = $derived.by(() => {
+    if (method === 'occlusion') return '1 (probability falls by 1)';
+    const m = method === 'saliency' ? (random ? it.salRMax : it.salMax)[cls] : (random ? it.camRMax : it.camMax)[cls];
+    return `${fmt(m, 3)} (largest value in this map)`;
+  });
   const inBox = $derived(shareIn(heat, it.box));
   const inDis = $derived(shareIn(heat, it.dis));
   const prob = $derived((random ? it.probsRandom : it.probs)[cls]);
@@ -161,6 +167,12 @@
         </div>
       </figure>
     </div>
+    <div class="legend" data-testid="wcl-legend">
+      <div class="bar" style:background={barCss}></div>
+      <div class="ticks"><span>0</span><span>{maxLabel}</span></div>
+    </div>
+    {#if peak === 0}<p class="small" data-testid="wcl-allblack">All black: every value of this map is 0 for this picture and class (after the ReLU nothing is left), so there is no heat to show.</p>{/if}
+    {#if random}<p class="small note">Occlusion is switched off for random weights: it was computed only for the trained network.</p>{/if}
     <div class="widget-row"><button type="button" class="btn btn-small" class:active={showBoxes} aria-pressed={showBoxes} data-testid="wcl-boxes" onclick={() => (showBoxes = !showBoxes)}>Outline the shape and the blob</button></div>
     {#if showBoxes}<p class="small">Solid outline: the 7×7 box around the shape. Dashed outline: the 2×2 distractor blob (it says nothing about the class).</p>{/if}
     <p class="calc" aria-live="polite" data-testid="wcl-calc">
@@ -169,9 +181,9 @@
       Inside the blob: <strong>{fmt(inDis * 100, 0)}%</strong> (it covers {fmt(boxShare(it.dis) * 100, 1)}%).
     </p>
     <p class="small note">
-      {#if method === 'saliency'}Orange: the size of the gradient of the class score with respect to each pixel (P4.8). Each map is scaled so its largest value is the brightest.
-      {:else if method === 'gradcam'}Orange: the weighted sum of the 32 maps of layer 3 (4×4), weights from gradients, then ReLU, then stretched to 16×16.
-      {:else}Blue: the drop in the class probability when a 3×3 square of the picture is set to black, one square per position (14×14 positions, drawn at the square’s centre). No gradients are used.{/if}
+      {#if method === 'saliency'}Orange: the size of the gradient of the class score with respect to each pixel (P4.8). Brightest is this map’s largest value (not comparable between maps).
+      {:else if method === 'gradcam'}Orange: the weighted sum of the 32 maps of layer 3 (4×4), weights from gradients, then ReLU, then stretched to 16×16. Brightest is this map’s largest value.
+      {:else}Blue: the drop in the class probability when a 3×3 square of the picture is set to black, one square per position (14×14 positions, drawn at the square’s centre). Brightest is a drop of 1. No gradients are used.{/if}
       {random ? ' This network has the same layers but random weights (it guesses one class for every picture).' : ''}
     </p>
     {#if method === 'gradcam' && !random}
@@ -211,6 +223,9 @@
   .halo { fill: none; stroke: #fff; stroke-width: 0.5; }
   .boxr { fill: none; stroke: #1b1d22; stroke-width: 0.22; }
   .disr { fill: none; stroke: #1b1d22; stroke-width: 0.22; stroke-dasharray: 0.5 0.35; }
+  .legend { max-width: 340px; }
+  .bar { height: 10px; border: 1px solid var(--border); border-radius: 3px; }
+  .ticks { display: flex; justify-content: space-between; font-size: 0.72rem; gap: 0.4rem; }
   .cap { display: block; font-size: 0.75rem; opacity: 0.85; margin-bottom: 0.2rem; }
   .kgrid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 2px; max-width: 280px; font-variant-numeric: tabular-nums; }
   .kgrid span { text-align: center; padding: 0.2rem 0; font-size: 0.72rem; border-radius: 3px; color: #111; min-width: 0; }
