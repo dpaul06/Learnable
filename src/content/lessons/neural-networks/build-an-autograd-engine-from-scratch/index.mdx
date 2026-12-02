@@ -1,0 +1,797 @@
+---
+id: P4.9
+title: Build an autograd engine from scratch
+description: Write about 100 lines of Python that record a calculation as a graph and run backpropagation on it. Check the result against P4.8's hand numbers, finite differences and PyTorch, then train a tiny neural network with it.
+minutes: 45
+difficulty: 3
+prerequisites: [P1.C10, P4.8]
+whyItMatters:
+  summary: "Every deep-learning library has an automatic-differentiation engine inside. Writing a small one yourself shows that backpropagation is not magic: it is a few local rules, one sorted list and an addition."
+  uses:
+    - text: "PyTorch's loss.backward() does what the engine here does, on tensors instead of single numbers."
+      lesson: P2.6
+    - text: "The matrix version of the same rules is how a network is built and trained by hand with NumPy."
+      lesson: P4.10
+    - text: "When a layer has a new, unusual operation, you write its local rule yourself and test it with a finite-difference check."
+      lesson: P1.F3
+    - text: "Vanishing and exploding gradients are visible in the numbers this engine stores on every node."
+      lesson: P4.16
+objectives:
+  - Write a Value class that stores a number, its gradient, its parents and a small function that applies its local rule
+  - Explain why the backward pass visits nodes in reverse topological order and seeds the output gradient with 1
+  - Explain why a gradient must be accumulated with += and show the bug when a value is used twice and = is used
+  - Explain why gradients are reset between training steps and what goes wrong when they are not
+  - Test an engine against hand numbers, against central finite differences and against PyTorch
+  - Build a small neural network from Value objects and train it with gradient descent
+summary:
+  - "A **Value** holds a number (`data`), its gradient (`grad`), the Values it was computed from (`parents`) and a small function `_backward` that applies its local rule. Operator overloading builds this graph while an ordinary Python expression runs."
+  - "Each `_backward` adds its contribution to its parents with `+=`: gradient from above times the local derivative. A value used twice, such as $e\\cdot e$, receives two contributions that must add: $2e$, not $e$."
+  - "`backward()` sorts the graph so every node comes after its parents, seeds the output with gradient $1$, and visits the nodes in **reverse** order. Then every node has received all its contributions before it passes its gradient on."
+  - "On P4.8's example ($x=2$, $y=3$, $w=1.5$, $b=-1$) the engine gives $L=1$, $\\partial L/\\partial w=-4$ and $\\partial L/\\partial b=-2$, and 10 gradient-descent steps reproduce P4.8's losses."
+  - "Gradients on leaf values **accumulate** across `backward()` calls, so a training loop must reset them before each backward pass. Forgetting does not raise an error; the numbers are quietly wrong."
+  - "Check an engine with central finite differences: the relative difference should be about $10^{-10}$ for correct rules and far larger (here $0.1$ to $0.3$) for a wrong one. It also agrees with PyTorch's `.backward()` to the digits shown."
+  - "A small network is just Values: a neuron is a weighted sum plus a bias and a $\\tanh$, a layer is a list of neurons. Training is forward, reset, backward, update, the loop of P4.8."
+  - "Real frameworks keep the same design but use tensors instead of single numbers, fast compiled kernels and GPUs, and free saved values once they are used."
+reviewed: 2026-12-02
+---
+import AutogradGraph from '../../../../widgets/neural-networks/AutogradGraph.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+In P4.8 you ran backpropagation by hand, on one neuron with four nodes. P1.C10 showed that the same idea fits in about 30 lines of Python. This lesson takes the last step: a small but complete **autograd engine** of about 100 lines. It handles any expression built from add, subtract, multiply, divide, powers, $\exp$, $\log$, $\tanh$, ReLU and sigmoid. At the end it trains a small neural network, and every gradient comes from your own code.
+
+The lesson goes in short steps. Code cells run in your browser (plain Python, no NumPy), and each cell is self-contained, so you can run any of them first.
+
+**Where this design comes from.** This lesson follows the design of Andrej Karpathy's [**micrograd**](https://github.com/karpathy/micrograd) (a small scalar `Value` class with operator overloading and a backward pass; MIT licence, Copyright (c) 2020 Andrej Karpathy; see the licence file in the repository) and his video lecture on it. The structure of the operators deliberately stays close to his; the explanations, the checks, the extra `topo` method, the gradient reset and the widget are our own. His lecture is a good second take on the same idea.
+
+## Step 1: a number that remembers where it came from
+
+An ordinary Python number forgets how it was made. To differentiate, we need the opposite. Each number keeps four things:
+
+```python
+class Value:
+    def __init__(self, data, parents=(), op=""):
+        self.data = float(data)    # the forward value
+        self.grad = 0.0            # d(output)/d(this value), filled in by backward()
+        self.parents = parents     # the Values this one was computed from
+        self.op = op               # the operation that made it (for printing)
+        self._backward = lambda: None   # leaves have nothing to pass back
+```
+
+P1.C10 stored a number for each edge. Here each node stores a small function instead, `_backward`, which is easier to extend: a new operation only has to supply its own function. A value with no parents (an input, a weight, a constant) is a **leaf**.
+
+## Step 2: operators that build the graph
+
+When you write `a + b` with two `Value` objects, Python calls `a.__add__(b)`. We make that method compute the new number **and** create a new node that remembers `a` and `b` (these methods go inside the `class Value:` body):
+
+```python
+    def __add__(self, other):
+        other = other if isinstance(other, Value) else Value(other)
+        out = Value(self.data + other.data, (self, other), "+")
+        def _backward():
+            self.grad += out.grad          # local derivative 1
+            other.grad += out.grad
+        out._backward = _backward
+        return out
+
+    def __mul__(self, other):
+        other = other if isinstance(other, Value) else Value(other)
+        out = Value(self.data * other.data, (self, other), "*")
+        def _backward():
+            self.grad += other.data * out.grad    # the swap
+            other.grad += self.data * out.grad
+        out._backward = _backward
+        return out
+```
+
+The first line wraps a plain number, so `x + 1` works. `_backward` is a **closure**: a function defined inside another function that keeps access to its variables (`self`, `other` and `out`), even after `__add__` has returned. So each node carries its own local rule from P4.8: gradient from above (`out.grad`) times the local derivative. For an add node the local derivative is $1$. For a multiply node each parent gets the **other** parent's value.
+
+Look at `+=`. It is the heart of the engine, and step 3 shows why.
+
+The other operators are one line each. Python tries `3 * x` as `int.__mul__`, fails, and falls back to `x.__rmul__(3)`, so we define `__radd__` and `__rmul__` too. Negation, subtraction and division are built from the operations we already have, and `__pow__` takes a constant exponent:
+
+```python
+    def __neg__(self):         return self * -1.0
+    def __radd__(self, other): return self + other
+    def __sub__(self, other):  return self + (-other)
+    def __rsub__(self, other): return (-self) + other
+    def __rmul__(self, other): return self * other
+    def __truediv__(self, other):  return self * other ** -1
+    def __rtruediv__(self, other): return other * self ** -1
+```
+
+## Step 3: the backward pass
+
+The backward pass must visit a node only **after** every node that uses it has passed its gradient down. That is a **topological sort**: a list in which every node comes after its parents. A depth-first search builds it. To visit a node, first visit its parents, then append the node:
+
+```python
+    def topo(self):
+        """All Values this one depends on, parents before children."""
+        order, seen = [], set()
+        def visit(v):
+            if v not in seen:
+                seen.add(v)
+                for p in v.parents:
+                    visit(p)
+                order.append(v)
+        visit(self)
+        return order
+
+    def backward(self):
+        order = self.topo()
+        for v in order:
+            if v.parents:
+                v.grad = 0.0       # in-between values start fresh; leaves keep adding
+        self.grad = 1.0            # the seed: d(output)/d(output) = 1
+        for v in reversed(order):  # children before parents
+            v._backward()
+```
+
+The `seen` set makes sure a node used twice is listed once. Reading the list **backwards** puts the output first and the inputs last, which is the order of P4.8's backward pass. The seed is $1$ because the output changes by exactly as much as itself. The loop at the top of `backward()` that sets the in-between gradients to $0$ is explained in step 5.
+
+The widget draws the graph for an expression you type, numbers the nodes in this topological order, and steps through the backward pass one node at a time.
+
+<Figure caption="Graph of your expression. Choose an example or type your own, press Start backward pass, then Next. Values are blue and gradients are orange. A node shows ∂ = … with a dots sign while more gradient is still to arrive. The numbers #1, #2, … give the topological order.">
+  <AutogradGraph client:visible />
+</Figure>
+
+**Try it.** Pick `a + a` and step through: the leaf `a` is used twice, so it receives two contributions and the second one is added to the first. Pick `x*x + x` and predict $\partial/\partial x$ before the last step. With the P4.8 example, every number matches P4.8's widget. The `**2` node is the square of P4.8, so the gradient on $e$ is $2e=-2$ at once.
+
+## Run steps 1 to 3
+
+The cell below holds the engine so far (only add and multiply), rebuilds P4.8's neuron, and then breaks the engine in two ways on purpose. Here the square is written $e\cdot e$, so the value $e$ is used **twice**.
+
+<CodeRunner client:visible title="Try it: the first engine, and two bugs" code={`
+class Value:
+    """A number that remembers how it was computed (add and multiply only)."""
+    def __init__(self, data, parents=()):
+        self.data = float(data)
+        self.grad = 0.0
+        self.parents = parents
+        self._backward = lambda: None
+
+    def __add__(self, other):
+        out = Value(self.data + other.data, (self, other))
+        def _backward():
+            self.grad += out.grad
+            other.grad += out.grad
+        out._backward = _backward
+        return out
+
+    def __mul__(self, other):
+        out = Value(self.data * other.data, (self, other))
+        def _backward():
+            self.grad += other.data * out.grad
+            other.grad += self.data * out.grad
+        out._backward = _backward
+        return out
+
+    def __neg__(self):        return self * Value(-1.0)
+    def __sub__(self, other): return self + (-other)
+
+    def topo(self):
+        order, seen = [], set()
+        def visit(v):
+            if v not in seen:
+                seen.add(v)
+                for p in v.parents:
+                    visit(p)
+                order.append(v)
+        visit(self)
+        return order
+
+    def backward(self):
+        order = self.topo()
+        self.grad = 1.0
+        for v in reversed(order):
+            v._backward()
+
+def one_neuron(V):
+    """The model of P4.8: L = (w*x + b - y)**2, with the square written e * e."""
+    x, y, w, b = V(2.0), V(3.0), V(1.5), V(-1.0)
+    e = w * x + b - y
+    return e * e, w, b
+
+# 1. The numbers of P4.8
+L, w, b = one_neuron(Value)
+L.backward()
+print("loss =", L.data, " dL/dw =", w.grad, " dL/db =", b.grad)
+
+# 2. Wrong order: visit the nodes parents-first instead of children-first
+L, w, b = one_neuron(Value)
+L.grad = 1.0
+for v in L.topo():              # not reversed!
+    v._backward()
+print("wrong order: dL/dw =", w.grad, " dL/db =", b.grad)
+
+# 3. Wrong update: "=" instead of "+=" when a value is used twice (e * e)
+good_mul = Value.__mul__
+def bad_mul(self, other):
+    out = Value(self.data * other.data, (self, other))
+    def _backward():
+        self.grad = other.data * out.grad     # overwrites
+        other.grad = self.data * out.grad     # overwrites
+    out._backward = _backward
+    return out
+
+Value.__mul__ = bad_mul
+L, w, b = one_neuron(Value)
+L.backward()
+print("with '=':    dL/dw =", w.grad, " dL/db =", b.grad)
+Value.__mul__ = good_mul
+`} />
+
+What the output shows:
+
+- **Correct engine.** $L=1$, $\partial L/\partial w=-4$ and $\partial L/\partial b=-2$: exactly P4.8's numbers. The node $e=-1$ is used twice in $e\cdot e$. Each use contributes $e\cdot 1=-1$, and the two add to $-2=2e$, the square rule of P4.8.
+- **Wrong order.** Visiting parents before children gives $0$ and $0$. The product node $u$ passes its gradient to $w$ and $x$ before $u$ has received anything, so it passes on $0$, and the real gradient arrives too late.
+- **`=` instead of `+=`.** The second use overwrites the first. $e$ keeps $-1$ instead of $-2$, so both gradients come out at half their true size. Nothing crashes: the numbers are just wrong. This is why every `_backward` adds.
+
+<KeyIdea>
+A node's gradient is the **sum** over every place it was used. `+=` makes that sum build up as the contributions arrive, and reverse topological order guarantees that all of them have arrived before the node passes its own gradient down.
+</KeyIdea>
+
+<GoDeeper title="Do we need the topological sort at all?">
+
+In this engine, every node is created **after** the nodes it was computed from, so the order of creation is already a valid topological order. You could keep a list of all nodes in creation order and run it backwards. The depth-first version has two advantages here. It needs no global list, and it visits only the nodes that the output actually depends on, so values computed along the way but never used are skipped.
+
+It has one weakness. Python limits nested function calls (by default to about 1,000), and `visit` calls itself once per level of depth. A chain of 2,000 additions, such as `s = s + t` in a loop, makes `backward()` raise a `RecursionError`. A production engine keeps its own stack instead of recursing. For the small graphs in this lesson, the recursive version is fine.
+
+</GoDeeper>
+
+## Step 4: more operations
+
+Every other operation follows the same pattern: compute the value, store the parents, and add `local derivative × out.grad`. The local derivatives are the rules of P4.8, plus the one for $\tanh$, which is $1-\tanh^2$:
+
+```python
+    def __pow__(self, k):
+        assert isinstance(k, (int, float)), "the exponent must be a constant"
+        out = Value(self.data ** k, (self,), f"**{k}")
+        def _backward():
+            self.grad += k * self.data ** (k - 1) * out.grad
+        out._backward = _backward
+        return out
+
+    def tanh(self):
+        t = math.tanh(self.data)
+        out = Value(t, (self,), "tanh")
+        def _backward():
+            self.grad += (1 - t * t) * out.grad
+        out._backward = _backward
+        return out
+```
+
+`exp`, `log`, `relu` and `sigmoid` look the same, with local derivatives $\exp(z)$ (the output itself), $1/z$, $1$ or $0$ depending on whether the input is above $0$, and $\sigma(1-\sigma)$. Each takes five lines, and the full listing is in the next cell.
+
+<GoDeeper title="Why is the exponent a constant, and why are subtract and divide built from other operations?">
+
+For $x^k$ with a constant $k$ the derivative is $kx^{k-1}$. If the exponent were itself a `Value`, the rule would also need $\partial(x^k)/\partial k = x^k\ln x$, which only exists for $x>0$. Keeping $k$ constant avoids that, and covers squares, square roots and reciprocals.
+
+Subtract and divide need no new rules. $a-b$ is $a+(-1)\cdot b$, and $a/b$ is $a\cdot b^{-1}$. The chain rule then gives the subtract rule of P4.8 ($+1$ and $-1$) and the divide rule: the derivative with respect to $b$ is $a\cdot(-1)b^{-2}=-a/b^2$. The price is a few extra nodes, which is why the widget draws them as single nodes.
+
+</GoDeeper>
+
+## Step 5: the whole engine, and three checks
+
+Here is the complete engine in one cell, about 100 lines, followed by three checks.
+
+1. **P4.8's training loop** on $x=2$, $y=3$, starting at $w=1.5$, $b=-1$, with learning rate $0.05$. The graph is **rebuilt** in every step, and only the leaves $w$ and $b$ persist.
+2. **A finite-difference check** (P1.F3) of a longer expression that uses $\tanh$, $\exp$, $\log$, division, sigmoid and ReLU. For each input, nudge it by $\pm10^{-6}$ and compare the slope with the engine's gradient, using the relative difference of P4.8.
+3. **A wrong rule** ($\tanh$ without the square), to see that the check notices.
+
+<CodeRunner client:visible title="Try it: the full engine and three checks" code={`
+import math
+
+class Value:
+    """A number that remembers how it was computed."""
+    def __init__(self, data, parents=(), op=""):
+        self.data = float(data)    # the forward value
+        self.grad = 0.0            # d(output)/d(this value), filled in by backward()
+        self.parents = parents     # the Values this one was computed from
+        self.op = op               # the operation that made it (for printing)
+        self._backward = lambda: None   # leaves have nothing to pass back
+
+    def __repr__(self):
+        return f"Value(data={self.data:.4g}, grad={self.grad:.4g})"
+
+    def __add__(self, other):
+        other = other if isinstance(other, Value) else Value(other)
+        out = Value(self.data + other.data, (self, other), "+")
+        def _backward():
+            self.grad += out.grad          # local derivative 1
+            other.grad += out.grad
+        out._backward = _backward
+        return out
+
+    def __mul__(self, other):
+        other = other if isinstance(other, Value) else Value(other)
+        out = Value(self.data * other.data, (self, other), "*")
+        def _backward():
+            self.grad += other.data * out.grad    # the swap
+            other.grad += self.data * out.grad
+        out._backward = _backward
+        return out
+
+    def __pow__(self, k):
+        assert isinstance(k, (int, float)), "the exponent must be a constant"
+        out = Value(self.data ** k, (self,), f"**{k}")
+        def _backward():
+            self.grad += k * self.data ** (k - 1) * out.grad
+        out._backward = _backward
+        return out
+
+    def exp(self):
+        out = Value(math.exp(self.data), (self,), "exp")
+        def _backward():
+            self.grad += out.data * out.grad       # the output itself
+        out._backward = _backward
+        return out
+
+    def log(self):
+        out = Value(math.log(self.data), (self,), "log")
+        def _backward():
+            self.grad += out.grad / self.data
+        out._backward = _backward
+        return out
+
+    def tanh(self):
+        t = math.tanh(self.data)
+        out = Value(t, (self,), "tanh")
+        def _backward():
+            self.grad += (1 - t * t) * out.grad
+        out._backward = _backward
+        return out
+
+    def relu(self):
+        out = Value(max(0.0, self.data), (self,), "relu")
+        def _backward():
+            self.grad += (1.0 if self.data > 0 else 0.0) * out.grad
+        out._backward = _backward
+        return out
+
+    def sigmoid(self):
+        z = self.data
+        s = 1 / (1 + math.exp(-z)) if z >= 0 else math.exp(z) / (1 + math.exp(z))
+        out = Value(s, (self,), "sigmoid")
+        def _backward():
+            self.grad += s * (1 - s) * out.grad
+        out._backward = _backward
+        return out
+
+    def __neg__(self):         return self * -1.0
+    def __radd__(self, other): return self + other
+    def __sub__(self, other):  return self + (-other)
+    def __rsub__(self, other): return (-self) + other
+    def __rmul__(self, other): return self * other
+    def __truediv__(self, other):  return self * other ** -1
+    def __rtruediv__(self, other): return other * self ** -1
+
+    def topo(self):
+        """All Values this one depends on, parents before children."""
+        order, seen = [], set()
+        def visit(v):
+            if v not in seen:
+                seen.add(v)
+                for p in v.parents:
+                    visit(p)
+                order.append(v)
+        visit(self)
+        return order
+
+    def backward(self):
+        order = self.topo()
+        for v in order:
+            if v.parents:
+                v.grad = 0.0       # in-between values start fresh; leaves keep adding
+        self.grad = 1.0            # the seed: d(output)/d(output) = 1
+        for v in reversed(order):  # children before parents
+            v._backward()
+
+# ---------- Checks ----------
+
+# 1. P4.8's training loop with Value: losses at steps 1, 2, 3, 10
+# (the graph is rebuilt every step)
+def train(zero, steps=10, lr=0.05):
+    w, b = Value(1.5), Value(-1.0)
+    losses = []
+    for _ in range(steps):
+        L = (w * 2.0 + b - 3.0) ** 2
+        losses.append(L.data)
+        if zero:
+            w.grad = b.grad = 0.0
+        L.backward()
+        w.data -= lr * w.grad
+        b.data -= lr * b.grad
+    return losses, w.data, b.data
+
+for zero in (True, False):
+    losses, w, b = train(zero)
+    print("zero grads:", zero)
+    print("  losses:", [round(losses[i], 6) for i in (0, 1, 2, 9)])
+    print(f"  w = {w:.4f}, b = {b:.4f}")
+
+# 2. Gradient check against a central difference (P1.F3)
+def f(a, b):
+    return (a * b).tanh() + (a - b).exp() / (1 + a * a).log() + b.sigmoid() * a.relu() ** 2
+
+def check(f, point, eps=1e-6):
+    vals = [Value(p) for p in point]
+    f(*vals).backward()
+    for i, v in enumerate(vals):
+        up = [p + (eps if j == i else 0) for j, p in enumerate(point)]
+        dn = [p - (eps if j == i else 0) for j, p in enumerate(point)]
+        numeric = (f(*map(Value, up)).data - f(*map(Value, dn)).data) / (2 * eps)
+        rel = abs(v.grad - numeric) / max(abs(v.grad), abs(numeric), 1e-12)
+        print(f"  p{i}: {v.grad:.5f} vs {numeric:.5f} ({rel:.1e})")
+
+print("backward vs central difference:")
+check(f, [0.7, -1.3])
+
+# 3. The check catches a wrong rule: tanh without the square
+def bad_tanh(v):
+    t = math.tanh(v.data)
+    out = Value(t, (v,), "tanh")
+    def _backward():
+        v.grad += (1 - t) * out.grad
+    out._backward = _backward
+    return out
+
+def g(a, b):
+    return bad_tanh(a * b) + (a - b).exp()
+
+print("with a wrong tanh rule:")
+check(g, [0.7, -1.3])
+`} />
+
+Running the cell gives this output. The numbers in step 1 are P4.8's, from the engine instead of by hand.
+
+- **With the reset** the losses at steps $1$, $2$, $3$ and $10$ are $1$, $0.25$, $0.0625$ and $4\times10^{-6}$, and $w=1.8996$, $b=-0.8002$. These are the values of P4.8's loop.
+- **Without the reset** the first two losses are the same, because the first update does not yet include an old gradient. The third loss, $0.0625$, matches only by coincidence: the weights are already different there ($w=2.0$ instead of $1.8$), and squaring hides the sign of $e$. After that the losses drift apart. At step $10$ the loss is $0.797$ instead of $0.000004$. The gradient of each step is added to all the earlier ones, so the update is no longer the slope of the current loss. This is P4.8's warning about `.grad` made visible, and no error tells you.
+- **The check** agrees to a relative difference of about $10^{-10}$ for both inputs. The exact figure can differ slightly on another machine, since it depends on rounding.
+- **The wrong rule** gives relative differences of about $0.24$ and $0.12$, nowhere near rounding noise. The check does its job: a wrong rule on the way to a parameter shows up as a large difference.
+
+**Resetting gradients.** Because every `_backward` uses `+=`, a leaf keeps whatever it already holds and adds to it. That is what a leaf used in many places needs. It also means that **you** must reset the leaves before each backward pass: that is the line `w.grad = b.grad = 0.0`, and in PyTorch it is `optimizer.zero_grad()` (P2.7; accumulation itself is in P2.6). The in-between nodes need no reset in a training loop, because each step builds a new graph. This engine still resets them at the start of `backward()`. Without that loop, calling `backward()` twice on one graph would also pile old gradients onto the in-between nodes, and the leaves would get more than double. With it, the second call exactly doubles the leaf gradients. P1.C10's engine and micrograd do not reset in-between nodes this way, and PyTorch does not keep gradients on in-between tensors by default.
+
+<GoDeeper title="Why is the central difference the right check, and how many points should I test?">
+
+P4.8 explains why a two-sided difference is more accurate than a one-sided one. For a test it is good practice to use several random points, not one. A rule can be right at one point and wrong elsewhere, for example a ReLU rule that is only wrong for negative inputs. At a kink such as ReLU at exactly $0$ the finite difference is not reliable either: the engine returns $0$ there (the same choice as PyTorch), while a central difference gives $0.5$.
+
+The check costs two extra evaluations per parameter, so it is a **debugging tool**, run on a few parameters of a small model. It is not part of training.
+
+</GoDeeper>
+
+## Step 6: check against PyTorch
+
+PyTorch is not available in the browser here, so the block below is a static listing with real output from a local run (PyTorch 2.9.1). It computes the same function as the check above, at the same point, in 64-bit floats:
+
+```python
+import torch
+
+def f(a, b):
+    return (a * b).tanh() + (a - b).exp() / (1 + a * a).log() + b.sigmoid() * a.relu() ** 2
+
+a = torch.tensor(0.7, dtype=torch.float64, requires_grad=True)
+b = torch.tensor(-1.3, dtype=torch.float64, requires_grad=True)
+out = f(a, b)
+out.backward()
+print(f"value = {out.item():.5f}")
+print(f"a.grad = {a.grad.item():.5f}, b.grad = {b.grad.item():.5f}")
+print("leaf:", a.is_leaf, " non-leaf:", out.is_leaf)
+
+out2 = f(a, b)           # a second graph, same leaves
+out2.backward()
+print(f"after a second backward: a.grad = {a.grad.item():.5f}")
+a.grad.zero_()
+b.grad.zero_()
+out3 = f(a, b)
+out3.backward()
+print(f"after zeroing: a.grad = {a.grad.item():.5f}")
+```
+
+```text
+value = 17.91314
+a.grad = -25.45366, b.grad = -18.11089
+leaf: True  non-leaf: False
+after a second backward: a.grad = -50.90732
+after zeroing: a.grad = -25.45366
+```
+
+The engine gives the same value, $17.91314$, and the same gradients, $-25.45366$ and $-18.11089$ (the finite-difference cell above shows the same two numbers). The pieces map one to one:
+
+- **`.data` and `.grad`.** Our `Value.data` and `Value.grad` are PyTorch's tensor value and `.grad`.
+- **Leaves.** `a` and `b` are leaf tensors: you created them, and `.grad` is kept on them. Our engine keeps a `.grad` on every node, while PyTorch keeps one only on leaves by default.
+- **Accumulation.** The second `backward()` doubled `a.grad` to $-50.90732$, and after the reset it is back to $-25.45366$. Same `+=`, same bug, same cure.
+- **`_backward`.** PyTorch stores a `grad_fn` on each result, the counterpart of our closure.
+
+PyTorch builds its graph on the fly, as ours does, and it frees the saved values after a backward pass (P2.6), so a second backward pass through the same graph is refused unless you ask to keep it. Our engine keeps everything, so you can call it again.
+
+## Step 7: a tiny neural network from Values
+
+A neuron is a weighted sum plus a bias, then a $\tanh$. A layer is a list of neurons, and a network is a list of layers. All of it is made of `Value` objects, so the whole network is a graph and `backward()` gives the gradient of every weight. The cell below starts with the same engine, then defines the network, then trains it.
+
+The data are made up: 16 points $(x_1,x_2)$ in the square, with target $+1$ when $x_1$ and $x_2$ have the same sign and $-1$ otherwise. This is the XOR pattern of P4.2 on random points. The network has 2 inputs, 8 tanh units and 1 linear output, so $8\cdot(2+1)+1\cdot(8+1)=33$ parameters. The loss is the mean squared error against the targets. Each step is the loop of P4.8: forward, reset, backward, update.
+
+<CodeRunner client:visible title="Try it: train a network built from Value" code={`
+import math
+
+class Value:
+    """A number that remembers how it was computed."""
+    def __init__(self, data, parents=(), op=""):
+        self.data = float(data)    # the forward value
+        self.grad = 0.0            # d(output)/d(this value), filled in by backward()
+        self.parents = parents     # the Values this one was computed from
+        self.op = op               # the operation that made it (for printing)
+        self._backward = lambda: None   # leaves have nothing to pass back
+
+    def __repr__(self):
+        return f"Value(data={self.data:.4g}, grad={self.grad:.4g})"
+
+    def __add__(self, other):
+        other = other if isinstance(other, Value) else Value(other)
+        out = Value(self.data + other.data, (self, other), "+")
+        def _backward():
+            self.grad += out.grad          # local derivative 1
+            other.grad += out.grad
+        out._backward = _backward
+        return out
+
+    def __mul__(self, other):
+        other = other if isinstance(other, Value) else Value(other)
+        out = Value(self.data * other.data, (self, other), "*")
+        def _backward():
+            self.grad += other.data * out.grad    # the swap
+            other.grad += self.data * out.grad
+        out._backward = _backward
+        return out
+
+    def __pow__(self, k):
+        assert isinstance(k, (int, float)), "the exponent must be a constant"
+        out = Value(self.data ** k, (self,), f"**{k}")
+        def _backward():
+            self.grad += k * self.data ** (k - 1) * out.grad
+        out._backward = _backward
+        return out
+
+    def exp(self):
+        out = Value(math.exp(self.data), (self,), "exp")
+        def _backward():
+            self.grad += out.data * out.grad       # the output itself
+        out._backward = _backward
+        return out
+
+    def log(self):
+        out = Value(math.log(self.data), (self,), "log")
+        def _backward():
+            self.grad += out.grad / self.data
+        out._backward = _backward
+        return out
+
+    def tanh(self):
+        t = math.tanh(self.data)
+        out = Value(t, (self,), "tanh")
+        def _backward():
+            self.grad += (1 - t * t) * out.grad
+        out._backward = _backward
+        return out
+
+    def relu(self):
+        out = Value(max(0.0, self.data), (self,), "relu")
+        def _backward():
+            self.grad += (1.0 if self.data > 0 else 0.0) * out.grad
+        out._backward = _backward
+        return out
+
+    def sigmoid(self):
+        z = self.data
+        s = 1 / (1 + math.exp(-z)) if z >= 0 else math.exp(z) / (1 + math.exp(z))
+        out = Value(s, (self,), "sigmoid")
+        def _backward():
+            self.grad += s * (1 - s) * out.grad
+        out._backward = _backward
+        return out
+
+    def __neg__(self):         return self * -1.0
+    def __radd__(self, other): return self + other
+    def __sub__(self, other):  return self + (-other)
+    def __rsub__(self, other): return (-self) + other
+    def __rmul__(self, other): return self * other
+    def __truediv__(self, other):  return self * other ** -1
+    def __rtruediv__(self, other): return other * self ** -1
+
+    def topo(self):
+        """All Values this one depends on, parents before children."""
+        order, seen = [], set()
+        def visit(v):
+            if v not in seen:
+                seen.add(v)
+                for p in v.parents:
+                    visit(p)
+                order.append(v)
+        visit(self)
+        return order
+
+    def backward(self):
+        order = self.topo()
+        for v in order:
+            if v.parents:
+                v.grad = 0.0       # in-between values start fresh; leaves keep adding
+        self.grad = 1.0            # the seed: d(output)/d(output) = 1
+        for v in reversed(order):  # children before parents
+            v._backward()
+
+# ---------- A tiny network built from Values ----------
+import random
+
+class Neuron:
+    def __init__(self, n_in, rng, linear=False):
+        self.w = [Value(rng.uniform(-1, 1)) for _ in range(n_in)]
+        self.b = Value(0.0)
+        self.linear = linear
+    def __call__(self, x):
+        z = sum(wi * xi for wi, xi in zip(self.w, x)) + self.b
+        return z if self.linear else z.tanh()
+    def parameters(self):
+        return self.w + [self.b]
+
+class MLP:
+    def __init__(self, sizes, seed=0):
+        rng = random.Random(seed)
+        self.layers = [[Neuron(sizes[i], rng, linear=(i == len(sizes) - 2))
+                        for _ in range(sizes[i + 1])] for i in range(len(sizes) - 1)]
+    def __call__(self, x):
+        for layer in self.layers:
+            x = [n(x) for n in layer]
+        return x[0]
+    def parameters(self):
+        return [p for layer in self.layers for n in layer for p in n.parameters()]
+
+# Made-up data: 16 points in the square; label +1 if x and y have the same sign, else -1
+rng = random.Random(4)
+data = []
+for _ in range(16):
+    px, py = rng.uniform(-1, 1), rng.uniform(-1, 1)
+    data.append(((px, py), 1.0 if px * py > 0 else -1.0))
+
+net = MLP([2, 8, 1])             # 2 inputs, 8 tanh units, 1 linear output
+params = net.parameters()
+print("parameters:", len(params))
+
+lr = 0.1
+for step in range(101):
+    loss = sum((net(x) - y) ** 2 for x, y in data) * (1 / len(data))   # mean squared error
+    for p in params:             # zero the gradients first
+        p.grad = 0.0
+    loss.backward()
+    if step % 20 == 0:
+        right = sum((net(x).data > 0) == (y > 0) for x, y in data)
+        print(f"step {step:3d}: loss = {loss.data:.4f}, {right}/16 right")
+    for p in params:             # gradient descent
+        p.data -= lr * p.grad
+`} />
+
+The loss falls from $1.42$ to $0.23$ in 100 steps, and the number of the 16 training points the network gets right rises from $8$ to all $16$. That is training accuracy on 16 points, which says nothing about new points: there is no held-out data here. The point of the cell is that no gradient was written by hand. The model is built from ordinary Python arithmetic, and `loss.backward()` finds all 33 gradients. The cell finishes in a few seconds, and it uses `sum(...)`, which starts from the number $0$ and so also uses `__radd__`.
+
+## From scalars to tensors: what real frameworks add
+
+The engine above, and PyTorch, share one design: build the graph as the forward pass runs, keep what each node needs, then run `backward()` in reverse. What changes in a real framework is the **size** of each node and what surrounds it.
+
+- **Tensors instead of single numbers.** One node is a whole matrix product or convolution, and its local rule is a matrix rule (P1.C11). The loss of the network above is a graph of about 1,500 scalar nodes for 16 examples, while a tensor framework would use a handful of nodes per layer.
+- **Fast kernels and GPUs.** The forward and backward rules are compiled code, run in parallel (P2.2, P2.7). Our Python loop is far too slow for a large model.
+- **Switching recording off.** `torch.no_grad()` stops the graph from being recorded, for evaluation and for the parameter update (P2.6).
+- **Memory.** Saved values are freed once a backward pass has used them, and checkpointing trades extra computation for less memory (P1.C10).
+- **Many more rules.** Hundreds of operations, numerically stable versions of $\log$ and softmax, and derivatives of derivatives.
+
+The next lesson, P4.10, keeps the same backward rules but writes them with NumPy arrays, and trains on real handwritten digits.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Think of each node as a small clerk. During the forward pass the clerk computes a number and writes down who gave the inputs. During the backward pass the clerk gets a note from the output side, saying how much the final answer cares about this clerk's number. The clerk multiplies the note by a local factor and hands a note to each input clerk. A clerk with two bosses receives two notes and **adds** them. No clerk needs to know the whole company. The analogy breaks in one place: real notes are numbers, and they can be negative or zero, so the notes are not shares of one total.
+
+</Tab>
+<Tab name="Math">
+
+For a node $v$ with children $c$ (the nodes that use $v$), the chain rule says
+
+$$
+\frac{\partial L}{\partial v}=\sum_{c}\frac{\partial L}{\partial c}\,\frac{\partial c}{\partial v}.
+$$
+
+Each `_backward` supplies one term of this sum: `out.grad` is $\partial L/\partial c$, the local derivative is $\partial c/\partial v$, and `+=` builds the sum. The sum is complete when every child has been processed, which a reverse topological order guarantees, and the seed is $\partial L/\partial L=1$. For $e\cdot e$ the node $e$ has the same child twice, with local derivative $e$ each time, so $\partial L/\partial e = e+e = 2e$.
+
+</Tab>
+<Tab name="Code">
+
+Using the engine looks like using PyTorch:
+
+```python
+x = Value(2.0)
+w = Value(-0.5)
+y = (x * w + 1).tanh()
+y.backward()
+print(y.data, x.grad, w.grad)    # 0.0 -0.5 2.0
+```
+
+You write the forward computation as ordinary Python. Every `*`, `+` and `.tanh()` adds a node, and `backward()` fills `.grad` on `x` and `w`.
+
+</Tab>
+</Depth>
+
+<Misconception>
+"If the finite-difference check passes, the gradients are correct." It only shows that engine and numbers agree at the points you tried. A wrong rule can agree at one point, and ReLU at exactly $0$ is a kink where the check is meaningless. Test several points, and read a disagreement as a bug but an agreement as evidence.
+</Misconception>
+
+<Misconception>
+"A framework like PyTorch is just this engine, only faster." The idea is the same, and the engineering is not: tensor-sized nodes with matrix rules, compiled kernels on a GPU, saved values freed once they are used, and recording that can be switched off. A scalar engine like this one is for understanding, and it cannot train a large network in reasonable time.
+</Misconception>
+
+<Quiz questions={[
+  {
+    q: 'An engine writes `self.grad = …` instead of `self.grad += …` in `__mul__`. What gradient does it give for $f=a\\cdot a$ at $a=5$?',
+    options: ['$5$', '$10$', '$25$', '$0$'],
+    answer: 0,
+    explain: 'Both uses write the same number, the other factor times the incoming gradient, which is 5 × 1. The later write replaces the earlier one, so the engine returns 5. The correct sum is 5 + 5 = 10. The value 25 is the output $f$, and 0 would need a gradient that was never written.',
+  },
+  {
+    q: 'Why does `backward()` visit the nodes in reverse topological order?',
+    options: [
+      'A node can pass gradient down only once all nodes using it have contributed',
+      'Python can only call stored functions in the opposite order from the one in which they were created',
+      'The forward values are deleted one by one as the backward pass moves toward the inputs',
+      'The leaves must be visited first so that their data is ready for the other nodes',
+    ],
+    answer: 0,
+    explain: 'The gradient of a node is a sum over every place it was used, so it is only complete after all of them have contributed. Python has no such restriction on calling functions, and the forward values stay in memory until the graph is dropped. The leaves are visited last, not first, and their data is already known from the forward pass.',
+  },
+  {
+    q: 'A training loop builds a new graph in every step and calls `loss.backward()`, but never resets the parameters’ gradients. What does a parameter’s `grad` hold in step 3?',
+    options: [
+      'The sum of the gradients from steps 1, 2 and 3',
+      'Only the gradient of step 3, since each step builds a fresh graph',
+      'Nothing, because an engine refuses to add to a gradient that is not zero',
+      'The value 1, left over from the seed of the last backward pass',
+    ],
+    answer: 0,
+    explain: 'The graph is new each step, but the parameters are the same leaf objects, and `+=` adds to whatever they hold. The update then uses a sum of old and new gradients instead of the slope of the current loss. Nothing refuses the addition, so there is no error. The seed is placed on the output node, not on the parameters.',
+  },
+  {
+    q: 'A gradient check gives a relative difference of about $0.3$ for one parameter and about $10^{-10}$ for another. What is the most likely conclusion?',
+    options: [
+      'A rule on the path to the first parameter is probably wrong',
+      'The first parameter’s value is too large',
+      'The engine is correct, since a finite difference is always off by some amount',
+      'The second parameter has a bug, since its difference is not exactly zero',
+    ],
+    answer: 0,
+    explain: 'Rounding errors of a central difference are around $10^{-10}$ to $10^{-6}$ here, so 0.3 is far outside what rounding could cause, and the size of a parameter’s value does not make a correct rule disagree. A difference of $10^{-10}$ is normal for correct code and need not be exactly zero. The check is a test of the engine, so a large difference points to a bug.',
+  },
+  {
+    q: 'The engine evaluates $y=3x+x$ at $x=2$ and calls `y.backward()`. What is `x.grad`?',
+    options: ['$4$', '$3$', '$1$', '$8$'],
+    answer: 0,
+    explain: '$x$ is used twice. The multiply node sends 3 × 1 = 3 to $x$, and the add node sends 1. The two contributions add to 4, which is the derivative of $4x$. Counting only the multiply gives 3, counting only the add gives 1, and 8 is the value of $y$.',
+  },
+  {
+    q: 'When does this engine build its graph?',
+    options: [
+      'While the forward computation runs, one node per operation',
+      'Before the forward pass, by reading the source code of the function',
+      'During `backward()`, in the order in which gradients are needed',
+      'Once, when the first Value is created, and then it is reused every step',
+    ],
+    answer: 0,
+    explain: 'Each operator creates a new Value as it runs, so the graph is a record of what actually happened. Nothing reads the source code. `backward()` only walks a graph that already exists. Training builds a new graph every step, because new numbers give new values on every node.',
+  },
+]} />
+
+## Exercises
+
+1. Add a method `sqrt` to the engine (without writing a new `_backward`). What are the value and the gradient at $x=4$? <Answer>Write `def sqrt(self): return self ** 0.5`. At $x=4$ the value is $2$ and the gradient is $0.5\cdot 4^{-0.5}=0.25$, which the engine confirms.</Answer>
+2. Let `x = Value(0.0)`, call `x.relu().backward()` and read `x.grad`. What gradient does the engine give for the input, and what does a central difference give with $h=10^{-6}$? <Answer>The engine gives $0$ (the rule is $1$ only when the input is above $0$). The central difference is $(h-0)/(2h)=0.5$. ReLU has a kink at $0$, so no single number is the derivative there. PyTorch also uses $0$.</Answer>
+3. How many parameters does `MLP([2, 8, 1])` have, and how many in `MLP([2, 8, 8, 1])`? <Answer>$8\cdot3+1\cdot9=33$ for the first. For the second add a layer of 8 units reading 8 inputs, so $8\cdot3+8\cdot9+1\cdot9=105$.</Answer>
+4. In the last cell, change the learning rate from $0.1$ to $1.0$. What happens to the loss? <Answer>It explodes: by step 20 it is above $10^{39}$, and the number of correct points stays at 7 of 16. The steps are so large that they overshoot the minimum by more than the distance they started from, as in P1.F3.</Answer>
+5. In the last cell, delete the loop that sets `p.grad = 0.0`. The loss may still go down in this run. Why is that still a bug? <Answer>Each update then uses the **sum** of all earlier gradients as well as the current one, not the slope of the current loss. Each step then behaves like a larger, momentum-like step. On this problem that happens to help, but it is not the gradient descent you meant, and on other problems it can fail with no error message.</Answer>
+6. Name two things PyTorch does that this engine does not, and say why each matters. <Answer>For example, it works on tensors with compiled kernels, so one node covers a whole matrix product and runs fast on a GPU. It also frees saved values after the backward pass, and has `no_grad`, which saves memory in evaluation and in the parameter update.</Answer>
+
+**Next:** P4.10 writes the same forward and backward rules with NumPy matrices, one node per layer instead of one per number, and trains a network on handwritten digits. P4.16 uses what you built here to look at what happens to gradients in deep networks.
