@@ -1,0 +1,463 @@
+---
+id: P4.17
+title: Regularization for neural nets
+description: A big network can memorize its training set, noise and all. See how weight decay, dropout, early stopping and label smoothing hold it back, watch dropout draw a new random mask at every step, and learn why dropout does nothing at test time.
+minutes: 40
+difficulty: 2
+prerequisites: [P3.A4, P3.A6, P4.8, P4.13]
+whyItMatters:
+  summary: "A network with many more parameters than training examples can fit the noise in its labels and still look perfect on the training set, so every serious training recipe adds something that holds the fit back."
+  uses:
+    - text: "AdamW's decoupled weight decay is the standard way to apply an L2-style penalty when training large models."
+      lesson: P4.13
+    - text: "Reading the training and validation curves to decide when to stop, or whether a network is memorizing, is a core debugging skill."
+      lesson: P4.22
+    - text: "Over-confident probabilities are a calibration problem, and label smoothing is one tool against it."
+      lesson: P3.A10
+    - text: "Why heavily over-parameterized networks still generalize is an open research area where these regularizers play a part."
+      lesson: P4.24
+objectives:
+  - Show with a small experiment that a large network fits noisy labels, and read the gap between training and test results
+  - Write the weight-decay update and say which parameters it is usually applied to
+  - Explain inverted dropout, including why nothing is dropped or scaled at test time, and the naming clash between the keep and drop probability
+  - Describe early stopping with patience and a saved best checkpoint
+  - Compute a label-smoothed target and say what it changes about the loss
+summary:
+  - "Regularization is anything that trades a little training fit for better results on new data. In networks the common tools are weight decay, dropout, early stopping and label smoothing."
+  - "Weight decay shrinks each weight by the factor $1-\\eta\\lambda$ at every step. With plain SGD it equals an L2 penalty, and with Adam the decoupled form (AdamW) is used (P4.13)."
+  - "Dropout multiplies each hidden unit by a fresh random $0$ or $1/(1-p)$ at every training step. The scale keeps the expected output unchanged, so in evaluation mode dropout does nothing."
+  - "In PyTorch `nn.Dropout(p)` takes the drop probability $p$. The original paper's $p$ was the keep probability, so check which one a source means."
+  - "Early stopping keeps the weights from the step with the lowest validation loss. Label smoothing replaces the one-hot target by $(1-\\varepsilon)$ times it plus $\\varepsilon/K$ on every class."
+reviewed: 2026-12-02
+---
+import DropoutMasks from '../../../../widgets/neural-networks/DropoutMasks.svelte';
+import RegularizationCurves from '../../../../widgets/neural-networks/RegularizationCurves.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+A network with 64 hidden units and 60 training examples has far more knobs than facts to learn. Give it labels where a fifth are wrong and it will learn the wrong ones too. Its training accuracy reaches nearly $100\%$, and on new data its loss can be worse than that of a coin flip. Part 3 named this problem **overfitting** (P3.A3), and showed that the gap between training and validation results is how you see it (P3.A4, P3.A5). Networks are especially prone to it, because they are so flexible (P4.11).
+
+**Regularization** means anything that gives up a little training fit to do better on new data. P3.A6 did it for linear models with a penalty. This lesson covers the four tools that networks use most: **weight decay**, **dropout**, **early stopping** and **label smoothing**.
+
+## A network that memorizes noise
+
+Here is a small made-up task. Ten inputs are random numbers, but only the first two matter: the true class is $1$ when $x_1+x_2>0$. Then $20\%$ of the labels are flipped at random (in this training set, $9$ of $60$), so the best possible accuracy on fresh data with the same noise is about $80\%$ (on the test set used below, the true rule scores $81.9\%$ because of sampling). The network has $64$ ReLU hidden units, and it is trained by gradient descent on the mean cross-entropy (P4.6, P4.8).
+
+The cell below trains it four ways, five times each with different random starting weights, and reports the average. Weight decay, dropout and early stopping are explained in the sections that follow. For now, read the first row: **none** means plain training for $1000$ steps.
+
+<CodeRunner client:visible title="Try it: one network, four ways to train it" code={`
+import numpy as np
+
+d, H = 10, 64                      # 10 inputs, 64 hidden ReLU units
+
+def make(n, seed):
+    r = np.random.default_rng(seed)
+    X = r.standard_normal((n, d))
+    y = (X[:, 0] + X[:, 1] > 0).astype(float)   # only 2 inputs matter
+    flip = r.random(n) < 0.2                    # 20% of labels are wrong
+    return X, np.where(flip, 1 - y, y)
+
+Xtr, ytr = make(60, 1)        # training set
+Xva, yva = make(500, 2)       # validation set (used for early stopping)
+Xte, yte = make(2000, 3)      # test set (used only to report)
+
+def predict(P, X):
+    W1, b1, w2, b2 = P
+    h = np.maximum(0, X @ W1 + b1)
+    return 1 / (1 + np.exp(-(h @ w2 + b2)))
+
+def score(P, X, y):
+    p = predict(P, X)
+    loss = -np.mean(y * np.log(p + 1e-12) + (1 - y) * np.log(1 - p + 1e-12))
+    return loss, np.mean((p > 0.5) == y)
+
+def train(seed, wd=0.0, drop=0.0, patience=None, steps=1000, lr=0.03):
+    r = np.random.default_rng(seed)
+    W1 = r.standard_normal((d, H)) * np.sqrt(2 / d)
+    b1 = np.zeros(H)
+    w2 = r.standard_normal(H) * np.sqrt(1 / H)
+    b2 = 0.0
+    best, best_P, bad = 1e9, None, 0
+    for t in range(steps):
+        z1 = Xtr @ W1 + b1
+        h = np.maximum(0, z1)
+        if drop > 0:                              # a fresh mask every step
+            m = (r.random(h.shape) >= drop) / (1 - drop)
+            h = h * m
+        p = 1 / (1 + np.exp(-(h @ w2 + b2)))
+        dz = (p - ytr) / len(ytr)
+        dh = np.outer(dz, w2)
+        if drop > 0:
+            dh = dh * m
+        dz1 = dh * (z1 > 0)
+        gW1, gb1, gw2, gb2 = Xtr.T @ dz1, dz1.sum(0), h.T @ dz, dz.sum()
+        W1 = W1 - lr * (gW1 + wd * W1)            # weight decay: + wd * w
+        b1 = b1 - lr * gb1
+        w2 = w2 - lr * (gw2 + wd * w2)
+        b2 = b2 - lr * gb2
+        if patience:
+            vl = score((W1, b1, w2, b2), Xva, yva)[0]
+            if vl < best:
+                best, best_P, bad = vl, (W1, b1, w2, b2), 0
+            else:
+                bad += 1
+                if bad >= patience:
+                    break
+    return best_P if patience else (W1, b1, w2, b2)
+
+runs = [("none", {}), ("weight decay", dict(wd=0.1)),
+        ("dropout 0.5", dict(drop=0.5)), ("early stopping", dict(patience=30))]
+print(f"{'mean of 5 runs':14s}{'train':>6s}{'test':>6s}{'test':>6s}")
+print(f"{'':14s}{'acc':>6s}{'acc':>6s}{'loss':>6s}")
+for name, kw in runs:
+    res = []
+    for seed in range(5):
+        P = train(seed, **kw)
+        res.append([score(P, Xtr, ytr)[1], *score(P, Xte, yte)[::-1]])
+    a, b, c = np.mean(res, axis=0)
+    print(f"{name:14s} {a:6.3f}{b:6.3f}{c:6.3f}")
+`} />
+
+Running the code gives this table (on the machine used for this lesson; the cell takes about a second):
+
+```text
+mean of 5 runs train  test  test
+                 acc   acc  loss
+none            0.997 0.690 1.082
+weight decay    0.823 0.703 0.586
+dropout 0.5     0.983 0.702 0.842
+early stopping  0.810 0.662 0.635
+```
+
+Read it row by row.
+
+- **None.** The network gets $99.7\%$ of the training labels right. That includes the flipped ones, so it has memorized the noise. On the test set its accuracy is only $69.0\%$, and its test loss is $1.082$. A model that always answers "50 percent" has loss $\ln 2 = 0.693$, so this network is worse than not knowing anything: it is confidently wrong on many new points.
+- **The other three** all have a training accuracy that is lower, or a little lower, and a much smaller test loss. That is what regularization looks like. Their test accuracies are closer together ($66.2\%$ to $70.3\%$). Over the five runs, one method's test accuracy varies by up to about three percentage points (for example $67.4\%$ to $70.8\%$ for plain training), so a difference of one or two points between methods here is not reliable. The differences in loss are large and the same in every run.
+- **Early stopping is not a win on accuracy here.** It stopped very early, when the network had only started to learn, and its mean test accuracy is the lowest of the four ($66.2\%$; its runs overlap with plain training, so treat the gap as small). A good loss and a good accuracy are different things, and a regularizer can help one and not the other.
+
+This is one made-up task. It shows the pattern, not a ranking of the methods.
+
+<Figure caption="Training loss (solid blue line) and validation loss (dashed pink line) of one run of the cell above, for no regularization, weight decay and dropout. The validation set here is the 500 held-out points used for early stopping. With no regularization, the training loss keeps falling while the validation loss rises after about step 40. Losses are computed with dropout switched off. Drag the step slider, and turn on the marker to see where the lowest validation loss is.">
+  <RegularizationCurves client:visible />
+</Figure>
+
+In the plain run, training loss falls steadily while validation loss falls, reaches a minimum and then **rises**, as the network starts to fit noise. The regularizers flatten that rise.
+
+## Weight decay
+
+The oldest idea is the one from P3.A6: add a penalty for large weights. For the weights $\mathbf{W}$ of a network the penalized loss is
+
+$$
+\mathcal{L}_{\text{total}} = \mathcal{L} + \frac{\lambda}{2}\lVert\mathbf{W}\rVert^2 .
+$$
+
+Its gradient adds $\lambda\mathbf{W}$, so one step of gradient descent is
+
+$$
+\begin{aligned}
+\mathbf{W} &\leftarrow \mathbf{W} - \eta(\mathbf{g} + \lambda\mathbf{W})\\
+&= (1-\eta\lambda)\,\mathbf{W} - \eta\,\mathbf{g}.
+\end{aligned}
+$$
+
+Every step first shrinks every weight by the factor $1-\eta\lambda$ and then takes the usual step. This is **weight decay**. In the cell above, $\lambda = 0.1$ and $\eta = 0.03$, so each step multiplies the weights by $0.997$. That is a tiny pull per step, but it acts on every one of the $1000$ steps and the data must keep pushing back for a weight to stay large. Small weights give a smoother function, which is harder to bend around single noisy points. In the table, weight decay cut the training accuracy to $82.3\%$ and the test loss to $0.586$.
+
+Three points that cause confusion:
+
+- **With Adam it is not the same as the penalty.** For plain SGD, the penalty's gradient and the shrink-by-a-factor form are one update. For Adam they are not, which is why the decoupled form AdamW exists. P4.13 explained this with numbers; here, "weight decay" in a large model usually means AdamW's version. In PyTorch it is the `weight_decay` argument of the optimizer. The two optimizers use different defaults ($0$ for `Adam`, $0.01$ for `AdamW`).
+- **Which parameters.** The penalty is usually put on the weight matrices. Biases and the scale and shift parameters of normalization layers (P4.19) are often left out. One reason often given is that there are few of them and they do not drive overfitting much. It is a common convention and not a law, and some recipes decay everything. The PyTorch block below shows how to make the two groups. The cell above also leaves the biases alone.
+- **The size of $\lambda$ needs tuning.** Too small does nothing, and too large stops the network from fitting even the real pattern. Values such as $0.01$ and $0.1$ are common starting points for AdamW, but the best value depends on the model, the learning rate and the length of training (P4.23).
+
+## Dropout
+
+**Dropout** takes a different route. At every training step, each hidden unit is switched off with probability $p$. A switched-off unit sends $0$ to the next layer for this step, and its incoming and outgoing edges might as well not exist. The next step draws a completely new random set. No unit can count on a particular partner being present, so units are pushed to learn features that are useful on their own. (The 2012 arXiv paper by Hinton and co-authors called what is prevented "co-adaptation" of feature detectors. The long version is Srivastava et al., JMLR 2014.)
+
+### The mask
+
+Write the output of a layer as $\mathbf{h}$. Draw a **mask** $\mathbf{m}$, with one entry per unit, where each $m_i$ is $1$ (kept) with probability $1-p$ and $0$ (dropped) with probability $p$. The entries are independent of one another, which is the Bernoulli variable of P1.D3 repeated once per unit. In **inverted dropout** the kept outputs are also scaled up:
+
+$$
+\begin{aligned}
+\tilde{\mathbf{h}} &= \frac{\mathbf{m}\odot\mathbf{h}}{1-p},\\
+m_i &\sim \text{Bernoulli}(1-p),
+\end{aligned}
+$$
+
+where $\odot$ multiplies entry by entry. Press the buttons below. With $p=0.5$ about half of the 16 hidden units are dropped at each step, but which ones changes every time.
+
+<Figure caption="A network with 4 inputs, two hidden layers of 8 units, and 2 outputs. Each training step draws a new mask. A dropped unit is grey, dashed and crossed, and its edges disappear. Kept units are filled blue, and the label under each hidden layer shows the factor that kept outputs are multiplied by. Next step draws a new mask, Play does it automatically, and +100 steps jumps ahead so that the averages settle. Unit A is a made-up unit with output 3: the readout shows what it sends and the average over steps. The slider changes the drop probability, and Evaluation mode shows the same network when it is used for predictions.">
+  <DropoutMasks client:visible />
+</Figure>
+
+Things to try, and what to notice:
+
+1. **Next step** a few times. The count of kept units jumps around $8$ (for $p=0.5$) but is not always $8$. Each unit is its own coin flip, so $16$ units are not split exactly in half.
+2. **+100 steps**, then again. The average fraction kept moves toward $1-p$. A fresh mask every step is Monte Carlo sampling (P1.D9), and the average of many masks is steady even though one mask is not.
+3. Look at **unit A**. At $p=0.5$ it sends $6$ when kept, never $3$. Its average over many steps comes close to $3$, its unscaled output. That is the reason for the factor $1/(1-p)$.
+4. Set $p=0.75$ and look at the label under the hidden layers: kept outputs are multiplied by $4$.
+5. Turn on **Evaluation mode**. Every unit is back, nothing is scaled, and unit A sends exactly $3$.
+
+### Why the scale $1/(1-p)$
+
+If a unit's output is $h$ and it is kept with probability $1-p$, then without scaling the expected output is $h(1-p)$, smaller than $h$. At test time, with every unit present, the next layer would suddenly receive larger inputs than it ever saw in training. Dividing the kept outputs by $1-p$ fixes the average: by linearity of expectation (P1.D4),
+
+$$
+\mathbb{E}\!\left[\frac{m\,h}{1-p}\right] = \frac{h\,\mathbb{E}[m]}{1-p} = \frac{h(1-p)}{1-p} = h .
+$$
+
+The expected value is unchanged. The variance is not: it becomes $h^2\,p/(1-p)$, which is the noise that dropout adds. For $h=3$ and $p=0.25$ that is $3$, the same example as in P1.D4. The cell below checks both numbers by simulation, and a layer of eight units.
+
+<CodeRunner client:visible title="Try it: dropout keeps the average, adds noise" code={`
+import numpy as np
+
+rng = np.random.default_rng(0)
+x, p = 3.0, 0.25                          # a unit's output, and the drop probability
+keep = 1 - p
+
+m = rng.random(200_000) >= p              # Bernoulli mask: True with probability 1 - p
+plain = x * m                             # dropout without the scale
+inverted = x * m / keep                   # inverted dropout
+
+print("fraction kept:    ", round(m.mean(), 3))
+print("mean, no scale:   ", round(plain.mean(), 3))
+print("mean, scaled:     ", round(inverted.mean(), 3))
+print("variance, scaled: ", round(inverted.var(), 3))
+print("formula x^2 p/(1-p):", x**2 * p / keep)
+
+# a whole layer: 8 units, a fresh mask at every step
+h = np.arange(1.0, 9.0)                   # outputs 1, 2, ..., 8
+masks = rng.random((100_000, 8)) >= p
+out = h * masks / keep
+print("layer output, mean over steps:")
+print(" ".join(f"{v:.2f}" for v in out.mean(axis=0)))
+print("units dropped per step: mean", round((~masks).sum(1).mean(), 2))
+`} />
+
+```text
+fraction kept:     0.75
+mean, no scale:    2.251
+mean, scaled:      3.001
+variance, scaled:  2.997
+formula x^2 p/(1-p): 3.0
+layer output, mean over steps:
+1.00 1.99 3.00 4.00 5.00 6.00 7.01 8.01
+units dropped per step: mean 2.0
+```
+
+The unscaled version has mean $2.251$ and the scaled one $3.001$, as predicted. The variance, $2.997$, matches $x^2p/(1-p) = 3$. The layer's mean outputs come back to $1$ through $8$, with about $2$ of the $8$ units dropped per step ($8p$).
+
+### Train mode and eval mode
+
+Dropout is on only while training. When you use the model to predict, all units are used and nothing is scaled: the layer is the identity function. That works only because the scaling was done during training, which is why this version is called *inverted*. The original paper kept the training step plain and, at test time, multiplied the weights by the keep probability instead. Both have the same effect on the average, and the inverted form leaves the test-time model unchanged, which is simpler. It is the form PyTorch uses.
+
+In PyTorch the switch is `model.train()` and `model.eval()` (P2.7). Forgetting `model.eval()` before measuring validation accuracy gives noisy and usually worse numbers, and it is a classic bug. Wrap evaluation in `torch.no_grad()` as well; that part saves memory and does not change the mode.
+
+### Two names for $p$
+
+<KeyIdea>
+In this course, and in `nn.Dropout(p)`, $p$ is the **drop** probability and the keep probability is $1-p$. The original dropout papers used $p$ for the **keep** (retain) probability, so a value of $0.8$ means very different things in two sources. Look at the formula or the docs before you copy a number.
+</KeyIdea>
+
+### What happens in backpropagation
+
+The mask is part of the forward pass, so the backward pass goes through it (P4.8). A dropped unit sent $0$, so no gradient flows through it and its incoming weights get no update from this example. A kept unit's gradient is multiplied by the same $1/(1-p)$ as its output. Each step trains a different thinned-out sub-network, but all of them share one set of weights.
+
+### Why does it help, and where is it used?
+
+Two explanations are common, and both are partial. Dropping units prevents units from relying on one another, as above. The second view: a layer with $n$ units has $2^n$ possible masks, so training samples from a huge family of thinned networks, and the full network at test time approximates averaging all of them, as an ensemble (P3.B4). For the $16$ hidden units in the picture there are $65{,}536$ masks. The averaging is approximate and the explanation is a way to think, not a proof.
+
+Where it is used varies. It is common in smaller networks and in fully connected layers, often with $p$ between about $0.1$ and $0.5$, and many transformer implementations include a small dropout. Some very large models trained on huge datasets use little or none, because with enough data overfitting is less of a problem. Treat these as habits to check against a recipe, not rules. Dropout also usually needs more training steps to reach the same training loss, which is why the training loss in the figure above stays higher.
+
+<GoDeeper title="Dropout at prediction time on purpose">
+Some methods keep dropout switched on at prediction time and run the same input several times. The spread of the answers is then used as a rough estimate of how unsure the model is, sometimes called Monte Carlo dropout. How well that spread matches real uncertainty is debated, and it is not the standard way to run a model. It does show that the mask is just a random input to the network, and that `eval()` is a choice and not something automatic.
+</GoDeeper>
+
+## Early stopping
+
+The curves above suggest the simplest idea of all: stop training when the validation loss stops improving. The recipe has three parts.
+
+1. After every epoch (or every few hundred steps) compute the loss on the **validation set** (P3.A4).
+2. Save a copy of the weights whenever the validation loss reaches a new lowest value. This copy is the **best checkpoint**.
+3. If the validation loss has not improved for a number of checks in a row, called the **patience**, stop. Load the best checkpoint, not the last weights.
+
+Patience matters because validation loss is noisy: one bad epoch does not mean the run is over, and one good epoch does not mean it is time to stop. A larger patience is safer and costs more training time. In the cell above, patience was $30$ steps. Over the five runs the best checkpoint came between step $41$ and step $81$.
+
+Early stopping also acts as a regularizer in its own right: the longer you train, the more complex a function the network can express, so stopping earlier limits it. (In some simple settings stopping early behaves much like weight decay, but this does not carry over exactly to deep networks.)
+
+One more point. The validation set made the choice of stopping step, so its score is a little optimistic by construction. That is why the cell above reports on a separate **test set** (P3.A4).
+
+## Label smoothing
+
+The other three tools act on the weights, the activations or the length of training. **Label smoothing** works on the target. With a one-hot label, cross-entropy keeps asking for the true class to get probability $1$ (P1.E3), and that needs the logit of the true class to be infinitely larger than the others. The loss never says "enough". So the weights and logits tend to keep growing, which is one reason networks become over-confident.
+
+Label smoothing replaces the one-hot target $\mathbf{y}$ over $K$ classes by
+
+$$
+\mathbf{y}_{\varepsilon} = (1-\varepsilon)\,\mathbf{y} + \frac{\varepsilon}{K}\,\mathbf{1},
+$$
+
+a mix of the one-hot vector and the uniform distribution (P1.E2). The true class gets $1-\varepsilon+\varepsilon/K$ and every other class $\varepsilon/K$. Szegedy et al. introduced it for the Inception-v3 image network (arXiv 2015, CVPR 2016).
+
+**A worked example, $K=10$ and $\varepsilon=0.1$.** The numbers are those of P1.E2, with the formula of P1.E3. The target becomes $0.91$ for the true class and $0.01$ for each of the nine others. Its entropy is $0.722$ bits, which is $0.722\ln 2=0.500$ nats (P1.E2 uses bits, the training loss uses nats). A one-hot label has entropy $0$.
+
+Now the training loss, $H(\mathbf{y}_\varepsilon,\mathbf{q})$ with the model's probabilities $\mathbf{q}$:
+
+- **The best the model can do is $\mathbf{q}=\mathbf{y}_\varepsilon$.** The loss is then the entropy of the target, $0.500$ nats, and the gradient with respect to the logits, $\mathbf{q}-\mathbf{y}_\varepsilon$ (P4.6), is exactly $\mathbf{0}$. Training has a place to stop.
+- **That place needs a finite logit gap.** The true class needs $\ln(0.91/0.01) = \ln 91 = 4.51$ more than each other class. With a one-hot target the loss only reaches $0$ as the gap goes to infinity.
+- **Being sure is now penalized.** Suppose the model gives the true class $0.97$ and spreads the remaining $0.03$ equally. The one-hot loss is $-\ln 0.97 = 0.030$, which is small. The smoothed loss is $0.541$, higher than the best value of $0.500$, and the gradient on the true class is $0.97-0.91=+0.06$: it pushes the confidence back down.
+
+For $K=3$ and $\varepsilon=0.1$ the target $(1,0,0)$ becomes $(0.933,0.033,0.033)$, the example in P3.A8.
+
+**One convention to check.** PyTorch's `CrossEntropyLoss(label_smoothing=ε)` uses exactly this form: $\varepsilon$ is spread over all $K$ classes, including the true one. The PyTorch docs describe it as a mixture of the original target and a uniform distribution. Some other write-ups spread $\varepsilon$ over the $K-1$ wrong classes only, which gives different numbers for the same $\varepsilon$, so check the definition before you compare values. The value $\varepsilon=0.1$ is a common choice, not a rule.
+
+**What it does, and what it does not.** Label smoothing often gives less over-confident probabilities. Müller, Kornblith and Hinton (NeurIPS 2019) report better calibration (P3.A10) on several tasks as well as better generalization, and also that a teacher trained with smoothing teaches a student worse in knowledge distillation (P10.F2). Results depend on the task, so it is a tool to try, not a promise. It is not a prior on the weights (P1.D11), because it changes the targets and not the parameters. And if the labels are really wrong, as in our noisy task, smoothing softens the damage but does not know which labels are wrong.
+
+## Other ways to hold a network back
+
+- **Data augmentation** adds fresh, slightly changed copies of the training data (flips, crops, noise), so the network cannot memorize one fixed picture. It is often very effective for images, and P4.18 covers it.
+- **Noise injection** adds small random noise to inputs or activations. Dropout is one kind of multiplicative noise on activations.
+- **A smaller network, or more data.** Fewer parameters limit what can be fitted, and more data is the best regularizer when it is available.
+- **Max-norm constraints** cap the length of each unit's weight vector. This is a projection (P1.F7), and Srivastava et al. used it together with dropout.
+
+## Which to use?
+
+There is no single recipe, but these habits are common starting points, not rules:
+
+- **Always keep a validation set** and watch the two curves. That is the only way to know whether you have a problem (P4.22).
+- **AdamW with a small weight decay** is a common default for transformers and for many other models.
+- **Early stopping** is cheap, so a saved best checkpoint is almost free insurance.
+- **Dropout** is worth trying when a smaller network overfits. When the training set is large, try little or none.
+- **Label smoothing** is worth trying for classification with many classes, and it needs only one number.
+- **They interact.** Dropout slows training, and weight decay and the learning rate (P4.14) work together, so change one thing at a time. Each has its own strength to tune.
+
+<Depth>
+<Tab name="Intuition">
+
+An overfit network is a student who memorized the practice exam. Weight decay makes memorizing expensive, because big weights cost something. Dropout makes the student study with a random half of the notebook missing each day, so no single page can carry the answer. Early stopping takes the exam as soon as the practice-test score stops improving. Label smoothing stops the student from being certain when the answer key itself is sometimes wrong.
+
+The analogy breaks in one place: a real student can tell when a question is hard. A network treats every training label as equally true, including the wrong ones, and only these tricks stop it.
+
+</Tab>
+<Tab name="Math">
+
+- **Weight decay:** $\mathcal{L}+\frac{\lambda}{2}\lVert\mathbf{W}\rVert^2$; gradient step gives $\mathbf{W}\leftarrow(1-\eta\lambda)\mathbf{W}-\eta\mathbf{g}$. Adam: decoupled form (P4.13).
+- **Inverted dropout:** $\tilde{\mathbf{h}}=\mathbf{m}\odot\mathbf{h}/(1-p)$ with independent $m_i\sim\text{Bernoulli}(1-p)$. $\mathbb{E}[\tilde h]=h$ and $\mathrm{Var}(\tilde h)=h^2p/(1-p)$.
+- **Backward through dropout:** $\partial L/\partial h_i = \dfrac{m_i}{1-p}\,\partial L/\partial\tilde h_i$.
+- **Evaluation:** $\tilde{\mathbf{h}}=\mathbf{h}$.
+- **Number of masks:** $2^n$ for $n$ units.
+- **Label smoothing:** $\mathbf{y}_\varepsilon=(1-\varepsilon)\mathbf{y}+\varepsilon\mathbf{1}/K$. For softmax with cross-entropy, $\partial L/\partial\mathbf{z}=\mathbf{q}-\mathbf{y}_\varepsilon$. The minimum is at $\mathbf{q}=\mathbf{y}_\varepsilon$, a logit gap of $\ln\frac{1-\varepsilon+\varepsilon/K}{\varepsilon/K}$ ($=\ln 91$ for $K=10$, $\varepsilon=0.1$).
+- **Early stopping:** keep $\boldsymbol{\theta}$ at $\arg\min_t \mathcal{L}_{\text{val}}(\boldsymbol{\theta}_t)$, stop when no new minimum for the patience.
+
+</Tab>
+<Tab name="Code">
+
+The program below shows dropout in train and eval mode, checks that the built-in label smoothing equals the formula, and builds the two weight-decay groups (weights decayed, biases not). Run locally with PyTorch 2.9.1; the dropout masks are random, so your zeros will fall in other places.
+
+```python
+import torch
+from torch import nn
+
+torch.manual_seed(0)
+drop = nn.Dropout(p=0.5)            # p is the DROP probability
+x = torch.ones(1, 8)
+
+drop.train()
+print("train:", drop(x))
+print("train:", drop(x))            # a fresh mask on every call
+drop.eval()
+print("eval: ", drop(x))            # identity
+
+# the scale 1/(1-p): average over many masks
+drop.train()
+big = torch.ones(100000)
+print("mean:", round(drop(big).mean().item(), 3))
+
+# label smoothing: the built-in equals the formula
+z = torch.tensor([[2.0, 0.5, -1.0]])
+y = torch.tensor([0])
+for eps in (0.0, 0.1):
+    loss = nn.CrossEntropyLoss(label_smoothing=eps)(z, y)
+    print(f"eps={eps}: {loss.item():.4f}")
+t = torch.tensor([[0.9 + 0.1 / 3, 0.1 / 3, 0.1 / 3]])
+print("by hand:", round(-(t * torch.log_softmax(z, 1)).sum().item(), 4))
+
+# which parameters get weight decay: weight matrices only
+model = nn.Sequential(nn.Linear(10, 64), nn.ReLU(), nn.Linear(64, 1))
+decay = [p for p in model.parameters() if p.ndim >= 2]
+no_decay = [p for p in model.parameters() if p.ndim < 2]
+opt = torch.optim.AdamW(
+    [{"params": decay, "weight_decay": 0.1},
+     {"params": no_decay, "weight_decay": 0.0}], lr=1e-3)
+print([g["weight_decay"] for g in opt.param_groups],
+      [sum(p.numel() for p in g["params"]) for g in opt.param_groups])
+```
+
+```text
+train: tensor([[0., 0., 2., 0., 0., 0., 2., 2.]])
+train: tensor([[0., 2., 2., 2., 2., 0., 2., 2.]])
+eval:  tensor([[1., 1., 1., 1., 1., 1., 1., 1.]])
+mean: 0.998
+eps=0.0: 0.2413
+eps=0.1: 0.3913
+by hand: 0.3913
+[0.1, 0.0] [704, 65]
+```
+
+The first two lines are two different masks for the same input: the kept entries become $2 = 1/(1-0.5)$. In eval mode the layer returns the input. The mean over $100{,}000$ units is close to $1$, as inverted dropout promises. The two losses $0.2413$ and $0.3913$ are with and without smoothing, and the hand-made target gives the same $0.3913$. The last line shows the two decay values and the group sizes: $704$ weights ($10\cdot 64+64$) get decay $0.1$, and the $65$ biases ($64+1$) get none.
+
+</Tab>
+</Depth>
+
+<Misconception>
+“Dropout permanently removes half of the network.” It removes a different random set at every step. Nothing is deleted: in evaluation mode every unit is used, and the weights learned under all those masks are shared.
+</Misconception>
+
+<Misconception>
+“A regularizer always raises accuracy.” It lowers the fit to the training data on purpose, and the effect on test accuracy depends on the task. In the table above all three regularizers cut the test loss a lot, but early stopping had the lowest mean test accuracy. Judge it on the validation set, with the metric you care about.
+</Misconception>
+
+<Misconception>
+“Label smoothing is only for noisy labels.” It is often used with clean labels, to stop the logits from growing without limit. It does not fix wrong labels: it treats every label alike.
+</Misconception>
+
+<Quiz questions={[
+  {
+    q: 'A layer uses inverted dropout with drop probability $p=0.2$. By what number is each kept output multiplied during training?',
+    options: ['$1.25$', '$0.8$', '$0.2$', '$5$'],
+    answer: 0,
+    explain: 'Kept outputs are divided by the keep probability $1-p=0.8$, which is a factor of $1/0.8=1.25$. Multiplying by $0.8$ would shrink the average output further, $0.2$ is the drop probability itself, and $5$ would be $1/p$.',
+  },
+  {
+    q: 'What does an `nn.Dropout` layer do after `model.eval()` has been called?',
+    options: ['Passes its input through unchanged', 'Drops units, but with a smaller probability', 'Drops the same units on every call', 'Multiplies every output by the keep probability'],
+    answer: 0,
+    explain: 'In evaluation mode all units are used and nothing is scaled, because the scaling by $1/(1-p)$ was already done in training. A smaller probability, a fixed mask and a multiplication by the keep probability all describe other schemes (the original paper scaled the weights at test time instead).',
+  },
+  {
+    q: 'Which statement about the two meanings of $p$ in dropout is correct?',
+    options: ['PyTorch’s `nn.Dropout(p)` takes the chance of dropping a unit', 'PyTorch’s `nn.Dropout(p)` takes the probability of keeping a unit', 'Every dropout paper uses $p$ for the drop probability', 'The two meanings give identical results for any value of $p$'],
+    answer: 0,
+    explain: 'In PyTorch $p$ is the chance that an element is zeroed, so $p=0.1$ drops about $10\\%$ of the units. The 2014 JMLR paper used $p$ for the retain probability. The two meanings agree only when $p=0.5$.',
+  },
+  {
+    q: 'Training with early stopping ends because the validation loss has not improved for the patience. Which weights should the final model use?',
+    options: ['The saved weights from the lowest-validation-loss step', 'The weights at the last step, because they saw the most data', 'The average of the weights at all steps, including the untrained early ones', 'The weights from step 1, before any overfitting could start'],
+    answer: 0,
+    explain: 'The weights at the final step come after the patience window, in which the validation loss was already no better, so they are usually a little overfit. Step 1 has not learned anything yet, and averaging every step would include those bad early weights.',
+  },
+  {
+    q: 'With $K=5$ classes and $\\varepsilon=0.1$, label smoothing in the form $(1-\\varepsilon)\\mathbf{y}+\\varepsilon/K$ gives the true class which target value?',
+    options: ['$0.92$', '$0.9$', '$0.98$', '$1.0$'],
+    answer: 0,
+    explain: 'The true class gets $0.9+0.1/5=0.92$, and each of the four others gets $0.1/5=0.02$. The value $0.9$ forgets the share of the uniform mix that the true class also receives, $0.98$ would be $1-\\varepsilon/K$, which is not what the formula gives, and $1.0$ is the unsmoothed target.',
+  },
+]} />
+
+## Exercises
+
+1. A weight is $5$ and its loss gradient is $0$ at this step. With weight decay $\lambda=0.2$ and learning rate $\eta=0.1$ in plain SGD, what is the weight after one step? <Answer>The factor is $1-\eta\lambda=1-0.02=0.98$, so the weight becomes $5\cdot 0.98=4.9$.</Answer>
+2. A unit outputs $h=5$ and the drop probability is $p=0.2$. What does the unit send in training when it is kept and when it is dropped? What are the expected value and the variance of what it sends? <Answer>Kept: $5/0.8=6.25$. Dropped: $0$. The expected value is $0.8\cdot 6.25=5$, and the variance is $h^2p/(1-p)$, which is $25\cdot 0.2/0.8=6.25$. A simulation with a million masks gives about $5.00$ and $6.25$.</Answer>
+3. A layer has $100$ units and $p=0.3$. How many units are dropped at one step on average, and what is the standard deviation of that count? <Answer>The count is the sum of $100$ independent Bernoulli variables with probability $0.3$ (P1.D3), so its mean is $100\cdot 0.3=30$ and its standard deviation $\sqrt{100\cdot 0.3\cdot 0.7}=4.58$.</Answer>
+4. Four classes and $\varepsilon=0.2$. Write the smoothed target for true class $1$. What is the cross-entropy loss if the model outputs $(0.7,0.1,0.1,0.1)$, and what would it be with the one-hot target? <Answer>The target is $(0.85,0.05,0.05,0.05)$, from $0.8+0.05$ and $0.05$. The smoothed loss is $-(0.85\ln 0.7+0.15\ln 0.1)$, which is $0.649$. The one-hot loss is $-\ln 0.7=0.357$.</Answer>
+5. The validation losses after epochs $1$ to $8$ are $0.70$, $0.62$, $0.58$, $0.57$, $0.58$, $0.59$, $0.60$, $0.61$. With patience $3$, after which epoch does early stopping stop, and which epoch's weights are kept? <Answer>The lowest loss, $0.57$, is at epoch 4. Epochs 5, 6 and 7 are not better, so that is three checks in a row and training stops after epoch 7. The weights from epoch 4 are loaded.</Answer>
+
+**Next:** P4.18 covers data augmentation, the other main tool against overfitting. P4.19 covers normalization layers, which also behave differently in training and evaluation, and P4.22 puts the curves from this lesson into a training and debugging recipe.
