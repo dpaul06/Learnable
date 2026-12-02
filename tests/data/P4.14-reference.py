@@ -71,7 +71,7 @@ tl['warmcos'] = torch_lrs(lambda o: S.SequentialLR(o, [S.LinearLR(o, start_facto
 out['torch'] = tl
 # NumPy training runs
 for kind, peak, final, warmup, every in [('constant', 3, 0.001, 30, 100), ('constant', 0.3, 0.001, 30, 100), ('step', 3, 0.001, 30, 100), ('exponential', 1, 0.001, 30, 100),
-                                         ('cosine', 3, 0.001, 30, 100), ('cosine', 0.3, 0, 30, 100), ('warmcos', 3, 0.001, 30, 100), ('warmcos', 1, 0.001, 60, 100), ('onecycle', 3, 0.001, 30, 100)]:
+                                         ('cosine', 3, 0.001, 30, 100), ('cosine', 0.3, 0.001, 30, 100), ('warmcos', 3, 0.001, 30, 100), ('warmcos', 1, 0.001, 60, 100), ('onecycle', 3, 0.001, 30, 100)]:
     lrs = [lr_np(kind, peak, final, warmup, every, t) for t in range(T)]
     L = train(lambda t: lrs[t])
     out['cases'].append({'kind': kind, 'peak': peak, 'final': final, 'warmup': warmup, 'every': every, 'lrs': lrs, 'loss': L.tolist()})
