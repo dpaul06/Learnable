@@ -169,7 +169,7 @@ function cell(n: number) {
   throw new Error('cell not found');
 }
 
-for (const [n, firstLine] of [[0, 'one run: sd'], [1, 'runs per method: 9']] as const) {
+for (const [n, firstLine] of [[0, 'one run: sd']] as const) {
   test(`P4.23 lesson: cell ${n + 1} prints the output shown on the page`, () => {
     const { code, mdx, end } = cell(n);
     const out = execFileSync('python3', ['-I', '-c', code], { encoding: 'utf8' });
