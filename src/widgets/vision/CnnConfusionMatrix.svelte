@@ -17,7 +17,8 @@
   const T = 34; // top margin for the column labels
   const cell = 28;
   const size = L + 10 * cell + 2;
-  const label = `Confusion matrix on the test set, 10 by 10. Rows are true classes and columns are predicted classes. The diagonal holds the correct predictions: ${cm.map((r, i) => `${classes[i]} ${r[i]}`).join(', ')}.`;
+  const offs = cm.flatMap((row, i) => row.map((n, j) => ({ i, j, n }))).filter((o) => o.i !== o.j).sort((x, y) => y.n - x.n).slice(0, 4);
+  const label = `Confusion matrix on the test set, 10 by 10. Rows are true classes and columns are predicted classes. The diagonal holds the correct predictions: ${cm.map((r, i) => `${classes[i]} ${r[i]}`).join(', ')}. The largest mistakes: ${offs.map((o) => `${classes[o.i]} predicted as ${classes[o.j]}, ${o.n}`).join('; ')}.`;
 </script>
 
 <div class="widget cm" data-testid="cm-root" data-sel={sel} data-total={cm.flat().reduce((a, b) => a + b, 0)}>
@@ -65,6 +66,6 @@
   .num { font-size: 8.5px; text-anchor: middle; fill: var(--text); font-variant-numeric: tabular-nums; paint-order: stroke; stroke: var(--bg-elev); stroke-width: 2.4px; stroke-linejoin: round; }
   .rowsel { fill: none; stroke: var(--text); stroke-width: 1.6; }
   .pick { display: flex; align-items: center; gap: 0.6rem; margin: 0.4rem 0; font-size: 0.9rem; font-weight: 600; }
-  .pick select { font: inherit; padding: 0.3rem 0.5rem; min-height: 36px; border: 1px solid var(--c-axis); border-radius: 6px; background: var(--bg-elev); color: var(--text); }
+  .pick select { font: inherit; padding: 0.3rem 0.5rem; min-height: 44px; border: 1px solid var(--c-axis); border-radius: 6px; background: var(--bg-elev); color: var(--text); }
   .readout { margin: 0.3rem 0; font-size: 0.92rem; }
 </style>

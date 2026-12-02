@@ -11,13 +11,13 @@
   const R = $derived(runs[which]);
   const E = $derived(R.hist.train_loss.length);
 
-  const ep = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
   const path = (v: number[], sx: (x: number) => number, sy: (y: number) => number) =>
     v.map((y, i) => `${i ? 'L' : 'M'}${sx(i + 1).toFixed(1)},${sy(y).toFixed(1)}`).join(' ');
   const pct = (v: number) => (100 * v).toFixed(1);
   const lossMax = $derived(Math.ceil(Math.max(...R.hist.train_loss, ...R.hist.val_loss) * 5) / 5);
   const best = $derived(R.hist.val_acc.indexOf(Math.max(...R.hist.val_acc)) + 1);
-  const gap = $derived(R.hist.train_acc[E - 1] - R.hist.val_acc[E - 1]);
+  const r1 = (v: number) => Math.round(1000 * v) / 10; // percent with one decimal, as printed
+  const gap = $derived(r1(R.hist.train_acc[E - 1]) - r1(R.hist.val_acc[E - 1]));
 </script>
 
 <div class="widget rc" data-testid="rc-root" data-run={R.name} data-epochs={E} data-test={R.test_acc} data-final-val={R.hist.val_acc[E - 1]}>
@@ -28,7 +28,7 @@
   </div>
   <p class="note" data-testid="rc-note">{R.note}</p>
 
-  <div class="cap">Loss (cross-entropy)</div>
+  <div class="cap">Loss (cross-entropy) per epoch</div>
   <Plot x={[1, E]} y={[0, lossMax]} aspect={0.5} minHeight={170} pad={{ top: 10, right: 12, bottom: 26, left: 36 }} xLabel="epoch"
     label={`Loss per epoch for the run ${R.name}. Training loss ends at ${R.hist.train_loss[E - 1].toFixed(2)} and validation loss at ${R.hist.val_loss[E - 1].toFixed(2)}.`}>
     {#snippet children({ sx, sy })}
@@ -39,14 +39,14 @@
     {/snippet}
   </Plot>
 
-  <div class="cap">Accuracy (fraction correct)</div>
-  <Plot x={[1, E]} y={[0, 1]} aspect={0.5} minHeight={170} pad={{ top: 10, right: 12, bottom: 26, left: 36 }} xLabel="epoch"
+  <div class="cap">Accuracy (%) per epoch</div>
+  <Plot x={[1, E]} y={[0, 100]} aspect={0.5} minHeight={170} pad={{ top: 10, right: 12, bottom: 26, left: 36 }} xLabel="epoch"
     label={`Accuracy per epoch for the run ${R.name}. Training accuracy ends at ${pct(R.hist.train_acc[E - 1])} percent and validation accuracy at ${pct(R.hist.val_acc[E - 1])} percent.`}>
     {#snippet children({ sx, sy })}
-      <path d={path(R.hist.train_acc, sx, sy)} class="train" />
-      <path d={path(R.hist.val_acc, sx, sy)} class="val" />
-      <circle cx={sx(E)} cy={sy(R.hist.train_acc[E - 1])} r="4" class="dtrain" />
-      <rect x={sx(E) - 4} y={sy(R.hist.val_acc[E - 1]) - 4} width="8" height="8" class="dval" />
+      <path d={path(R.hist.train_acc.map((v) => 100 * v), sx, sy)} class="train" />
+      <path d={path(R.hist.val_acc.map((v) => 100 * v), sx, sy)} class="val" />
+      <circle cx={sx(E)} cy={sy(100 * R.hist.train_acc[E - 1])} r="4" class="dtrain" />
+      <rect x={sx(E) - 4} y={sy(100 * R.hist.val_acc[E - 1]) - 4} width="8" height="8" class="dval" />
     {/snippet}
   </Plot>
 
@@ -55,7 +55,7 @@
     <li><svg width="30" height="10" aria-hidden="true"><line x1="0" y1="5" x2="24" y2="5" class="val" /><rect x="20" y="1" width="8" height="8" class="dval" /></svg> validation set</li>
   </ul>
 
-  <p class="readout" data-testid="rc-readout">After {E} epochs: training accuracy <b>{pct(R.hist.train_acc[E - 1])}%</b>, validation accuracy <b>{pct(R.hist.val_acc[E - 1])}%</b> (best epoch {best}), a gap of <b>{(100 * gap).toFixed(1)}</b> points. Test accuracy <b>{pct(R.test_acc)}%</b>. Parameters: <b>{R.params.toLocaleString('en-US')}</b>.</p>
+  <p class="readout" data-testid="rc-readout">After {E} epochs: training accuracy <b>{pct(R.hist.train_acc[E - 1])}%</b>, validation accuracy <b>{pct(R.hist.val_acc[E - 1])}%</b> (best epoch {best}), a gap of <b>{gap.toFixed(1)}</b> points. Test accuracy <b>{pct(R.test_acc)}%</b>. Parameters: <b>{R.params.toLocaleString('en-US')}</b>.</p>
 </div>
 
 <style>
