@@ -1,0 +1,599 @@
+---
+id: P5.13
+title: Semantic and instance segmentation
+description: Giving every pixel a label. Semantic, instance and panoptic segmentation, the per-pixel output and its loss, transposed convolution (scattering, the output-size formula with output padding, checkerboard artifacts) and bilinear upsampling, FCN, U-Net and its skip connections, dilated convolutions and DeepLab, Mask R-CNN and RoIAlign, the Dice loss, and the metrics (pixel accuracy, IoU, mean IoU) with an example of why pixel accuracy misleads. A diagram steps through a U-Net with switchable skips, and a second widget draws a transposed convolution.
+minutes: 45
+difficulty: 2
+prerequisites: [P5.4, P5.6, P5.11, P5.12]
+whyItMatters:
+  summary: "A segmentation network gives every pixel a label, which is the output that shapes need (a road, a tumour, a person's outline) and boxes cannot give. Its encoder-decoder with skip connections is one of the most reused designs in deep learning."
+  uses:
+    - text: "The original latent diffusion models use a U-Net, with the same skip pattern as the network of this lesson, to remove noise from an image."
+      lesson: P8.11
+    - text: "Promptable and open-vocabulary segmentation models output masks and are judged with the same mask IoU."
+      lesson: P5.14
+    - text: "Vision Transformers are adapted to dense prediction with decoders and losses like the ones taught here."
+      lesson: P5.15
+objectives:
+  - Tell semantic, instance and panoptic segmentation apart by what each returns, and give the output shape of a semantic network and the loss it is trained with
+  - Compute a transposed convolution by hand, give its output size with the nn.ConvTranspose2d formula (output padding included), and explain checkerboard artifacts and the resize-then-convolve alternative
+  - Describe FCN, U-Net and Mask R-CNN and say what problem each solves, including what a skip connection carries and what RoIAlign changes
+  - Compute per-class IoU, mean IoU, pixel accuracy and the Dice score from two masks, and say why pixel accuracy misleads when classes are imbalanced
+summary:
+  - "Semantic segmentation gives each pixel a class (two objects of one class merge), instance segmentation gives each detected object its own mask, and panoptic segmentation gives every pixel a class and, for countable things, an instance id. A semantic network outputs logits of shape $(C,H,W)$ per image, takes the argmax over channels, and trains with cross-entropy averaged over pixels."
+  - "A transposed convolution scatters each input value times the kernel into the output at $(is,js)$ and adds where blocks overlap. Along one axis the output size is $(H-1)s-2p+d(k-1)+o+1$ (the nn.ConvTranspose2d documentation). It is the gradient of a strided convolution with respect to its input, and gives back the shape, not the values."
+  - "When $k$ is not divisible by $s$ the blocks overlap unevenly (counts 1, 2, 1, 2 along an axis for $k=3$, $s=2$), which produces checkerboard artifacts. Bilinear or nearest-neighbour resizing followed by a stride-1 convolution avoids them."
+  - "FCN turned classifiers into fully convolutional networks, upsampled the scores, and added scores from earlier layers (FCN-32s, 16s and 8s are named by the stride of the last upsampling). U-Net mirrors the encoder with a decoder and concatenates the encoder map of the same size at every level, so the decoder gets back the fine detail that pooling threw away."
+  - "Mask R-CNN is Faster R-CNN plus a small mask branch that predicts a binary mask for each RoI, using the mask of the predicted class only; RoIAlign samples the feature map by bilinear interpolation instead of rounding the RoI to whole cells."
+  - "Per-class IoU is $TP/(TP+FP+FN)$, mean IoU averages it over classes, and the Dice score is $2TP/(2TP+FP+FN)$. A model that labels everything background on a $90\\%$ background image has pixel accuracy $0.90$ and mean IoU $0.45$ (for two classes), so pixel accuracy hides a failure on small classes."
+reviewed: 2026-12-03
+---
+import SegmentationUnetExplorer from '../../../../widgets/vision/SegmentationUnetExplorer.svelte';
+import SegmentationTransposedConv from '../../../../widgets/vision/SegmentationTransposedConv.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+A detector draws a box around a pedestrian. A driving system also needs to know which pixels inside the box are the pedestrian and which are the road behind. A classifier gives one label for a whole picture. A **segmentation** network gives one label for *each pixel*. That changes the last layers of the network, because a stack of fully connected layers has no place for a map of labels. It also raises a harder problem: the pooling and strides that made a classifier work (P5.6) threw the exact position away, and the output must be at full size again.
+
+This lesson shows how three landmark designs get the resolution back. **FCN** made a classifier fully convolutional and added up-sampling, **U-Net** passed the detail across with skip connections, and **Mask R-CNN** added a mask to every box of a detector. On the way it teaches the **transposed convolution** that P5.2 and P5.4 pointed to, and the losses and metrics for masks. Segment Anything and open-vocabulary models are P5.14, Vision Transformers are P5.15, and training a segmentation network end to end is left out.
+
+## Three kinds of segmentation
+
+Take a tiny $6\times8$ picture with three objects: two of class 1 and one of class 2. The three tasks give different maps for it.
+
+```text
+class map         object number
+0 0 0 0 0 0 0 0   0 0 0 0 0 0 0 0
+0 1 1 0 0 2 2 0   0 1 1 0 0 3 3 0
+0 1 1 0 0 2 2 0   0 1 1 0 0 3 3 0
+0 0 0 0 0 0 0 0   0 0 0 0 0 0 0 0
+0 1 1 0 0 0 0 0   0 2 2 0 0 0 0 0
+0 1 1 0 0 0 0 0   0 2 2 0 0 0 0 0
+```
+
+- **Semantic segmentation** returns the left map: a class for every pixel, with 0 for the background. It does not count objects. If two objects of class 1 touch, they form one blob with no border between them.
+- **Instance segmentation** returns a separate mask for each detected object (the right map shows the same objects in one picture), with a class and a score, as a detector does (P5.11). Pixels that belong to no object get nothing, and two masks may overlap.
+- **Panoptic segmentation** (Kirillov, He, Girshick, Rother and Dollár, CVPR 2019) asks for both at once: every pixel gets a class, and a pixel of a countable **thing** (a person, a car) also gets an object number, while an amorphous **stuff** region (sky, road, grass) has a class and no number. This lesson only defines it.
+
+Semantic segmentation is the base of the other two, so most of the lesson is about it. Instance segmentation (Mask R-CNN) comes near the end.
+
+## The output: a label for every pixel
+
+A semantic network takes an image of shape $(3,H,W)$ (channels first, as PyTorch stores it, P5.1) and returns **logits** of shape $(C,H,W)$ for $C$ classes: at each pixel, a vector of $C$ scores. A softmax over the channel axis turns each pixel's scores into probabilities, and the **argmax** over channels gives the label map of shape $(H,W)$. For a batch the shapes are $(N,3,H,W)$, $(N,C,H,W)$ and $(N,H,W)$.
+
+The target is a map of class numbers, shape $(N,H,W)$, one integer per pixel (not one-hot). The loss is the cross-entropy of P1.E3 at every pixel, averaged over the pixels:
+
+$$
+L=-\frac{1}{HW}\sum_{i=1}^{H}\sum_{j=1}^{W}\log \hat{p}_{i,j,\,y_{i,j}},
+$$
+
+where $\hat{p}_{i,j,c}$ is the softmax probability of class $c$ at pixel $(i,j)$ and $y_{i,j}$ is the true class there. PyTorch's `nn.CrossEntropyLoss` takes the logits $(N,C,H,W)$ and the integer target $(N,H,W)$ directly. Pixels without a label (borders, unclear regions) are usually given a special number and skipped with its `ignore_index` argument.
+
+Here is the difficulty. Layers deep in a CNN know *what* is in the image: their receptive fields are large (P5.6) and their maps are small. Layers near the input know *where* things are: their maps are large but each value sees only a small patch. A segmentation network needs both, and a classifier's backbone, for example $224\times224$ in and $7\times7$ out (P5.9), keeps what and loses where. Two families of answers follow: **get the resolution back** with up-sampling layers and skips (FCN, U-Net), or **never lose it** with dilated convolutions (DeepLab).
+
+## Getting the resolution back
+
+The simplest way to enlarge a map has no weights. **Nearest-neighbour** up-sampling copies each value into a block. **Bilinear** up-sampling lets each new value be a weighted mean of the four nearest old values, with larger weights for nearer ones. In one dimension, with the usual half-pixel convention (`align_corners=False` in PyTorch), doubling the size gives each new value the weights $0.75$ and $0.25$ on its two nearest old values. For the $2\times2$ map $\begin{pmatrix}0&4\\8&12\end{pmatrix}$, bilinear doubling gives
+
+$$
+\begin{pmatrix}0&1&3&4\\2&3&5&6\\6&7&9&10\\8&9&11&12\end{pmatrix},
+$$
+
+a smooth ramp. Nearest-neighbour gives four flat $2\times2$ blocks (0, 4, 8, 12). Neither learns anything. A **transposed convolution** is a layer that up-samples *and* has weights to learn.
+
+### Transposed convolution: scatter
+
+A convolution *gathers*: each output value is a dot product over a window of the input (P5.2). A transposed convolution *scatters*: each **input** value is multiplied by the whole kernel and the resulting block is added into the output, and the blocks are placed $s$ cells apart. It uses the same notation as P5.4: kernel size $k$, stride $s$, padding $p$, dilation $d$.
+
+Take the input $\mathbf{X}=\begin{pmatrix}1&2\\3&4\end{pmatrix}$, the kernel $\mathbf{K}=\begin{pmatrix}1&2&0\\0&1&2\\2&0&1\end{pmatrix}$, stride $s=2$ and no padding.
+
+1. The input value $1$ goes to the block at rows 0 to 2 and columns 0 to 2 of the output: $1\cdot\mathbf{K}$.
+2. The value $2$ goes $s=2$ columns to the right: rows 0 to 2, columns 2 to 4, as $2\cdot\mathbf{K}$.
+3. The value $3$ goes two rows down: rows 2 to 4, columns 0 to 2, as $3\cdot\mathbf{K}$.
+4. The value $4$ goes to rows 2 to 4, columns 2 to 4, as $4\cdot\mathbf{K}$.
+
+The four $3\times3$ blocks cover a $5\times5$ output. They overlap in row 2 and in column 2, and **overlapping values add**. The centre cell is reached by all four blocks: $1\cdot K_{2,2}+2\cdot K_{2,0}+3\cdot K_{0,2}+4\cdot K_{0,0}=1+4+0+4=9$. The whole output is
+
+$$
+\mathbf{Y}=\begin{pmatrix}1&2&2&4&0\\0&1&2&2&4\\5&6&9&8&2\\0&3&6&4&8\\6&0&11&0&4\end{pmatrix}.
+$$
+
+Written as a formula, with $p=0$ and $d=1$: $Y_{a,b}=\sum_{i,j}X_{i,j}\,K_{a-is,\;b-js}$, where a kernel index outside $0\ldots k-1$ counts as 0. Nothing is flipped: the kernel is placed as it is.
+
+**Why it is called transposed.** Write a convolution as the sliding matrix of P5.2, $\mathbf{y}=\mathbf{M}\mathbf{x}$. A stride-2 convolution of a $5\times5$ map with this kernel has a $4\times25$ matrix $\mathbf{M}$. The transposed convolution multiplies by $\mathbf{M}^\top$, which is $25\times4$: it maps the 4 values of a $2\times2$ map to the 25 values of a $5\times5$ map, with the same weights. This is exactly what backpropagation does (P4.8, P1.B10). **The transposed convolution is the gradient of a strided convolution with respect to its input**: put the $2\times2$ map $\mathbf{X}$ in as the upstream gradient of the stride-2 convolution above, and the $5\times5$ gradient that comes out is the matrix $\mathbf{Y}$. The Code tab checks that with PyTorch's autograd.
+
+**It does not undo a convolution.** It restores the *shape* of a convolution's input, not its values: a convolution loses information, and no layer can bring it back. (Calling it a "deconvolution" is common and misleading.)
+
+### The output size
+
+Along one axis the output size is
+
+$$
+\begin{aligned}
+H_{\text{out}}&=(H-1)\,s-2p\\
+&\quad+d\,(k-1)+o+1,
+\end{aligned}
+$$
+
+the formula in the PyTorch `nn.ConvTranspose2d` documentation. The pieces: $(H-1)s+d(k-1)+1$ is where the last block ends (blocks start $s$ apart, and each spans an effective kernel of $d(k-1)+1$ cells, P5.4), padding $p$ *cuts* $p$ rows and columns off each side of the result (the opposite of what it does for a convolution), and $o$ is the **output padding**, explained next. The width follows the same rule. For the example, $(2-1)\cdot2-0+2+0+1=5$.
+
+**Output padding.** A strided convolution loses information through its floor (P5.4): with $k=3$, $s=2$, $p=1$ both an 8-wide and a 7-wide input give a 4-wide output. Going back from 4, the transposed convolution must pick one of them. With $o=0$ it gives 7; with $o=1$ it gives 8. So $o$ makes the output keep $o$ more rows and columns at the bottom and right than it otherwise would. With $p=0$ no block reaches them (they hold zeros and the bias); with $p>0$ they are rows and columns that the padding would have cut off. PyTorch requires $o$ to be smaller than the stride or the dilation. It exists only to choose among the sizes that one convolution maps to the same output.
+
+Two settings double the size ($H_{\text{out}}=2H$ for $d=1$): $k=2$, $s=2$, $p=0$ and $k=4$, $s=2$, $p=1$. As with P5.4, a result of 0 or less is an error.
+
+### See it: the transposed-convolution widget
+
+<Figure caption="Transposed convolution by scattering. Choose the input size, kernel size k, stride s, padding p and output padding. Left: the input (click a cell or use the arrow keys to pick one) and the kernel. Right: the grid that the scatter fills, with its numbers; the dashed block is what the picked input cell writes, the blue frame is the part that is kept, and grey is cut off by the padding. The second button shows how many inputs reach each cell. Nothing is animated, so Lite Mode shows the same.">
+<SegmentationTransposedConv client:visible />
+</Figure>
+
+**Try it.**
+
+1. The widget opens on the example above: input $2\times2$, $k=3$, $s=2$. The output is $5\times5$ and equals the matrix $\mathbf{Y}$. Pick the input cell with the value 4 and see the dashed block cover rows 2 to 4 and columns 2 to 4.
+2. Press **How many inputs reach each cell**. The cells of the middle row and column get 2, the centre gets 4 (all four blocks), and every other cell gets 1. The widget says that $k$ is not divisible by $s$.
+3. Set $k=4$ and $p=1$ with the $3\times3$ input: the size is $(3-1)\cdot2-2+3+0+1=6$, double the input, and in the counts view every inner cell is reached by the same number of inputs (2 along each axis).
+4. Set $n=3$, $k=3$, $s=2$, $p=0$: the size is 7. Raise the output padding to 1: the size is 8, with a dotted row and column of zeros at the bottom and right. With $p=1$ the same change takes the size from 5 to 6, and the extra row and column are not zeros: they are cells that the padding had cut off.
+
+### Checkerboard artifacts
+
+Look at the counts of step 2 along one axis. With $k=3$ and $s=2$ the overlap is 1, 1, 2, 1, 2, 1, 2, … : every other cell is hit by one more block than its neighbour, and in two dimensions the counts are 1, 2 and 4. Even a kernel of all ones would give a regular pattern of brighter and darker cells. A trained network can learn to cancel this, but Odena, Dumoulin and Olah ("Deconvolution and Checkerboard Artifacts", *Distill*, 2016) showed that such patterns appear in images produced by networks with transposed convolutions whose kernel size is not divisible by the stride. Choosing $k$ divisible by $s$ ($k=4$, $s=2$ gives a count of 2 along the inner cells; $k=s$ gives 1, with no overlap) removes the *uneven count*, though the authors note that artifacts can still appear, because the learned weights are not uniform.
+
+The alternative they recommend is to **separate the two jobs**: first resize with a fixed method (nearest-neighbour gave them the best results), then apply an ordinary stride-1 convolution. In PyTorch that is `nn.Upsample(scale_factor=2, mode="nearest")` followed by `nn.Conv2d(c, c2, 3, padding=1)`. It has the same output size as a doubling transposed convolution, and away from the border every output cell is reached by the same number of kernel positions.
+
+<GoDeeper title="The same operation as an ordinary convolution">
+
+A transposed convolution can be computed with an ordinary stride-1 convolution. Insert $s-1$ zeros between the input values, pad the result with zeros, and slide the kernel *flipped* in both directions (P5.2 on flipping). For the example, the $2\times2$ input with one zero between values is $3\times3$, padding by $k-1-p=2$ on each side gives $7\times7$, and the $3\times3$ flipped kernel gives the $5\times5$ matrix $\mathbf{Y}$ again (checked with NumPy while writing this lesson). This is why a transposed convolution is also called a convolution with a **fractional stride** $1/s$: the kernel moves a fraction of an input cell per output cell. It also explains the full convolution of P5.4, which is the case $s=1$.
+
+</GoDeeper>
+
+## FCN: the classifier that outputs a map
+
+A landmark design for per-pixel prediction with a CNN is the **fully convolutional network** (FCN) of Long, Shelhamer and Darrell (CVPR 2015). It combined three ideas.
+
+1. **Convolutionalise the classifier.** A fully connected layer on a map of size $C\times h\times w$ is the same as a convolution whose kernel covers the whole map. The authors turned the fully connected layers of AlexNet, VGG and GoogLeNet into convolutions. The network then accepts an image of any size and returns a grid of class scores (one score vector per spatial position) instead of one vector. A final $1\times1$ convolution with $C$ output channels (21 for the PASCAL VOC data they used: 20 object classes and the background) gives the scores.
+2. **Upsample the scores** back to the size of the image with a transposed convolution. Its weights start at bilinear interpolation (the example above, as weights) and are learned.
+3. **Add scores from earlier layers** (skips). The deepest layer works at stride 32 (the map is 32 times smaller than the image), so its prediction is coarse. The paper's three versions are named by the stride of the last upsampling: **FCN-32s** upsamples the stride-32 scores by 32 in one step. **FCN-16s** adds a $1\times1$ score layer on top of the stride-16 layer (`pool4`) to the $2\times$ upsampled stride-32 scores, then upsamples by 16. **FCN-8s** does the same once more with the stride-8 layer (`pool3`) and upsamples by 8. The fusion is a **sum of class scores**, so the maps being added have the same number of channels, $C$.
+
+FCN's lesson is the pattern that later networks keep: a deep path for meaning, a shallow path for position, and a fusion. The next network fuses *features* and does it at every level.
+
+## U-Net: a mirror image with skips
+
+**U-Net** (Ronneberger, Fischer and Brox, MICCAI 2015) was made for segmenting cells in microscope images, where there are few labelled images. It has a **contracting path** (the encoder) and a mirror-image **expanding path** (the decoder), which gives the U shape.
+
+- **Contracting path.** Repeat: two $3\times3$ convolutions with ReLU, then $2\times2$ max pooling with stride 2. Each pooling halves the size, and the first convolution after it doubles the number of channels (64, 128, 256, 512, then 1024 at the bottom in the paper).
+- **Expanding path.** Repeat: an **up-convolution** that doubles the size and halves the channels (the paper describes up-sampling followed by a $2\times2$ convolution; common implementations use a transposed convolution with $k=s=2$, which has no overlap), a **concatenation** with the encoder map of the same size, and two $3\times3$ convolutions.
+- **Output.** A $1\times1$ convolution maps each 64-channel feature vector to the $C$ class scores.
+
+The concatenation is the **skip connection**. The encoder's maps at each size are copied across and stacked with the decoder's maps along the channel axis. The decoder then has two kinds of input at every size: *what* (the up-sampled map from below, with the meaning but blurred) and *where* (the encoder map, with the exact edges but little meaning). The convolutions that follow learn how to combine them.
+
+U-Net concatenates, FCN adds scores. Concatenation keeps both sets of features and lets the next convolution decide how to mix them, at the price of more input channels and so more weights. A **residual connection** (P4.20) is a different thing: it adds a block's input to its own output *inside* a stage, while a U-Net skip carries a map across the network to the same resolution on the other side.
+
+### See it: the U-Net explorer
+
+The widget builds a small U-Net with padding 1 (so sizes are kept) for a $3\times32\times32$ input, three encoder levels and a bottleneck. It shows the tensor shape at every stage and lets you switch each skip off.
+
+<Figure caption="A U-Net on a 32 by 32 scene. The diagram shows the encoder going down, the 4 by 4 bottleneck and the decoder going up; a decoder box has a pink part (the skip, concatenated) and a blue part (the up-sampled map). Back, Next or a stage button moves through the stages, and the three Skip buttons switch a skip off (dashed, with a cross). Left picture: the true mask, drawn by code. Right picture: what the decoder knows at this stage, and at the output the prediction with its errors and the IoU. Idealised, as the note under the picture says. Nothing is animated, so Lite Mode shows the same.">
+<SegmentationUnetExplorer client:visible />
+</Figure>
+
+**Try it.**
+
+1. Step to stage 5, the bottleneck: the shape is $(128,4,4)$, and each of the $4\times4$ cells summarises an $8\times8$ patch of the input. Step on through the decoder: at each level the up-convolution and the skip are concatenated (for example $(64,8,8)$ and $(64,8,8)$ give $(128,8,8)$) and two convolutions bring the channels back down. At the output the IoU with the true mask is $1.00$.
+2. Press **All skips off** and go to stage 9. The decoder only has the $4\times4$ summary, so the prediction is a blob: the IoU is $0.43$ (129 of the 295 object pixels found, 8 wrongly marked, 166 missed). The thin line and the dot are gone, because a pooled cell that is mostly background rounds to background.
+3. Switch on only the $8\times8$ skip: the IoU becomes $0.83$. Add the $16\times16$ skip: $0.92$. With the $32\times32$ skip off, 22 object pixels are still missed (the line and the dot, and the edge of the shapes). Switch it on and the IoU is $1.00$.
+4. Look at the parameters under each decoder stage. With the skip, the first convolution of the level reads $128$ channels and has 110,720 parameters; without the skip it reads $64$ and has 73,856. The skips cost weights.
+
+A trained network is not as exact as this picture. The lesson of the widget is which information *can* reach the decoder: without skips, a position that pooling blurred has no way back.
+
+<GoDeeper title="The original U-Net used valid convolutions">
+
+The paper's convolutions were **unpadded** (valid, P5.2): every $3\times3$ convolution removed a border of one pixel on each side, so the decoder's maps were smaller than the encoder maps they were joined to, and the encoder map had to be **cropped** before the concatenation. A $572\times572$ input gave a $388\times388$ output. Following Figure 1 of the paper, the sizes along the encoder are $572\to570\to568$, pool to $284\to282\to280$, pool to $140\to138\to136$, pool to $68\to66\to64$, pool to $32\to30\to28$ (1024 channels). Back up: $28\to56$, join with the central $56\times56$ of the $64\times64$ map, then $54\to52$; $104$ (joined with a crop of 136), $102\to100$; $200$ (crop of 280), $198\to196$; $392$ (crop of 568), $390\to388$. The output covers only the centre of the input, so large images were processed in overlapping tiles. Many later implementations, including the one in the Code tab, use padding 1 and need no cropping.
+
+The paper also used a **weight map** in the loss to force the network to learn the thin borders between touching cells: $w(\mathbf{x})=w_c(\mathbf{x})+w_0\exp\!\big(-(d_1(\mathbf{x})+d_2(\mathbf{x}))^2/(2\sigma^2)\big)$, where $w_c$ balances the class frequencies, $d_1$ and $d_2$ are the distances to the nearest and second-nearest cell, and the authors used $w_0=10$ and $\sigma\approx5$ pixels.
+
+</GoDeeper>
+
+U-Net-like networks are used well beyond segmentation. For example, the denoising network of the original latent diffusion models (P8.11) is a U-Net.
+
+## Dilation instead of upsampling: DeepLab
+
+The other answer is to **lose less resolution** in the first place. If the later stages of a ResNet use stride 1 instead of 2, the maps stay larger, but the receptive field (P5.6) shrinks. **Dilation** (P5.4) fixes that: a $3\times3$ kernel with $d=2$ sees a $5\times5$ window with the same 9 weights. Replacing the strides of the last two stages by dilations gives stride 8 instead of 32, so a $28\times28$ map and not $7\times7$ for a $224\times224$ image, with 16 times as many positions in those stages (and the compute and memory that go with them).
+
+The **DeepLab** family (Chen, Papandreou, Kokkinos, Murphy and Yuille; the first paper at ICLR 2015 and the journal version in *IEEE TPAMI*, 2018) uses this. It calls the dilated convolution **atrous convolution** (from the French *à trous*, "with holes") and adds **atrous spatial pyramid pooling** (ASPP): dilated convolutions with several rates side by side on one map, to see objects at several scales. The score map (stride 8 in the journal paper) is up-sampled bilinearly by a factor of 8, because it is already fine enough for a simple resize. Its CRF post-processing step is out of scope.
+
+The torchvision segmentation models follow this pattern. `fcn_resnet50` is a ResNet-50 with dilation in its last two stages (stride 8, checked in the Code tab), a small convolutional head, and a bilinear resize of the result to the input size. It carries the name FCN, but it is not the three-stream FCN-8s of the paper.
+
+## Mask R-CNN: a mask for every box
+
+Semantic segmentation cannot separate two touching cars. **Instance segmentation** finds each object and gives it a mask, so it is natural to start from a detector. **Mask R-CNN** (He, Gkioxari, Dollár and Girshick, ICCV 2017) is Faster R-CNN (P5.12) with a third branch next to the class and box branches. For each region of interest (RoI), a small fully convolutional **mask branch** predicts masks. In the version with a feature pyramid, the branch takes a $14\times14\times256$ RoI feature, applies four $3\times3$ convolutions, a $2\times2$ transposed convolution with stride 2 (to $28\times28$) and a $1\times1$ convolution, and outputs **$K$ binary masks of size $m\times m$**, one for each of the $K$ classes, with $m=28$ in the paper's figure ($K=80$ for COCO).
+
+Two design choices matter.
+
+- **A sigmoid per pixel and a loss on one class.** Each mask pixel gets its own sigmoid, and the mask loss is the average binary cross-entropy over the pixels of the mask of the **ground-truth class** of the RoI only; the other $K-1$ masks do not contribute. The classes then do not compete inside the mask, and the class decision is left to the classification branch ("decoupling"). At test time the mask of the *predicted* class is taken, resized to the size of the box and binarised at 0.5.
+- **RoIAlign.** RoI pooling (P5.12) rounds the RoI to whole feature cells. That is harmless for classification and bad for a mask that must match pixels. The next section puts numbers on it.
+
+Because each mask belongs to a detection, the masks of two instances can overlap, a pixel may belong to none, and the mask is only as good as the box behind it.
+
+### RoIAlign: why rounding hurts
+
+Take a feature map with stride 16 (each cell covers $16\times16$ pixels) and an RoI that spans pixels 20 to 84 along $x$. In cell units that is $1.25$ to $5.25$. RoI pooling **rounds** to 1 and 5, which are pixels 16 and 80: both edges moved by 4 pixels, a quarter of a cell. Then the bins are rounded again. For a classifier, a shift of 4 pixels does not matter much; for a mask it moves every boundary.
+
+**RoIAlign** does not round. It divides the exact RoI into bins, places regularly spaced **sample points** in each bin (the paper uses four per bin, and says the results are not sensitive to this), reads the feature at each point by **bilinear interpolation** from the four nearest cell centres, and takes the average (or maximum) of the samples in the bin.
+
+A small example, which the third code cell below runs. A $4\times4$ feature map has the value $10i+j$ in cell $(i,j)$. The RoI is $(0.7,0.7)$ to $(2.9,2.9)$ in cell units and the output is $2\times2$, with one sample at the centre of each bin. The sample points are $1.25$ and $2.35$ along each axis. At the point $(1.25,1.25)$ the four nearest centres are those of cells $(0,0)$, $(0,1)$, $(1,0)$ and $(1,1)$, with weights $0.0625$, $0.1875$, $0.1875$, $0.5625$ and values $0$, $1$, $10$, $11$: the result is $8.25$. All four points give
+
+$$
+\text{RoIAlign}=\begin{pmatrix}8.25&9.35\\19.25&20.35\end{pmatrix},
+$$
+
+and `torchvision.ops.roi_align` (with `aligned=True`) returns the same numbers. Rounding the RoI to cells 1 to 3 and reading one cell per bin gives $\begin{pmatrix}11&12\\21&22\end{pmatrix}$ instead, each value taken from a cell centre that is $0.25$ cell away from the bin centre it should represent.
+
+**Output format.** In torchvision, `maskrcnn_resnet50_fpn` returns for each image a dictionary with `boxes` of shape $(N,4)$, `labels`, `scores`, and `masks` of shape $(N,1,H,W)$: one soft mask per detection, with values between 0 and 1, to be thresholded (0.5 is the usual choice).
+
+## Losses for imbalanced pixels
+
+In a typical image most pixels are background, and a small object may be a fraction of a percent of the pixels. Plain per-pixel cross-entropy is then dominated by the easy background, and a network can score a low loss by predicting background nearly everywhere. Three remedies are used.
+
+- **Class weights.** Give rare classes a larger weight in the cross-entropy (`weight=` in `nn.CrossEntropyLoss`; the idea of P3.A10). U-Net's weight map above is a per-pixel version.
+- **Focal loss.** Down-weight pixels that are already well classified (the loss of RetinaNet, P5.12, which has the same imbalance problem for anchors).
+- **Dice loss.** Use a loss that compares *overlap*, not individual pixels.
+
+**The Dice score** of two masks $A$ (predicted) and $B$ (true) is
+
+$$
+\begin{aligned}
+\text{Dice}&=\frac{2\,\lvert A\cap B\rvert}{\lvert A\rvert+\lvert B\rvert}\\[4pt]
+&=\frac{2\,TP}{2\,TP+FP+FN},
+\end{aligned}
+$$
+
+with $TP$ the pixels in both masks, $FP$ the pixels only in the prediction and $FN$ the pixels only in the truth. It is the F1 score of P3.A9 computed on pixels. It is related to the IoU of P5.11 (the same overlap idea, with masks instead of boxes) by $\text{Dice}=2\,\text{IoU}/(1+\text{IoU})$, so it is never smaller than the IoU and the two rank pairs of masks the same way.
+
+To train with it, the predicted mask must be soft: use the probability $p_i$ of the class at pixel $i$ and the true value $g_i$ (0 or 1):
+
+$$
+L_{\text{Dice}}=1-\frac{2\sum_i p_i\,g_i}{\sum_i p_i+\sum_i g_i}.
+$$
+
+With $p=(0.9,\,0.8,\,0.1,\,0.2)$ and $g=(1,\,1,\,0,\,1)$ the sums are $\sum p_ig_i=1.9$, $\sum p_i=2.0$, $\sum g_i=3$, so the soft Dice is $3.8/5.0=0.76$ and the loss is $0.24$. The sums run over the whole image (per class), so the many background pixels do not swamp the loss. The V-Net paper (Milletari, Navab and Ahmadi, 3DV 2016) introduced this loss for medical volumes, with squares in the denominator ($\sum p_i^2+\sum g_i^2$, which gives $0.844$ for the same numbers). Implementations usually add a small constant to numerator and denominator so that an empty mask does not divide by zero, and Dice loss is often added to the cross-entropy and not used alone.
+
+## Metrics: IoU, mean IoU and pixel accuracy
+
+Let $n_{ij}$ be the number of pixels of true class $i$ that the network labelled $j$ (the confusion matrix of P3.A9, over pixels). Then:
+
+$$
+\begin{aligned}
+\text{pixel accuracy}&=\frac{\sum_i n_{ii}}{\sum_{i,j}n_{ij}},\\[4pt]
+\text{IoU}_c&=\frac{TP_c}{TP_c+FP_c+FN_c},
+\end{aligned}
+$$
+
+with $TP_c=n_{cc}$, $FP_c=\sum_{i\ne c}n_{ic}$ (the rest of column $c$: pixels wrongly labelled $c$) and $FN_c=\sum_{j\ne c}n_{cj}$ (the rest of row $c$: pixels of class $c$ labelled something else). The **mean IoU** (mIoU)
+averages $\text{IoU}_c$ over the classes. The IoU of class $c$ is the IoU of P5.11, applied to the set of pixels of class $c$ in the prediction and in the truth. The counts are usually accumulated over the whole data set before dividing. For instance segmentation, the benchmark number is average precision (P5.11), where a detection counts as a match when the IoU of the *masks* (not the boxes) is high enough.
+
+**Why pixel accuracy misleads.** Put a $10\times10$ label map with a background (class 0), an object of 6 pixels (class 1) and an object of 4 pixels (class 2). Predictor A labels every pixel background. It is right on the 90 background pixels, so its pixel accuracy is $0.90$, but the IoU is $0.9$ for the background and $0$ for each object, so the mean IoU is $0.30$. Predictor B finds 4 of the 6 and 2 of the 4 object pixels and adds 2 false pixels of class 1: its pixel accuracy is $0.94$, barely above A's, while its IoUs are $0.936$, $0.5$ and $0.5$ and its mean IoU is $0.645$, more than twice A's. Pixel accuracy is dominated by whichever class is largest. IoU counts the false positives and the misses of each class separately, which is why benchmarks report mean IoU.
+
+## Three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+**The sketch and the tracing papers.** The encoder squeezes the image into a small, meaningful summary (the bottleneck), like a rough sketch that says "a person on the left, a road below". The decoder has to redraw the picture at full size from this sketch. Without help it can only draw blurry blobs. The skip connections are tracing papers saved on the way down, one per size, handed back on the way up: the decoder lays the sketch over the tracing paper of the same size and can follow the exact edges.
+
+**The stamp.** A transposed convolution is a rubber stamp (the kernel). For each input value it presses the stamp once, with ink proportional to the value, and the stamps are placed $s$ cells apart. Where stamps overlap, the ink adds. If the stamp size does not divide the step, some cells get two layers of ink and some get one, and the picture shows a regular pattern.
+
+The pictures break in two places. A trained decoder does not copy the tracing paper, it learns to use it, and it still makes mistakes. And a stamp does not "undo" a convolution: it cannot restore the values that were lost.
+
+</Tab>
+<Tab name="Math">
+
+**Scatter form.** For an input $\mathbf{X}$ of size $H\times H$, a $k\times k$ kernel and stride $s$ (with $p=0$, $d=1$, $o=0$), the full output is $Y_{a,b}=\sum_{i,j}X_{i,j}K_{a-is,\;b-js}$ on a grid of size $(H-1)s+k$. Padding $p$ removes $p$ rows and columns on each side, and output padding $o$ lets the output keep $o$ more rows and columns at the bottom and right (zeros when $p=0$).
+
+**Size.** $H_{\text{out}}=(H-1)s-2p+d(k-1)+o+1$. For a convolution with the same $k$, $s$, $p$, $d$, the input size $H_{\text{out}}$ and the output size $H$ satisfy $H=\lfloor(H_{\text{out}}+2p-d(k-1)-1)/s\rfloor+1$ (the formula of P5.4), and $o\in\{0,\ldots,s-1\}$ picks which of the $s$ input sizes with the same output is meant.
+
+**Overlap.** Along one axis the cell $a$ of the full grid is reached by the inputs $i$ with $0\le a-is\le k-1$. For $k$ divisible by $s$, every cell away from the border has $k/s$ such inputs. Otherwise the counts alternate between $\lfloor k/s\rfloor$ and $\lceil k/s\rceil$.
+
+**Matrix form.** If $\mathbf{y}=\mathbf{M}\mathbf{x}$ is a convolution, the transposed convolution is $\mathbf{x}'=\mathbf{M}^\top\mathbf{y}'$. For $s=2$, $k=3$ on a $5\times5$ map, $\mathbf{M}$ is $4\times25$ and $\mathbf{M}^\top$ is $25\times4$.
+
+**Losses and metrics.**
+
+$$
+\begin{aligned}
+\text{Dice}&=\frac{2\,TP}{2\,TP+FP+FN}\\[4pt]
+&=\frac{2\,\text{IoU}}{1+\text{IoU}},
+\end{aligned}
+$$
+
+$$
+\begin{aligned}
+L_{\text{mask}}&=\frac{1}{m^2}\sum_{i,j}\ell_{ij},\\[4pt]
+\ell_{ij}&=-g_{ij}\log q_{ij}\\
+&\quad-(1-g_{ij})\log(1-q_{ij}),
+\end{aligned}
+$$
+
+where $\ell_{ij}$ is the binary cross-entropy at one pixel, $q_{ij}=\sigma(z_{ij})$ with $z_{ij}$ the logit of the ground-truth class's mask at pixel $(i,j)$ of the $m\times m$ RoI mask and $g_{ij}\in\{0,1\}$ its target. The Dice and IoU identity holds because $\text{IoU}=TP/(TP+FP+FN)$: substituting gives $2\,TP/(2\,TP+FP+FN)$.
+
+</Tab>
+<Tab name="Code">
+
+PyTorch, run locally with PyTorch 2.9.1 and torchvision 0.24.1. Tensor shapes are $(N,C,H,W)$ unless said otherwise. The torchvision models are built with `weights=None`, so nothing is downloaded and their outputs are meaningless; only the shapes matter.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+# 1. Transposed convolution: the worked example
+x = torch.tensor([[1., 2.], [3., 4.]]).reshape(1, 1, 2, 2)
+K = torch.tensor([[1., 2., 0.], [0., 1., 2.], [2., 0., 1.]])
+up = nn.ConvTranspose2d(1, 1, kernel_size=3, stride=2, bias=False)
+up.weight.data = K.reshape(1, 1, 3, 3)    # (C_in, C_out, k, k)
+print(up(x)[0, 0].int().numpy())
+
+# the same numbers: gradient of a strided convolution
+z = torch.zeros(1, 1, 5, 5, requires_grad=True)
+F.conv2d(z, K.reshape(1, 1, 3, 3), stride=2).backward(x)
+print(torch.equal(z.grad, up(x)))
+
+# output size: (H-1)s - 2p + d(k-1) + o + 1
+def size(**kw):
+    m = nn.ConvTranspose2d(1, 1, **kw)
+    return m(torch.zeros(1, 1, 7, 7)).shape[-1]
+print('k=3 s=2 p=1       ', size(kernel_size=3, stride=2, padding=1))
+print('... output_padding=1', size(kernel_size=3, stride=2, padding=1, output_padding=1))
+print('k=4 s=2 p=1       ', size(kernel_size=4, stride=2, padding=1))
+print('k=2 s=2 p=0       ', size(kernel_size=2, stride=2))
+
+# one output size, two input sizes
+c = nn.Conv2d(1, 1, 3, stride=2, padding=1)
+print('conv: 8 ->', c(torch.zeros(1, 1, 8, 8)).shape[-1],
+      ', 7 ->', c(torch.zeros(1, 1, 7, 7)).shape[-1])
+
+# 2. Per-pixel loss: logits (N, C, H, W), target (N, H, W)
+logits = torch.randn(4, 21, 64, 64)
+target = torch.randint(0, 21, (4, 64, 64))
+print('loss shape', F.cross_entropy(logits, target).shape)
+print('labels', logits.argmax(dim=1).shape)
+
+# 3. A small U-Net (padding 1, so sizes are kept)
+def block(i, o):
+    return nn.Sequential(nn.Conv2d(i, o, 3, padding=1), nn.ReLU(),
+                         nn.Conv2d(o, o, 3, padding=1), nn.ReLU())
+
+class UNet(nn.Module):
+    def __init__(self, c_in=3, n_classes=2):
+        super().__init__()
+        self.enc = nn.ModuleList([block(c_in, 16), block(16, 32), block(32, 64)])
+        self.neck = block(64, 128)
+        self.up = nn.ModuleList([nn.ConvTranspose2d(c, c // 2, 2, stride=2)
+                                 for c in (128, 64, 32)])
+        self.dec = nn.ModuleList([block(128, 64), block(64, 32), block(32, 16)])
+        self.head = nn.Conv2d(16, n_classes, 1)
+        self.pool = nn.MaxPool2d(2)
+
+    def forward(self, x):
+        skips = []
+        for e in self.enc:
+            x = e(x)
+            skips.append(x)                       # saved for the decoder
+            x = self.pool(x)
+        x = self.neck(x)
+        for up, dec in zip(self.up, self.dec):
+            x = up(x)                             # double size, halve channels
+            x = torch.cat([skips.pop(), x], dim=1)  # concatenate on channels
+            x = dec(x)
+        return self.head(x)
+
+net = UNet()
+print(net(torch.zeros(1, 3, 32, 32)).shape)
+print(sum(p.numel() for p in net.parameters()))
+
+# 4. torchvision output formats
+from torchvision.models import segmentation as seg
+from torchvision.models.detection import maskrcnn_resnet50_fpn
+fcn = seg.fcn_resnet50(weights=None, weights_backbone=None, num_classes=21).eval()
+with torch.no_grad():
+    out = fcn(torch.rand(1, 3, 224, 224))
+print(list(out), out["out"].shape)
+mr = maskrcnn_resnet50_fpn(weights=None, weights_backbone=None,
+                           box_score_thresh=0.0, box_detections_per_img=3).eval()
+with torch.no_grad():
+    det = mr([torch.rand(3, 240, 320)])[0]
+for k, v in det.items():
+    print(k, tuple(v.shape))
+```
+
+Output:
+
+```text
+[[ 1  2  2  4  0]
+ [ 0  1  2  2  4]
+ [ 5  6  9  8  2]
+ [ 0  3  6  4  8]
+ [ 6  0 11  0  4]]
+True
+k=3 s=2 p=1        13
+... output_padding=1 14
+k=4 s=2 p=1        14
+k=2 s=2 p=0        14
+conv: 8 -> 4 , 7 -> 4
+loss shape torch.Size([])
+labels torch.Size([4, 64, 64])
+torch.Size([1, 2, 32, 32])
+482050
+['out'] torch.Size([1, 21, 224, 224])
+boxes (3, 4)
+labels (3,)
+scores (3,)
+masks (3, 1, 240, 320)
+```
+
+The first block is the matrix $\mathbf{Y}$ of the lesson. A check over 975 settings (input sizes 1 to 5, kernels 1 to 5, strides 1 to 3, paddings 0 to 2, dilations 1 and 2, every allowed output padding) confirmed the size formula, and PyTorch raised an error exactly where it gives 0 or less. The U-Net has 482,050 parameters. The same network without the skips (so the decoder convolutions read half as many channels) has 433,666, and the first decoder level alone goes from 110,720 to 73,856. Inside `fcn_resnet50` the backbone map for a $224\times224$ input is $(1,2048,28,28)$: stride 8 because of dilation, then a bilinear resize to $224\times224$.
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+These cells run in the browser with NumPy. The first writes the transposed convolution as a scatter, checks the size formula over many settings, and counts the overlaps. The second computes accuracy, IoU, mean IoU and Dice for the two predictors of the metrics section. The third computes RoIAlign by bilinear sampling on the small map.
+
+<CodeRunner client:visible title="Transposed convolution by scattering" code={`
+import numpy as np
+
+def tconv(x, K, s=1, p=0, o=0):
+    n, k = x.shape[0], K.shape[0]
+    full = (n - 1) * s + k + o
+    out = np.zeros((full, full))
+    for i in range(n):
+        for j in range(n):
+            out[i*s:i*s+k, j*s:j*s+k] += x[i, j] * K   # scatter
+    return out[p:full-p, p:full-p] if p else out
+
+x = np.array([[1, 2], [3, 4]])
+K = np.array([[1, 2, 0], [0, 1, 2], [2, 0, 1]])
+print(tconv(x, K, s=2).astype(int))
+
+# the size formula (d = 1)
+def size(n, k, s, p, o):
+    return (n - 1) * s - 2 * p + (k - 1) + o + 1
+ok = all(tconv(np.ones((n, n)), np.ones((k, k)), s, p, o).shape[0] == size(n, k, s, p, o)
+         for n in (2, 3, 7) for k in (2, 3, 4) for s in (1, 2, 3)
+         for p in (0, 1) for o in range(s) if size(n, k, s, p, o) > 0)
+print("formula matches:", ok)
+
+# how many inputs reach each output cell along one axis
+for k, s in [(3, 2), (4, 2), (2, 2)]:
+    c = np.zeros((6 - 1) * s + k, int)
+    for i in range(6):
+        c[i*s:i*s+k] += 1
+    print(f"k={k} s={s}", c)
+`} />
+
+<CodeRunner client:visible title="Pixel accuracy, IoU, mean IoU and Dice" code={`
+import numpy as np
+
+gt = np.zeros((10, 10), int)
+gt[2:4, 2:5] = 1      # object of class 1: 6 pixels
+gt[7:9, 6:8] = 2      # object of class 2: 4 pixels
+
+predA = np.zeros((10, 10), int)          # everything background
+predB = gt.copy()
+predB[2:4, 4] = 0                        # misses 2 pixels of class 1
+predB[5, 2:4] = 1                        # 2 false pixels of class 1
+predB[7:9, 7] = 0                        # misses 2 pixels of class 2
+
+def scores(pred, gt, C=3):
+    cm = np.bincount((gt * C + pred).ravel(), minlength=C * C).reshape(C, C)
+    tp = np.diag(cm)                     # rows: truth, columns: prediction
+    fp = cm.sum(axis=0) - tp
+    fn = cm.sum(axis=1) - tp
+    iou = tp / (tp + fp + fn)
+    dice = 2 * tp / (2 * tp + fp + fn)
+    return (pred == gt).mean(), iou, dice
+
+for name, pred in [("A (all background)", predA), ("B", predB)]:
+    acc, iou, dice = scores(pred, gt)
+    print(name)
+    print("  pixel accuracy", round(acc, 3))
+    print("  IoU per class ", iou.round(3))
+    print("  mean IoU      ", round(iou.mean(), 3))
+    print("  Dice per class", dice.round(3))
+
+# Dice = 2 IoU / (1 + IoU)
+_, iou, dice = scores(predB, gt)
+print(np.allclose(dice, 2 * iou / (1 + iou)))
+
+# soft Dice loss with probabilities
+p = np.array([0.9, 0.8, 0.1, 0.2])
+g = np.array([1, 1, 0, 1])
+soft = 2 * (p * g).sum() / (p.sum() + g.sum())
+print("soft Dice", round(soft, 2), "loss", round(1 - soft, 2))
+`} />
+
+<CodeRunner client:visible title="RoIAlign by bilinear sampling" code={`
+import numpy as np
+
+# A 4 x 4 feature map. Cell (i, j) covers [i, i+1) x [j, j+1); its value is 10*i + j.
+F = np.array([[10 * i + j for j in range(4)] for i in range(4)], float)
+
+def bilinear(F, y, x):
+    """Value at the point (y, x): the four nearest cell centres, weighted by distance."""
+    y, x = y - 0.5, x - 0.5                  # cell centres sit at i + 0.5
+    y0, x0 = int(np.floor(y)), int(np.floor(x))
+    wy, wx = y - y0, x - x0
+    g = lambda a, b: F[min(max(a, 0), 3), min(max(b, 0), 3)]
+    return ((1 - wy) * (1 - wx) * g(y0, x0) + (1 - wy) * wx * g(y0, x0 + 1)
+            + wy * (1 - wx) * g(y0 + 1, x0) + wy * wx * g(y0 + 1, x0 + 1))
+
+x1, y1, x2, y2 = 0.7, 0.7, 2.9, 2.9          # an RoI in feature-map units
+bw, bh = (x2 - x1) / 2, (y2 - y1) / 2        # output 2 x 2: bins 1.1 cells wide
+
+# RoIAlign: one sample at the centre of each bin, no rounding
+align = np.array([[bilinear(F, y1 + (i + 0.5) * bh, x1 + (j + 0.5) * bw)
+                   for j in range(2)] for i in range(2)])
+print("RoIAlign:\\n", align.round(2))
+
+# Rounding the RoI to whole cells first (as RoI pooling does), one cell per bin
+r = [round(v) for v in (x1, y1, x2, y2)]
+print("rounded RoI:", r)
+pooled = np.array([[F[r[1] + i, r[0] + j] for j in range(2)] for i in range(2)])
+print("rounded:\\n", pooled.astype(int))
+
+# At stride 16, 0.25 of a cell is how many image pixels?
+print("rounding 1.25 to 1 moves the edge by", 0.25 * 16, "pixels")
+`} />
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that a transposed convolution is the inverse of a convolution, a "deconvolution". It only gives back the *shape*. A stride-2 convolution of a $5\times5$ map to $2\times2$ followed by the transposed convolution with the same kernel returns a $5\times5$ map whose values differ from the original, because the convolution lost information. The layer is a learned way to enlarge a map.
+</Misconception>
+
+<Misconception>
+It is tempting to think that a segmentation model with 90% pixel accuracy segments well. When 90% of the pixels are background, a model that labels everything background scores exactly 0.90 and finds no object. Per-class IoU and mean IoU show the failure (0.30 for the example above); pixel accuracy does not.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'What is the output size of `nn.ConvTranspose2d` with $k=3$, $s=2$, $p=1$, $d=1$ and output padding 0, on a $7\\times7$ input?',
+    options: ['$13\\times13$, because $12-2+2+0+1=13$', '$14\\times14$, because a stride of 2 doubles the size', '$15\\times15$, because padding adds rows, as in a convolution', '$11\\times11$, because the kernel size does not enter the formula'],
+    answer: 0,
+    explain: 'The formula is $(H-1)s-2p+d(k-1)+o+1=(7-1)\\cdot2-2+2+0+1=13$. The size $14$ would need output padding $o=1$ (a stride of 2 doubles the size only for settings such as $k=4$, $p=1$). The size $15$ forgets that padding cuts rows from the output of a transposed convolution instead of adding them. The size $11$ leaves out the kernel term $d(k-1)=2$.'
+  },
+  {
+    q: 'Why does a U-Net concatenate encoder maps into its decoder?',
+    options: ['To give the decoder fine detail, because pooling removed it from the bottleneck', 'To make the network deeper, because each concatenation adds a convolution layer on the path to the output', 'To save parameters, because the decoder can reuse the encoder weights', 'To give the decoder the labels, because the encoder maps already contain the true mask'],
+    answer: 0,
+    explain: 'Pooling discards the exact position of edges, so the narrow bottleneck cannot restore them; the encoder map of the same size still holds them. Concatenation adds no layer (it only stacks channels), and it adds weights, because the next convolution reads more channels. The decoder does not reuse the encoder weights, and the encoder maps are computed from the image, not from the labels.'
+  },
+  {
+    q: 'A predicted object has 6 pixels, the true object has 6 pixels, and 4 pixels are shared by the two masks. What is the Dice score?',
+    options: ['$0.67$, because $2\\cdot4/(6+6)$', '$0.50$, because $4/(6+6-4)$', '$0.33$, because $4/(6+6)$', '$1.00$, because the two masks have the same size'],
+    answer: 0,
+    explain: 'Dice is $2\\cdot4/(6+6)=0.67$. The value $0.50$ is the IoU of the same masks ($4/8$); Dice and IoU are different numbers for the same pair. The value $0.33$ forgets the factor 2 in the numerator. Equal sizes do not make the masks match: they share only 4 of 6 pixels.'
+  },
+  {
+    q: 'In a $10\\times10$ image with 90 background pixels and a 10-pixel object, a model labels every pixel background. What is its mean IoU over the two classes?',
+    options: ['$0.45$, because the IoUs are $0.9$ and $0$', '$0.90$, because mean IoU is the same as pixel accuracy', '$0.50$, because one of the two classes is right', '$0.10$, because only the object pixels count'],
+    answer: 0,
+    explain: 'The background has $TP=90$, $FP=10$ (the object pixels labelled background) and $FN=0$, so its IoU is $90/100=0.9$. The object has $TP=0$, so its IoU is 0, and the mean is $0.45$. Pixel accuracy is $0.90$, but mean IoU is a different quantity. The value $0.50$ counts classes instead of overlap, and the background pixels count in the IoU of the background class.'
+  },
+  {
+    q: 'What does RoIAlign change compared with RoI pooling?',
+    options: ['It does not round the box to cells, because rounding shifts the region', 'It makes the mask branch cheaper, because it samples fewer points than RoI pooling', 'It replaces the classification branch, because it predicts a class for every pixel', 'It removes the region proposal network, because it finds the boxes itself'],
+    answer: 0,
+    explain: 'RoIAlign keeps the exact RoI coordinates and reads the map by bilinear interpolation, so the extracted features line up with the pixels. It uses regular sample points and does more interpolation than rounding, not less. The class branch is kept. The boxes still come from the region proposal network of Faster R-CNN.'
+  },
+]} />
+
+## Exercises
+
+1. Compute the transposed convolution of $\begin{pmatrix}1&2\\3&4\end{pmatrix}$ with the kernel $\begin{pmatrix}1&2\\3&4\end{pmatrix}$, $s=2$, $p=0$. <Answer>The size is $(2-1)\cdot2+2=4$ and the blocks do not overlap ($k=s$). The value 1 gives the block $\begin{pmatrix}1&2\\3&4\end{pmatrix}$ in the top left, 2 gives $\begin{pmatrix}2&4\\6&8\end{pmatrix}$ in the top right, 3 gives $\begin{pmatrix}3&6\\9&12\end{pmatrix}$ in the bottom left and 4 gives $\begin{pmatrix}4&8\\12&16\end{pmatrix}$ in the bottom right. The output is $\begin{pmatrix}1&2&2&4\\3&4&6&8\\3&6&4&8\\9&12&12&16\end{pmatrix}$.</Answer>
+2. What is the output size of `nn.ConvTranspose2d` with $k=4$, $s=2$, $p=1$ on a $16\times16$ map, and why does this setting give no checkerboard pattern from uneven overlap? <Answer>$(16-1)\cdot2-2+3+0+1=32$. The kernel size 4 is divisible by the stride 2, so away from the border every output cell is reached by exactly $4/2=2$ input values along each axis, and the overlap is even. (The learned kernel weights can still create patterns, so it does not remove the problem entirely.)</Answer>
+3. In a U-Net level, the up-convolution produces 128 channels and the skip carries 128 channels. The next $3\times3$ convolution has 128 output channels. How many weights (without biases) does it have, and how many would it have without the skip? <Answer>With the skip it reads $128+128=256$ channels: $3\cdot3\cdot256\cdot128=294{,}912$ weights. Without the skip it reads 128 channels: $3\cdot3\cdot128\cdot128=147{,}456$, half as many.</Answer>
+4. The confusion matrix of three classes (rows true, columns predicted) is $\begin{pmatrix}50&5&5\\10&30&0\\5&0&15\end{pmatrix}$. Compute the pixel accuracy and the mean IoU. <Answer>Pixel accuracy: $(50+30+15)/120=0.792$. IoU of class 0: $50/(50+15+10)=0.667$ (its column holds $10+5=15$ false positives, its row $5+5=10$ misses). Class 1: $30/(30+5+10)=0.667$. Class 2: $15/(15+5+5)=0.6$. Mean IoU $=0.644$.</Answer>
+5. A feature map has stride 16 and a row of cell values $0,10,20,30$ (cells 0 to 3). What value does RoIAlign read at the position $y=1.25$ (in cell units, cell $i$ covering $[i,i+1)$), and by how many pixels does rounding $y$ to 1 shift the position? <Answer>The cell centres are at $0.5,1.5,\ldots$, so $y=1.25$ lies between the centres of cell 0 and cell 1, at distance $0.75$ from cell 0's centre: the value is $0.25\cdot0+0.75\cdot10=7.5$ (the weights are 0.25 and 0.75, as in bilinear up-sampling). Rounding $1.25$ to $1$ moves the position by $0.25$ cell, which is $0.25\cdot16=4$ pixels.</Answer>
+
+**Next:** P5.14 moves to vision foundation models: a segmentation network that takes a click or a text prompt and returns a mask for objects it was not trained on. P5.15 then replaces the convolutional encoder with a Vision Transformer.
