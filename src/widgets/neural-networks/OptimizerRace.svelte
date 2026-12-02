@@ -100,7 +100,7 @@
   const markIdx = (n: number) => { const r: number[] = []; for (let i = every; i < n; i += every) r.push(i); return r; };
 
   const MARK: Record<OptKey, string> = { sgd: 'circle', momentum: 'square', nesterov: 'tri-up', adagrad: 'diamond', rmsprop: 'tri-down', adam: 'plus', adamw: 'cross' };
-  const DASH: Record<OptKey, string> = { sgd: '', momentum: '8 3', nesterov: '1.5 3.5', adagrad: '10 3 2 3', rmsprop: '15 4', adam: '', adamw: '4 3' };
+  const DASH: Record<OptKey, string> = { sgd: '', momentum: '8 3', nesterov: '1.5 3.5', adagrad: '10 3 2 3', rmsprop: '15 4', adam: '12 2 2 2 2 2', adamw: '4 3' };
   const GLYPH: Record<OptKey, string> = { sgd: '●', momentum: '■', nesterov: '▲', adagrad: '◆', rmsprop: '▼', adam: '+', adamw: '×' };
   function mark(kind: string, x: number, y: number, r: number): string {
     switch (kind) {
