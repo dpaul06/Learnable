@@ -1,0 +1,458 @@
+---
+id: P4.6
+title: Loss functions
+description: A loss function turns a prediction and the right answer into one number that training can shrink. Compare mean squared error, absolute error and Huber loss for numbers, and binary and multi-class cross-entropy for labels. See how each one prices a mistake, how it pushes the model, and how each comes from a guess about the noise (maximum likelihood).
+minutes: 35
+difficulty: 2
+prerequisites: [P1.D10, P1.E3, P3.A7, P3.A8]
+whyItMatters:
+  summary: "The loss is the only definition of “good” that a training loop ever sees: whatever it scores badly gets changed, and whatever it ignores stays wrong. Choosing it is the first design decision in any model."
+  uses:
+    - text: "Logistic regression and softmax regression are trained by minimizing the binary and multi-class cross-entropy, and the gradient they hand to backpropagation is simply the prediction minus the target."
+      lesson: P3.A8
+    - text: "Backpropagation starts at the loss: the first number it needs is the gradient of the loss with respect to the network's output."
+      lesson: P4.8
+    - text: "Language-model pretraining minimizes the cross-entropy of the next token, averaged over the text."
+      lesson: P10.A1
+    - text: "A regression with a few bad labels is often fitted with absolute error or Huber loss instead of squared error, so that one wild value does not drag the whole line."
+      lesson: P3.A2
+objectives:
+  - "Tell a per-example loss from the average cost over a batch, and say what the reductions mean (average, sum, none)"
+  - "Write the squared error, absolute error and Huber loss with their gradients, and say how each one treats a small and a large error"
+  - "Write the binary cross-entropy and the multi-class cross-entropy, state their gradient with respect to the logits, and explain why they are computed from logits and why they train a confidently wrong model faster than squared error does"
+  - "Connect each loss to a noise model (Gaussian, Laplace, Bernoulli, categorical) through maximum likelihood, and say why a loss is not the same thing as the metric you report"
+summary:
+  - "A **loss** scores one prediction against its target: small is good. Training minimizes the **average** of the per-example losses over a batch (P4.8). With reduction “mean” the gradient does not grow with the batch size; with “sum” it grows in proportion to it. Define the error as $e=\\hat y-y$."
+  - "**Squared error** $e^2$ has gradient $2e$: smooth, braking near zero, and dominated by the largest errors. **Absolute error** $|e|$ has gradient $\\pm1$ everywhere except $0$: it costs a big error only in proportion and its best constant is the median. **Huber loss** is $\\tfrac12e^2$ inside $|e|\\le\\delta$ and $\\delta(|e|-\\tfrac12\\delta)$ outside, so its gradient is the error clipped to $[-\\delta,\\delta]$."
+  - "On the six points of P3.A2 with the last one moved from $5.5$ down to $1$, the squared-error line has slope $0.257$, the absolute-error line $0.875$ and the Huber line ($\\delta=1$) $0.6$. The clean line has slope $0.9$. Robust losses reduce the pull of an outlier; they do not ignore it, and the outlier may be real data."
+  - "**Binary cross-entropy** is $-[y\\ln p+(1-y)\\ln(1-p)]$, the surprise of what happened. For a label of $1$ and $p=0.01$ it is $4.605$, while the squared error is below $1$. Its gradient with respect to the logit is $p-y$: at a logit of $-5$ it is $-0.9933$, against $-0.0132$ for squared error on the same sigmoid."
+  - "**Cross-entropy** for $K$ classes is $-\\ln p_c$ with a softmax, and its gradient with respect to the logits is $\\mathbf p-\\mathbf y$. Frameworks compute both cross-entropies from the **logits** (log-sum-exp or softplus), so give `BCEWithLogitsLoss` and `CrossEntropyLoss` raw scores, not probabilities."
+  - "Each loss is a negative log-likelihood: squared error for Gaussian noise, absolute error for Laplace noise, binary cross-entropy for a Bernoulli label, cross-entropy for a categorical label. Choosing a loss is choosing a story about how the target scatters around the prediction."
+  - "A loss is not a metric. Accuracy and F1 are flat almost everywhere, so training uses a smooth **surrogate** such as cross-entropy and judges the result on the metric afterwards. A lower loss can come with the same accuracy."
+reviewed: 2026-12-02
+---
+import LossFunctionPlots from '../../../../widgets/neural-networks/LossFunctionPlots.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+A model predicts $2$ for a house whose true value is $3$. Another model says there is a $1\%$ chance of rain, and it rains. How wrong is each? Training needs one number per mistake, and a rule for how that number should grow as the mistake gets worse. That rule is the **loss function**.
+
+It matters more than it looks. The network never sees your goal. It sees only the loss and its slope, and it moves every weight to make that number smaller. Two losses that look alike can train a model to behave very differently.
+
+## What a loss is
+
+A **loss function** takes a prediction and the right answer and returns a number that is $0$ for a perfect prediction and grows as the prediction gets worse. For one example it is written $L$. Over a data set the model is trained on the **average**, the cost $\mathcal{L}$ of P4.8:
+
+$$
+\mathcal{L}=\frac1N\sum_{i=1}^{N}L_i .
+$$
+
+Two things are asked of a loss. It must say what “wrong” means for this problem. And it should be smooth enough that its slope, the **gradient** with respect to the prediction, tells gradient descent (P1.F3) which way to move and how hard to push. Backpropagation (P4.8) then carries that first gradient back to every weight.
+
+Throughout this lesson the **error** is $e=\hat y-y$, prediction minus target, as in P4.8. (P3.A2 wrote the residual the other way round, $y-\hat y$; the sign does not matter for the losses below, but it flips the sign of the gradients.)
+
+**Reductions: average, sum, none.** A framework returns one number for a batch, and it must decide how to combine the per-example losses. Take the two examples of P4.8, with errors $-1$ and $0.5$. Their squared errors are $1$ and $0.25$.
+
+- **Mean** (the default in PyTorch, P2.7): $0.625$. The gradient with respect to $w$ is the average of $-4$ and $1$, which is $-1.5$.
+- **Sum**: $1.25$, and the gradient is $-3$. Every extra example adds to the gradient, so a batch of $64$ can push up to $64$ times as hard as a single example, and the best learning rate shifts with the batch size (P4.15).
+- **None**: the list $(1,\,0.25)$, for when you want to weight each example yourself.
+
+With the mean, the size of the gradient does not depend on how many examples are in the batch. That is why it is the usual choice.
+
+## Losses for predicting numbers
+
+Suppose the model predicts a number: a price, a temperature, a position. Three losses are in common use. Each one is a price list: it says what an error of each size costs.
+
+**Squared error (MSE, mean squared error).** 
+
+$$
+L=e^2,\qquad \frac{\partial L}{\partial\hat y}=2e .
+$$
+
+It is the loss of P4.8 and P3.A2, and written for a batch it is $\frac1N\lVert\hat{\mathbf y}-\mathbf y\rVert^2$, the squared L2 norm of the error vector divided by $N$ (P1.B4). Its gradient is proportional to the error, so the push shrinks smoothly as the prediction gets close: gradient descent brakes by itself near the answer. The cost is that big errors count a lot. An error of $10$ costs $100$, a hundred times an error of $1$, so a single far-off point can dominate the average. (Some books write $\tfrac12e^2$ so that the gradient is $e$; that only rescales everything by $2$. PyTorch's `MSELoss` has no half.) For a model that always answers with one constant, the best constant under squared error is the **mean** of the targets (P1.D12).
+
+**Absolute error (MAE, mean absolute error).**
+
+$$
+L=|e|,\qquad \frac{\partial L}{\partial\hat y}=\operatorname{sign}(e)=\pm1 .
+$$
+
+An error of $10$ costs $10$, only ten times an error of $1$, so an outlier has far less say. The best constant is the **median** (P1.D12). Written for a batch it is $\frac1N$ times the L1 norm of the error vector (P1.B4). There are two prices. The gradient has size $1$ whatever the error, so it does not shrink as the prediction closes in, and with a fixed step the prediction ends up hopping over the answer. And the graph has a sharp corner at $e=0$, where the slope is not defined; software picks $0$ there (PyTorch does).
+
+**Huber loss.** Squared error is gentle near zero but harsh far away. Absolute error is robust but jumpy near zero. Huber loss takes the first inside a window of half-width $\delta$ (“delta”) and the second outside it:
+
+$$
+L_\delta(e)=\begin{cases}\tfrac12e^2 & |e|\le\delta,\\[2pt] \delta\bigl(|e|-\tfrac12\delta\bigr) & |e|>\delta.\end{cases}
+$$
+
+At $|e|=\delta$ both pieces equal $\tfrac12\delta^2$ and both have slope $\delta$, so they join without a step or a kink. The gradient is the error **clipped** to the window:
+
+$$
+\frac{\partial L_\delta}{\partial\hat y}=\max\bigl(-\delta,\ \min(e,\ \delta)\bigr).
+$$
+
+Inside the window it behaves like squared error and brakes near the answer; outside, a big error pushes with the fixed strength $\delta$ and no more. The number $\delta$ is in the units of the target, so pick it near the size of an ordinary error: with prices in thousands of dollars, $\delta=1$ is a different loss than it would be in dollars. For a huge $\delta$ it becomes half the squared error, and for a tiny $\delta$ it looks like $\delta$ times the absolute error. PyTorch's `HuberLoss(delta)` uses exactly this formula.
+
+Here are the losses and their gradients for four errors. The first is P4.8's mistake, a prediction of $2$ for a target of $3$. Each cell shows the loss, with the gradient in brackets. Huber uses $\delta=1$.
+
+| $e=\hat y-y$ | MSE | MAE | Huber |
+|---|---|---|---|
+| $-1$ | $1$ ($-2$) | $1$ ($-1$) | $0.5$ ($-1$) |
+| $0.5$ | $0.25$ ($1$) | $0.5$ ($1$) | $0.125$ ($0.5$) |
+| $3$ | $9$ ($6$) | $3$ ($1$) | $2.5$ ($1$) |
+| $10$ | $100$ ($20$) | $10$ ($1$) | $9.5$ ($1$) |
+
+Read the last row down the columns. At $e=10$ squared error pushes $20$ times harder than the absolute error does, and a hundred such errors in a batch would drown the ordinary ones.
+
+<KeyIdea>
+A loss is a price list for mistakes. Squared error charges more and more for each extra unit of error, absolute error charges the same for each, and Huber loss charges squared-error prices for small mistakes and absolute-error prices for big ones. The gradient is the push the model feels.
+</KeyIdea>
+
+## See it: loss against prediction
+
+<Figure caption="Loss against prediction. In the Regression tab, choose MSE, MAE or Huber and slide the error ŷ − y (or drag the blue dot). The upper plot is the loss (blue, solid, round marker); the plot under it is the gradient, the push on the prediction (orange, square marker). Huber uses the δ slider. Below, six points are fitted with all three losses at once: the blue solid line is MSE, the pink dashed line is MAE and the dotted line is Huber. Drag the square last point, or use its slider or arrow keys, to make it an outlier. The Classification tab compares cross-entropy with squared error on a sigmoid output, and is used in the next section.">
+  <LossFunctionPlots client:visible />
+</Figure>
+
+Things to try in the Regression tab:
+
+- **P4.8's mistake.** The widget opens with MSE at $e=-1$: loss $1$, gradient $-2$. Slide the error to $3$ and the gradient becomes $6$; at $5$ it is $10$. Switch to MAE: at $e=5$ the loss is $5$ and the gradient is still $1$.
+- **Huber's window.** Choose Huber with $\delta=1$ and move the error from $0$ outward. The gradient follows the error until $|e|=1$, then stays flat at $1$. At $e=3$ the loss is $2.5$. Raise $\delta$ to $3$ and the loss at $e=3$ is $4.5$, half of MSE's $9$.
+- **The outlier.** The last point starts at $y=1$ instead of its natural $5.5$. Compare the three fitted slopes with the numbers below, then drag the point back up to $5.5$ and watch the lines come together.
+
+## One outlier, three lines
+
+P3.A2's widget has six points near a line, $(0.5,\,1)$, $(1.5,\,2)$, $(2.5,\,2.5)$, $(3.5,\,4)$, $(4.5,\,4.5)$ and $(5.5,\,5.5)$. With squared error the best line is $\hat y=0.9\,x+0.55$. Now move the last target from $5.5$ to $1$, as the “Last one moved” preset of that widget does. The three losses give three lines (Huber with $\delta=1$; the last column is each line's prediction at $x=5.5$):
+
+| fit | $w$ | $b$ | at $x=5.5$ |
+|---|---|---|---|
+| clean, MSE | $0.9$ | $0.55$ | $5.5$ |
+| moved, MSE | $0.257$ | $1.729$ | $3.14$ |
+| moved, MAE | $0.875$ | $0.5625$ | $5.375$ |
+| moved, Huber | $0.6$ | $1.1$ | $4.4$ |
+
+Squared error is pulled hard: the slope falls from $0.9$ to $0.257$, and the line at the five good points is far off. Absolute error hardly notices; its line passes exactly through two of the good points and sits almost where the clean line was. Huber loss is in between: the outlier still pulls, but only with the clipped strength $\delta$.
+
+Read this correctly. A robust loss **reduces** the pull of a far point; it does not remove it. And whether to reduce it depends on what the point is. A typing mistake should not move the line. A real but unusual case, such as a rare expensive house, may be exactly what you most need to predict, and a loss that shrugs it off will under-predict it.
+
+Descent behaves differently too. To minimize $|\hat y-3|$ from $\hat y=0$ with steps of $0.4\times$gradient, the prediction hops to $2.8$, overshoots to $3.2$, and then bounces between those two forever. With Huber loss the gradient falls to the error itself inside the window, so the steps shrink and the prediction settles near $3$. The code cells further down run both.
+
+## Losses for predicting labels
+
+Now the model must say which class something is, as a probability. A probability needs its own kind of loss.
+
+**Binary cross-entropy (BCE).** The model outputs a score $z$ (the **logit**) and turns it into a probability of the class “1” with the sigmoid, $p=\sigma(z)$ (P3.A7). The label is $y\in\{0,1\}$. The loss is the surprise of what actually happened (P1.E1, P1.E3):
+
+$$
+L=-\bigl[\,y\ln p+(1-y)\ln(1-p)\,\bigr]
+$$
+
+For $y=1$ this is $-\ln p$, and for $y=0$ it is $-\ln(1-p)$. Only the probability given to the true answer matters, and the loss falls toward $0$ as that probability rises toward $1$. It is measured in nats because it uses the natural logarithm, as in P1.E3.
+
+**A confident mistake.** Take $y=1$. The table shows BCE and the squared error $(p-y)^2$ on the probability itself.
+
+| predicted $p$ | BCE | squared error |
+|---|---|---|
+| $0.9$ | $0.1054$ | $0.01$ |
+| $0.5$ | $0.6931$ | $0.25$ |
+| $0.1$ | $2.3026$ | $0.81$ |
+| $0.01$ | $4.6052$ | $0.9801$ |
+
+When the model gives the true class only $1\%$, BCE charges $-\ln0.01=4.605$ and keeps growing as $p$ approaches $0$. Squared error on a probability can never exceed $1$. This is the number P1.E3 and P3.A10 quote for a confident wrong answer, and P3.A10's Brier score is exactly this squared error.
+
+**Why the gradient matters more than the value.** Training does not use the loss, it uses the slope with respect to the logit. For BCE the chain rule (P1.C3) gives a very clean result: the sigmoid's slope $p(1-p)$ cancels the one in the loss, leaving
+
+$$
+\frac{\partial L}{\partial z}=p-y .
+$$
+
+The push is just “prediction minus target”: the same form as the squared-error gradient $2e$ of a linear model. If you instead put the squared error on top of the sigmoid, the chain rule keeps the sigmoid's slope and the gradient is $2(p-y)\,p(1-p)$. For $y=1$:
+
+| logit $z$ | $p$ | BCE gradient $p-1$ | squared-error gradient |
+|---|---|---|---|
+| $-5$ | $0.0067$ | $-0.9933$ | $-0.0132$ |
+| $-2$ | $0.1192$ | $-0.8808$ | $-0.1850$ |
+| $0$ | $0.5$ | $-0.5$ | $-0.25$ |
+| $2$ | $0.8808$ | $-0.1192$ | $-0.0250$ |
+
+The top row is the case that matters. The model is sure and wrong ($p=0.0067$), and BCE pushes with almost its largest possible strength, $0.99$. Squared error pushes with $0.013$, because the flat tail of the sigmoid (P1.A5) squashes the slope. The model that most needs to change learns the slowest. (P1.E3 halved the squared error, so its numbers are half of these; P1.C3 shows the $z=-5$ row.) Open the Classification tab of the widget: put the label at $1$, switch the axis to the logit, and drag to $-5$.
+
+Two facts follow from $p-y$. The size of the push is always below $1$ however wrong the model is, so a single badly wrong example cannot send the gradient to infinity even though its loss has no upper limit. And the push is $0$ only when $p=y$ exactly. For a hard $0/1$ label the loss never quite reaches $0$, so a model keeps trying to push its logits to infinity on separable data, a point P3.A7 explores.
+
+**Compute it from the logit.** The formula above breaks in floating point. For a logit of $40$ and a label of $0$, the sigmoid $\sigma(40)$ rounds to exactly $1.0$, the formula takes $-\ln(1-1)=-\ln0=\infty$, and the true loss is $40$. The remedy (P3.A7, P1.G2) is to work from the logit: the loss is $\mathrm{softplus}(-z)$ for a label of $1$ and $\mathrm{softplus}(z)$ for a label of $0$, with $\mathrm{softplus}(u)=\ln(1+\mathrm{e}^u)$ evaluated in a form that cannot overflow. This is why frameworks combine the sigmoid and the loss in one function, `BCEWithLogitsLoss`, which takes the **logit**. Do not put a sigmoid before it.
+
+**Many classes: cross-entropy (CE).** With $K$ classes the model outputs $K$ logits $\mathbf z$, a softmax turns them into probabilities $\mathbf p$ (P3.A8), and the loss is the surprise of the true class $c$:
+
+$$
+L=-\ln p_c=\ln\sum_j\mathrm{e}^{z_j}-z_c .
+$$
+
+The second form, a log-sum-exp minus the true logit, is what software computes (P1.G2). Its gradient with respect to the logits is again prediction minus target, now as vectors, with $\mathbf y$ the one-hot label:
+
+$$
+\frac{\partial L}{\partial\mathbf z}=\mathbf p-\mathbf y .
+$$
+
+For logits $(1,\,2,\,3)$ with the third class true, the probabilities are $(0.0900,\,0.2447,\,0.6652)$, the loss is $0.4076$ and the gradient is $(0.0900,\,0.2447,\,-0.3348)$ (P1.E3). The true class gets a negative entry, so its logit is raised; every other class is lowered in proportion to its probability. With two classes this is the binary case.
+
+**Label conventions** differ between losses, and mixing them up is a common source of bugs:
+
+- BCE wants labels $0$ and $1$ as floating-point numbers with the same shape as the logits.
+- CE wants the class number of the true class (an integer, in PyTorch a 64-bit one), or a full probability vector for soft labels such as label smoothing (P4.17, P2.7).
+- Hinge loss, used by support vector machines (P3.B6), wants labels $-1$ and $+1$ and a score, and has no probability in it.
+- Regression losses want the real number itself, in the same units and shape as the prediction.
+
+## Every loss is a guess about noise
+
+Why these three pairs: squared error for numbers, BCE for yes-or-no, CE for many classes? Because each is a **negative log-likelihood** (P1.D10). Say how the target is spread around the model's prediction, and the loss is the negative log of the probability the model gave to what really happened, averaged over the data. Minimizing the average is maximum likelihood.
+
+| model of the target | loss it gives |
+|---|---|
+| number = prediction + Gaussian noise (fixed spread) | squared error |
+| number = prediction + Laplace noise | absolute error |
+| yes-or-no label, Bernoulli with probability $p$ | binary cross-entropy |
+| one of $K$ classes, categorical with probabilities $\mathbf p$ | cross-entropy |
+
+The Gaussian row is derived in P1.D10: the negative log of $\mathrm{e}^{-e^2/2\sigma^2}$ is $e^2/2\sigma^2$ plus a constant that does not depend on the model, so minimizing it is minimizing squared error. The Laplace row is the same steps for a density proportional to $\mathrm{e}^{-|e|/b}$: with the density $\frac1{2b}\mathrm{e}^{-|e|/b}$ the negative log is $|e|/b+\ln(2b)$. For $b=1$ and $e=1.5$ that is $1.5+0.693=2.193$. The Laplace distribution has a sharp peak and heavier tails than a Gaussian, which is why it expects some large errors and charges less for them. The constant, and the scale $b$ or $\sigma$ when it is fixed, change nothing about which parameters are best.
+
+So “which loss?” is really “how does my target scatter around the prediction?” Targets with a few wild values suggest a heavier-tailed story, such as absolute error or Huber. A label that is one of $K$ classes is categorical, and squared error on class scores would be the wrong story.
+
+## Losses are not metrics
+
+The number you want and the number you can train on are often different. **Accuracy** counts correct answers. As the model's parameters change smoothly, the answers flip all at once, so accuracy is a staircase: flat almost everywhere, with zero gradient (P1.F1). The same is true of the F1 score and of any measure that depends on a threshold (P3.A9). Gradient descent cannot follow a staircase, so we train on a smooth **surrogate**, such as cross-entropy, and judge the finished model on the metric.
+
+The two can disagree. Take a label of $1$ and a model that says $p=0.6$. After more training it says $p=0.7$. The answer is right both times, so accuracy is unchanged, but the loss fell from $0.5108$ to $0.3567$.  Watch the metric, not just the loss.
+
+The loss also treats every example alike unless you say otherwise. For rare classes you can multiply the loss of each class by a **class weight**, or use the **focal loss** that scales the cross-entropy of well-classified examples down; both are named in the boxes below and in P3.A10.
+
+<Depth>
+<Tab name="Intuition">
+
+Think of the loss as a landscape that you design for the model to roll down, and the gradient as its slope under the model's feet. Squared error is a smooth bowl: the walls get steeper the farther out you go, so a far point gets a loud vote. Absolute error is a V: every point votes with the same strength, from near or far, and the vote does not fade near the bottom. Huber is a bowl with its walls straightened into slopes beyond the window. Cross-entropy on a probability is a wall that rises without limit as the model's probability for the truth approaches $0$: it is built to make confident mistakes painful.
+
+The picture breaks in one place: a loss also ties the model to a story about noise, so changing the shape changes what the model is trying to be (the mean, the median or a probability), not just how fast it learns.
+
+</Tab>
+<Tab name="Math">
+
+For one example, with error $e=\hat y-y$, logit $z$, probability $p=\sigma(z)$ and softmax probabilities $\mathbf p$:
+
+| loss | value $L$ | gradient |
+|---|---|---|
+| squared error | $e^2$ | $2e$ with respect to $\hat y$ |
+| absolute error | $\lvert e\rvert$ | $\operatorname{sign}(e)$ |
+| Huber | $\tfrac12e^2$ or $\delta(\lvert e\rvert-\tfrac12\delta)$ | $\operatorname{clip}(e,-\delta,\delta)$ |
+| binary cross-entropy | $-[y\ln p+(1-y)\ln(1-p)]$ | $p-y$ with respect to $z$ |
+| cross-entropy | $-\ln p_c$ | $\mathbf p-\mathbf y$ with respect to $\mathbf z$ |
+
+The average cost is $\mathcal L=\frac1N\sum_iL_i$, and its gradient is the average of the per-example gradients. The derivation of $p-y$ is one line of the chain rule: $\frac{\mathrm d}{\mathrm dz}(-\ln\sigma(z))=-\frac1\sigma\cdot\sigma(1-\sigma)=\sigma-1$ for $y=1$, and the case $y=0$ gives $\sigma$. For many classes it is the derivative of the log-sum-exp, which is the softmax (P1.C7).
+
+</Tab>
+<Tab name="Code">
+
+PyTorch's loss objects return the average over the batch by default. Here are the errors $-1$, $0.5$ and $10$ of the table above, one logit for each of three examples, and the logits $(1,2,3)$ for three classes. Every number comes from a local run with PyTorch 2.9.1. (PyTorch is not available in the in-browser runner, so this block is static.)
+
+```python
+import torch
+import torch.nn as nn
+
+# Regression: errors -1, 0.5 and 10
+pred = torch.tensor([2.0, 4.5, 13.0])
+target = torch.tensor([3.0, 4.0, 3.0])
+print("MSE  :", nn.MSELoss()(pred, target).item())
+print("MAE  :", round(nn.L1Loss()(pred, target).item(), 4))
+print("Huber:", nn.HuberLoss(delta=1.0)(pred, target).item())
+print("sum  :", nn.MSELoss(reduction="sum")(pred, target).item())
+
+# Binary: one logit per example, float labels 0.0 or 1.0
+z = torch.tensor([-5.0, 0.0, 2.0])
+y = torch.tensor([1.0, 1.0, 1.0])
+per_example = nn.BCEWithLogitsLoss(reduction="none")(z, y)
+print("BCE  :", [round(v, 4) for v in per_example.tolist()])
+
+big, zero = torch.tensor([40.0]), torch.tensor([0.0])    # logit 40, label 0
+print("stable:", nn.BCEWithLogitsLoss()(big, zero).item())
+print("naive :", nn.BCELoss()(torch.sigmoid(big), zero).item())
+
+# Several classes: logits (1, 2, 3), the third class is true
+logits = torch.tensor([[1.0, 2.0, 3.0]], requires_grad=True)
+loss = nn.CrossEntropyLoss()(logits, torch.tensor([2]))
+loss.backward()
+print("CE   :", round(loss.item(), 4))
+print("grad :", [round(v, 4) for v in logits.grad[0].tolist()])
+```
+
+```text
+MSE  : 33.75
+MAE  : 3.8333
+Huber: 3.375
+sum  : 101.25
+BCE  : [5.0067, 0.6931, 0.1269]
+stable: 40.0
+naive : 100.0
+CE   : 0.4076
+grad : [0.09, 0.2447, -0.3348]
+```
+
+The three means come from the table: $(1+0.25+100)/3=33.75$, $(1+0.5+10)/3=3.833$ and $(0.5+0.125+9.5)/3=3.375$. The `naive` line shows what going through a probability costs: `BCELoss` takes probabilities and, as its documentation states, clamps each logarithm at $-100$, so it reports $100$ where the true loss is $40$. `BCEWithLogitsLoss` gets $40$. The last two lines are the numbers worked out above, and the gradient is $\mathbf p-\mathbf y$.
+
+</Tab>
+</Depth>
+
+## Try it: the table and the outlier fit
+
+<CodeRunner client:visible title="Try it: values and gradients" code={`
+import numpy as np
+
+def huber(e, d=1.0):
+    a = np.abs(e)
+    return np.where(a <= d, 0.5 * e**2, d * (a - 0.5 * d))
+
+def huber_grad(e, d=1.0):
+    return np.clip(e, -d, d)
+
+e = np.array([-1.0, 0.5, 3.0, 10.0])      # error = prediction - target
+print("loss values")
+print("    e   MSE   MAE  Huber")
+for k in range(len(e)):
+    print(f"{e[k]:5.1f} {e[k]**2:5.2f} {abs(e[k]):5.2f} {huber(e)[k]:6.3f}")
+print("gradients with respect to the prediction")
+print("    e   MSE   MAE  Huber")
+for k in range(len(e)):
+    print(f"{e[k]:5.1f} {2*e[k]:5.1f} {np.sign(e[k]):5.1f} {huber_grad(e)[k]:5.1f}")
+
+# Label y = 1. The model's score (logit) is z and its probability is p.
+z = np.array([-5.0, -2.0, 0.0, 2.0])
+p = 1 / (1 + np.exp(-z))
+bce_grad = p - 1                           # gradient with respect to z
+sq_grad = 2 * (p - 1) * p * (1 - p)        # squared error (p - 1)^2, chain rule through the sigmoid
+print("classification, label y = 1")
+print("    z       p  BCE grad  sq grad")
+for k in range(len(z)):
+    print(f"{z[k]:5.1f} {p[k]:7.4f} {bce_grad[k]:8.4f} {sq_grad[k]:8.4f}")
+`} />
+
+The first cell reproduces the two regression tables and the classification gradient table. Change `e` to your own errors, or `d` to try another window.
+
+<CodeRunner client:visible title="Try it: one outlier, three losses" code={`
+import numpy as np
+
+x = np.array([0.5, 1.5, 2.5, 3.5, 4.5, 5.5])
+y = np.array([1.0, 2.0, 2.5, 4.0, 4.5, 1.0])   # the last point is the outlier (it was 5.5)
+X = np.c_[x, np.ones_like(x)]                   # columns: x and 1, so the weights are (w, b)
+
+def fit(kind, delta=1.0):
+    wb = np.linalg.lstsq(X, y, rcond=None)[0]   # start from the MSE fit
+    for _ in range(100):                        # reweighted least squares
+        r = np.abs(X @ wb - y)
+        if kind == "mse":
+            break
+        if kind == "mae":
+            wt = 1 / np.maximum(r, 1e-6)
+        else:                                   # Huber: full weight inside delta, less outside
+            wt = np.where(r <= delta, 1.0, delta / np.maximum(r, 1e-12))
+        A = X.T @ (wt[:, None] * X)
+        wb = np.linalg.solve(A, X.T @ (wt * y))
+    return wb
+
+for name, kind in [("MSE", "mse"), ("MAE", "mae"), ("Huber", "huber")]:
+    w, b = fit(kind)
+    print(f"{name:5s} w = {w:.3f}  b = {b:.3f}  at x=5.5: {w*5.5+b:.2f}")
+
+# Descent on one prediction: target 3, start 0, step size 0.4
+for name, g in [("MAE  ", lambda e: np.sign(e)), ("Huber", lambda e: np.clip(e, -1, 1))]:
+    yhat, trail = 0.0, []
+    for _ in range(12):
+        yhat -= 0.4 * g(yhat - 3.0)
+        trail.append(round(float(yhat), 2))
+    print(name, trail[-4:])
+`} />
+
+The slopes are the ones in the table above. (The method behind the code, reweighted least squares, refits a weighted squared-error line again and again, giving points far from the line a smaller weight each time; it is one convenient way to fit these losses, not the only one.) Change the last $y$ to $5.5$ and all three lines become the clean line. The last two printed lines show the bouncing: the absolute-error step keeps hopping between $2.8$ and $3.2$, while the Huber step settles toward $3$.
+
+## Choosing a loss
+
+- **A number, clean data:** squared error. It is the maximum-likelihood loss for Gaussian noise and its gradient brakes by itself.
+- **A number, with outliers you cannot remove:** Huber loss or absolute error. Pick $\delta$ near a typical error. Look at the outliers first.
+- **Two classes:** binary cross-entropy, computed from the logit with `BCEWithLogitsLoss`.
+- **Several classes:** cross-entropy with `CrossEntropyLoss` on raw logits. The same loss trains a language model, one token at a time (P10.A1).
+- **Rare classes:** class weights or resampling (P3.A10), or the focal loss below.
+
+<GoDeeper title="Huber loss as a noise model, and why it is called robust">
+
+Any loss defines a density through $\mathrm{e}^{-L(e)}$ once the area under it is finite. For Huber loss with $\delta=1$ the density is proportional to $\mathrm{e}^{-L_1(e)}$: bell-shaped near the centre, because $L_1=\tfrac12e^2$ there, and decaying like a Laplace density in the tails, because $L_1$ grows linearly there. The area under $\mathrm{e}^{-L_1(e)}$ is about $2.924$. So Huber loss is the negative log-likelihood of a noise that is Gaussian in the middle and exponential at the edges. It was introduced in robust statistics: the aim is an estimate that a few bad values cannot move far.
+
+The key to the robustness is in the gradient. An error enters the update only through its clipped value, so the influence of any one example on the update is at most $\delta$ in size, however far away it is. Squared error has no such cap: its influence grows with the error.
+
+</GoDeeper>
+
+<GoDeeper title="Class weights and the focal loss">
+
+A **class weight** multiplies the loss of every example of a class by a number, often larger for the rare class, so that mistakes on it cost more. It changes what the model optimizes, and it shifts the predicted probabilities, which P3.A10 shows.
+
+The **focal loss** of Lin and colleagues (2017) was introduced for object detection, where almost all candidate locations are easy background. It scales the cross-entropy of an example by $(1-p_t)^\gamma$, where $p_t$ is the probability the model gave to the true class:
+
+$$
+\mathrm{FL}=-(1-p_t)^{\gamma}\ln p_t .
+$$
+
+With $\gamma=2$, the setting that worked best in their experiments, an example at $p_t=0.9$ has its loss cut from $0.1054$ to $0.0011$, a factor of $100$, while at $p_t=0.1$ the loss only falls from $2.3026$ to $1.8651$. The easy examples stop dominating and the hard ones keep their say. With $\gamma=0$ it is ordinary cross-entropy. It is one design among several for imbalance; it does not make the probabilities calibrated.
+
+</GoDeeper>
+
+<Misconception>
+“A lower loss always means a better classifier.” The loss is a smooth stand-in for what you care about. A confident model can have the same accuracy as a hesitant one with a very different loss, and a model can improve its loss while its accuracy stays flat. Report the metric you care about, and use the loss to train.
+</Misconception>
+
+<Misconception>
+“Absolute error or Huber loss lets you ignore outliers.” It limits how hard an outlier pulls; it does not make it vanish, as the fitted slopes of $0.875$ and $0.6$ against $0.9$ show. If the extreme values are real and important, a loss that shrugs them off will under-predict exactly those cases.
+</Misconception>
+
+<Quiz questions={[
+  {
+    q: 'A model predicts $\\hat y=5$ for a target $y=8$, so $e=-3$. What is the Huber loss with $\\delta=1$?',
+    options: ['$2.5$', '$4.5$', '$3$', '$9$'],
+    answer: 0,
+    explain: 'The error is outside the window $|e|\\le1$, so the loss is $\\delta(|e|-\\tfrac12\\delta)=1\\times(3-0.5)=2.5$. The value $4.5$ is half the squared error, which would apply only if $\\delta$ were at least $3$. The value $3$ is the absolute error, which forgets the $-\\tfrac12\\delta$ offset that makes the pieces meet. The value $9$ is the squared error.',
+  },
+  {
+    q: 'Which assumption about the noise around the prediction leads to the absolute error as the loss?',
+    options: ['Laplace noise', 'Gaussian noise with a fixed spread', 'A Bernoulli label', 'A categorical label with $K$ classes'],
+    answer: 0,
+    explain: 'The negative log of the Laplace density $\\frac1{2b}\\mathrm{e}^{-|e|/b}$ is $|e|/b+\\ln(2b)$, which is the absolute error up to constants. Gaussian noise gives the squared error. The Bernoulli and categorical models give binary and multi-class cross-entropy, which are for labels, not numbers.',
+  },
+  {
+    q: 'The true label is $1$ and the model says $p=0.01$. What is the binary cross-entropy, in nats?',
+    options: ['About $4.605$', 'About $0.0101$', 'About $0.01$', 'About $0.98$'],
+    answer: 0,
+    explain: 'The loss is $-\\ln p=-\\ln0.01=4.605$. The value $0.0101$ is $-\\ln0.99$, the loss for a model that gave $0.99$ to the truth. The value $0.01$ is the probability itself. The value near $0.98$ is the squared error $(0.01-1)^2$, which can never exceed $1$.',
+  },
+  {
+    q: 'The true label is $0$ and the model says $p=0.8$. What is the gradient of the binary cross-entropy with respect to the logit?',
+    options: ['$+0.8$', '$-0.2$', '$+0.2$', '$-0.8$'],
+    answer: 0,
+    explain: 'The gradient is $p-y=0.8-0=+0.8$. It is positive, so gradient descent lowers the logit, which is right because the label is $0$. The values $\\pm0.2$ are $1-p$ and mix up the two classes. A negative $0.8$ would raise the logit and make the mistake worse.',
+  },
+  {
+    q: 'Why do frameworks offer a loss that takes the logit and applies the sigmoid inside it, instead of a sigmoid followed by a separate loss?',
+    options: [
+      'It works from the score, so extreme answers stay finite',
+      'It makes the sigmoid outputs sum to $1$ across all the classes of a problem',
+      'It turns the gradient into the squared-error gradient, which is smoother and easier to follow',
+      'It lets the loss use labels $-1$ and $+1$ instead of $0$ and $1$',
+    ],
+    answer: 0,
+    explain: 'With a logit of $40$ and a label of $0$ the sigmoid rounds to exactly $1.0$ and the naive loss is $-\\ln0=\\infty$, though the true value is $40$. The combined form uses the softplus of the logit and stays finite. Summing to $1$ is the softmax, not the sigmoid. The gradient stays $p-y$, not the squared-error one. The label convention is unchanged: still $0$ and $1$.',
+  },
+]} />
+
+## Exercises
+
+1. For Huber loss with $\delta=2$, find the loss and gradient at $e=5$ and at $e=1$. <Answer>At $e=5$ the loss is $2\times(5-1)=8$ and the gradient is clipped to $2$. At $e=1$ the loss is $\tfrac12\times1=0.5$ and the gradient is $1$.</Answer>
+2. The targets $1$, $2$, $3$, $4$, $100$ are to be predicted by one constant. Which constant minimizes the squared error, and which minimizes the absolute error? <Answer>The mean, $22$, for squared error, and the median, $3$, for absolute error. The single large target drags the mean but not the median.</Answer>
+3. Using the table, find the mean squared error, mean absolute error and mean Huber loss ($\delta=1$) over the three errors $-1$, $0.5$ and $10$. Then change the reduction to sum for MSE. <Answer>$(1+0.25+100)/3=33.75$, $(1+0.5+10)/3=3.833$ and $(0.5+0.125+9.5)/3=3.375$. The sum for MSE is $101.25$, three times the mean.</Answer>
+4. A model gives $p=0.2$ for an example. Find the binary cross-entropy and its gradient with respect to the logit when the label is $0$ and when it is $1$. <Answer>For $y=0$: $-\ln0.8=0.2231$ and $p-y=0.2$. For $y=1$: $-\ln0.2=1.6094$ and $p-y=-0.8$. The same prediction is cheap for one label and expensive for the other.</Answer>
+5. Three classes, all logits $0$, and the first class is true. What are the loss and the gradient? <Answer>All probabilities are $\tfrac13$, so the loss is $\ln3=1.0986$ and the gradient is $\mathbf p-\mathbf y=(-\tfrac23,\ \tfrac13,\ \tfrac13)$.</Answer>
+6. A classifier improves its probability for a true label of $1$ from $0.6$ to $0.7$, with a $0.5$ threshold. By how much do the accuracy and the cross-entropy change? <Answer>The accuracy does not change, because the answer was right before and after. The cross-entropy falls from $-\ln0.6=0.5108$ to $-\ln0.7=0.3567$.</Answer>
+7. In the second code cell, change the last $y$ to $3$. How do the three slopes change compared with $y=1$, and why? <Answer>Squared error gives $0.543$, up from $0.257$: it feels the size of the error. The absolute-error slope stays $0.875$ and the Huber slope stays $0.6$. Their pull from the outlier has a fixed strength once the error is large (sign only, or clipped at $\delta$), so moving the point closer changes nothing until its error falls inside the window.</Answer>
+
+**Next:** P4.7 explains backpropagation in pictures, and P4.8 follows the numbers through a network step by step, starting from the gradient of the loss that this lesson defined.
