@@ -98,7 +98,7 @@ test('P5.6: receptive fields match autograd and the recursion on 100 random stac
 test('P5.6: the numbers quoted in the lesson (presets, recursion lines, error)', async ({ page }) => {
   const w = await openRf(page);
   const get = async () => ({ sizes: await attr(w, 'data-sizes'), r: await attr(w, 'data-r'), j: await attr(w, 'data-j'), sel: await attr(w, 'data-sel') });
-  // opens on conv, pool, conv with the layer-3 neuron at row 2, column 2
+  // opens on conv, pool, conv with the layer-3 neuron at row 1, column 1 (counted from 0)
   expect(await get()).toEqual({ sizes: [15, 13, 6, 4], r: [1, 3, 4, 8], j: [1, 1, 2, 2], sel: [3, 1, 1] });
   await expect(t(w, 'rf-readout')).toContainText('8×8');
   await expect(t(w, 'rf-line-2')).toContainText('r₂ = 3 + (2 − 1)·1 = 4');
@@ -244,13 +244,13 @@ test('P5.6: pooling widget keyboard selection and phone fit', async ({ page }) =
   const out = t(w, 'pw-output');
   await out.focus();
   await page.keyboard.press('ArrowDown');
-  await expect(out).toHaveAttribute('aria-label', /Selected row 2, column 2/);
+  await expect(out).toHaveAttribute('aria-label', /Selected row 1, column 1 /);
   await page.keyboard.press('ArrowRight');
   await page.keyboard.press('ArrowRight');
   await page.keyboard.press('ArrowRight');
-  await expect(out).toHaveAttribute('aria-label', /column 4/);
+  await expect(out).toHaveAttribute('aria-label', /column 3 /);
   await out.locator('rect[data-r="2"][data-c="0"]').click();
-  await expect(out).toHaveAttribute('aria-label', /Selected row 3, column 1/);
+  await expect(out).toHaveAttribute('aria-label', /Selected row 2, column 0 /);
   await expect(t(w, 'pw-hint')).toContainText('maximum of its window');
   const fits = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
   expect(fits).toBe(true);
@@ -258,7 +258,7 @@ test('P5.6: pooling widget keyboard selection and phone fit', async ({ page }) =
   await t(w, 'pw-k-3').click();
   await t(w, 'pw-s-3').click();
   expect(await attr(w, 'data-m')).toBe(2);
-  await expect(out).toHaveAttribute('aria-label', /Selected row 2, column 1/);
+  await expect(out).toHaveAttribute('aria-label', /Selected row 1, column 0 /);
 });
 
 test('P5.6: buttons that reach their limit keep focus, and the Row choice survives a change of layer', async ({ page }) => {

@@ -106,7 +106,7 @@
     <div class="gcol">
       <div class="cap">Output ({m}×{m}). Pick a cell, or use the arrow keys.</div>
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-      <svg viewBox={`0 0 ${m * cell} ${m * cell}`} class="grid" style={`max-width:${m * cell}px`} role="group" tabindex="0" aria-label={`Output, ${m} by ${m}. Selected row ${r + 1}, column ${c + 1}. Arrow keys move the selection.`}
+      <svg viewBox={`0 0 ${m * cell} ${m * cell}`} class="grid" style={`max-width:${m * cell}px`} role="group" tabindex="0" aria-label={`Output, ${m} by ${m}. Selected row ${r}, column ${c} (counted from 0). Arrow keys move the selection.`}
         data-testid="pw-output" onkeydown={pickKey}>
         {#each idxM as a (a)}
           {#each idxM as b (b)}
@@ -127,7 +127,7 @@
     {#if view === 'values'}<li><span class="sw xsw">✕</span> never read</li>{/if}
   </ul>
   <p class="widget-hint" data-testid="pw-hint">
-    {#if view === 'grad'}{#if kind === 'max'}Orange numbers: how many windows send their gradient to this pixel. A pixel that is not the maximum of any window gets 0.{:else}Orange numbers: (number of windows that read the pixel) × 1/{k * k}.{/if}{:else}Selected output: {fmtV(P.out[r][c])}{#if kind === 'max'}, the maximum of its window, at row {win[0] + 1}, column {win[1] + 1}{/if}.{/if}
+    {#if view === 'grad'}{#if kind === 'max'}Orange numbers: how many windows send their gradient to this pixel. A pixel that is not the maximum of any window gets 0.{:else}Orange numbers: (number of windows that read the pixel) × 1/{k * k}.{/if}{:else}Selected output: {fmtV(P.out[r][c])}{#if kind === 'max'}, the maximum of its window, at row {win[0]}, column {win[1]}{/if}.{/if}
     Nothing is learned here: pooling has no weights.
   </p>
 </div>

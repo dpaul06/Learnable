@@ -74,7 +74,7 @@
   const seenCount = $derived(m >= 1 ? rows[0].size * cols[0].size : 0);
   const spanR = $derived(m >= 1 ? span(rows[0]) : 1);
   const label = $derived(m >= 1
-    ? `Stack of ${m} layers on a ${INPUT} by ${INPUT} input. Selected: layer ${l}, row ${R + 1}, column ${C + 1}. Its receptive field is ${rf} by ${rf} input pixels.`
+    ? `Stack of ${m} layers on a ${INPUT} by ${INPUT} input. Selected: layer ${l}, row ${R}, column ${C}. Its receptive field is ${rf} by ${rf} input pixels.`
     : 'The first layer does not fit on the input.');
 </script>
 
@@ -127,12 +127,12 @@
         {/each}
       </div>
       <div class="sliders">
-        <Slider label="Row" value={R} oninput={(v) => (selR = v)} min={0} max={sz[l] - 1} step={1} digits={0} format={(v) => String(v + 1)} />
-        <Slider label="Column" value={C} oninput={(v) => (selC = v)} min={0} max={sz[l] - 1} step={1} digits={0} format={(v) => String(v + 1)} />
+        <Slider label="Row" value={R} oninput={(v) => (selR = v)} min={0} max={sz[l] - 1} step={1} digits={0} format={(v) => String(v)} />
+        <Slider label="Column" value={C} oninput={(v) => (selC = v)} min={0} max={sz[l] - 1} step={1} digits={0} format={(v) => String(v)} />
       </div>
     </div>
 
-    <p class="readout" role="status" data-testid="rf-readout">Neuron <b>row {R + 1}, column {C + 1}</b> of layer {l} sees <b>{spanR}×{spanR}</b> of the {INPUT}×{INPUT} input{#if seenCount < spanR * spanR}, but only <b>{seenCount}</b> of those {spanR * spanR} pixels count: the dilation leaves holes{:else if spanR === INPUT}: the whole input{:else}, {seenCount} of {INPUT * INPUT} pixels{/if}.</p>
+    <p class="readout" role="status" data-testid="rf-readout">Neuron <b>row {R}, column {C}</b> of layer {l} sees <b>{spanR}×{spanR}</b> of the {INPUT}×{INPUT} input{#if seenCount < spanR * spanR}, but only <b>{seenCount}</b> of those {spanR * spanR} pixels count: the dilation leaves holes{:else if spanR === INPUT}: the whole input{:else}, {seenCount} of {INPUT * INPUT} pixels{/if}.</p>
 
     <div class="panel formula" data-testid="rf-formula">
       <div class="ftitle">r<sub>ℓ</sub> = r<sub>ℓ−1</sub> + (k<sub>eff</sub> − 1) · j<sub>ℓ−1</sub>, and j<sub>ℓ</sub> = j<sub>ℓ−1</sub> · s<sub>ℓ</sub>; k<sub>eff</sub> = d(k − 1) + 1</div>
