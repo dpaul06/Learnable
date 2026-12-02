@@ -1,0 +1,445 @@
+---
+id: P5.5
+title: Multi-channel convolutions and 1×1 convs
+description: How a convolution layer handles colour images and the stacks of feature maps inside a network. A kernel is a block that spans every input channel, the products of all channels are added into one number, and many kernels give many output channels. The weight shape and parameter count, the multiply-add count, the 1 by 1 convolution as a per-pixel linear layer, and grouped and depthwise-separable convolutions. Two widgets let you step a kernel block through a volume and apply a 1 by 1 convolution pixel by pixel.
+minutes: 35
+difficulty: 2
+prerequisites: [P5.1, P5.2, P4.5]
+whyItMatters:
+  summary: "Real images have several channels and every layer of a CNN passes on a stack of feature maps, so the kernels of a CNN are blocks that read all the channels at once. The shapes and counts in this lesson are what you read off every convolutional layer you meet."
+  uses:
+    - text: "A CNN stacks layers of this kind: the first layer reads the three colour channels and each later layer reads the maps of the layer before."
+      lesson: P5.7
+    - text: "ResNet-style bottleneck blocks and Inception-style modules use 1×1 convolutions to shrink and grow the number of channels cheaply."
+      lesson: P5.9
+    - text: "A projection shortcut, which makes a residual connection fit when the number of channels changes, is a 1×1 convolution."
+      lesson: P4.20
+objectives:
+  - Explain why a kernel for a colour image is a block with one slice per input channel, and compute one output value as the sum over all channels of the window-times-kernel products, plus one bias
+  - State the shapes in PyTorch, weight $(C_{\text{out}},C_{\text{in}},k,k)$ and bias $(C_{\text{out}},)$, and count the parameters $C_{\text{out}}(C_{\text{in}}k^2+1)$ and the multiply-adds of a layer
+  - Show that a 1×1 convolution is the same small matrix applied to the channel values of every pixel, and name what it is used for
+  - Describe grouped and depthwise-separable convolutions and how much they save
+summary:
+  - "A kernel has as many slices as the input has channels: $C_{\\text{in}}\\times k\\times k$. At each position it multiplies every slice with its channel's window, adds all $C_{\\text{in}}k^2$ products into one number and adds one bias. The kernel slides over height and width only, never along the channels."
+  - "$C_{\\text{out}}$ kernels, each with its own bias, give $C_{\\text{out}}$ feature maps, which are stacked into the output volume $(C_{\\text{out}},H',W')$. The next layer's $C_{\\text{in}}$ is this layer's $C_{\\text{out}}$."
+  - "In PyTorch the weight has shape $(C_{\\text{out}},C_{\\text{in}},k,k)$ and the bias $(C_{\\text{out}},)$, so a layer has $C_{\\text{out}}(C_{\\text{in}}k^2+1)$ learned numbers: 18,496 for 32 to 64 channels with $3\\times3$ kernels. The multiply-adds are the output size times $C_{\\text{out}}C_{\\text{in}}k^2$."
+  - "A $1\\times1$ convolution applies one $C_{\\text{out}}\\times C_{\\text{in}}$ matrix, plus a bias, to the channel vector of every pixel. It mixes channels but not positions, keeps the height and width, and is the cheap way to change the number of channels (bottlenecks, projection shortcuts)."
+  - "Grouped convolutions let each kernel read only $C_{\\text{in}}/g$ channels. Depthwise (one filter per channel) followed by a $1\\times1$ convolution gives 2,432 parameters where a plain $3\\times3$ layer from 32 to 64 channels has 18,496. In deeper layers a channel is a learned feature map, not a colour."
+reviewed: 2026-12-03
+---
+import MultichannelBlock from '../../../../widgets/vision/MultichannelBlock.svelte';
+import MultichannelPerPixel from '../../../../widgets/vision/MultichannelPerPixel.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+P5.2 ended with a layer of 32 kernels on a grey-scale $28\times28$ image: $32\cdot10=320$ learned numbers and 32 feature maps of size $26\times26$. Those maps are not one picture any more. They are a stack of 32 pictures, a tensor of shape $(32,26,26)$ in the $(C,H,W)$ order. The next layer has to read all 32 of them. A $3\times3$ kernel from P5.2 has only 9 weights and looks at one grid, so it cannot.
+
+A colour photo has the same problem from the start: three grids (red, green, blue) for every image. This lesson shows how a kernel grows into a block that reads every channel, how many numbers that costs, and how a block of size $1\times1$ turns out to be useful too.
+
+Scope: valid mode and stride 1, as in P5.2 (padding, stride and dilation are in P5.4). Pooling and what a unit can “see” are P5.6, building a network is P5.7 and the named architectures are P5.9.
+
+## A kernel is a block
+
+A colour image is a tensor with three **channels**, one grid of numbers each (P5.1). In this lesson a tensor of one image has shape $(C,H,W)$, the PyTorch order, and a batch has shape $(N,C,H,W)$. The channel count of the input is written $C_{\text{in}}$.
+
+Why must one kernel read all the channels? Because the patterns that matter often live across them. A yellow pixel is bright in red and green and dark in blue. Looking at red alone cannot tell it from white. So a kernel for a colour image has **one slice for each input channel**: a $3\times3$ kernel for an RGB image holds $3\times3\times3=27$ weights, shaped $C_{\text{in}}\times k\times k$.
+
+At one position, the window is a block of pixels too: a $k\times k$ patch from **every** channel. The rule is P5.2's rule, repeated for each channel and then added up:
+
+1. Multiply each channel's window with the matching slice of the kernel, element by element.
+2. Add all the products, from all channels, into **one number**.
+3. Add the bias.
+
+That gives one output value. For $C_{\text{in}}=3$ and $k=3$, it is $27$ products added together. The kernel slides over height and width exactly as before. It does **not** slide along the channels, because it already covers all of them. A grey-scale image has $C_{\text{in}}=1$, and then the block is the single slice of P5.2.
+
+## A small example by hand
+
+Take an input with two channels of size $3\times3$ (a tensor of shape $(2,3,3)$) and $2\times2$ kernels.
+
+$$
+\begin{aligned}
+\mathbf{X}_0&=\begin{pmatrix}1&2&0\\0&1&3\\2&1&1\end{pmatrix}\\[4pt]
+\mathbf{X}_1&=\begin{pmatrix}2&0&1\\1&1&0\\0&3&2\end{pmatrix}
+\end{aligned}
+$$
+
+The first kernel block, which makes **output channel 0**, has one $2\times2$ slice per input channel and a bias of $1$:
+
+$$
+\begin{aligned}
+\mathbf{K}_{0,0}&=\begin{pmatrix}1&0\\0&-1\end{pmatrix},\\[4pt]
+\mathbf{K}_{0,1}&=\begin{pmatrix}0&1\\1&0\end{pmatrix},\quad b_0=1.
+\end{aligned}
+$$
+
+(The first index of $\mathbf{K}_{o,c}$ is the output channel $o$, the second is the input channel $c$.)
+
+**Top-left position.** The window covers rows 0 to 1 and columns 0 to 1 in both channels. Multiply each channel with its own slice:
+
+$$
+\begin{aligned}
+\text{channel 0:}&\quad\begin{pmatrix}1&2\\0&1\end{pmatrix}\odot\begin{pmatrix}1&0\\0&-1\end{pmatrix}\\
+&\quad=\begin{pmatrix}1&0\\0&-1\end{pmatrix},\ \text{sum }0\\[8pt]
+\text{channel 1:}&\quad\begin{pmatrix}2&0\\1&1\end{pmatrix}\odot\begin{pmatrix}0&1\\1&0\end{pmatrix}\\
+&\quad=\begin{pmatrix}0&0\\1&0\end{pmatrix},\ \text{sum }1
+\end{aligned}
+$$
+
+($\odot$ means multiply element by element.) The output value is the two sums plus the bias: $0+1+1=2$. Sliding to the other three positions gives the whole map of output channel 0. A second kernel block, with its own slices $\mathbf{K}_{1,0}=\begin{pmatrix}1&1\\1&1\end{pmatrix}$, $\mathbf{K}_{1,1}=\begin{pmatrix}-1&0\\0&-1\end{pmatrix}$ and bias $b_1=0$, gives output channel 1. At the top-left position its sums are $4$ and $-3$, so the value is $1$. The two maps are
+
+$$
+\mathbf{Y}_0=\begin{pmatrix}2&2\\1&4\end{pmatrix},\qquad
+\mathbf{Y}_1=\begin{pmatrix}1&6\\0&3\end{pmatrix}.
+$$
+
+The input volume $(2,3,3)$ became an output volume $(2,2,2)$. Each map has the size $3-2+1=2$ from P5.2. The **number of output channels is a free choice**: it is the number of kernel blocks, and it has nothing to do with the number of input channels.
+
+<Figure caption="A kernel block sweeping through an input volume. Left in the drawing: the input volume, two 3 by 3 slices stacked (the front slice is channel 0, with its numbers). The blue frame and the dashed edges are the window block: a 2 by 2 patch of every channel at once. Right: the output volume, one 2 by 2 slice per kernel block. Under the drawing, choose which kernel block to look at, and see the products of each input channel, the sum of each channel, and the output value with the bias. Tap a cell of the feature map, use its arrow keys, or press the previous and next buttons to move the window. The buttons at the top add output channels: each one adds a kernel block and a slice of the output, and the parameter count under the widget grows with it.">
+  <MultichannelBlock client:visible />
+</Figure>
+
+Things to try. Step through the four positions with output 0 selected and check $2,2,1,4$. Switch to 3 output channels: the first two maps do not change, and a third map appears. Count the weights as you add blocks: each block adds $2\cdot2\cdot2+1=9$ learned numbers.
+
+## The formula, and what a layer has
+
+Write $X_{c,i,j}$ for the pixel at row $i$ and column $j$ of input channel $c$ (indices from 0). In P5.2 the kernel entries were $K_{a,c}$ with $c$ as the column. Now $c$ is the channel, so the row and column inside the kernel are called $u$ and $v$, and the kernel gets two more indices, the output channel $o$ and the input channel $c$: $K_{o,c,u,v}$. The output is
+
+$$
+\begin{aligned}
+Y_{o,i,j}=b_o&+\sum_{c=0}^{C_{\text{in}}-1}\ \sum_{u=0}^{k-1}\ \sum_{v=0}^{k-1}\\
+&\qquad K_{o,c,u,v}\,X_{c,\,i+u,\,j+v}.
+\end{aligned}
+$$
+
+Read it from the inside out: for one channel, P5.2's sliding sum; then add over channels; then add the bias $b_o$ of that output channel. With $C_{\text{in}}=1$ it is exactly P5.2's formula. The map has size $(H-k+1)\times(W-k+1)$ for every $o$.
+
+**Shapes.** For a layer with $C_{\text{in}}$ input and $C_{\text{out}}$ output channels:
+
+- **input** $(N,C_{\text{in}},H,W)$, **output** $(N,C_{\text{out}},H',W')$ with $H'=H-k+1$ and $W'=W-k+1$ in valid mode;
+- **weight** $(C_{\text{out}},C_{\text{in}},k,k)$, one $C_{\text{in}}\times k\times k$ block for each output channel;
+- **bias** $(C_{\text{out}},)$, one number per **output** channel, added at every position of that channel's map.
+
+The $N$ images in a batch all use the same weights, and the layer is applied to each image on its own. The input's channel count must match the kernel: a layer built for 3 channels cannot be applied to a tensor with 32. The output volume of one layer is the input volume of the next, so the next layer's $C_{\text{in}}$ is this layer's $C_{\text{out}}$.
+
+**Parameters.** Each block has $C_{\text{in}}k^2$ weights and one bias, and there are $C_{\text{out}}$ blocks:
+
+$$
+\text{parameters}=C_{\text{out}}\,(C_{\text{in}}k^2+1).
+$$
+
+The widget's layer has $2\cdot(2\cdot4+1)=18$. P5.2's layer, 32 kernels on a grey image, has $32\cdot(1\cdot9+1)=320$. A layer from a colour image to 32 maps with $3\times3$ kernels has $32\cdot(3\cdot9+1)=896$. A layer that reads those 32 maps and makes 64 has $64\cdot(32\cdot9+1)=18{,}496$. As in P5.2, none of these depends on the height and width of the image.
+
+**Multiply-adds.** Each output value needs $C_{\text{in}}k^2$ multiplications (the bias addition is not counted). There are $C_{\text{out}}H'W'$ output values, so
+
+$$
+\text{multiply-adds}=H'\,W'\,C_{\text{out}}\,C_{\text{in}}\,k^2.
+$$
+
+For P5.2's layer, $26\cdot26\cdot32\cdot1\cdot9=194{,}688$, which is the $6{,}084$ of one kernel times 32. For the colour layer on a $32\times32$ image ($H'=W'=30$): $30\cdot30\cdot32\cdot27=777{,}600$. The parameter count does not grow with the image, but the amount of work does.
+
+<GoDeeper title="Counting multiply-adds and FLOPs">
+
+Sources count the work of a layer in different ways. A multiply-add (one multiplication and one addition, often called a MAC) is counted as one unit above. Many sources count the multiplication and the addition separately, so the same layer is twice as many FLOPs (floating-point operations). Read which convention a table uses before you compare two numbers. The totals also leave out the bias additions and the activation, which are small next to $C_{\text{in}}k^2$ per output.
+
+The output volume also has to be stored, because backpropagation (P4.8) needs it. Its size is $C_{\text{out}}H'W'$ numbers per image, which is a different cost from the number of parameters.
+
+</GoDeeper>
+
+## What a channel means
+
+In the first layer, the input channels are red, green and blue, and a kernel's three slices decide what pattern of colour and brightness it responds to. If the three slices of a kernel are identical, the output depends only on the sum of the three colours at each pixel (a brightness pattern), and colour differences are ignored.
+
+In a deeper layer, input channel $c$ is the feature map made by kernel $c$ of the layer before. It is not a colour. It says “how much of the pattern that kernel looks for is here”. A kernel of the second layer reads **all** of these maps at the same time, so it can combine several simple patterns into a more complicated one. Early layers of trained CNNs tend to respond to edges and colours and later layers to larger and more specific patterns. P5.8 shows real examples, and P5.7 trains a network so you can look at one. In many CNNs the number of channels grows from layer to layer (for example $3$, then $32$, then $64$), while the height and width shrink (P5.4, P5.6).
+
+The layer is not named “2D” because of its channels. It is 2D because the kernel slides along two axes, height and width. (There is a 3D convolution that also slides along a third axis, such as time in a video. It is outside this course.)
+
+## The 1×1 convolution
+
+Take $k=1$. A $1\times1$ kernel has one weight per input channel, so each of the $C_{\text{out}}$ kernels is just $C_{\text{in}}$ numbers. At each pixel it multiplies the pixel's channel values by those weights and adds them. There is no neighbourhood, so it cannot see edges or shapes. What it does is **mix channels at each pixel**.
+
+Collect the pixel's channel values in a vector $\mathbf{x}_{i,j}=(X_{0,i,j},\dots,X_{C_{\text{in}}-1,i,j})$. Put the weights in a matrix $\mathbf{W}$ of shape $C_{\text{out}}\times C_{\text{in}}$ with $W_{o,c}=K_{o,c,0,0}$, and the biases in $\mathbf{b}$. Then the formula above reads
+
+$$
+\mathbf{y}_{i,j}=\mathbf{W}\,\mathbf{x}_{i,j}+\mathbf{b}.
+$$
+
+That is the dense layer of P4.5, applied to the channel vector of every pixel with **the same** $\mathbf{W}$ and $\mathbf{b}$. A $1\times1$ convolution is a linear layer that shares its weights across all positions.
+
+Example: three channels, a $2\times2$ image and two output channels, with $\mathbf{W}=\begin{pmatrix}1&0&-1\\2&1&1\end{pmatrix}$ and $\mathbf{b}=(0,-1)$. The top-left pixel has channel values $(3,5,2)$:
+
+$$
+\begin{aligned}
+&\begin{pmatrix}1&0&-1\\2&1&1\end{pmatrix}\begin{pmatrix}3\\5\\2\end{pmatrix}+\begin{pmatrix}0\\-1\end{pmatrix}\\
+&\quad=\begin{pmatrix}3-2\\6+5+2\end{pmatrix}+\begin{pmatrix}0\\-1\end{pmatrix}\\
+&\quad=\begin{pmatrix}1\\12\end{pmatrix}.
+\end{aligned}
+$$
+
+The same matrix is applied to the other three pixels, and the output has the same height and width as the input, $2\times2$, because $H-1+1=H$.
+
+<Figure caption="A 1 by 1 convolution on an image with 3 channels and 2 by 2 pixels. Choose a pixel with the buttons. The same 2 by 3 matrix, shown at the left of the equation, is multiplied with the three channel values of that pixel (blue), the bias vector is added, and the result (blue) is the pair of values that the two output maps have at that pixel. The output maps are shown below with the chosen pixel outlined.">
+  <MultichannelPerPixel client:visible />
+</Figure>
+
+Running the Code tab confirms this on random numbers: a `Conv2d` with $k=1$ gives the same result as an `nn.Linear` applied to the tensor after moving the channel axis last. A simple use you may already know is turning RGB into grey-scale: one output channel with weights $(0.299,\,0.587,\,0.114)$ is a $1\times1$ convolution with $C_{\text{out}}=1$ (the grey-scale weights of P5.1).
+
+**What it is used for.**
+
+- **Changing the number of channels cheaply.** A $1\times1$ layer from $C_{\text{in}}$ to $C_{\text{out}}$ has $C_{\text{out}}(C_{\text{in}}+1)$ parameters: $2{,}112$ from 32 to 64 channels, against $18{,}496$ for a $3\times3$ layer.
+- **Bottlenecks.** Before an expensive $3\times3$ layer, a $1\times1$ layer squeezes the channels down. After it, another $1\times1$ layer expands them again. A block with $256$ channels, squeezed to $64$, a $3\times3$ layer on $64$ channels and expanded back to $256$ has $16{,}448+36{,}928+16{,}640=70{,}016$ parameters, against $590{,}080$ for one $3\times3$ layer from 256 to 256 channels. That is about $8$ times fewer. ResNet and Inception use such blocks (P5.9 tours them).
+- **Matching shapes.** A residual connection adds two tensors, which must have the same shape (P4.20). When a block changes the channel count, a $1\times1$ convolution on the shortcut makes the shapes agree.
+- **Mixing channels after channels were treated separately**, as in the box below.
+
+<GoDeeper title="Grouped and depthwise-separable convolutions">
+
+A normal kernel reads all $C_{\text{in}}$ channels. In a **grouped** convolution with $g$ groups, the input channels and the output channels are each split into $g$ equal groups, and every output channel reads only the input channels of its own group. Both $C_{\text{in}}$ and $C_{\text{out}}$ must be divisible by $g$. Each kernel then has $C_{\text{in}}/g$ slices, so
+
+$$
+\text{parameters}=C_{\text{out}}\left(\frac{C_{\text{in}}}{g}k^2+1\right),
+$$
+
+and the weight shape in PyTorch is $(C_{\text{out}},\,C_{\text{in}}/g,\,k,\,k)$. For 32 to 64 channels with $3\times3$ kernels, $g=4$ gives $64\cdot(8\cdot9+1)=4{,}672$ against $18{,}496$ for $g=1$. The multiply-adds shrink by the same factor $g$. The groups cannot see each other, so something else has to mix the channels.
+
+The extreme case $g=C_{\text{in}}=C_{\text{out}}$ is a **depthwise** convolution: one $k\times k$ filter per channel, and no mixing between channels at all. Follow it with a $1\times1$ convolution (also called a pointwise convolution), which does the mixing, and you have a **depthwise-separable** convolution. For 32 to 64 channels:
+
+$$
+\begin{aligned}
+&\underbrace{32\cdot(9+1)}_{\text{depthwise }3\times3}+\underbrace{64\cdot(32+1)}_{\text{pointwise }1\times1}\\
+&\quad=320+2{,}112=2{,}432
+\end{aligned}
+$$
+
+parameters, against $18{,}496$ for the plain $3\times3$ layer, about $7.6$ times fewer. Without biases, the ratio is close to $\frac{1}{C_{\text{out}}}+\frac{1}{k^2}$, which is about $0.127$ here. The price is that the two steps cannot represent every function that one full layer can. Networks for phones, such as MobileNet (P5.9), are built from such pairs.
+
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Think of a **stack of transparent sheets**, one per channel, each printed with a grid of numbers. The kernel is a stack of small stencils, one per sheet. You hold the stack of stencils over the stack of sheets at one spot, multiply what you see on each sheet by the stencil's number, and add everything into one score. One stack of stencils gives one new sheet of scores. With ten stacks of stencils you get ten new sheets.
+
+The picture breaks in two places. Each sheet has its **own** stencil: the slices of a kernel are different numbers, so the layer can treat red and green differently. And the new sheets are not pictures of the input: in a deeper layer they say where patterns were found.
+
+A $1\times1$ convolution is a stencil of one hole. It looks through one spot of every sheet and mixes what it sees, like a paint mixer that takes the red, green and blue amounts at a spot and produces new colours there.
+
+</Tab>
+<Tab name="Math">
+
+For an input $\mathbf{X}\in\mathbb{R}^{C_{\text{in}}\times H\times W}$ and a weight tensor $\mathbf{K}\in\mathbb{R}^{C_{\text{out}}\times C_{\text{in}}\times k\times k}$ with bias $\mathbf{b}\in\mathbb{R}^{C_{\text{out}}}$, the valid, stride-1 cross-correlation is
+
+$$
+\begin{aligned}
+Y_{o,i,j}=b_o&+\sum_{c}\sum_{u,v}\\
+&\qquad K_{o,c,u,v}\,X_{c,\,i+u,\,j+v}.
+\end{aligned}
+$$
+
+Define $\mathbf{Y}_o=b_o+\sum_c\mathbf{K}_{o,c}\star\mathbf{X}_c$, where $\star$ is P5.2's single-channel operation. The layer is a sum over channels of single-channel convolutions.
+
+**Counts.** Parameters $C_{\text{out}}(C_{\text{in}}k^2+1)$. Multiply-adds $H'W'C_{\text{out}}C_{\text{in}}k^2$ with $H'=H-k+1$, $W'=W-k+1$.
+
+**$1\times1$.** For $k=1$, $H'=H$, $W'=W$ and $\mathbf{y}_{i,j}=\mathbf{W}\mathbf{x}_{i,j}+\mathbf{b}$ with $W_{o,c}=K_{o,c,0,0}$. Parameters $C_{\text{out}}(C_{\text{in}}+1)$.
+
+**Grouped, $g$ groups.** Output channel $o$ in group $\gamma(o)$ sums only over the $C_{\text{in}}/g$ input channels of that group. Parameters $C_{\text{out}}(C_{\text{in}}k^2/g+1)$.
+
+**Gradient.** As in P5.2, the gradient of a weight adds up over all positions where it was used, and it now also involves the one input channel the weight touches: $\partial L/\partial K_{o,c,u,v}=\sum_{i,j}G_{o,i,j}X_{c,i+u,j+v}$, where $G_{o,i,j}=\partial L/\partial Y_{o,i,j}$. The gradient of the bias $b_o$ is $\sum_{i,j}G_{o,i,j}$.
+
+</Tab>
+<Tab name="Code">
+
+The worked example in PyTorch. Tensors are $(N,C,H,W)$, and the weight is $(C_{\text{out}},C_{\text{in}},k,k)$.
+
+```python
+import torch
+import torch.nn as nn
+
+x = torch.tensor([[[1, 2, 0], [0, 1, 3], [2, 1, 1]],
+                  [[2, 0, 1], [1, 1, 0], [0, 3, 2]]],
+                 dtype=torch.float32)
+x = x.reshape(1, 2, 3, 3)       # (N, C_in, H, W)
+
+conv = nn.Conv2d(in_channels=2, out_channels=2, kernel_size=2)
+with torch.no_grad():
+    conv.weight[0, 0] = torch.tensor([[1., 0.], [0., -1.]])
+    conv.weight[0, 1] = torch.tensor([[0., 1.], [1., 0.]])
+    conv.weight[1, 0] = torch.tensor([[1., 1.], [1., 1.]])
+    conv.weight[1, 1] = torch.tensor([[-1., 0.], [0., -1.]])
+    conv.bias[:] = torch.tensor([1., 0.])
+
+y = conv(x)
+print("weight (out,in,k,k):", tuple(conv.weight.shape))
+print("bias (out,):", tuple(conv.bias.shape))
+print("output (N,C,H,W):", tuple(y.shape))
+print(y[0, 0].detach().int())
+print(y[0, 1].detach().int())
+print("parameters:", sum(p.numel() for p in conv.parameters()))
+
+# 1x1 convolution = the same matrix at every pixel
+c1 = nn.Conv2d(3, 2, kernel_size=1)
+img = torch.randn(1, 3, 4, 5)
+lin = nn.Linear(3, 2)
+with torch.no_grad():
+    lin.weight.copy_(c1.weight[:, :, 0, 0])
+    lin.bias.copy_(c1.bias)
+y1 = c1(img)
+y2 = lin(img.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+print("1x1 conv:", tuple(img.shape), "->", tuple(y1.shape))
+print("same as Linear per pixel:", torch.allclose(y1, y2, atol=1e-6))
+
+# parameter counts (groups=g splits the channels)
+for cin, cout, k, g in [(1, 32, 3, 1), (32, 64, 3, 1),
+                        (32, 64, 3, 4), (32, 32, 3, 32), (32, 64, 1, 1)]:
+    c = nn.Conv2d(cin, cout, k, groups=g)
+    n = sum(p.numel() for p in c.parameters())
+    print(cin, cout, k, "groups", g, "->", n)
+```
+
+Output from a local run with PyTorch 2.9.1:
+
+```text
+weight (out,in,k,k): (2, 2, 2, 2)
+bias (out,): (2,)
+output (N,C,H,W): (1, 2, 2, 2)
+tensor([[2, 2],
+        [1, 4]], dtype=torch.int32)
+tensor([[1, 6],
+        [0, 3]], dtype=torch.int32)
+parameters: 18
+1x1 conv: (1, 3, 4, 5) -> (1, 2, 4, 5)
+same as Linear per pixel: True
+1 32 3 groups 1 -> 320
+32 64 3 groups 1 -> 18496
+32 64 3 groups 4 -> 4672
+32 32 3 groups 32 -> 320
+32 64 1 groups 1 -> 2112
+```
+
+The layer gives the hand-computed maps $\mathbf{Y}_0$ and $\mathbf{Y}_1$, and the parameter counts agree with $C_{\text{out}}(C_{\text{in}}/g\cdot k^2+1)$. The depthwise layer (32 groups) has weight shape $(32,1,3,3)$.
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The first cell is the hand calculation in NumPy, with a loop over output channels and positions. The second applies a $1\times1$ convolution as one matrix product and counts the parameters of the layers in this lesson.
+
+<CodeRunner client:visible title="A multi-channel convolution by hand" code={`
+import numpy as np
+
+# input volume (C_in, H, W) and kernels (C_out, C_in, k, k)
+x = np.array([[[1, 2, 0], [0, 1, 3], [2, 1, 1]],
+              [[2, 0, 1], [1, 1, 0], [0, 3, 2]]])
+K = np.array([[[[1, 0], [0, -1]], [[0, 1], [1, 0]]],
+              [[[1, 1], [1, 1]], [[-1, 0], [0, -1]]]])
+b = np.array([1, 0])
+
+def conv(x, K, b):
+    """Valid, stride 1, all input channels summed (what nn.Conv2d computes)."""
+    c_out, c_in, k, _ = K.shape
+    h, w = x.shape[1:]
+    y = np.zeros((c_out, h - k + 1, w - k + 1), dtype=int)
+    for o in range(c_out):
+        for i in range(h - k + 1):
+            for j in range(w - k + 1):
+                y[o, i, j] = np.sum(x[:, i:i + k, j:j + k] * K[o]) + b[o]
+    return y
+
+y = conv(x, K, b)
+print("x:", x.shape, " K:", K.shape, " y:", y.shape)
+print(y[0])
+print(y[1])
+for c in range(2):
+    print("channel", c, "sum at (0,0), output 0:",
+          np.sum(x[c, 0:2, 0:2] * K[0, c]))
+print("parameters:", K.size + b.size)
+`} />
+
+Running the cell prints the shapes $(2,3,3)$, $(2,2,2,2)$ and $(2,2,2)$, the two maps worked out above, the channel sums $0$ and $1$ at the top-left position, and $18$ parameters. Try changing `b` or one slice of `K` and predict the maps before you run it.
+
+<CodeRunner client:visible title="1×1 convolutions and parameter counts" code={`
+import numpy as np
+
+# a 1x1 convolution is one matrix applied at every pixel
+x = np.array([[[3, 0], [1, 2]],
+              [[5, 1], [0, 4]],
+              [[2, 2], [1, 0]]])          # (C_in, H, W) = (3, 2, 2)
+W = np.array([[1, 0, -1], [2, 1, 1]])      # (C_out, C_in)
+b = np.array([0, -1])
+
+y = np.einsum("oc,chw->ohw", W, x) + b[:, None, None]
+print("output shape:", y.shape)
+print(y[0])
+print(y[1])
+print("pixel (0,0):", x[:, 0, 0], "->", W @ x[:, 0, 0] + b)
+
+# grey-scale as a 1x1 convolution with one output channel
+luma = np.array([[0.299, 0.587, 0.114]])
+print("grey of (0, 0, 1) pixel:", (luma @ np.array([0, 0, 1]))[0])
+
+def params(c_in, c_out, k, groups=1):
+    return c_out * (c_in // groups * k * k + 1)
+
+print("plain 3x3, 256 -> 256:", params(256, 256, 3))
+print("bottleneck 256-64-64-256:",
+      params(256, 64, 1) + params(64, 64, 3) + params(64, 256, 1))
+print("3x3, 32 -> 64:", params(32, 64, 3))
+print("depthwise + 1x1:", params(32, 32, 3, groups=32) + params(32, 64, 1))
+`} />
+
+Running the cell prints the $2\times2$ output maps $\begin{pmatrix}1&-2\\0&2\end{pmatrix}$ and $\begin{pmatrix}12&2\\2&7\end{pmatrix}$, the top-left pixel mapped from $(3,5,2)$ to $(1,12)$, the grey value $0.114$ for a pure blue pixel, and the counts $590{,}080$, $70{,}016$, $18{,}496$ and $2{,}432$.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that a colour image is filtered one channel at a time, so that each kernel gives three maps (a red map, a green map and a blue map). One kernel has a slice for each channel, and the three results are **added** into a single map. A kernel gives one map, whatever $C_{\text{in}}$ is. That is how a kernel can respond to a pattern across colours.
+</Misconception>
+
+<Misconception>
+It is tempting to think that a $1\times1$ convolution does nothing, because a $1\times1$ window has no neighbours to compare. It does not look at neighbours, but it mixes the channels at every pixel with learned weights, and it changes the number of channels. It is a dense layer applied at every position.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A layer is `nn.Conv2d(16, 32, 3)`, with biases. How many learned numbers does it have?',
+    options: ['4,640', '4,608, which leaves out the biases', '4,624, with input and output channels swapped', '320, for a single input channel'],
+    answer: 0,
+    explain: 'Each of the 32 kernel blocks has $16\\cdot3\\cdot3=144$ weights and one bias, so $32\\cdot145=4{,}640$. The count 4,608 forgets the 32 biases. The count 4,624 swaps the roles of input and output channels, $16\\cdot(32\\cdot9+1)$. The count 320 is $32\\cdot(9+1)$, which is a layer on a single input channel and ignores the 16 channels that the kernel must read.'
+  },
+  {
+    q: 'What is the shape of the weight tensor of `nn.Conv2d(3, 8, 5)` in PyTorch?',
+    options: ['$(8,3,5,5)$', '$(3,8,5,5)$, input channels first', '$(8,5,5)$, one slice per kernel', '$(5,5,3,8)$, height and width first'],
+    answer: 0,
+    explain: 'The order is output channels, input channels, kernel height, kernel width: eight blocks, each with three slices of size $5\\times5$. Putting the input channels first would swap the two channel axes. A shape with no input-channel axis describes the single-channel kernels of P5.2. The order height, width, input, output is not PyTorch\'s order.'
+  },
+  {
+    q: 'A batch of shape $(N,3,32,32)$ goes through `nn.Conv2d(3, 16, 3)`, valid mode, stride 1. What is the shape of the output?',
+    options: ['$(N,16,30,30)$', '$(N,3,30,30)$, because the input has 3 channels', '$(N,16,32,32)$, because the map keeps the image size', '$(N,48,30,30)$, because each of the 3 channels gets 16 maps'],
+    answer: 0,
+    explain: 'There are 16 kernel blocks, so there are 16 output channels, and the valid size is $32-3+1=30$. The input channel count does not decide the output channel count. Keeping the size $32\\times32$ needs padding, which is P5.4. The three input channels are added together inside each kernel block and do not give separate maps, so 48 is not the channel count.'
+  },
+  {
+    q: 'A $1\\times1$ convolution with 64 input channels and 16 output channels is applied to a tensor of shape $(N,64,H,W)$. What does it do?',
+    options: ['Applies the same $16\\times64$ matrix to the channel values of every pixel', 'Averages each pixel with its eight neighbours and then keeps 16 channels, so the height and width shrink by 2', 'Does nothing useful, because a $1\\times1$ window has no neighbours to compare, so the values stay as they are', 'Gives each of the 64 channels its own separate $1\\times1$ filter, so the output still has 64 channels'],
+    answer: 0,
+    explain: 'Each pixel\'s 64 channel values are multiplied by a $16\\times64$ matrix and the bias is added, with the same weights at every position, and the height and width stay the same. A $1\\times1$ window never reads neighbouring pixels, so there is no averaging and no shrinking. It is useful exactly because it mixes channels and changes their number. A separate filter per channel with no mixing is a depthwise convolution, which does not have 16 outputs from 64 inputs.'
+  },
+  {
+    q: 'A depthwise $3\\times3$ convolution on 32 channels uses one filter per channel and no biases. How many weights does it have?',
+    options: ['288', '9,216, as in an ordinary $3\\times3$ convolution from 32 to 32 channels', '9, one shared $3\\times3$ filter for every channel', '32, one number per channel'],
+    answer: 0,
+    explain: 'Each of the 32 channels has its own $3\\times3$ filter, so $32\\cdot9=288$ (the weight shape is $(32,1,3,3)$). An ordinary layer from 32 to 32 channels has $32\\cdot32\\cdot9=9{,}216$ because every kernel reads all 32 channels, and the depthwise layer is built to avoid that cost. A single shared filter would be 9 weights, but depthwise filters are not shared across channels. One number per channel would be a $1\\times1$ filter.'
+  },
+]} />
+
+## Exercises
+
+1. A kernel block has two $2\times2$ slices, $\begin{pmatrix}1&0\\0&1\end{pmatrix}$ for channel 0 and $\begin{pmatrix}2&2\\1&1\end{pmatrix}$ for channel 1, and a bias of $-3$. The window is $\begin{pmatrix}1&2\\3&4\end{pmatrix}$ in channel 0 and $\begin{pmatrix}0&1\\1&0\end{pmatrix}$ in channel 1. What is the output value? <Answer>Channel 0: $1\cdot1+2\cdot0+3\cdot0+4\cdot1=5$. Channel 1: $0\cdot2+1\cdot2+1\cdot1+0\cdot1=3$. Add both sums and the bias: $5+3-3=5$.</Answer>
+2. A $3\times32\times32$ image (a tensor of shape $(C,H,W)$) goes through `nn.Conv2d(3, 16, 3)`, valid mode, stride 1. What are the output shape, the number of learned numbers and the number of multiply-adds? <Answer>The output is $(16,30,30)$, because $32-3+1=30$. Parameters: $16\cdot(3\cdot9+1)=448$. Multiply-adds: $30\cdot30\cdot16\cdot27=388{,}800$.</Answer>
+3. With the matrix $\mathbf{W}=\begin{pmatrix}1&0&-1\\2&1&1\end{pmatrix}$ and bias $\mathbf{b}=(0,-1)$ of this lesson, what does the $1\times1$ convolution give for a pixel with channel values $(4,1,2)$? <Answer>The first output is $1\cdot4+0\cdot1-1\cdot2+0=2$. The second is $2\cdot4+1\cdot1+1\cdot2-1=10$. So the output vector is $(2,10)$.</Answer>
+4. A block squeezes 128 channels to 32 with a $1\times1$ convolution, applies a $3\times3$ convolution from 32 to 32, and expands back to 128 with another $1\times1$ convolution. Count all parameters (with biases) and compare them with one $3\times3$ layer from 128 to 128. <Answer>$128$ to $32$: $32\cdot129=4{,}128$. The $3\times3$ layer: $32\cdot(32\cdot9+1)=9{,}248$. $32$ to $128$: $128\cdot33=4{,}224$. Total $17{,}600$. The single layer has $128\cdot(128\cdot9+1)=147{,}584$, about 8.4 times more.</Answer>
+5. Compare a plain $3\times3$ layer from 64 to 128 channels with a depthwise $3\times3$ layer followed by a $1\times1$ layer from 64 to 128 (both with biases). <Answer>Plain: $128\cdot(64\cdot9+1)=73{,}856$. Depthwise: $64\cdot(9+1)=640$. Pointwise: $128\cdot65=8{,}320$. The pair has $8{,}960$, about 8.2 times fewer parameters than the plain layer.</Answer>
+
+**Next:** P5.6 shrinks the height and width with pooling and shows how far each unit of a deep layer can “see”. P5.7 builds and trains a small CNN from layers like these.
