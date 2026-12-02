@@ -144,9 +144,12 @@
     {/each}
   </div>
   {#if flagged.length > 0}
-    <ul class="flagged" data-testid="aug-flagged">
-      {#each flagged as f (f.i)}<li><strong>Copy {f.i + 1}.</strong> {f.notes.join(' ')}</li>{/each}
-    </ul>
+    <details class="flagged-box">
+      <summary>Warnings on {flagged.length} of {COPIES} copies (red outline)</summary>
+      <ul class="flagged" data-testid="aug-flagged">
+        {#each flagged as f (f.i)}<li><strong>Copy {f.i + 1}.</strong> {f.notes.join(' ')}</li>{/each}
+      </ul>
+    </details>
   {/if}
   <p class="widget-hint">The same seed and the same draw number always give the same eight copies. Allowed now: {active.length === 0 ? 'nothing, so every copy equals the original' : active.map((x) => `${x.label.toLowerCase()} (${x.range})`).join('; ')}. Copies use image A ({A.name}); a mixup partner is another picture of the same kind chosen at random.</p>
 </div>
@@ -179,6 +182,8 @@
   .cn { font-weight: 700; color: var(--text); }
   .risky :global(canvas) { outline: 2px solid var(--c-bad); outline-offset: 1px; }
   .warnmark { color: var(--c-bad); font-weight: 700; }
+  .flagged-box { margin: 0.6rem 0.25rem 0; font-size: 0.84rem; }
+  .flagged-box summary { cursor: pointer; font-weight: 600; min-height: 32px; }
   .flagged { margin: 0.6rem 0.25rem 0; padding-left: 1.1rem; font-size: 0.84rem; }
   .note { font-size: 0.82rem; color: var(--text-muted); }
 </style>
