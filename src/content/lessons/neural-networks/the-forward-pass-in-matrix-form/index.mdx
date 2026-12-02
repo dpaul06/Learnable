@@ -23,7 +23,7 @@ objectives:
   - Spot the common shape bugs (transposed weights, a wrong bias shape, a missing batch axis, softmax over the wrong axis) and catch them with assertions
 summary:
   - "One layer for one example is $\\mathbf{z}=\\mathbf{W}\\mathbf{x}+\\mathbf{b}$ with $\\mathbf{W}$ of shape $(d_{\\text{out}},d_{\\text{in}})$: each row of $\\mathbf{W}$ is one neuron. For a batch, stack the examples as the rows of $\\mathbf{X}$ with shape $(N,d_{\\text{in}})$ and compute $\\mathbf{Z}=\\mathbf{X}\\mathbf{W}^\\top+\\mathbf{b}$ with shape $(N,d_{\\text{out}})$, where the bias of shape $(d_{\\text{out}},)$ is broadcast down the rows."
-  - "The two conventions give the same numbers, transposed: $(\\mathbf{X}\\mathbf{W}^\\top)^\\top=\\mathbf{W}\\mathbf{X}^\\top$. Maths papers and the lessons on regression use column vectors. NumPy and PyTorch code uses row batches, and PyTorch's `nn.Linear` stores its weight as $(d_{\\text{out}},d_{\\text{in}})$ and computes $\\mathbf{x}\\mathbf{W}^\\top+\\mathbf{b}$, while Keras's `Dense` stores the kernel as $(d_{\\text{in}},d_{\\text{out}})$ and needs no transpose."
+  - "The two conventions give the same numbers, transposed: $(\\mathbf{X}\\mathbf{W}^\\top)^\\top=\\mathbf{W}\\mathbf{X}^\\top$. Most maths texts and softmax regression (P3.A8) use column vectors. NumPy and PyTorch code uses row batches, and PyTorch's `nn.Linear` stores its weight as $(d_{\\text{out}},d_{\\text{in}})$ and computes $\\mathbf{x}\\mathbf{W}^\\top+\\mathbf{b}$, while Keras's `Dense` stores the kernel as $(d_{\\text{in}},d_{\\text{out}})$ and needs no transpose."
   - "An activation acts on each entry separately and keeps the shape. A network is a chain: $\\mathbf{H}=f(\\mathbf{X}\\mathbf{W}_1^\\top+\\mathbf{b}_1)$ and $\\mathbf{P}=\\mathrm{softmax}(\\mathbf{H}\\mathbf{W}_2^\\top+\\mathbf{b}_2)$. The batch size $N$ passes through unchanged; only the last size changes, from each layer's $d_{\\text{in}}$ to its $d_{\\text{out}}$, and the inner sizes of neighbouring products must match."
   - "In a dense layer, row $i$ of the output depends only on row $i$ of the input: the examples do not mix. Softmax is taken along each row, and the loss is the average of the $N$ per-example losses. In the lesson's small network of $3\\to4\\to2$ with $N=4$, the loss is $0.4526$."
   - "A layer has $d_{\\text{in}}d_{\\text{out}}+d_{\\text{out}}$ parameters, whatever the batch size, and costs about $N\\,d_{\\text{in}}d_{\\text{out}}$ multiply-adds. The $3\\to4\\to2$ network has $26$ parameters and $80$ multiply-adds for $N=4$."
@@ -38,40 +38,17 @@ You have a network that works on one example. A training step needs it on 64 exa
 
 The fix is to stack the 64 examples into a table and write each layer as **one matrix product** on the whole table. This lesson shows how that works, how to keep track of the shape of every matrix on the way, and how to count what it costs. In a test on the machine used for this lesson, one matrix product on 10,000 examples ran several times faster than the loop with the same result (the numbers are in the section on batching). Most of the bugs in real network code are shape bugs, so the second half of the lesson is about finding them.
 
-## From one neuron to one layer
+## One layer, then a batch
 
-P4.1 built a single neuron: it takes a vector $\mathbf{x}$ of $d_{\text{in}}$ numbers and computes one number, $z=\mathbf{w}\cdot\mathbf{x}+b$. A **layer** is several neurons that all look at the same input. Give each neuron its own weight vector and its own bias, and stack the weight vectors as the **rows** of a matrix $\mathbf{W}$. For $d_{\text{out}}$ neurons the matrix has $d_{\text{out}}$ rows and $d_{\text{in}}$ columns, so its shape is $(d_{\text{out}},d_{\text{in}})$. Then all the dot products come out of one matrix-vector product (P1.B5):
+P4.1 built one neuron, $z=\mathbf{w}\cdot\mathbf{x}+b$. A **layer** is $d_{\text{out}}$ neurons that look at the same input. Stack their weight vectors as the **rows** of a matrix $\mathbf{W}$ of shape $(d_{\text{out}},d_{\text{in}})$, and all the dot products come out of one product (P1.B5):
 
 $$
 \mathbf{z}=\mathbf{W}\mathbf{x}+\mathbf{b}
 $$
 
-with $\mathbf{z}$ and $\mathbf{b}$ of length $d_{\text{out}}$. Here is a layer with 3 inputs and 2 neurons (the same numbers as in P1.B15):
+P1.B15 worked an example: $\mathbf{W}=\begin{pmatrix}1&2&3\\4&5&6\end{pmatrix}$, $\mathbf{b}=(10,20)$ and $\mathbf{x}=(1,0,-1)$ give $\mathbf{z}=(8,18)$. Row 1 of $\mathbf{W}$ is neuron 1: $1-0-3=-2$, and $-2+10=8$.
 
-$$
-\begin{aligned}
-\mathbf{W}&=\begin{pmatrix}1&2&3\\4&5&6\end{pmatrix}\\
-\mathbf{x}&=\begin{pmatrix}1\\0\\-1\end{pmatrix}\\
-\mathbf{b}&=\begin{pmatrix}10\\20\end{pmatrix}
-\end{aligned}
-$$
-
-The first row of $\mathbf{W}$ is neuron 1: $1\cdot1+2\cdot0+3\cdot(-1)=-2$, and with its bias $-2+10=8$. The second row is neuron 2: $4+0-6=-2$, and $-2+20=18$. So $\mathbf{z}=(8,18)$. The shapes fit like this: $(2,3)$ times $(3,)$ gives $(2,)$. The two matching $3$s are the input size, and the layer has replaced 3 numbers by 2.
-
-## The same layer on a batch
-
-Real data arrives as many examples at once. Following P1.B5, stack the examples as the **rows** of a data matrix $\mathbf{X}$ with shape $(N,d_{\text{in}})$: $N$ examples, $d_{\text{in}}$ features each. (In training, $N$ is the batch size, called $B$ in some lessons; this lesson uses $N$ for the number of rows in the table.) Take two examples, $(1,0,-1)$ and $(2,1,0)$, and the same layer:
-
-$$
-\begin{aligned}
-\mathbf{X}\mathbf{W}^\top&=\begin{pmatrix}1&0&-1\\2&1&0\end{pmatrix}\begin{pmatrix}1&4\\2&5\\3&6\end{pmatrix}\\
-&=\begin{pmatrix}-2&-2\\4&13\end{pmatrix}
-\end{aligned}
-$$
-
-The shapes are $(2,3)$ and $(3,2)$, and the product has shape $(2,2)$. Entry $(i,j)$ of the product is the dot product of example $i$ with neuron $j$: for example 2 and neuron 2 it is $(2,1,0)\cdot(4,5,6)=13$. The transpose $\mathbf{W}^\top$ is there because $\mathbf{W}$ keeps one neuron per **row**, while the product needs one neuron per **column**.
-
-The bias comes last. Each neuron has one bias, and it is added to its output for every example, so the vector $\mathbf{b}$ of shape $(d_{\text{out}},)$ is added to every row. That is broadcasting (P1.B14): align the shapes from the right, and the single row $(10,20)$ is stretched down the rows.
+For a batch, stack the examples as the **rows** of $\mathbf{X}$, with shape $(N,d_{\text{in}})$ (P1.B5; $N$ is the number of rows, the batch size $B$ of training). The same P1.B15 layer on the examples $(1,0,-1)$ and $(2,1,0)$ is
 
 $$
 \begin{aligned}
@@ -81,7 +58,7 @@ $$
 \end{aligned}
 $$
 
-The first row is the single-example answer $(8,18)$ from above, and the second row is the answer for the second example. The general shape rule, which is the rule of P1.B6 with a bias added:
+Entry $(i,j)$ of $\mathbf{X}\mathbf{W}^\top$ is the dot product of example $i$ with neuron $j$ (example 2, neuron 2: $(2,1,0)\cdot(4,5,6)=13$). The transpose is there because $\mathbf{W}$ keeps one neuron per **row** and the product needs one per **column**. The bias of shape $(d_{\text{out}},)$ is broadcast down the rows (P1.B14): align the shapes from the right, and the row $(10,20)$ is stretched over every example. The shape rule is
 
 $$
 \begin{aligned}
@@ -90,7 +67,7 @@ $$
 \end{aligned}
 $$
 
-The sizes $d_{\text{in}}$ must match (that is the inner pair), and the batch size $N$ passes through untouched. A layer changes the number of columns and never the number of rows. One more fact is worth holding on to: **the rows do not mix**. Row $i$ of $\mathbf{Z}$ is computed from row $i$ of $\mathbf{X}$ alone, so the examples in a batch do not influence each other's outputs in a dense layer.
+The inner sizes $d_{\text{in}}$ must match, and $N$ passes through untouched: a layer changes the number of columns, not the number of rows. And **the rows do not mix**: row $i$ of $\mathbf{Z}$ is computed from row $i$ of $\mathbf{X}$ alone, so the examples in a batch do not influence each other in a dense layer.
 
 ## Two conventions, and which library uses which
 
@@ -134,7 +111,7 @@ The widget runs the small network of this lesson on up to 4 examples: 3 inputs, 
 
 Things to try (the weights are fixed, so these numbers repeat):
 
-1. With $N=4$ press **Step** twice. The product $\mathbf{Z}_1$ has shape $4\times4$, and its second row is $(1,2,2,-2)$: example 2 through the four neurons. Press **Step** once more. The ReLU crosses out four entries (the three $-2$s and the $-1$) and turns them into $0$. The shape does not change.
+1. With $N=4$ press **Step** once. The product $\mathbf{Z}_1$ has shape $4\times4$, and its second row is $(1,2,2,-2)$: example 2 through the four neurons. Press **Step** once more. The ReLU crosses out four entries (the three $-2$s and the $-1$) and turns them into $0$. The shape does not change.
 2. Choose $N=1$, then $N=2$. The matrices lose rows, and the weight matrices do not change at all. The weights have no $N$ in their shape: the same weights serve any batch size.
 3. Follow example 3 and compare the **Rows** and **Columns** buttons. The numbers are the same, the matrices are transposed, and the bias is a row of 4 in one and a column of 4 in the other.
 4. On the last stage ($N=4$), example 2 has probabilities $(0.818,0.182)$ but its true class is 1, so its loss $-\ln 0.182=1.701$ is much bigger than the others. The average loss is $0.4526$. Change $N$ and the average changes with it.
@@ -214,7 +191,7 @@ Z2b = np.maximum(X2 @ W1.T + b1, 0) @ W2.T + b2
 print("rows that changed:", np.where((Z2b != Z2).any(axis=1))[0] + 1)
 `} />
 
-What to expect: the shapes `(4, 3) (4, 4) (4, 4) (4, 2) (4, 2)`, the matrices above, and the probabilities $0.924$ and $0.076$ for example 1, $0.818$ and $0.182$ for example 2, and so on (example 3 shows $0.$ and $1.$ because its probabilities, $0.0002$ and $0.9998$, round to those). Each row sum is $1$. The losses are $0.079$, $1.701$, $0$ and $0.03$ with mean $0.4526$. The loop gives $(3,1.5)$ for example 2, which is the second row of $\mathbf{Z}_2$. Changing the third example changes only the third row.
+What to expect: the shapes `(4, 3) (4, 4) (4, 4) (4, 2) (4, 2)`, the matrices above, and the probabilities $0.924$ and $0.076$ for example 1, $0.818$ and $0.182$ for example 2, and so on (example 3 shows $0.$ and $1.$ because its probabilities, $0.0002$ and $0.9998$, round to those). Each row sum is $1$. The losses are $0.079$, $1.701$, $0$ and $0.03$ with mean $0.4526$ (example 3's loss is $0.0002$, which rounds to $0$ at three decimals). The loop gives $(3,1.5)$ for example 2, which is the second row of $\mathbf{Z}_2$. Changing the third example changes only the third row.
 
 ## The output layer and the loss over a batch
 
@@ -238,7 +215,7 @@ $$
 
 The $3\to4$ layer has $12+4=16$, and the $4\to2$ layer has $8+2=10$, so the network has $26$ parameters. A batch has $N$ examples but **the parameter count does not depend on $N$**: the same weights are used for every row. A layer from $784$ inputs (a $28\times28$ image, P1.B1) to $128$ neurons has $784\cdot128+128=100{,}480$, and a layer from $128$ to $10$ adds $1{,}290$, for $101{,}770$ parameters.
 
-The **cost** of a forward pass is the arithmetic. Each of the $N\,d_{\text{out}}$ entries of $\mathbf{Z}$ is a dot product of $d_{\text{in}}$ pairs of numbers, so the product costs about $N\,d_{\text{in}}\,d_{\text{out}}$ multiply-adds (P1.G4). For the small network with $N=4$ that is $4\cdot3\cdot4=48$ for layer 1 and $4\cdot4\cdot2=32$ for layer 2, $80$ in all. The bias addition and the activation touch each entry once, and they are small next to the products. With $N=64$ the $784\to128\to10$ network needs $64\cdot784\cdot128+64\cdot128\cdot10=6{,}504{,}448$ multiply-adds, about 6.5 million. The cost grows in proportion to $N$, and the parameter count does not.
+The **cost** of a forward pass is the arithmetic. Each of the $N\,d_{\text{out}}$ entries of $\mathbf{Z}$ is a dot product of $d_{\text{in}}$ pairs of numbers, so the product costs about $N\,d_{\text{in}}\,d_{\text{out}}$ multiply-adds (P1.B6 for the product, P1.G4 for cost in general). For the small network with $N=4$ that is $4\cdot3\cdot4=48$ for layer 1 and $4\cdot4\cdot2=32$ for layer 2, $80$ in all. The bias addition and the activation touch each entry once, and they are small next to the products. With $N=64$ the $784\to128\to10$ network needs $64\cdot784\cdot128+64\cdot128\cdot10=6{,}504{,}448$ multiply-adds, about 6.5 million. The cost grows in proportion to $N$, and the parameter count does not.
 
 ## Why batch: one product instead of a loop
 
@@ -278,8 +255,8 @@ print(f"ratio  : {t1 / t2:.1f}x")
 A wrong shape often does not raise an error. NumPy and PyTorch are happy to broadcast, and a legal shape is not always the shape you meant. The common ones, in the order of how quietly they fail:
 
 - **Transposed weights.** Writing `X @ W` where `W` is stored as $(d_{\text{out}},d_{\text{in}})$ raises an error when $d_{\text{in}}\neq d_{\text{out}}$ (the inner sizes differ). When the layer is square, it runs and gives wrong numbers.
-- **A bias of the wrong shape.** The bias must be $(d_{\text{out}},)$ (or $(1,d_{\text{out}})$). If it is $(d_{\text{out}},1)$ (a column), broadcasting adds the bias entry $i$ to row $i$ instead of column $i$. It raises an error when $N\neq d_{\text{out}}$, and it runs silently when $N=d_{\text{out}}$, as in the lesson's $4\times4$ example. P1.B14 showed the same trap with the loss.
-- **A missing batch axis.** A single example has shape `(d,)`, and a batch of one has shape `(1, d)`. Many functions accept both, but they return `(d_out,)` and `(1, d_out)`, and code that then takes `axis=1` or `.shape[0]` goes wrong or fails. A batch of one still needs its axis.
+- **A bias of the wrong shape.** The bias must be $(d_{\text{out}},)$ (or $(1,d_{\text{out}})$). If it is $(d_{\text{out}},1)$ (a column), broadcasting adds the bias entry $i$ to row $i$ instead of column $i$. It raises an error for most sizes, but it runs silently when $N=d_{\text{out}}$ (as in the lesson's $4\times4$ example) and also when $N=1$, where the result even has the wrong shape $(d_{\text{out}},d_{\text{out}})$. P1.B14 showed the same trap with the loss.
+- **A missing batch axis.** A single example has shape `(d,)`, and a batch of one has shape `(1, d)`. Many functions accept both, but they return `(d_out,)` and `(1, d_out)`, and code written for batches then fails: a softmax with `axis=1` on a `(d_out,)` array raises an error, and `.shape[0]` is `d_out` where you expected the batch size. A batch of one still needs its axis.
 - **Softmax over the wrong axis.** On a $(N,K)$ array the probabilities must add to 1 along the **class** axis (`axis=1`). Along `axis=0` they add to 1 across the examples, the rows no longer sum to 1, and an example's probabilities now depend on the other examples in the batch.
 
 The defence is to print `.shape` and to assert it, at least while writing the code. The cell below wraps the layer with checks and tries each bug.
@@ -325,16 +302,6 @@ print("as column :", (Z + bc[:, None])[0])
 
 What to expect: the good call prints `(4, 4)`. The first bug is a NumPy error about the inner sizes. The checked version rejects the column bias and the missing batch axis with a clear message, and accepts the batch of one with shape `(1, 4)`. For the square layer, the right answer for example 2 is $(1,10,19)$ and the wrong one is $(3,6,9)$, with no error. In the last two lines the correct bias gives a row $(1,2,3,4)$ and the column bias gives $(1,1,1,1)$.
 
-## The layer in einsum
-
-The same layer can be written with `einsum` (P2.3), which names every axis. With `n` for the example, `d` for the input feature and `o` for the output neuron:
-
-```python
-Z = np.einsum('nd,od->no', X, W) + b       # same as X @ W.T + b
-```
-
-Reading it: multiply `X[n, d]` by `W[o, d]`, add up over the repeated `d`, and keep `n` and `o`. The transpose is not written, because the letters say which axis is which. For the lesson's first example it gives $\begin{pmatrix}8&18\\14&33\end{pmatrix}$ as above. This is the notation to reach for when there are more axes.
-
 <GoDeeper title="Putting the bias inside the weights">
 
 The bias can be absorbed into the weight matrix by adding one input that is always 1. Append a column of ones to $\mathbf{X}$ (the shape becomes $(N,d_{\text{in}}+1)$) and append $\mathbf{b}$ as an extra column of $\mathbf{W}$ (the shape becomes $(d_{\text{out}},d_{\text{in}}+1)$). Then one product does everything:
@@ -350,9 +317,21 @@ For the first example of this lesson, with $\mathbf{X}$ extended to $\begin{pmat
 
 </GoDeeper>
 
+<GoDeeper title="The layer in einsum">
+
+`einsum` (P2.3) names every axis. With `n` for the example, `d` for the input feature and `o` for the output neuron:
+
+```python
+Z = np.einsum('nd,od->no', X, W) + b       # same as X @ W.T + b
+```
+
+Multiply `X[n, d]` by `W[o, d]`, add up over the repeated `d`, and keep `n` and `o`. No transpose is written, because the letters say which axis is which. For P1.B15's example it gives $\begin{pmatrix}8&18\\14&33\end{pmatrix}$.
+
+</GoDeeper>
+
 <GoDeeper title="More leading axes: batches of sequences">
 
-A layer acts on the **last** axis only. If the input has shape $(B,T,d)$ (a batch of $B$ sequences of $T$ tokens, P4.21), the layer `X @ W.T + b` gives $(B,T,d_{\text{out}})$: the matrix product treats the leading axes as batch axes (P1.B14), and PyTorch's `nn.Linear` accepts any number of them. The einsum is `np.einsum('...d,od->...o', X, W) + b`. A transformer applies layers like this to every token of every sequence at once (P7.3). The rule is the same as in this lesson: the last size changes, and the leading sizes pass through.
+A layer acts on the **last** axis only. If the input has shape $(B,T,d)$ (a batch of $B$ sequences of $T$ tokens, whose vectors P4.21 explains), the layer `X @ W.T + b` gives $(B,T,d_{\text{out}})$: the matrix product treats the leading axes as batch axes (P1.B14), and PyTorch's `nn.Linear` accepts any number of them. The einsum is `np.einsum('...d,od->...o', X, W) + b`. A transformer applies layers like this to every token of every sequence at once (P7.3). The rule is the same as in this lesson: the last size changes, and the leading sizes pass through.
 
 </GoDeeper>
 
@@ -365,7 +344,7 @@ During training the forward pass is followed by the backward pass (P4.8), and th
 <Depth>
 <Tab name="Intuition">
 
-Picture a spreadsheet. Each row is one example, each column is one number about it. A layer is a formula applied to the whole sheet at once: it produces a new sheet with the same rows and with a different number of columns. The ReLU is a second formula that cleans each cell on its own. The sheet moves through the layers like a conveyor belt, and the number of rows (the batch size) never changes. Where the picture fails: the rows of a real batch are examples from one data set, and in a few layers (batch normalization, P4.19) the rows do talk to each other, which the spreadsheet picture does not show.
+Picture a spreadsheet with one row per example. A layer is a formula applied to the whole sheet at once, and it gives a new sheet with the same rows and a different number of columns. The picture fails for batch normalization (P4.19), where the rows do talk to each other.
 
 </Tab>
 <Tab name="Math">
@@ -379,7 +358,7 @@ $$
 \end{aligned}
 $$
 
-where $\mathbf{1}$ is a column of $N$ ones, which spells out the broadcast. Then $\mathbf{H}_\ell$ has shape $(N,d_\ell)$. The parameters number $\sum_\ell d_\ell(d_{\ell-1}+1)$, and the forward pass takes about $N\sum_\ell d_\ell d_{\ell-1}$ multiply-adds. In the column convention every matrix is transposed: $\mathbf{H}_\ell^\top=f_\ell(\mathbf{W}_\ell\mathbf{H}_{\ell-1}^\top+\mathbf{b}_\ell\mathbf{1}^\top)$. For one example, take row $i$: $\mathbf{h}_\ell=f_\ell(\mathbf{W}_\ell\mathbf{h}_{\ell-1}+\mathbf{b}_\ell)$, the formula of P4.3.
+where $\mathbf{1}$ is a column of $N$ ones, which spells out the broadcast. Then $\mathbf{H}_\ell$ has shape $(N,d_\ell)$. The parameters number $\sum_\ell d_\ell(d_{\ell-1}+1)$, and the forward pass takes about $N\sum_\ell d_\ell d_{\ell-1}$ multiply-adds. For one example, take row $i$: $\mathbf{h}_\ell=f_\ell(\mathbf{W}_\ell\mathbf{h}_{\ell-1}+\mathbf{b}_\ell)$, the formula of P4.3.
 
 </Tab>
 <Tab name="Code">
