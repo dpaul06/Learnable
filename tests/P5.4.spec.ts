@@ -81,7 +81,7 @@ test('P5.4: the numbers quoted in the lesson (presets, formula text, unread rows
   expect(await get()).toMatchObject({ out: 4, unused: 0 });
   await preset(w, 'Floor');
   expect(await get()).toMatchObject({ out: 3, unused: 1 });
-  await expect(t(w, 'ps-unused')).toContainText('row 8');
+  await expect(t(w, 'ps-unused')).toContainText('row 7, the last one');
   await preset(w, 'Dilated');
   expect(await get()).toMatchObject({ out: 5, keff: 5, params: 9 });
   await preset(w, 'Too big');
@@ -220,7 +220,7 @@ test('P5.4: interior gaps are found and described (stride with dilation, stride 
   expect(await w.locator('svg[data-testid="ps-input"] line.xmark').count()).toBe(2 * (81 - 25));
   await setAll([8, 3, 0, 3, 1]);
   expect(await num(w, 'data-unused')).toBe(2);
-  await expect(t(w, 'ps-unused')).toContainText('the last ones');
+  await expect(t(w, 'ps-unused')).toContainText('rows 6 and 7, the last ones');
   await setAll([6, 2, 0, 3, 1]);
   expect(JSON.parse((await w.getAttribute('data-reads'))!)).toEqual([1, 1, 0, 1, 1, 0]);
   await expect(t(w, 'ps-unused')).toContainText('inside the image');
