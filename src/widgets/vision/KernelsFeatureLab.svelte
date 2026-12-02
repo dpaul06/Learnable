@@ -114,7 +114,7 @@
     <button type="button" class="btn btn-small" class:active={source === 'scene'} aria-pressed={source === 'scene'} data-testid="kfl-scene" onclick={() => (source = 'scene')}>Test scene</button>
     <button type="button" class="btn btn-small" class:active={source === 'photo'} aria-pressed={source === 'photo'} disabled={!photo} data-testid="kfl-photo-btn" onclick={() => (source = 'photo')}>My photo</button>
     <button type="button" class="btn btn-small" data-testid="kfl-upload" onclick={() => fileEl?.click()}>Choose a photo…</button>
-    <input bind:this={fileEl} class="file" type="file" accept="image/*" data-testid="kfl-file" aria-label="Choose a photo from your device" onchange={loadPhoto} />
+    <input bind:this={fileEl} class="file" type="file" tabindex="-1" accept="image/*" data-testid="kfl-file" aria-label="Choose a photo from your device" onchange={loadPhoto} />
   </div>
   <div class="widget-row" role="group" aria-label="Noise added to the picture">
     <span class="lab">Noise</span>
@@ -189,7 +189,7 @@
       <div class="ticks"><span>{fmt(rg.min, 0)} (smallest)</span><span></span><span>{fmt(rg.max, 0)} (largest)</span></div>
     {/if}
   </div>
-  <p class="small">Output values run from <strong data-testid="kfl-min">{fmt(rg.min, 1)}</strong> to <strong data-testid="kfl-max">{fmt(rg.max, 1)}</strong>. The input runs from 0 to 255.</p>
+  <p class="small">Output values run from <strong data-testid="kfl-min">{fmt(rg.min, 1)}</strong> to <strong data-testid="kfl-max">{fmt(rg.max, 1)}</strong>. Input values are in 0–255.</p>
 
   <div class="widget-title">One output pixel (row {sel.r}, column {sel.c} of the output)</div>
   <div class="trio" data-testid="kfl-inspect">
@@ -202,7 +202,7 @@
     <div><span class="kcap">Products</span>
       <div class="kgrid" role="img" aria-label={`Products: ${prods.join(', ')}`}>{#each prods as v, i (i)}<span class:neg={v < 0}>{fk(v)}</span>{/each}</div></div>
   </div>
-  <p class="calc" data-testid="kfl-calc">
+  <p class="calc" data-testid="kfl-calc" aria-live="polite">
     {#if P.magnitude}
       Sobel x = <strong>{fk(s1)}</strong>, Sobel y = <strong>{fk(s2)}</strong>. Magnitude = √(x² + y²) = <strong data-testid="kfl-result">{fmt(outVal, 1)}</strong>. Direction = <strong data-testid="kfl-angle">{fmt(angle, 1)}°</strong> (y points down; the arrow points toward brighter pixels).
     {:else if P.factorLabel}
