@@ -70,7 +70,7 @@ export const DETECTORS: Detector[] = [
       { label: 'Proposals on the map', shape: 'R boxes', text: 'The proposals still come from selective search. Each box is mapped onto the shared feature map instead of being cut out of the image.', overlay: 'proposals' },
       { label: 'RoI pooling', shape: 'R x (512, 7, 7)', text: 'Each region of interest (RoI) on the map is max-pooled to a fixed 7 x 7 grid, whatever its size, so one fully connected head can read every region.', overlay: 'grid' },
       { label: 'Two heads', shape: 'scores (K+1); boxes 4K', text: 'Fully connected layers feed a softmax over K classes plus background and a box regressor, trained together with one loss. ' + NMS_NOTE, overlay: 'dups' },
-      { label: 'Detections', shape: 'list of (box, class, score)', text: 'The slow part is now the proposal step, which is not on the network.', overlay: 'final' },
+      { label: 'Detections', shape: 'list of (box, class, score)', text: 'The slow part is now the proposal step, which is not part of the network.', overlay: 'final' },
     ],
   },
   {
@@ -84,7 +84,7 @@ export const DETECTORS: Detector[] = [
       { label: 'Proposals', shape: '300 x 4', text: 'The best anchors, moved by their offsets and cleaned with NMS, become about 300 proposals (the paper’s number).', overlay: 'rpn' },
       { label: 'RoI pooling', shape: '300 x (512, 7, 7)', text: 'Exactly as in Fast R-CNN: pool each proposal from the shared map to 7 x 7.', overlay: 'rpn' },
       { label: 'Two heads', shape: 'scores (K+1); boxes 4K', text: 'Class scores and a second round of box refinement, then NMS per class.', overlay: 'dups' },
-      { label: 'Detections', shape: 'list of (box, class, score)', text: 'The whole pipeline is one network, so it trains end to end.', overlay: 'final' },
+      { label: 'Detections', shape: 'list of (box, class, score)', text: 'Proposals and detection form one unified network with a shared backbone. The paper trained it in four alternating steps, and joint training is also possible.', overlay: 'final' },
     ],
   },
   {

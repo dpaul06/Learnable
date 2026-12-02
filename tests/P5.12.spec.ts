@@ -63,8 +63,8 @@ test('P5.12 widget: pick, step, keyboard, all-six view', async ({ page }) => {
       await expect(t(w, 'dp-text')).toContainText(d.stages[i].label);
       await expect(w).toHaveAttribute('data-overlay', d.stages[i].overlay);
     }
-    await expect(t(w, 'dp-next')).toBeDisabled();
-    await expect(t(w, 'dp-prev')).toBeEnabled();
+    await expect(t(w, 'dp-next')).toHaveAttribute('aria-disabled', 'true');
+    await expect(t(w, 'dp-prev')).toHaveAttribute('aria-disabled', 'false');
   }
   await t(w, 'dp-pick-yolo').click();
   await t(w, 'dp-stage-2').focus();

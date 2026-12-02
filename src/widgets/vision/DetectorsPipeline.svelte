@@ -115,8 +115,8 @@
       {/each}
     </div>
     <div class="widget-row nav">
-      <button type="button" class="btn btn-small" data-testid="dp-prev" disabled={si === 0} onclick={() => (si = Math.max(0, si - 1))}>Previous stage</button>
-      <button type="button" class="btn btn-small" data-testid="dp-next" disabled={si === det.stages.length - 1} onclick={() => (si = Math.min(det.stages.length - 1, si + 1))}>Next stage</button>
+      <button type="button" class="btn btn-small" data-testid="dp-prev" aria-disabled={si === 0} onclick={() => (si = Math.max(0, si - 1))}>Previous stage</button>
+      <button type="button" class="btn btn-small" data-testid="dp-next" aria-disabled={si === det.stages.length - 1} onclick={() => (si = Math.min(det.stages.length - 1, si + 1))}>Next stage</button>
     </div>
     <p class="txt" aria-live="polite" data-testid="dp-text"><b>Stage {si + 1} of {det.stages.length}, {stage.label}.</b> {stage.text}</p>
     <dl class="facts" data-testid="dp-facts">
@@ -156,7 +156,7 @@
   .prop.faint { stroke-opacity: 0.45; }
   .hi { stroke: #1f6fd1; stroke-width: 3; }
   .anc { stroke: #ffffff; stroke-width: 1.5; stroke-dasharray: 5 3; }
-  .dup { stroke: #ff9a3c; stroke-width: 1.8; }
+  .dup { stroke: var(--c-second); stroke-width: 2.2; stroke-dasharray: 9 3; }
   .qobj { stroke: #1f6fd1; stroke-width: 2.5; }
   .qnone { stroke: #ffffff; stroke-width: 2; stroke-dasharray: 1 3; }
   .fin { stroke: #18864b; stroke-width: 3; }
@@ -179,12 +179,13 @@
   .facts dd { margin: 0; overflow-wrap: anywhere; }
   .lane { border: 1.5px solid var(--c-axis); border-radius: 8px; padding: 6px 8px; margin: 6px 0; }
   .lane.sel { border-color: var(--accent); }
-  .lh { border: 0; background: transparent; color: var(--accent); font: inherit; font-weight: 700; padding: 4px 0; min-height: 36px; cursor: pointer; text-decoration: underline; }
+  .lh { border: 0; background: transparent; color: var(--accent); font: inherit; font-weight: 700; padding: 4px 0; min-height: 44px; cursor: pointer; text-decoration: underline; }
   .chips { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px; }
   .chip { font-size: 0.78rem; border: 1px solid var(--c-value); border-radius: 6px; padding: 2px 6px; background: color-mix(in srgb, var(--c-value) 12%, var(--bg-elev)); overflow-wrap: anywhere; }
   .lf { font-size: 0.78rem; color: var(--text-muted); margin: 4px 0 0; }
   button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  button:disabled { opacity: 0.45; cursor: default; }
+  button[aria-disabled='true'] { opacity: 0.45; cursor: default; }
+  .nav .btn, .views .btn { min-height: 44px; }
   :global(html[data-lite='true']) .dp * { transition: none; animation: none; }
   @media (min-width: 640px) { .picks { grid-template-columns: repeat(6, 1fr); } }
 </style>
