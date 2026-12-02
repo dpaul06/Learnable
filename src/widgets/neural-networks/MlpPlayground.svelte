@@ -175,7 +175,7 @@
         : 'This is the random starting network. The right-hand plane shows where the first guess sends each point. Press Play.';
     }
     if (pic.acc >= 0.999) return `Step ${steps}: every point is on the correct side. In the right-hand plane one straight line now separates the two classes.`;
-    if (act === 'linear') return `Step ${steps}: stuck at ${accPct}%. With no squashing step the whole network is one straight line in the input plane, whatever the data.`;
+    if (act === 'linear' && done) return `Step ${steps}: ended at ${accPct}%. With no squashing step the whole network is one straight line in the input plane, whatever the data.`;
     return `Step ${steps}: ${accPct}% correct. ${done ? 'This run has reached the step limit. Try New start, a different squash or a bigger network.' : 'Keep training, or try a bigger network or New start.'}`;
   });
   const aria1 = $derived(`Input plane with ${data.X.length} points of two classes. The decision boundary and shading show the current network. ${accPct} percent of the points are classified correctly.`);

@@ -84,6 +84,10 @@ test('P4.3: with no squashing step XOR cannot be learned, and a bigger network d
   await t(w, 'mlp-step100').click();
   await t(w, 'mlp-step100').click();
   expect(await num(w, 'data-acc')).toBeLessThan(0.6);
+  await expect(t(w, 'mlp-status')).toContainText('Keep training');
+  await expect(t(w, 'mlp-status')).not.toContainText('whatever the data');
+  for (let i = 0; i < 18; i++) await t(w, 'mlp-step100').click();
+  expect(await num(w, 'data-step')).toBe(2000);
   await expect(t(w, 'mlp-status')).toContainText('one straight line');
   await configure(w, { preset: 'circles', arch: 'one', act: 'tanh', lr: 2, seed: 1 });
   for (let i = 0; i < 4; i++) await t(w, 'mlp-step100').click();
