@@ -6,7 +6,7 @@
   import { N, P_MAX, X, XT, TRUTH, NOISE_LEVELS, RIDGE, factorAll, sweep, curveOf, targets } from './doubleDescentFns';
 
   const factors = factorAll();
-  const NAMES = ['none', 'low (0.15)', 'high (0.30)'];
+  const NAMES = ['none', '0.15', '0.30'];
   let noiseIdx = $state(2);
   let ridgeOn = $state(false);
   let p = $state(6);
@@ -71,7 +71,7 @@
     <button type="button" class="btn btn-small" class:active={ridgeOn} aria-pressed={ridgeOn} data-testid="dd-ridge-on" onclick={() => (ridgeOn = true)}>small ridge, &lambda; = {RIDGE}</button>
   </div>
 
-  <Plot x={[0, 1]} y={[-YLIM, YLIM]} aspect={0.62} minHeight={210} maxHeight={340} xLabel="x" yLabel="y"
+  <Plot x={[0, 1]} y={[-YLIM, YLIM]} aspect={0.5} minHeight={190} maxHeight={340} xLabel="x" yLabel="y"
     label={`Fit with ${p} features to ${N} training points, noise ${NAMES[noiseIdx]}. Training error ${fmtTrain(cur.train)}, test error ${fmtErr(cur.test)}.`}>
     {#snippet children(s)}
       <polyline class="truth" points={XT.map((x, i) => `${s.sx(x)},${s.sy(TRUTH[i])}`).join(' ')} />
