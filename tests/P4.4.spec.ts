@@ -144,6 +144,10 @@ test('P4.4: Play advances the training, and Lite Mode jumps to the last step', a
   await w2.getByRole('slider', { name: /Training steps/ }).fill('0');
   await w2.locator('[data-testid="tn-play"]').click();
   await expect(w2).toHaveAttribute('data-steps', '500', { timeout: 1500 });
+  await w2.locator('[data-testid="tn-btn-gelu"]').click(); // Lite Mode still trains a new activation, only without animation
+  await expect(w2).toHaveAttribute('data-act', 'gelu', { timeout: 5000 });
+  await w2.getByRole('slider', { name: /Training steps/ }).fill('500');
+  await expect(w2.locator('[data-testid="tn-acc"]')).toHaveText('80');
   await page2.close();
 });
 
