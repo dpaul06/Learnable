@@ -1,0 +1,340 @@
+---
+id: P4.21
+title: Embedding layers
+description: How a network turns a category, such as a word, a token or a user ID, into a vector. An embedding table is a matrix with one row per category, a lookup picks a row (the same as a one-hot vector times the table, but done by indexing), and the rows are learned by backpropagation, with gradient only for the rows that were used. A widget shows the lookup, the gradient step and the similarity of rows.
+minutes: 40
+difficulty: 2
+prerequisites: [P4.5, P4.8, P1.B3, P1.B14]
+whyItMatters:
+  summary: "A network can only compute with numbers, and an ID such as a word or a product has no numeric meaning. An embedding layer gives every ID its own learned vector, so that IDs used in similar ways end up with nearby vectors."
+  uses:
+    - text: "A language model turns each token into a vector with an embedding table before any attention layer sees it, and queries, keys and values start from these token vectors."
+      lesson: P7.3
+    - text: "Word2vec trains word vectors by predicting neighbouring words, and the result is an embedding table."
+      lesson: P6.3
+    - text: "Order is added to the token vectors with a second table of position vectors."
+      lesson: P7.6
+    - text: "A GPT-style model built from scratch starts with a token embedding and a position embedding."
+      lesson: P7.11
+objectives:
+  - Explain why one-hot vectors are a poor input for a large vocabulary and what an embedding table replaces them with
+  - Compute a lookup by hand, both as row indexing and as a one-hot vector times the table, and give the output shape for a batch of ids
+  - Compute the gradient of a lookup, say which rows receive it and how a repeated id accumulates
+  - Count the parameters of an embedding table and describe padding ids, unknown ids, tied weights and position tables
+summary:
+  - "An embedding table $\\mathbf{E}$ has shape $(V,d)$: one row of $d$ learned numbers for each of the $V$ ids. The embedding of id $i$ is row $i$. The ids themselves are only labels, so id 5 is not “between” id 4 and id 6."
+  - "A lookup equals a one-hot vector times $\\mathbf{E}$, but real code indexes the table, which copies $d$ numbers instead of multiplying $V\\cdot d$. A batch of ids of shape $(B,T)$ becomes a tensor of shape $(B,T,d)$."
+  - "The table is learned like any weights. With output $=\\mathbf{S}\\mathbf{E}$, the gradient is $\\mathbf{S}^\\top\\mathbf{G}$: only the used rows get gradient, and a repeated id receives the sum of all its positions."
+  - "Ids that are used in similar ways are pushed to similar rows, so cosine similarity of rows measures how alike two ids behave. The axes of an embedding have no individual meaning."
+  - "The table has $V\\cdot d$ parameters (38.4 million for 50,000 ids and $d=768$). Practical details: a padding id whose row gets no gradient, an unknown-id row, position tables, and an output layer that can share the table."
+reviewed: 2026-12-03
+---
+import EmbeddingRowLookup from '../../../../widgets/neural-networks/EmbeddingRowLookup.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+A network multiplies and adds numbers. But much of what we want it to read is not a number: a word, a user ID, a product code, a country. The first idea is to give each category a number, so that “cat” is 1, “dog” is 2 and “carburettor” is 3. That fails in an unobvious way: a weight multiplies the id, so id 4 would count twice as much as id 2, and “dog” would sit exactly between “cat” and “carburettor” for no reason at all. The ids are labels, not quantities.
+
+The second idea is a **one-hot vector** (P3.A11): one slot for each of the $V$ categories, with a $1$ in the slot of the category and $0$ everywhere else. It is honest about the labels, but it has two faults:
+
+- **It is huge and almost empty.** For a vocabulary of $V=50{,}000$ tokens, every token is a vector of $50{,}000$ numbers, and $49{,}999$ of them are zero.
+- **It treats every pair as equally different.** Any two different one-hot vectors are $\sqrt2$ apart and have cosine similarity $0$ (P1.B3). To the network, “cat” is exactly as unlike “dog” as it is unlike “carburettor”, and nothing it learns about one carries over to the other.
+
+An **embedding layer** fixes both. It gives every id a short vector of $d$ learned numbers (for example $d=768$), and training moves the vectors so that ids used in similar ways get similar vectors. This lesson shows how the layer works, why its output is just a row of a table, how the table is trained, and what to watch for in practice.
+
+## The embedding table
+
+Make a toy vocabulary of four tokens, numbered $0$ to $3$, with $d=2$ numbers per token. These are the made-up values of the matrix-map lesson (P1.B15), not trained values. They are the rows of the **embedding table**, a matrix $\mathbf{E}$ with one row per id, so its shape is $(V,d)=(4,2)$:
+
+$$
+\mathbf{E}=\begin{pmatrix}1&0\\1&1\\0&1\\1&2\end{pmatrix}\begin{matrix}\text{the}\\\text{cat}\\\text{sat}\\\text{mat}\end{matrix}
+$$
+
+The **embedding** of id $i$ is row $i$ of $\mathbf{E}$, written $\mathbf{e}_i$. The embedding of “cat” (id $1$) is $\mathbf{e}_1=(1,1)$. That is the whole layer: a **lookup**.
+
+### A lookup is a product, done as indexing
+
+P1.B6 showed a product as a mix of rows. A one-hot vector, as a row, has a single $1$ at the id, so it mixes the rows of $\mathbf{E}$ with weight $1$ for one row and $0$ for the others:
+
+$$
+\begin{pmatrix}0&1&0&0\end{pmatrix}\mathbf{E}=\begin{pmatrix}1&1\end{pmatrix}=\mathbf{e}_1
+$$
+
+For the two tokens “cat sat” (ids $1$ and $2$), stack the one-hot rows into a matrix $\mathbf{S}$ of shape $(T,V)$ and multiply:
+
+$$
+\mathbf{S}\mathbf{E}=\begin{pmatrix}0&1&0&0\\0&0&1&0\end{pmatrix}\mathbf{E}=\begin{pmatrix}1&1\\0&1\end{pmatrix}
+$$
+
+So a lookup **is** a matrix product with a one-hot matrix. Real code never builds $\mathbf{S}$. Multiplying would cost $V\cdot d$ multiplications per token, almost all of them by zero, and would need a $(T,V)$ matrix. **Indexing** copies the $d$ numbers of the row and does no arithmetic: in NumPy `E[ids]`, in PyTorch `emb(ids)`. The two give identical numbers, and the equality matters because it tells us how gradients behave (see the section on how the table is learned).
+
+### A batch of ids
+
+The ids are **integers**, not floats: they are positions in a table. A batch of $B$ sequences of $T$ ids is an integer tensor of shape $(B,T)$, and indexing the table with it gives a float tensor of shape $(B,T,d)$: every id is replaced by its row, and a new last axis of length $d$ appears. With the toy table and ids `[[1, 2, 1], [3, 0, 2]]` (two sequences of three tokens, $B=2$, $T=3$), the output has shape $(2,3,2)$: the first sequence becomes $(1,1),(0,1),(1,1)$ and the second $(1,2),(1,0),(0,1)$.
+
+This is the $(B,T,d)$ tensor that the leading-axes box of P4.5 describes. A layer such as `nn.Linear(d, d_out)` that comes next acts on the **last** axis only, on each of the $B\cdot T$ vectors on its own. The widget builds the $(T,d)$ output for one sequence.
+
+<Figure caption="An embedding table with 8 tokens and 4 numbers each (made-up values, not trained). Tap tokens to build a sequence. Lookup: the rows you used are outlined, with a count of how often, and the output matrix stacks them, shape (T, d); the one-hot button shows the same output from S times E. Training step: a made-up gradient arrives at each output row, and the gradient of the table is nonzero only for the used rows, where a repeated token adds up. Similarity: the 8 rows as points (first two numbers), with the cosine of a chosen pair. Blue is positive, grey is negative, and the numbers are always shown.">
+  <EmbeddingRowLookup client:visible />
+</Figure>
+
+Things to try. Build “cat cat cat” and watch row $1$ appear three times in the output. Switch to **Training step**: row $1$ gets the sum of three gradients, and the other seven rows get none. Add a token and the count of rows with gradient goes up by at most one.
+
+## How the table is learned
+
+The table is a matrix of **parameters**, like the weights of P4.5. It starts random (PyTorch’s `nn.Embedding` draws every number from a normal distribution with mean $0$ and standard deviation $1$) and is trained by backpropagation (P4.8).
+
+Write the lookup as $\mathbf{Y}=\mathbf{S}\mathbf{E}$ with $\mathbf{S}$ fixed (it only holds the ids). Suppose the layers above hand back $\mathbf{G}$, the gradient of the loss with respect to $\mathbf{Y}$, one row for each position. The shape rule is the one for a layer’s weights: the fixed factor, transposed, times the upstream gradient. It gives
+
+$$
+\nabla_{\mathbf{E}}L=\mathbf{S}^\top\mathbf{G}.
+$$
+
+Read it as a recipe: **each position adds its row of $\mathbf{G}$ to the row of $\mathbf{E}$ that it used**. Take “cat sat cat”, ids $1,2,1$, and let the gradients arriving at the three positions be $(1,2)$, $(3,-1)$ and $(2,1)$. Then:
+
+- Row $1$ (“cat”) was used at positions $0$ and $2$, so it gets $(1,2)+(2,1)=(3,3)$.
+- Row $2$ (“sat”) was used once, so it gets $(3,-1)$.
+- Rows $0$ and $3$ were not used, so their gradient is $(0,0)$.
+
+One gradient step with learning rate $\eta=0.1$ changes only the used rows: row $1$ goes from $(1,1)$ to $(0.7,0.7)$ and row $2$ from $(0,1)$ to $(-0.3,1.1)$. The rows of “the” and “mat” stay exactly as they were.
+
+Two consequences follow:
+
+- **Repeated ids add up.** This is the “add with `+=`” rule of the autograd lesson (P4.9): a value used twice receives two contributions. It is also the most common bug when you write the backward pass by hand: in NumPy, `g[ids] += G` applies the update once per distinct id, so a repeated id loses all but one contribution (the first code cell shows $(2,1)$ instead of $(3,3)$). The correct call is `np.add.at(g, ids, G)`, which is what the matrix product $\mathbf{S}^\top\mathbf{G}$ computes.
+- **The update is sparse.** With plain gradient descent, a step changes only the rows that appeared in the batch. In a table with $50{,}000$ rows, a step updates at most as many rows as there are tokens in the batch, and a rare id is updated rarely, so its row can stay poorly trained. (An output layer that shares the table, or an optimizer with memory, can touch the other rows too. Both come back below.)
+
+## What the rows learn
+
+Nothing tells the network what an id *means*. The rows only get pushed by the loss, and that is enough for structure to appear. If two ids lead to the same answers, the same later layers must turn both their vectors into the same output, so training pulls the two rows towards each other. Ids that are used in similar ways get **nearby rows**, and **cosine similarity** (P1.B3) measures how nearby.
+
+A tiny experiment shows it (the second code cell). Take $9$ made-up ids that secretly fall into $3$ groups of three. The task is to predict one of three outcomes from the id alone, and the id’s group decides the outcome $85$ percent of the time. A learned linear layer reads each id’s row and scores the three outcomes (and is trained too). The table has $d=2$ numbers per id, starting random, with one extra id, number $9$, that never appears in the data. After 300 plain gradient steps:
+
+- The mean cosine between two ids of the **same** group goes from $0.05$ to $1.00$, and between ids of **different** groups from $-0.03$ to $-0.49$ (three groups spread out at about $120^\circ$ in two numbers, which gives a cosine of about $-0.5$).
+- The loss on a fixed test sample goes from $1.53$ to $0.51$, close to the best this noisy task allows, about $0.53$.
+- The row of the unused id $9$ is unchanged, exactly as the sparse-update rule says.
+
+Nobody told the model about the groups. The geometry of the table reflects how the ids are *used* in the task. For a table trained on text, the “task” is to predict words, so words that appear in similar contexts get similar rows. Word2vec (Mikolov and co-authors, 2013) trained word vectors with two simple architectures (CBOW and skip-gram) on a corpus of 1.6 billion words in under a day, and the 2013 paper reports that vector arithmetic such as $\text{vector}(\text{“King”})-\text{vector}(\text{“Man”})+\text{vector}(\text{“Woman”})$ lands closest to the vector of “Queen”. That is a reported result of a particular method, and P6.3 and P6.4 look at how it works and where it fails.
+
+## How big is the table?
+
+The table has $V\cdot d$ parameters. For $V=50{,}000$ and $d=768$ that is $38{,}400{,}000$. The released GPT-2 small model (its config lists a vocabulary of $50{,}257$ and a width of $768$) has $50{,}257\cdot768=38{,}597{,}376$ numbers in its token table, about $154$ MB in 32-bit floats (taking 1 MB $=1{,}000{,}000$ bytes). A lookup is cheap, since it only copies $d$ numbers, but the table sits in memory in full. In a small language model the table can be a large share of all parameters. There is no rule for $d$: a wider vector can hold more distinctions but costs more memory, and the right size depends on the task. Real tables range from a handful of numbers per id up to thousands.
+
+## Details that matter in practice
+
+**Padding.** A batch needs sequences of the same length, so shorter ones are padded with a reserved id. PyTorch’s `padding_idx` makes the row of that id start as zeros and **never receive gradient**, so the padding row stays at zero. The model still has to be told to ignore padded positions elsewhere (masking, P7.8).
+
+**Unknown ids.** An id outside the range $0,\dots,V-1$ is an error, not a quiet zero. Text pipelines reserve one id for “unknown” and send every unseen word to it, or avoid unknowns by splitting words into pieces (P10.A2). For a category with many rare values, you can also give all rare values one shared row, or **hash** each value to one of a fixed number of rows (P3.A11), so that several categories share a row.
+
+**More than one categorical feature.** A recommender may have a user ID and a product ID, each with its own table. Their vectors are combined, for example by joining them end to end, before the next layer.
+
+**Positions.** Order is not in a token’s row: “dog bites man” and “man bites dog” would have the same rows. A common fix is a second table with one row per position, $0,\dots,T_{\max}-1$, and the vector sent on is the token row plus the position row. The released GPT-2 small learned such a table with $1{,}024$ rows. P7.6 compares learned tables with fixed formulas.
+
+**Sharing the table with the output layer.** A language model ends by scoring every one of the $V$ ids, with a layer whose weight matrix has shape $(V,d)$, the same shape as $\mathbf{E}$. **Weight tying** uses one matrix for both. Press and Wolf (2017) recommended it for language models. It saves $V\cdot d$ parameters, and because the output layer scores every id, every row of the table now gets gradient at every step.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+An embedding table is a **rack of pigeonholes**, one for each id, and each pigeonhole holds a card with $d$ numbers on it. A lookup reads the card in one pigeonhole. Training rewrites the cards: when the loss pushes, only the cards that were read are rewritten, and cards read in similar situations drift to look alike. The analogy breaks in two places. The pigeonhole numbers have no order (id 5 is not near id 6), and what a card means is not written anywhere, it is only visible in how it compares with the other cards.
+
+</Tab>
+<Tab name="Math">
+
+The layer is $\mathbf{Y}=\mathbf{S}\mathbf{E}$, with $\mathbf{S}\in\{0,1\}^{T\times V}$ having one $1$ per row, so $\mathbf{Y}_{t}=\mathbf{E}_{\text{id}_t}$. The gradient is $\nabla_{\mathbf{E}}L=\mathbf{S}^\top\mathbf{G}$: row $i$ of it is the sum of the rows $\mathbf{G}_t$ over all positions $t$ with $\text{id}_t=i$, and it is the zero row if $i$ does not occur.
+
+The lookup is also a linear layer without a bias: `nn.Linear(V, d, bias=False)` applied to a one-hot vector gives $\mathbf{W}\mathbf{x}=$ column $i$ of $\mathbf{W}$, so the table is $\mathbf{W}^\top$. The only difference is the cost, indexing against a product.
+
+If the next operation is a linear layer, its weights can absorb any rotation $\mathbf{Q}$ of the embedding space, $\mathbf{E}\mapsto\mathbf{E}\mathbf{Q}$, so a network with rotated embeddings and adjusted weights computes the same function. So training has no reason to give an individual axis (“number 0”, “number 1”) a meaning of its own: in this simple setting only the distances, angles and directions between rows are determined.
+
+</Tab>
+<Tab name="Code">
+
+```python
+import torch
+import torch.nn as nn
+
+torch.manual_seed(0)
+big = nn.Embedding(10000, 64).weight.detach()
+print("default init: mean %.2f, std %.2f" % (big.mean(), big.std()))
+
+emb = nn.Embedding(num_embeddings=5, embedding_dim=3, padding_idx=0)
+print("weight shape:", tuple(emb.weight.shape))
+print("padding row :", emb.weight[0].tolist())
+
+ids = torch.tensor([[1, 2, 1], [3, 0, 0]])      # (B, T); 0 = padding
+out = emb(ids)
+print("ids", tuple(ids.shape), "-> out", tuple(out.shape))
+print("same as indexing :", torch.equal(out, emb.weight[ids]))
+
+onehot = nn.functional.one_hot(ids, 5).float()  # (2, 3, 5)
+print("one-hot @ E equal:", torch.allclose(onehot @ emb.weight, out))
+
+out.sum().backward()
+print("rows with gradient:", (emb.weight.grad != 0).any(1).tolist())
+print("row 1 (used twice):", emb.weight.grad[1].tolist())
+print("row 0 (padding)   :", emb.weight.grad[0].tolist())
+
+print("parameters, 50257 x 768:",
+      sum(p.numel() for p in nn.Embedding(50257, 768).parameters()))
+```
+
+Output from a local run with PyTorch 2.9.1:
+
+```text
+default init: mean -0.00, std 1.00
+weight shape: (5, 3)
+padding row : [0.0, 0.0, 0.0]
+ids (2, 3) -> out (2, 3, 3)
+same as indexing : True
+one-hot @ E equal: True
+rows with gradient: [False, True, True, True, False]
+row 1 (used twice): [2.0, 2.0, 2.0]
+row 0 (padding)   : [0.0, 0.0, 0.0]
+parameters, 50257 x 768: 38597376
+```
+
+`nn.Embedding(num_embeddings, embedding_dim)` is the table. With `out.sum()` as the loss, the gradient at every output number is $1$, so row $1$, used twice, gets $2$ in every entry. Row $4$ was never used and the padding row is switched off, so only rows $1$, $2$ and $3$ have a gradient.
+
+</Tab>
+</Depth>
+
+<GoDeeper title="Optimizers with memory touch unused rows">
+
+“Only the used rows change” holds for plain gradient descent. SGD with momentum (P4.13) keeps a running sum of past gradients and adds it at every step, so a row that was used in an earlier step keeps moving in a later step in which it was not used. A local check with PyTorch 2.9.1 and momentum $0.9$ confirmed that a row used once moved again on the next step, in which the batch did not contain it. Adam keeps running averages of the gradient for every number, so a row used earlier keeps moving after its gradient has stopped, and weight decay (P4.17), when it is applied to the table, shrinks every row at every step. PyTorch offers `sparse=True` on `nn.Embedding` together with optimizers that update only the used rows, which trades this behaviour for speed and memory on huge tables (some options are not supported with sparse gradients: a local check with PyTorch 2.9.1 showed that plain `Adam` and SGD with weight decay raise an error, and `SparseAdam` exists for this case).
+
+</GoDeeper>
+
+<GoDeeper title="Weight tying in more detail">
+
+With tying, the scores for the next token are $\mathbf{z}=\mathbf{h}\mathbf{E}^\top$, where $\mathbf{h}$ is the final vector of $d$ numbers: the score of id $i$ is the dot product of $\mathbf{h}$ with the row $\mathbf{e}_i$. So the row of an id plays two roles: the vector for reading the id in, and the direction that gets a high score when the model predicts it. This requires the output layer to have the same width as the embedding. The saving for the lesson’s example, $V=50{,}000$ and $d=768$, is another $38{,}400{,}000$ parameters that would otherwise be stored separately. In the Hugging Face implementation of GPT-2 the two are tied by default (its config sets `tie_word_embeddings` to true). Not every model ties them, so check the model’s own configuration.
+
+</GoDeeper>
+
+## Try it in Python
+
+The first cell uses the toy table of this lesson: a lookup as indexing and as a one-hot product, the cosines of the toy rows, and the gradient of a lookup with the repeated-id bug. The second cell is the training experiment of the section on what the rows learn.
+
+<CodeRunner client:visible title="Lookup, one-hot product and gradient" code={`
+import numpy as np
+E = np.array([[1, 0], [1, 1], [0, 1], [1, 2]], float)   # the, cat, sat, mat
+ids = np.array([[1, 2, 1], [3, 0, 2]])                  # (B, T)
+out = E[ids]                                            # lookup = indexing
+print("out shape:", out.shape)
+S = np.eye(4)[ids]                                      # one-hot, (B, T, V)
+print("one-hot @ E equal:", np.array_equal(S @ E, out))
+
+def cos(u, v): return u @ v / np.linalg.norm(u) / np.linalg.norm(v)
+print("cos(cat, mat): %.2f" % cos(E[1], E[3]))
+print("cos(cat, sat): %.2f" % cos(E[1], E[2]))
+print("cos(the, sat): %.2f" % cos(E[0], E[2]))
+
+ids1 = np.array([1, 2, 1])                              # cat sat cat
+G = np.array([[1, 2], [3, -1], [2, 1]], float)          # gradient at the output
+wrong = np.zeros_like(E); wrong[ids1] += G              # repeated id: lost
+right = np.zeros_like(E); np.add.at(right, ids1, G)     # adds every time
+print("wrong row 1:", wrong[1])
+print("right row 1:", right[1])
+print("right rows 0 and 3:", right[0], right[3])
+print("S^T G equal:", np.array_equal(np.eye(4)[ids1].T @ G, right))
+print("after one step, eta=0.1:")
+print(E - 0.1 * right)
+`} />
+
+Running the cell gives shape $(2,3,2)$, equality of the two ways of looking up, the cosines $0.95$, $0.71$ and $0.00$, row $1$ of the wrong gradient $(2,1)$ and of the right one $(3,3)$, and the updated table with rows $(0.7,0.7)$ and $(-0.3,1.1)$.
+
+<CodeRunner client:visible title="A tiny embedding learns groups" code={`
+import numpy as np
+rng = np.random.default_rng(0)
+V, d, K = 10, 2, 3                    # ids 0..8 are used; id 9 never appears
+group = np.array([0, 0, 0, 1, 1, 1, 2, 2, 2])   # hidden kind of each id
+E = rng.normal(0, 1, size=(V, d))     # N(0, 1), like PyTorch's default
+W = rng.normal(0, 1, size=(K, d)); b = np.zeros(K)
+E0 = E.copy()
+
+def sample(n):                        # the id's kind decides the outcome
+    ids = rng.integers(0, 9, size=n)  # (85% of the time)
+    keep = rng.random(n) < 0.85
+    other = (group[ids] + rng.integers(1, K, size=n)) % K
+    return ids, np.where(keep, group[ids], other)
+
+def forward(ids):
+    z = E[ids] @ W.T + b
+    p = np.exp(z - z.max(1, keepdims=True))
+    return p / p.sum(1, keepdims=True)
+
+def mean_cos():
+    u = E[:9] / np.linalg.norm(E[:9], axis=1, keepdims=True)
+    C = u @ u.T
+    same = group[:, None] == group[None, :]
+    off = ~np.eye(9, dtype=bool)
+    return C[same & off].mean(), C[~same].mean()
+
+ids_t, y_t = sample(5000)             # fixed test sample
+def test_loss():
+    return -np.log(forward(ids_t)[np.arange(5000), y_t]).mean()
+
+print("before: loss %.2f, cos same %.2f, other %.2f" % ((test_loss(),) + mean_cos()))
+eta = 0.5
+for step in range(300):
+    ids, y = sample(32)
+    p = forward(ids)
+    dz = p.copy(); dz[np.arange(32), y] -= 1; dz /= 32
+    dW = dz.T @ E[ids]; db = dz.sum(0)
+    dE = np.zeros_like(E); np.add.at(dE, ids, dz @ W)   # repeats add up
+    E -= eta * dE; W -= eta * dW; b -= eta * db
+print("after : loss %.2f, cos same %.2f, other %.2f" % ((test_loss(),) + mean_cos()))
+print("row 9 unchanged:", np.array_equal(E[9], E0[9]))
+`} />
+
+The cell prints a loss of $1.53$ before and $0.51$ after training, a mean cosine within groups of $0.05$ before and $1.00$ after, and across groups $-0.03$ before and $-0.49$ after, and that row $9$ is unchanged. Because the test sample is finite and random, a loss slightly below the floor of $0.527$ can occur. Try a different seed, a smaller step size, or $d=1$ and see what changes.
+
+## Common mistakes
+
+<Misconception>
+Two beliefs are common. The first is that the code multiplies a one-hot vector by the table. The product gives the right numbers, but real layers index the table and never build the one-hot vector. The second is that ids close in number are similar, so that id 41 is a bit like id 42. The ids are only positions in the table, handed out in the order the words were first seen, or alphabetically, or at random. The embedding of id 41 starts as a random row, unrelated to the row of id 42, and ends wherever training puts it. If a category does have a real order, such as a rating from 1 to 5, you can feed that as a number as well. For an id, only the learned rows carry similarity.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'An embedding table has shape $(1000, 64)$. A batch of integer ids has shape $(8, 20)$. What is the shape of the output of the lookup?',
+    options: ['$(8, 20, 64)$', '$(8, 20, 1000)$', '$(8, 64)$', '$(1000, 8, 20)$'],
+    answer: 0,
+    explain: 'Each of the $8\\cdot20$ ids is replaced by its row of $64$ numbers, so a new last axis of length $64$ is added to the shape $(8,20)$. A last axis of $1000$ is the size of the one-hot version of the ids, which the lookup never builds. Shape $(8,64)$ would mean the $20$ positions were merged or averaged, and the lookup does neither. The table’s own axes do not move to the front of the output.'
+  },
+  {
+    q: 'In a vocabulary of $50{,}000$ tokens, what is the cosine similarity between the one-hot vectors of two different tokens?',
+    options: ['$0$, whichever two tokens they are', '$1$, because each has a single nonzero entry', 'It depends on how often the two tokens occur together in text', '$\\sqrt2$, the distance between them'],
+    answer: 0,
+    explain: 'Two different one-hot vectors have their $1$ in different slots, so their dot product is $0$ and so is the cosine: every pair looks equally unrelated. The number $\\sqrt2$ is their distance, not a cosine, and a cosine never exceeds $1$. The value $1$ would mean the same direction, which holds only for the same token. One-hot vectors are built without any text, so no co-occurrence enters.'
+  },
+  {
+    q: 'A batch contains the ids $3, 3, 7$, and the table has $100$ rows. Which rows get a nonzero gradient from this batch?',
+    options: ['Rows $3$ and $7$ only, and row $3$ gets the sum of two gradients', 'Only rows $3$ and $7$, and row $3$ gets the average of its two gradients', 'All $100$ rows, because the gradient reaches the whole table', 'Rows $3$ and $7$ only, and row $3$ keeps just the last of its two gradients'],
+    answer: 0,
+    explain: 'Each position adds its gradient to the row it used, so a repeated id receives the sum of its positions’ gradients, and the $98$ unused rows get zero. An average would come from a different loss, not from the lookup itself. The statement that every row is reached is wrong for a plain lookup. Keeping only the last gradient is exactly the bug of writing `g[ids] += G` in NumPy.'
+  },
+  {
+    q: 'A model has an embedding table for $30{,}000$ ids with $d=512$. How many parameters does the table have?',
+    options: ['$15{,}360{,}000$', '$30{,}512$', '$30{,}000$', '$7{,}680{,}000$'],
+    answer: 0,
+    explain: 'Each of the $30{,}000$ ids has its own row of $512$ numbers, and $30{,}000\\cdot512=15{,}360{,}000$. The sum $30{,}512$ confuses a count of rows plus columns with a count of entries. The number of ids alone, $30{,}000$, ignores the width. The value $7{,}680{,}000$ is the product with $256$, half the width.'
+  },
+  {
+    q: 'What does `padding_idx=0` in PyTorch’s `nn.Embedding` do?',
+    options: ['Row $0$ starts as zeros and never receives gradient', 'It removes row $0$ from the table, so the table has one row fewer', 'It makes every row $0$ of every sequence be skipped by the later layers', 'It sets the embedding of every id to zero in the first training step'],
+    answer: 0,
+    explain: 'The padding row is initialised to zeros and is excluded from gradient updates, so it stays at zero. The table keeps all its rows, and the padding id still indexes row $0$. Skipping padded positions in later layers is the job of a mask (P7.8), not of the embedding layer. Only the one row is zero, not the embedding of every id.'
+  },
+]} />
+
+## Exercises
+
+1. With the toy table of this lesson, what is the product of the one-hot row for “mat” (id $3$) with $\mathbf{E}$, and what is $\cos(\text{cat},\text{mat})$? <Answer>The one-hot row is $(0,0,0,1)$, so the product is row $3$ of $\mathbf{E}$, $(1,2)$. The cosine of $(1,1)$ and $(1,2)$ is $\dfrac{1\cdot1+1\cdot2}{\sqrt2\,\sqrt5}=\dfrac{3}{\sqrt{10}}=0.95$.</Answer>
+2. A model reads batches of $4$ sequences of $10$ ids from a vocabulary of $5{,}000$, with $d=32$. What is the shape of the output of the embedding layer, and how many parameters does the table have? <Answer>The output has shape $(4,10,32)$. The table has $5{,}000\cdot32=160{,}000$ parameters, whatever the batch size is.</Answer>
+3. The ids are $0,3,3$ with the toy table, and the gradients arriving at the three positions are $(1,0)$, $(0,2)$ and $(1,1)$. Find the gradient of $\mathbf{E}$, and the table after one step with $\eta=0.5$. <Answer>Row $0$ gets $(1,0)$ and row $3$ gets $(0,2)+(1,1)=(1,3)$, and rows $1$ and $2$ get $(0,0)$. After the step row $0$ is $(1,0)-0.5(1,0)=(0.5,0)$ and row $3$ is $(1,2)-0.5(1,3)=(0.5,0.5)$. Rows $1$ and $2$ are unchanged, $(1,1)$ and $(0,1)$.</Answer>
+4. A table for $100{,}000$ ids with $d=300$ is stored in 32-bit floats (4 bytes each). How much memory does the table take? <Answer>It has $100{,}000\cdot300=30{,}000{,}000$ numbers, which is $120{,}000{,}000$ bytes, or $120$ MB (taking 1 MB $=1{,}000{,}000$ bytes).</Answer>
+5. A language model has $V=50{,}000$ and $d=768$. How many parameters does an output layer of shape $(V,d)$ add if it is separate from the embedding table, and how many extra if the two are tied? <Answer>Separate: another $50{,}000\cdot768=38{,}400{,}000$ parameters (ignoring a bias). Tied: no extra parameters, because the output layer reuses the table.</Answer>
+
+**Next:** P4.22 gives a training recipe and debugging routine for networks like the ones built so far, and P6.3 shows how word vectors are trained from text. P7.6 adds positions to token vectors, and P7.3 shows what attention does with them.
