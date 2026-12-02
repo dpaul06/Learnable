@@ -1,0 +1,333 @@
+---
+id: P4.23
+title: Hyperparameter tuning
+description: Choose the settings that training does not learn. Compare grid, random and Bayesian search, learn which settings matter most, search the learning rate on a log scale, and see why the best score of many tries is too good to be true.
+minutes: 40
+difficulty: 2
+prerequisites: [P3.A4, P4.13, P4.14]
+whyItMatters:
+  summary: "Training finds the weights, but the learning rate, the penalty strength and the size of the network are chosen by you, and a poor choice can ruin a good model. A search turns that choice into a small budgeted experiment that you can run and report honestly."
+  uses:
+    - text: "Choosing a learning rate and a schedule for a network is a search, and the range test of P4.14 narrows it cheaply."
+      lesson: P4.14
+    - text: "Batch size and learning rate are the first settings to search over when a model trains badly."
+      lesson: P4.15
+    - text: "The strength of weight decay and dropout is tuned on the validation set, then reported once on the test set."
+      lesson: P4.17
+objectives:
+  - Separate parameters from hyperparameters, and run a search with the validation-set protocol so that the test set is used once
+  - Say which hyperparameters usually matter most for a network, and search the learning rate and the penalty strength on a log scale
+  - Count the cost of a grid ($k^d$ runs), compute the chance that random search reaches the best few percent of one setting, and say when a grid is competitive
+  - Describe coarse-to-fine search, Bayesian optimization and successive halving in a few sentences each
+  - Explain the winner's curse of a search with numbers, and name what protects against it
+summary:
+  - "A parameter is found by training (a weight). A hyperparameter is chosen by you around the training (learning rate, penalty strength, width, depth, batch size). Choose them on the validation set (or by cross-validation), and look at the test set once, at the end."
+  - "The learning rate is often the single most important hyperparameter of a network (Bengio, 2012). Next come the schedule and batch size, the regularization strength, and the size of the network. Which ones matter differs from one problem to the next."
+  - "Search scale settings such as the learning rate and the weight decay on a log scale: draw $x$ uniformly and use $10^x$. Uniform draws on the raw range would spend most trials on the largest decade."
+  - "A grid with $k$ values for each of $d$ settings costs $k^d$ runs and tests only $k$ distinct values of each setting. $n$ random trials test $n$ distinct values of each, so random search covers an important setting better when only a few settings matter (Bergstra and Bengio, 2012). It is no better when all settings matter about equally."
+  - "Coarse-to-fine search narrows the ranges in rounds. Bayesian optimization fits a surrogate to the trials so far and picks the next trial with an acquisition function such as expected improvement. Successive halving and Hyperband stop weak trials early."
+  - "The best validation score of many equal configurations is inflated by luck. With 50 configurations that all have a true accuracy of $0.80$, the best score seen on $1000$ validation examples averages $0.828$. Re-measure the finalists on fresh data, with several seeds, and report the test score."
+reviewed: 2026-12-03
+---
+import HyperparamSearchCoverage from '../../../../widgets/neural-networks/HyperparamSearchCoverage.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+Imagine two students who train the same network on the same data with the same code. One uses a learning rate of $0.1$ and the other uses $0.001$. One of them may get a model that works, and the other may conclude that the method does not work, although nothing about the data or the model was wrong. A single number that nobody learned from the data made the difference.
+
+Such numbers are everywhere in deep learning: how fast to learn, how strong a penalty to apply, how wide to make the layers. This lesson is about choosing them well when every try costs a whole training run.
+
+## Parameters and hyperparameters
+
+A **parameter** is a number that training finds by itself, such as a weight (P4.8). A **hyperparameter** is a number that you choose around the training: the learning rate $\eta$ (P4.13), the batch size $B$ (P4.15), the strength $\lambda$ of weight decay (P4.17), the dropout probability, the number of layers and units (P4.3), the length of training. P3.A4 drew the same line and said where the choice is made: on a validation set.
+
+Choosing hyperparameters is an optimization problem of its own (P1.F1). Its objective is the validation score. Its inputs are the hyperparameters. And each evaluation of the objective is a complete training run, which may take minutes or days. There is no cheap gradient of the validation score with respect to the learning rate that you can follow. That is why the methods in this lesson only try settings and look at the results. They are called **black-box** methods, because they treat the training run as a box that takes settings in and returns one number.
+
+## The protocol: tune on validation, report once on test
+
+The rules of P3.A4 apply unchanged, and a search makes them more important, because a search looks at the validation score many times.
+
+1. Split the data into training, validation and test sets before anything else. Scaling and every other step that learns from data is fitted on the training rows only (P3.A11).
+2. For each candidate setting, train on the training set and score it on the validation set.
+3. Pick the setting with the best validation score.
+4. Look at the test set **once**, for the final model, and report that number whatever it is. If it disappoints you, do not go back and search again against the same test set.
+
+When the data set is small, a single validation split is noisy. Then each candidate is scored by $k$-fold cross-validation instead, which costs $k$ runs per candidate and uses every example for validation once (P3.A4). When you also need an honest estimate and have no spare test set, P3.A4 describes nested cross-validation: an inner loop that chooses the setting inside each outer training part. Bengio (2012) calls the same idea double cross-validation. For networks on large data one validation split is usual, because cross-validation multiplies the cost.
+
+## What matters most
+
+A network has many hyperparameters, and they are not equally important. Bengio (2012) writes that the initial learning rate is often the single most important hyperparameter and that, if there is time to tune only one, it is the one to tune. He also advises tuning it to within roughly a factor of two. So the first search is almost always over the learning rate.
+
+A common order after that, as a rule of thumb and not a law:
+
+- **The learning rate and its schedule** (P4.13, P4.14). The range test of P4.14 gives an order of magnitude cheaply.
+- **The batch size** (P4.15). Changing it moves the best learning rate, so re-check the rate after changing it.
+- **The regularization strength**: weight decay and dropout (P4.17). Too weak and the model overfits, too strong and it cannot fit even the real pattern.
+- **The size of the network**: width and depth (P4.3, P4.11). A bigger network can fit more, and it costs more to train and can overfit more.
+
+Bergstra and Bengio (2012) studied this with a statistical analysis of several neural-network problems. They found that for most data sets only a few hyperparameters really matter, and that **which** ones matter is different from one data set to another. You cannot know in advance which two or three settings will carry the result for your problem. That fact decides how a search should be built, as the next sections show.
+
+**Wide or deep?** Theory shows that some functions need far fewer units with depth than without (P4.11), but it does not say whether your task looks like those functions. So width and depth are two more hyperparameters: try a few sizes at a fixed training budget and compare them on the validation set.
+
+## Scales: search the learning rate on a log scale
+
+A learning rate of $0.001$ and one of $0.0001$ behave very differently, while $0.0901$ and $0.0902$ behave almost the same. What counts is the **ratio**, not the difference. So a search should treat each factor of $10$ (each decade) equally.
+
+Suppose the learning rate may be anywhere from $10^{-4}$ to $10^{-1}$. If you draw it uniformly from $[0.0001, 0.1]$, then the probability of a value above $0.01$ is $0.09/0.0999 = 0.901$. About nine draws in ten land in the top decade, and the bottom decade gets about one in a hundred. The fix is to draw the **exponent** uniformly:
+
+$$
+x \sim \mathrm{Uniform}(-4, -1), \qquad \eta = 10^{x}.
+$$
+
+This is a **log-uniform** draw. Each decade gets one third of the draws. It uses the uniform distribution of P1.D3 on the exponent. Bengio (2012) also recommends sampling hyperparameters of this kind uniformly in the log domain. The same advice holds for the weight decay $\lambda$ and for any positive setting whose useful values span several orders of magnitude.
+
+Not every setting is a scale. A dropout probability between $0$ and $0.5$, or a number of layers from $1$ to $6$, is searched on its plain range. For a momentum close to $1$ it is common to search $1-\mu$ on a log scale, because $0.9$ and $0.99$ differ as much as $0.99$ and $0.999$ do.
+
+## Grid search
+
+**Grid search** lists a few values for each hyperparameter and tries every combination. With $k$ values for each of $d$ hyperparameters it costs
+
+$$
+k^{d}\ \text{runs}.
+$$
+
+Three values each: $3$ runs for one setting, $9$ for two, $27$ for three, $243$ for five and $59049$ for ten. Bengio's chapter gives the example of five hyperparameters with six values each, which is $6^5 = 7776$ configurations. The cost grows exponentially with the number of settings. This is the same cost explosion as the grid of P1.F1.
+
+There is a second, quieter weakness. In a grid, every value of the learning rate is repeated in the grid for every combination of the other settings. If the learning rate is the only setting that matters, a $3\times 3$ grid has run only **three** different learning rates, and the other six runs repeated them.
+
+Grid search has strengths too. It is simple and easy to explain, it parallelizes trivially, and it is a good choice for one or two settings.
+
+## Random search
+
+**Random search** draws each setting independently from its own distribution (uniform, or log-uniform for scales) and runs each draw. With $n$ trials, every setting takes $n$ different values. If only one setting matters, all $n$ trials count toward exploring it.
+
+That has a number attached. If the best $5\%$ of the range of one important setting is the target, each trial lands in it with probability $0.05$. The chance that at least one of $n$ independent trials lands in it is
+
+$$
+1 - 0.95^{n}.
+$$
+
+For $n = 60$ this is $1 - 0.95^{60} = 0.954$. Sixty random trials reach the best $5\%$ of an important setting about $95$ times in $100$, however many other settings there are. A grid with sixty runs would have only $7$ or $8$ values per setting for two settings, and fewer for more settings. The chance reaches $0.95$ at $n = 59$. This is the argument of Bergstra and Bengio (2012): when only a few settings matter, random search covers each important setting with many more distinct values than a grid of the same cost, and it is simple to run, to stop early and to extend with more trials.
+
+Random search has its own noise. A few random draws can miss a good region by bad luck, and the result changes with the seed. That is why the widget below has a reseed button.
+
+## The signature picture: coverage
+
+The widget shows a made-up map of validation accuracy over two hyperparameters: the learning rate on the horizontal axis (log scale) and the weight decay on the vertical axis (log scale). Brighter is better. In the first map, the learning rate matters a lot, and the weight decay matters little. The first panel runs a $k\times k$ grid. The second panel runs the same number of random trials, or a simple coarse-to-fine search. The tick marks outside each frame show which values of each setting were tried.
+
+<Figure caption="A made-up accuracy map over the learning rate and the weight decay, both on a log scale. Left (top on a phone): a grid. Right (bottom): random search or coarse-to-fine search with the same number of runs. Black diamonds mark the best run. Ticks outside the frame show the distinct values tried for each setting. The button “Reseed” draws new random points. The numbers under the panels repeat the search with 200 seeds. The map is made up, and the search is seeded, so the same settings always give the same picture.">
+  <HyperparamSearchCoverage client:visible />
+</Figure>
+
+Things to try:
+
+- **Count the ticks and read the best values.** With $9$ runs the grid tests $3$ learning rates and random search tests $9$. The grid's best is $0.808$, random search averages $0.838$ over 200 seeds and beats this grid in $75\%$ of them, though a single run can lose.
+- **Raise the budget to 25, then 36.** At $25$ the grid still has its closest line $0.07$ from the peak and stays at $0.810$, while random search averages $0.889$. At $36$ the grid reaches $0.915$ because a line happens to fall near the peak (random search averages $0.901$). A grid depends on where its lines fall.
+- **Switch to “Both matter”.** With a round peak the grid is as good as random search or better: at $16$ runs $0.901$ against $0.837$. Random search wins when a few settings carry the result.
+
+**Coarse to fine.** In practice, random search is often run in rounds: a wide search with short runs, then a narrower box around the best region (the right panel's second mode), then longer runs (Bengio, 2012, calls this multi-resolution search). If the best value sits on the edge of your range, move the range. Do not narrow too early, because the first round is noisy.
+
+## Bayesian optimization
+
+Random search ignores what the earlier trials found. **Bayesian optimization** uses it. After a few trials it fits a cheap **surrogate model** to the pairs (settings, score). Snoek, Larochelle and Adams (2012) used a Gaussian process, which gives for every untried setting both an estimate of the score and an uncertainty. An **acquisition function** then scores each untried setting by how useful a trial there would be, and the next training run goes where the acquisition function is highest. After each run, the surrogate is refitted.
+
+One common acquisition function is **expected improvement**: the expected amount by which a trial would beat the best score so far, $f^*$. For a setting whose surrogate score is Gaussian with mean $\mu$ and standard deviation $s$ (when higher is better),
+
+$$
+\begin{aligned}
+\mathrm{EI} &= (\mu - f^*)\,\Phi(z) + s\,\varphi(z),\\
+z &= \frac{\mu - f^*}{s},
+\end{aligned}
+$$
+
+where $\Phi$ and $\varphi$ are the cumulative distribution function and the density of the standard Gaussian.
+
+<GoDeeper title="Three settings, worked out">
+Take $f^* = 0.90$. Setting A: $\mu = 0.91$, $s = 0.01$, so EI is $0.0108$ (probably a little better than the best). Setting B: $\mu = 0.88$, $s = 0.05$, so EI is $0.0115$ (a worse mean, but so uncertain that it may be much better). Setting C: $\mu = 0.88$, $s = 0.01$, so EI is $0.00008$ (probably worse, and we are fairly sure of it).
+</GoDeeper>
+
+Expected improvement prefers the uncertain setting B to A, and both far to C. The rule balances **exploiting** what looks good and **exploring** what is unknown. This is the shape of the idea only. Real implementations differ in the surrogate they use, in how they treat integer and categorical settings, and in how they run trials in parallel. Bayesian optimization pays most when each run is expensive and there are few settings,. Bergstra and Bengio (2012) suggest that random search is a natural baseline to compare any adaptive method against.
+
+## Stopping weak trials early
+
+Most trials in a search are bad, and a bad trial often shows it early. **Successive halving** uses that (Jamieson and Talwalkar studied it for hyperparameter search in a 2015 preprint). Start many configurations with a small budget (for example one epoch each), keep the best third, give the survivors three times the budget, and repeat. With $27$ configurations and a keep-a-third rule, the rounds are
+
+- $27$ configurations for $1$ epoch: $27$ epochs,
+- $9$ for $3$ epochs: $27$ epochs,
+- $3$ for $9$ epochs: $27$ epochs,
+- $1$ for $27$ epochs: $27$ epochs.
+
+The whole search costs $4\times 27 = 108$ epochs. Training all $27$ configurations for the full $27$ epochs would cost $27\times 27 = 729$. **Hyperband** (Li and others, 2018) runs several such schedules that start with different numbers of configurations, to guard against the case where early scores mislead. It samples configurations at random and allocates the training budget adaptively.
+
+The method assumes that a configuration that is behind early stays behind. That is often true and sometimes false: a small learning rate may look slow at epoch 1 and win at epoch 27, and a large one may look best early and then become unstable (P4.14). So the budget of the first round should be long enough for the ranking to mean something.
+
+## Seeds, noise and the winner's curse
+
+A training run has randomness in it: the initial weights (P4.12), the order of the mini-batches (P1.F4), dropout (P4.17) and augmentation (P4.18). The same settings with a different seed give a different score (P1.G3). A validation set of finite size adds more noise (P1.D13). So every score in a search is a noisy measurement of the setting's true quality.
+
+That noise creates a trap: the best of many noisy scores is, on average, too high, because the winner is partly the setting that was lucky (multiple comparisons, P1.D13). P1.D13's example of $20$ models at a true accuracy of $0.80$ on $1000$ examples gave a best of $0.823$ that fell back to $0.800$ on fresh data. The cell below repeats it for $1$, $5$, $20$ and $50$ configurations.
+
+<CodeRunner client:visible title="Try it: the best of many equal configurations" code={`
+import numpy as np
+
+n, true_acc = 1000, 0.80   # validation examples; the true accuracy of EVERY configuration
+print("one run: sd of the score = %.4f" % np.sqrt(true_acc * (1 - true_acc) / n))
+print("configs  best seen  fresh score")
+for k in (1, 5, 20, 50):
+    rng = np.random.default_rng(1)
+    val = rng.binomial(n, true_acc, size=(10000, k)) / n   # 10000 repeats of a search with k configurations
+    best_seen = val.max(axis=1)                            # the score you would report
+    fresh = rng.binomial(n, true_acc, size=10000) / n      # the winner measured again, on new data
+    print("%5d    %.3f      %.3f" % (k, best_seen.mean(), fresh.mean()))
+
+# fewer validation examples: more noise, so more inflation
+n = 200
+rng = np.random.default_rng(1)
+val = rng.binomial(n, true_acc, size=(10000, 50)) / n
+print("n = 200, 50 configs: best seen %.3f" % val.max(axis=1).mean())
+`} />
+
+Running the code gives this (on the machine used for this lesson):
+
+```text
+one run: sd of the score = 0.0126
+configs  best seen  fresh score
+    1    0.800      0.800
+    5    0.815      0.800
+   20    0.823      0.800
+   50    0.828      0.800
+n = 200, 50 configs: best seen 0.861
+```
+
+What to notice:
+
+- **The inflation grows with the number of tries.** A single configuration shows no inflation, and the best of $50$ is $0.028$ above the truth, which is about $2.25$ standard deviations of one score.
+- **Smaller validation sets inflate more.** With $200$ examples the best of $50$ shows $0.861$. The configurations are all equal, so the winner was lucky and scores $0.800$ on fresh data.
+
+Real configurations differ, and a real search finds real differences along with the luck. The practical rules:
+
+1. **Report the test score of the final model, not the best validation score.** The test set did not take part in the choice (P3.A4).
+2. **Do not read small gaps as differences.** If two settings differ by less than the noise of one run, they are tied. For the best few candidates, run **several seeds** each, and compare the means with their spread.
+3. **Keep the validation set large enough** for the differences you care about, and count how many settings you tried (P1.D13 shows error bars).
+4. **Record the seeds and the settings of every trial**, so the search can be repeated (P1.G3, P12.3).
+
+## Budget thinking and tools
+
+A search has a budget of runs or GPU-hours. Start from a published recipe for a similar model, use short runs and the range test of P4.14 for the first round, and stop when the best-so-far curve flattens.
+
+- **Look at the curves, not only the final number** (P4.22): a loss that explodes or stays flat often ends a trial early.
+- **Record the seed and the settings of every trial** (P12.3).
+
+**Optuna** and **Ray Tune** are Python libraries that run random, Bayesian and early-stopping searches. scikit-learn's `GridSearchCV` and `RandomizedSearchCV` do grid and random search with cross-validation. The Code tab shows `RandomizedSearchCV` with log-uniform draws on the digits data: twelve settings of one small network have a cross-validation accuracy from $0.646$ to $0.970$, so the choice matters a great deal.
+
+## The three depths
+
+<Depth>
+<Tab name="Intuition">
+
+Tuning is like tuning a radio. The knob for the station (the learning rate) matters a great deal, and you turn it by ratios, not by fixed amounts. The knob for the treble (the weight decay) matters less. A grid sets the dial at three fixed stations and tries the treble at each of them. A random search turns both knobs to many different positions, so it hears many more stations. Where the analogy breaks: with a radio you hear the quality at once, while here each reading takes a whole training run, and every reading is a little noisy. The loudest-sounding reading is partly luck.
+
+</Tab>
+<Tab name="Math">
+
+- **Successive halving** with keep-fraction $1/\rho$: round $i$ trains $N/\rho^{i}$ configurations for $\rho^{i}$ units each, so every round costs $N$ units.
+- **Winner's curse:** for $k$ equal configurations with true score $\mu$ and a measurement spread of $s$, the best seen is about $\mu + c_k s$, with $c_k = 1.87$ for $k = 20$ and $2.25$ for $k = 50$ (the expected maximum of $k$ standard Gaussian draws). The spread of one accuracy on $N$ examples is $\sqrt{\mu(1-\mu)/N}$.
+
+</Tab>
+<Tab name="Code">
+
+Run locally with scikit-learn 1.8.0: a log-uniform random search with 12 candidates and 3-fold cross-validation on the development rows (80% of the data), then the held-out test rows once. Libraries such as Optuna and Ray Tune keep the same structure: a function trains with the given settings and returns a validation score, and the library chooses the next settings.
+
+```python
+from scipy.stats import loguniform
+from sklearn.datasets import load_digits
+from sklearn.model_selection import train_test_split, RandomizedSearchCV
+from sklearn.neural_network import MLPClassifier
+
+X, y = load_digits(return_X_y=True)
+X = X / 16.0
+X_dev, X_test, y_dev, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=0, stratify=y)
+
+model = MLPClassifier(hidden_layer_sizes=(32,), max_iter=60, random_state=0)
+space = {
+    "learning_rate_init": loguniform(1e-4, 1e-1),
+    "alpha": loguniform(1e-6, 1e-1),       # L2 penalty strength
+}
+search = RandomizedSearchCV(model, space, n_iter=12, cv=3, random_state=0)
+search.fit(X_dev, y_dev)                   # tuning sees only the dev rows
+
+res = search.cv_results_
+print("rank  lr      alpha  CV acc")
+for i in res["rank_test_score"].argsort()[:3]:
+    print("%4d  %.4f  %.0e  %.3f" % (res["rank_test_score"][i],
+          res["param_learning_rate_init"][i], res["param_alpha"][i],
+          res["mean_test_score"][i]))
+print("worst CV accuracy: %.3f" % res["mean_test_score"].min())
+print("test accuracy:     %.3f" % search.score(X_test, y_test))
+```
+
+```text
+rank  lr      alpha  CV acc
+   1  0.0407  8e-03  0.970
+   2  0.0087  1e-04  0.969
+   3  0.0250  8e-02  0.969
+worst CV accuracy: 0.646
+test accuracy:     0.969
+```
+
+The penalty strength differs by a factor of $800$ among the three best candidates, and their scores hardly differ. The worst candidate used a learning rate of $0.0002$ and had not converged in 60 epochs, so the length of training and the learning rate interact (P4.14). That is one run on one small problem, not a rule. The test accuracy of $0.969$ is close to the cross-validation accuracy of $0.970$, as it should be when the test rows stayed out of the search.
+
+</Tab>
+</Depth>
+
+<Misconception>
+“Grid search is the careful, complete way to search, and random search is sloppy.” A grid is complete only on the values you listed, and it repeats each of them many times. When only one or two of many settings matter, a grid wastes most of its runs, and the same number of random trials tests many more values of the important ones. In the widget with $9$ runs and a narrow peak, the grid's best accuracy is $0.808$ and random search averages $0.838$. A grid is a good choice for one or two settings with a known range, and it is no better than random when all settings count about equally.
+</Misconception>
+
+<Misconception>
+“The best validation score from the search is the accuracy I should expect.” It is the best of many noisy measurements, so it is too high on average: $50$ equal configurations at a true $0.80$ give a best of $0.828$, and the winners fall back to $0.800$ on fresh data. Report the test score of the final model.
+</Misconception>
+
+<Quiz questions={[
+  {
+    q: 'Only the learning rate matters in a problem with two hyperparameters. Why does random search with $9$ trials usually explore it better than a $3\\times 3$ grid?',
+    options: ['It tries $9$ different learning rates, and the grid only $3$', 'Each random trial is given a longer training run than a grid trial would get', 'A random draw is always closer to the best value than a grid point is', 'A grid is not able to use a log scale for the learning rate'],
+    answer: 0,
+    explain: 'The grid repeats each of its three learning rates for three values of the other setting, so six of its runs add nothing about the setting that matters. The training length is the same for both. A random draw can miss the best value, which is why the comparison is about averages. A grid can also use a log scale, so that is not the difference.',
+  },
+  {
+    q: 'A search of many settings ends with a best validation accuracy of $0.91$. Which number should you report as the expected accuracy on new data?',
+    options: ['Its accuracy on a test set kept out of the search', 'The best validation accuracy, since it is the highest one that was found', 'The mean validation accuracy over all of the settings that were tried', 'The training accuracy of the best setting, since that is where the model was fitted'],
+    answer: 0,
+    explain: 'The best validation score is optimistic, because the setting was chosen for having the best score, and that includes some luck. The mean over all trials is pessimistic because it includes bad settings. The training accuracy says nothing about new data. The test set, looked at once, gives an estimate that the choice did not touch.',
+  },
+  {
+    q: 'Fifty configurations all have a true accuracy of $0.80$. Each is measured on $1000$ validation examples, and the best score seen is $0.83$. What accuracy do you expect from that winner on fresh data?',
+    options: ['About $0.80$', 'About $0.83$', 'About $0.815$, halfway between the two', 'About $0.86$, since the winner is a stronger model'],
+    answer: 0,
+    explain: 'All fifty configurations are equal, so the winner has the same true accuracy as the others. Its extra score was luck, and on fresh data it falls back to the truth, as in the simulation. There is no reason for it to land halfway, and a larger score on one measurement does not make a model stronger when the gap is within the noise.',
+  },
+  {
+    q: 'Successive halving gives every configuration a small budget and keeps the best third for a larger budget. What does it assume?',
+    options: ['Early rank predicts final rank', 'The validation set is as large as the training set is', 'Every configuration ends with the same final score in the end', 'The learning rate is the only one of the settings that matters'],
+    answer: 0,
+    explain: 'The method saves compute by stopping configurations that look weak early, which works when early ranks predict late ranks. That fails for a setting that starts slowly and finishes well, such as a small learning rate. The size of the validation set and the number of important settings are not part of the assumption, and the configurations are not equal, or there would be nothing to choose.',
+  },
+  {
+    q: 'In Bayesian optimization with expected improvement, what is the job of the acquisition function?',
+    options: ['It picks the next setting to try', 'It speeds up training by choosing the learning rate at each update', 'It replaces the validation set with a test set for the final report', 'It averages the scores of all of the trials that came earlier'],
+    answer: 0,
+    explain: 'The surrogate model estimates the score and the uncertainty at untried settings, and the acquisition function turns those estimates into a ranking of where to try next. It does not train the network, does not replace the data splits, and it is not an average of the past scores.',
+  },
+]} />
+
+## Exercises
+
+1. A model has four hyperparameters, and you want $5$ values of each in a grid. How many training runs is that, and how many different learning rates does it test if the learning rate is one of the four? <Answer>$5^4 = 625$ runs, and only $5$ different learning rates, each repeated $125$ times. $60$ random trials test $60$ different learning rates.</Answer>
+2. You run $20$ random trials, and the top $10\%$ of one important setting is the target. What is the chance that at least one trial lands in it? <Answer>$1 - 0.9^{20} = 1 - 0.1216 = 0.878$.</Answer>
+3. The learning rate is searched between $10^{-5}$ and $10^{-1}$. What fraction of draws falls below $10^{-3}$ if you draw uniformly on the raw range, and if you draw log-uniformly? <Answer>Raw uniform: $(10^{-3}-10^{-5})/(10^{-1}-10^{-5}) \approx 0.0099$, about one draw in a hundred. Log-uniform: the exponent is uniform on $[-5,-1]$ and the draws below $10^{-3}$ have exponent in $[-5,-3]$, which is half of the range, so $0.5$.</Answer>
+4. Successive halving starts with $81$ configurations for $1$ epoch and keeps a third at every round, tripling the epochs. How many epochs does the whole search use, and how many would full training of all $81$ for $81$ epochs use? <Answer>The rounds are $81\times 1$, $27\times 3$, $9\times 9$, $3\times 27$ and $1\times 81$ epochs, which is $81$ for each of $5$ rounds, so $405$ epochs. Full training of all is $81\times 81 = 6561$ epochs.</Answer>
+5. Twenty configurations are all truly at $0.80$ accuracy and are measured on $1000$ examples, so one score has a standard deviation of $0.0126$. About how far above $0.80$ is the best score, if the expected maximum of $20$ standard Gaussian draws is $1.87$? <Answer>$1.87\times 0.0126 = 0.0236$, so the best score is about $0.824$. The simulation of the exact binomial gives $0.823$.</Answer>
+6. You tune $20$ candidate settings with $5$-fold cross-validation and then evaluate the choice by nested cross-validation with $5$ outer folds and $4$ inner folds. About how many model fits does the nested version need, ignoring the final refits? <Answer>Plain $5$-fold cross-validation needs $20\times 5 = 100$ fits. The nested version needs $5\times 4\times 20 = 400$ fits, because each of the $5$ outer folds runs a $4$-fold search over all $20$ candidates.</Answer>
+
+**Next:** P4.24 asks why large networks generalize at all, which is the question behind every number in this lesson, and P4.22 shows how to read the training curves that tell you which setting to change.
