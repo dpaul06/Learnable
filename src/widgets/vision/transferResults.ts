@@ -3,7 +3,7 @@
 // momentum 0.9 and a cosine schedule, a fixed test set of 2,000 images, seeds 0, 1 and 2. Nothing here is computed in the browser.
 
 export const SETUP =
-  'Setup: ResNet-18 with ImageNet-1k weights, CIFAR-10 images resized to 96 by 96, 100 or 500 training images (10 or 50 per class), 20 epochs, SGD with momentum, cosine schedule, no augmentation, 3 seeds. Test set: the same 2,000 CIFAR-10 test images for every run. Learning rates were picked on a validation split of the training images. Spread is the sample standard deviation of the 3 seeds. One dataset, one network and one input size: it shows what happened here, not a general ranking.';
+  'ResNet-18 with ImageNet-1k weights, CIFAR-10 at 96 by 96 pixels, 20 epochs, no augmentation, 3 seeds, the same 2,000 test images. Spread is the sample standard deviation. One setup, not a general ranking.';
 
 export const KINDS: { id: string; name: string; cls: string }[] = [
   {
@@ -33,7 +33,7 @@ export const KINDS: { id: string; name: string; cls: string }[] = [
   },
   {
     "id": "allbneval",
-    "name": "Fine-tune all, BatchNorm in eval mode",
+    "name": "Fine-tune all, BatchNorm eval",
     "cls": "good"
   },
   {

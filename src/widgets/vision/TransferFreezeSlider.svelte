@@ -42,7 +42,7 @@
     {/each}
   </div>
   <div class="row2">
-    <Slider label="Frozen backbone blocks (from the input)" value={frozen} oninput={(v) => (frozen = v)} min={0} max={5} step={1} digits={0}
+    <Slider label="Frozen blocks (from the input)" value={frozen} oninput={(v) => (frozen = v)} min={0} max={5} step={1} digits={0}
       format={(v) => `${v} of 5`} />
     <div class="cls" role="group" aria-label="Number of classes of the new head">
       <span class="clab">Classes in the new head</span>
@@ -62,9 +62,9 @@
         <div class="bstate">{isFrozen ? 'frozen' : 'trained'}</div>
         <div class="bnum">{fmtInt(b.params)} parameters</div>
         <div class="bar" aria-hidden="true"><span class="fill par" style={`width:${Math.max(2, (b.params / maxParams) * 100)}%`}></span></div>
-        <div class="bnum">forward {fmtMacs(b.macs)} multiply-adds</div>
+        <div class="bnum">{fmtMacs(b.macs)} multiply-adds</div>
         <div class="bar" aria-hidden="true"><span class="fill fwd" style={`width:${Math.max(2, (b.macs / maxMacs) * 100)}%`}></span></div>
-        <div class="bgrad" class:on={flows}>{flows ? '∇ gradient passes through' : 'no backward pass here'}</div>
+        <div class="bgrad" class:on={flows}>{flows ? '∇ passes here' : 'no backward'}</div>
       </div>
     {/each}
   </div>
@@ -93,7 +93,7 @@
     <p class="recline" data-testid="tf-rec">Rule of thumb for a {SIZE_TEXT[size]} dataset that is {sim} to the pretraining images: freeze <b>{rec}</b> of 5 blocks{rec === 5 ? ' (feature extraction)' : rec === 0 ? ' (fine-tune everything)' : ''}.</p>
     <p class="verdict {verdict.cls}" data-testid="tf-verdict">{verdict.text}</p>
   </div>
-  <p class="widget-hint">Counts are for a torchvision ResNet-18 at 224×224 input, conv and linear layers only. The backward cost is a rough model: a block the gradient passes through costs about twice its forward cost, the first trained block about once. The rule of thumb is a starting point to test on a validation set, not a law.</p>
+  <p class="widget-hint">ResNet-18 at 224×224, conv and linear layers only. Backward cost is a rough model (see the text). The rule of thumb is a starting point to test, not a law.</p>
 </div>
 
 <style>
@@ -101,8 +101,8 @@
   .row2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.4rem 1rem; align-items: end; margin: 0.4rem 0; }
   .cls, .recq { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; }
   .clab { font-size: 0.85rem; font-weight: 600; margin-right: 0.2rem; }
-  .blocks { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.4rem; margin: 0.5rem 0; }
-  .blk { border: 2px solid var(--c-value); border-radius: 8px; padding: 0.35rem 0.45rem; background: var(--bg-elev); min-width: 0; font-size: 0.82rem; }
+  .blocks { display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); gap: 0.3rem; margin: 0.4rem 0; }
+  .blk { border: 2px solid var(--c-value); border-radius: 8px; padding: 0.25rem 0.35rem; background: var(--bg-elev); min-width: 0; font-size: 0.76rem; }
   .blk.frozen { border-style: dashed; border-color: var(--c-neutral); background: color-mix(in srgb, var(--c-neutral) 10%, var(--bg-elev)); }
   .bname { font-weight: 700; overflow-wrap: anywhere; }
   .bstate { font-size: 0.78rem; font-weight: 700; color: var(--c-value); }

@@ -82,7 +82,8 @@ test('P5.10: the results chart switches size and lists every setting', async ({ 
   await page.goto(URL);
   const w = page.locator('[data-testid="trc-root"]');
   await ready(w);
-  await expect(t(w, 'trc-table').locator('tbody tr')).toHaveCount(7);
+  await expect(w.locator('[data-testid^="trc-val-"]')).toHaveCount(7);
+  await expect(t(w, 'trc-val-feature')).toHaveText('73.2 ± 1.2%');
   await expect(w).toHaveAttribute('data-per', '50');
   await t(w, 'trc-per-10').click();
   await expect(w).toHaveAttribute('data-per', '10');
