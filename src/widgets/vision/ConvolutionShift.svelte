@@ -1,6 +1,6 @@
 <script lang="ts">
   // P5.2 equivariance widget: a small bright "L" on a 7x7 zero background and a fixed vertical-edge kernel. Move the L
-  // with the arrow buttons. The feature map follows it. The map has a solid 5x5 core (valid mode: the windows that fit
+  // with the arrow buttons. The feature map follows it. The map has a solid (N-2)x(N-2) core (valid mode: the windows that fit
   // inside the image) and a faded ring (windows that would hang over the edge: not computed in valid mode). Nonzero
   // responses in the ring are "lost", marked with a red dashed frame and a cross sign.
   import { shapeImage, shiftReport, SHIFT_START, SHIFT_MAX, SHIFT_N } from './convolutionFns';
@@ -43,7 +43,7 @@
   <div class="two">
     <div>
       <div class="cap">Image, {SHIFT_N}&times;{SHIFT_N}. L at row {r}, column {c}.</div>
-      <div class="g" style={`grid-template-columns: repeat(${SHIFT_N}, ${cell}px);`} role="img" aria-label={`Image with a bright L whose top-left corner is at row ${r}, column ${c}.`}>
+      <div class="g" style={`grid-template-columns: repeat(${SHIFT_N}, ${cell}px);`} role="group" aria-label={`Image with a bright L whose top-left corner is at row ${r}, column ${c}.`}>
         {#each img as row, i (i)}
           {#each row as v, j (j)}<span class="px" class:on={v > 0} style={`width:${cell}px;height:${cell}px;`}>{v > 0 ? v : ''}</span>{/each}
         {/each}
@@ -51,7 +51,7 @@
     </div>
     <div>
       <div class="cap">Feature map: solid {SHIFT_N - 2}&times;{SHIFT_N - 2} core, faded ring around it.</div>
-      <div class="g" style={`grid-template-columns: repeat(${SHIFT_N + 2}, ${cell}px);`} role="img" data-testid="cs-map"
+      <div class="g" style={`grid-template-columns: repeat(${SHIFT_N + 2}, ${cell}px);`} role="group" data-testid="cs-map"
         aria-label={`Feature map. ${status}`}>
         {#each rep.full as row, i (i)}
           {#each row as v, j (j)}

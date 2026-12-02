@@ -30,7 +30,7 @@
   </div>
 
   <div class="cap">Image (blue frame: the 3&times;3 block of pixels that sits under this kernel entry, one pixel per output position)</div>
-  <div class="img" style={`width:${5 * cellPx}px;height:${5 * cellPx}px;`} role="img" aria-label={`Image with a 3 by 3 block starting at row ${a}, column ${c}.`}>
+  <div class="img" style={`width:${5 * cellPx}px;height:${5 * cellPx}px;`} role="group" aria-label={`Image with a 3 by 3 block starting at row ${a}, column ${c}.`}>
     {#each x as row, i (i)}
       {#each row as v, j (j)}<span class="pix" style={`width:${cellPx}px;height:${cellPx}px;`}>{v}</span>{/each}
     {/each}
@@ -41,7 +41,7 @@
   <div class="tgrid" data-testid="kg-terms" role="group" aria-label="Terms of the sum">
     {#each terms as row, i (i)}
       {#each row as t, j (j)}
-        <span class="term" aria-label={`${G[i][j]} times ${x[i + a][j + c]} is ${t}`}><i><span class="g">{fmt(G[i][j])}</span>&times;<span class="v">{x[i + a][j + c]}</span></i><b>{fmt(t)}</b></span>
+        <span class="term" title={`${G[i][j]} times ${x[i + a][j + c]} is ${t}`}><i><span class="g">{fmt(G[i][j])}</span>&times;<span class="v">{x[i + a][j + c]}</span></i><b>{fmt(t)}</b></span>
       {/each}
     {/each}
   </div>

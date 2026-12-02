@@ -41,13 +41,21 @@
   };
 
   function setKernel(a: number, c: number, e: Event) {
-    const raw = (e.currentTarget as HTMLInputElement).value;
-    const v = parseFloat(raw);
-    if (Number.isFinite(v)) kernels[k][a][c] = clamp(v, -9, 9);
+    const el = e.currentTarget as HTMLInputElement;
+    const v = parseFloat(el.value);
+    if (Number.isFinite(v)) {
+      const cv = clamp(v, -9, 9);
+      kernels[k][a][c] = cv;
+      if (cv !== v) el.value = String(cv);
+    }
   }
   function setBias(e: Event) {
-    const v = parseFloat((e.currentTarget as HTMLInputElement).value);
-    if (Number.isFinite(v)) bias = clamp(v, -9, 9);
+    const el = e.currentTarget as HTMLInputElement;
+    const v = parseFloat(el.value);
+    if (Number.isFinite(v)) {
+      bias = clamp(v, -9, 9);
+      if (bias !== v) el.value = String(bias);
+    }
   }
   function preset(id: string) {
     const p = KERNELS[k].find((q) => q.id === id);
@@ -82,14 +90,14 @@
     {/each}
   </div>
   <div class="widget-row" role="group" aria-label="Kernel size and mode">
-    <button type="button" class="btn btn-small" class:active={k === 3} aria-pressed={k === 3} data-testid="cv-k3" onclick={() => (k = 3)}>Kernel 3&times;3</button>
-    <button type="button" class="btn btn-small" class:active={k === 2} aria-pressed={k === 2} data-testid="cv-k2" onclick={() => (k = 2)}>Kernel 2&times;2</button>
+    <button type="button" class="btn btn-small" class:active={k === 3} aria-pressed={k === 3} data-testid="cv-k3" onclick={() => { k = 3; pos = 0; }}>Kernel 3&times;3</button>
+    <button type="button" class="btn btn-small" class:active={k === 2} aria-pressed={k === 2} data-testid="cv-k2" onclick={() => { k = 2; pos = 0; }}>Kernel 2&times;2</button>
     <button type="button" class="btn btn-small" class:active={!flipped} aria-pressed={!flipped} data-testid="cv-xcorr" onclick={() => (flipped = false)}>No flip (as in PyTorch)</button>
     <button type="button" class="btn btn-small" class:active={flipped} aria-pressed={flipped} data-testid="cv-conv" onclick={() => (flipped = true)}>Flip the kernel</button>
   </div>
 
   <div class="cap">Image, {N}&times;{N}, values 0 to 9 (dark to bright). The blue frame is the window at the selected position.</div>
-  <div class="img" style={`width:${N * cellPx}px; height:${N * cellPx}px;`} role="img"
+  <div class="img" style={`width:${N * cellPx}px; height:${N * cellPx}px;`} role="group"
     aria-label={`Image of ${N} by ${N} pixels. Window of ${k} by ${k} pixels with top-left corner at row ${si}, column ${sj}.`}>
     {#each img as r, i (i)}
       {#each r as v, j (j)}<span class="pix" style={pixStyle(v)} data-testid={`cv-pix-${i}-${j}`}>{v}</span>{/each}
@@ -114,7 +122,7 @@
       <div class="kgrid" style={`grid-template-columns: repeat(${k}, 3.4rem);`} data-testid="cv-prods" role="group" aria-label="Products of window and kernel">
         {#each prods as r, a (a)}
           {#each r as p, c (c)}
-            <span class="prod" aria-label={`${img[si + a][sj + c]} times ${eff[a][c]} is ${p}`}><i>{img[si + a][sj + c]}&times;{fmt(eff[a][c])}</i><b>{fmt(p)}</b></span>
+            <span class="prod" title={`${img[si + a][sj + c]} times ${eff[a][c]} is ${p}`}><i>{img[si + a][sj + c]}&times;{fmt(eff[a][c])}</i><b>{fmt(p)}</b></span>
           {/each}
         {/each}
       </div>
