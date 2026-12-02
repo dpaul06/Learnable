@@ -193,7 +193,7 @@
           <text x={BW / 2} y="15" class="nlabel" text-anchor="middle">#{i + 1} {n.label}</text>
           <text x={BW / 2} y="33" class="nvalue" text-anchor="middle" data-testid={`ag-val-${i + 1}`}>{fmNode(n.value)}</text>
           {#if gr !== null}
-            <text x={BW / 2} y="49" class="ngrad" class:muted={n.op === 'const'} text-anchor="middle" data-testid={`ag-grad-${i + 1}`}>∂={fmNode(gr)}{pendingMore ? '…' : ''}</text>
+            <text x={BW / 2} y="49" class="ngrad" text-anchor="middle" data-testid={`ag-grad-${i + 1}`}>∂={fmNode(gr)}{pendingMore ? '…' : ''}</text>
           {/if}
         </g>
       {/each}
@@ -247,7 +247,6 @@
   .nlabel { font-size: 11px; font-weight: 700; fill: var(--text); }
   .nvalue { font-size: 13px; font-weight: 700; fill: var(--c-value); font-variant-numeric: tabular-nums; }
   .ngrad { font-size: 11px; font-weight: 700; fill: var(--c-grad); font-variant-numeric: tabular-nums; }
-  .ngrad.muted { opacity: 0.6; }
   .explain { margin-top: 0.6rem; padding: 0.7rem 0.85rem; border-radius: var(--radius-sm); background: var(--bg-sunken); min-height: 6rem; }
   .explain-title { margin: 0 0 0.25rem; font-weight: 700; }
   .explain-text { margin: 0 0 0.2rem; font-family: var(--font-mono); font-size: 0.82rem; line-height: 1.55; overflow-wrap: anywhere; }
