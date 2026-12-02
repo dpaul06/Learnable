@@ -1,0 +1,519 @@
+---
+id: P4.15
+title: Batch size and training dynamics
+description: The batch size sets how noisy each step is, how many steps an epoch has, and how much memory a step needs. See how the learning rate must move with it, where larger batches stop paying off, what is and is not known about generalization, and how gradient accumulation fakes a bigger batch.
+minutes: 40
+difficulty: 2
+prerequisites: [P1.F4, P4.8, P4.13, P2.7]
+whyItMatters:
+  summary: "Every training loop has a batch size, and it is tied to the learning rate: change one and the other usually has to move too. Knowing what a bigger batch buys, and where it stops paying, is how you choose settings for a laptop and for a thousand GPUs."
+  uses:
+    - text: "Large models are trained with very large batches split across many devices, and the learning rate is raised with the batch size."
+      lesson: P10.B6
+    - text: "Activations are stored for every example in the batch, so the batch size is a main part of the memory a training step needs."
+      lesson: P10.B4
+    - text: "Large batches are usually combined with a warmup period, and the schedule is counted in optimizer steps."
+      lesson: P4.14
+    - text: "Batch size and learning rate are the first settings to search over when a model trains badly."
+      lesson: P4.23
+objectives:
+  - Say what changes when the batch size changes
+  - Use the linear scaling rule for plain SGD and the square-root guess for Adam-style optimizers, and say where they stop working
+  - Explain the critical batch size and why larger batches give diminishing returns
+  - State the large-batch generalization debate carefully, with what each side found
+  - Write gradient accumulation correctly, and say what it cannot reproduce
+summary:
+  - "The batch size $B$ changes four things: the number of steps per epoch ($N/B$), the noise in each step (about $1/\\sqrt{B}$), the time per step, and the memory (the activations grow with $B$)."
+  - "Compare batch sizes at the same number of examples seen, not the same number of steps. With one fixed learning rate, a large batch has few steps and falls behind."
+  - "Linear scaling rule: multiply $B$ by $k$ and multiply the learning rate by $k$ (for plain SGD), usually with a warmup. It works while the weights barely move between $k$ small steps, so it fails when the scaled rate gets large."
+  - "For Adam-style optimizers a common starting guess is $\\sqrt{k}$ instead of $k$. Both are rules of thumb: retune the learning rate when you change $B$."
+  - "Below a critical batch size, doubling $B$ nearly halves the steps needed. Above it, the steps barely fall and the extra examples are wasted. The gradient noise scale gives a rough estimate of where it lies."
+  - "Whether small batches generalize better is debated. Early large-batch results were worse, and later work with tuned learning rates found no such gap in many settings."
+  - "Gradient accumulation adds the gradients of $m$ micro-batches, each loss divided by $m$, before one optimizer step. It matches the big batch up to rounding, saves memory and not time, and cannot copy batch normalization."
+reviewed: 2026-12-02
+---
+import BatchSizeCurves from '../../../../widgets/neural-networks/BatchSizeCurves.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+Every training loop in this course has a number in it that we have passed over: the batch size. P2.7 wrote `batch_size=64` and moved on. P1.F4 showed what it does to a single gradient. This lesson asks what it does to the whole of training.
+
+**A two-sentence recap of P1.F4.** A mini-batch gradient is an unbiased estimate of the full gradient: its average over all possible batches is the full gradient, and its noise shrinks like $\sigma/\sqrt{B}$ when the examples are drawn independently. A step costs about $B$ gradient computations, so noise falls with $\sqrt{B}$ while cost grows with $B$.
+
+## What changes when you change $B$
+
+Take $N = 256$ training examples and a budget of 20 epochs, which is $5120$ examples seen. Only the batch size moves:
+
+| Batch size $B$ | Steps per epoch | Steps in 20 epochs |
+|---|---|---|
+| 1 | 256 | 5120 |
+| 8 | 32 | 640 |
+| 64 | 4 | 80 |
+| 256 (all) | 1 | 20 |
+
+The same data and the same number of examples seen, but a very different number of updates. Four things change together:
+
+- **Steps per epoch**, $N/B$. A larger batch gives fewer updates for the same pass through the data.
+- **Noise per step**, about $1/\sqrt{B}$ (P1.F4). A larger batch gives a cleaner step.
+- **Time per step.** A GPU works on many examples at once, so a step on 64 examples often takes less than 64 times as long as a step on one example, until the hardware is full. After that the time grows roughly in proportion to $B$. The turning point depends on the model and the machine, so measure it rather than assume it.
+- **Memory.** Backpropagation (P4.8) stores the activations of every example in the batch, and the shapes are $B\times\dots$ throughout (P4.5). So activation memory grows in proportion to $B$. The weights, their gradients and the optimizer state do not depend on $B$ (P4.13, P10.B4). A batch that does not fit simply cannot be used, which is the reason for gradient accumulation later in this lesson.
+
+None of these is "good" or "bad" alone. The question is what you get for the price, and the answer depends on the learning rate.
+
+## The batch-size slider
+
+The widget below trains the same tiny model for every setting: logistic regression (P3.A7) on 256 made-up two-dimensional points from two overlapping blobs, started from the same weights, with plain SGD (P1.F4) and the data shuffled every epoch. The budget is always 20 epochs. The solid blue line is the loss on **all 256 points** after each step. The faint line is the loss on the step's **own batch**, which is the noisy thing a training log prints.
+
+<Figure caption="Batch size against training loss for logistic regression on 256 made-up points, 20 epochs. Move the batch-size slider (1 to 256, which is the whole data set) and the learning-rate slider. Switch the horizontal axis between examples seen and steps. Tick the box to scale η with B. Press Pin this curve to keep a curve, then change a setting and compare. Both axes are logarithmic.">
+  <BatchSizeCurves client:visible />
+</Figure>
+
+Things to try. Each value was checked against a NumPy run of the same model:
+
+- **The default** ($B = 8$, $\eta = 0.03$): 32 steps per epoch, 640 steps, final loss $0.443$. That equals the lowest possible loss of this model, $0.443$ to three digits. The loss gets within $0.05$ of it after 184 steps (1472 examples).
+- **The same $\eta$, a bigger batch.** At $B = 64$ the final loss is $0.841$, and at $B = 256$ it is $1.725$. The curve is the same shape, only slower, because 20 steps of $\eta = 0.03$ simply do not go far. Pin $B = 8$ and compare, on the examples axis and then on the steps axis.
+- **A smaller batch.** At $B = 1$ and $\eta = 0.03$ the loss gets within $0.05$ of the lowest after only 201 steps, which is 201 examples. With the same $\eta$, a small batch takes a step after every example, so it makes progress sooner. The faint line shows the price: the loss on a single example reaches about 10 on one step, far above the average.
+- **Scale $\eta$ with $B$.** Tick the box. Now $\eta = \eta_0 B/8$, so $B = 64$ uses $0.24$ and $B = 256$ uses $0.96$. Every batch size from 1 to 256 ends at $0.443$. On the **examples** axis the curves nearly coincide. On the **steps** axis the large batch is far ahead: $B = 256$ gets within $0.05$ in 6 steps, $B = 64$ in 23, $B = 8$ in 184, and $B = 1$ in 1470.
+- **Push it too far.** Keep the box ticked and raise $\eta_0$ to $0.3$. $B = 64$ (so $\eta = 2.4$) still ends at $0.447$, but $B = 256$ ($\eta = 9.6$) ends at $0.763$ and the status line says that the loss rose above its starting value. With $\eta_0 = 1$, $B = 64$ ends at $1.547$. The rule has limits, and the next section says why.
+
+## Matching the learning rate to the batch size
+
+Compare two ways to use 4 batches of 64 examples. Take **four small steps** of rate $\eta$, one on each batch. Or take **one big step** on all 256 examples with rate $4\eta$. If the weights did not move between the four small steps, every small step would use the same gradient $\mathbf{g}$, and the four steps would add up to $4\eta\,\mathbf{g}$. The big step uses the average gradient of all 256, which is the average of the four batch gradients, and moves by $4\eta$ times that. The two agree.
+
+That is the **linear scaling rule**: when you multiply the batch size by $k$, multiply the learning rate by $k$. Goyal and others (2017) used it to train ResNet-50 on ImageNet with batches of up to 8,192 images. They reported no loss in accuracy against small-batch training, and they added a **warmup**: the learning rate starts small and rises over the early part of training, because early in training the weights change fast, which is when the "weights barely move" assumption is least likely to hold (P4.14).
+
+The argument also says when the rule fails. It needs the gradient to stay about the same over the $k$ small steps. The cell below measures it on the widget's model: from the same start, four steps of 64 examples against one step of 256 with $4\eta$, and the size of the gap relative to the big step.
+
+<CodeRunner client:visible title="Try it: four small steps against one big step" code={`
+import numpy as np
+
+rng = np.random.default_rng(0)
+N = 256
+y = (rng.random(N) < 0.5).astype(float)
+centre = np.where(y[:, None] == 1, [1.5, 1.2], [-1.5, -1.2])
+X = np.column_stack([centre + 2.0 * rng.standard_normal((N, 2)), np.ones(N)])
+
+def grad(w, idx):
+    p = 1 / (1 + np.exp(-(X[idx] @ w)))
+    return X[idx].T @ (p - y[idx]) / len(idx)
+
+w0 = np.array([-2.0, 2.0, 0.0])
+
+# Four small steps (64 examples each, rate eta) against one big step
+# (all 256 examples, rate 4 * eta), from the same start.
+print("   eta  gap / length of the big step")
+for eta in [0.001, 0.01, 0.1, 1.0]:
+    w = w0.copy()
+    for k in range(4):
+        w = w - eta * grad(w, np.arange(k * 64, (k + 1) * 64))
+    big = w0 - 4 * eta * grad(w0, np.arange(N))
+    gap = np.linalg.norm(w - big) / np.linalg.norm(big - w0)
+    print(f"{eta:6.3f}   {gap:.4f}")
+`} />
+
+Running the code gives this (on the machine used for this lesson):
+
+```text
+   eta  gap / length of the big step
+ 0.001   0.0004
+ 0.010   0.0041
+ 0.100   0.0454
+ 1.000   0.5444
+```
+
+For small rates the two agree to a fraction of a percent. At $\eta = 1$ the four small steps end about half a step-length away from the big step, because the weights moved a long way between them. So the rule is an approximation that is good while the scaled rate stays small enough, and it cannot hold for ever: the widget showed it breaking at $\eta = 9.6$.
+
+**More limits.**
+
+- McCandlish and others (2018) searched for the best constant learning rate at each batch size. For plain SGD or momentum, the best rate rose roughly linearly with $B$ at first and then levelled off. Beyond that point a bigger batch no longer allows a bigger rate.
+- For Adam and RMSProp they found the best rate growing like $B^{\alpha}$, with $\alpha$ between $0.5$ and $1.0$ depending on the task, and then also levelling off.
+- A **square-root rule** (multiply $\eta$ by $\sqrt{k}$ for a batch $k$ times larger) was derived for Adam and RMSProp by Malladi and others (2022). Adam divides each step by a running size of the gradients (P4.13), so its steps do not add up the way plain SGD's do, and the argument above does not carry over directly. So for Adam-style optimizers, $\sqrt{k}$ is a common first guess and $k$ is the other end of the range seen in experiments.
+
+Treat both rules as a first guess to test, not a law. The reliable practice is to change $B$, start from the rule's learning rate, and check a few rates around it (P4.23).
+
+**Sum or mean?** P4.6 showed two examples with errors $-1$ and $0.5$. The mean loss gave a gradient of $-1.5$ and the sum gave $-3$. With a sum over a batch of $B$ examples the gradient is $B$ times the mean's, so a summed loss with rate $\eta$ is the same step as a mean loss with rate $B\eta$. The linear rule says the good rate for a **mean** loss grows in proportion to $B$, so for a **summed** loss it says to leave $\eta$ alone. It is the same rule in different units, and it is why P4.6 said that the best learning rate shifts with the batch size.
+
+## Where a bigger batch stops paying: the critical batch size
+
+If the learning rate is scaled well, a $k$ times larger batch needs about $k$ times fewer steps. The widget showed it: 1470 steps at $B = 1$, 184 at $B = 8$, 23 at $B = 64$, 6 at $B = 256$. The total number of examples was almost the same each time, about 1500. So a larger batch used the hardware's parallelism (several examples per step) for free. This cannot continue for ever. Once a batch is big enough that its gradient is already close to the full gradient, more examples in the batch change the step very little.
+
+McCandlish and others (2018) gave a simple model for this. Let $S_{\min}$ be the fewest steps needed to reach some loss (with an enormous batch) and $E_{\min}$ the fewest examples (with tiny batches). With batch size $B$, in the model the steps needed are
+
+$$
+\begin{aligned}
+S &= S_{\min}\left(1 + \frac{B_{\text{crit}}}{B}\right),\\
+E &= B\,S,
+\end{aligned}
+$$
+
+where $B_{\text{crit}} = E_{\min}/S_{\min}$ is the **critical batch size**. This is a fit to their measurements, not an exact law. Made-up numbers show its shape, with $S_{\min} = 1000$ and $B_{\text{crit}} = 64$:
+
+| $B$ | Steps $S$ | Examples $E = BS$ |
+|---|---|---|
+| 8 | 9,000 | 72,000 |
+| 64 | 2,000 | 128,000 |
+| 512 | 1,125 | 576,000 |
+
+Going from $B = 8$ to $B = 64$ (eight times the batch) cuts the steps by $4.5$ times and costs $1.8$ times the examples. Going on from $64$ to $512$ cuts the steps by only $1.8$ times and costs $4.5$ times the examples. At $B = B_{\text{crit}}$ you use twice the minimum steps and twice the minimum examples. Below $B_{\text{crit}}$ extra batch size is nearly free speed. Above it, it mostly burns compute. That is why "just use the biggest batch that fits" is not the whole answer.
+
+<GoDeeper title="The gradient noise scale">
+
+How could you know $B_{\text{crit}}$ without trying many batch sizes? McCandlish and others proposed a statistic they call the **gradient noise scale**. Its simplest form is
+
+$$
+B_{\text{simple}} = \frac{\operatorname{tr}\Sigma}{\lVert\mathbf{G}\rVert^2},
+$$
+
+where $\mathbf{G}$ is the full gradient and $\Sigma$ is the covariance of the per-example gradients, so $\operatorname{tr}\Sigma$ is the sum of the variances of the gradient's entries. It compares how large the noise of one example is with how large the true gradient is. They found that it predicts the largest useful batch size to within about an order of magnitude on many tasks, and that it tends to **rise as the loss falls**, so the critical batch size grows during training.
+
+The cell measures it on the widget's model, along a run with $B = 8$ and $\eta = 0.03$.
+
+<CodeRunner client:visible title="Try it: the noise scale grows as training goes on" code={`
+import numpy as np
+
+rng = np.random.default_rng(0)
+N = 256
+y = (rng.random(N) < 0.5).astype(float)
+centre = np.where(y[:, None] == 1, [1.5, 1.2], [-1.5, -1.2])
+X = np.column_stack([centre + 2.0 * rng.standard_normal((N, 2)), np.ones(N)])
+
+def grad(w, idx):
+    p = 1 / (1 + np.exp(-(X[idx] @ w)))
+    return X[idx].T @ (p - y[idx]) / len(idx)
+
+def noise_scale(w):
+    p = 1 / (1 + np.exp(-(X @ w)))
+    G = X * (p - y)[:, None]                  # one gradient per example
+    g = G.mean(axis=0)                        # the full gradient
+    trace = G.var(axis=0, ddof=1).sum()       # sum of the variances
+    return trace / (g @ g)
+
+r = np.random.default_rng(1)
+w = np.array([-2.0, 2.0, 0.0])
+print("epochs  noise scale")
+for epoch in range(6):
+    if epoch in (0, 1, 2, 5):
+        print(f"{epoch:6d}  {noise_scale(w):10.1f}")
+    order = r.permutation(N)
+    for s in range(N // 8):                   # B = 8, eta = 0.03
+        w = w - 0.03 * grad(w, order[s * 8:(s + 1) * 8])
+`} />
+
+```text
+epochs  noise scale
+     0         2.7
+     1         3.7
+     2         5.7
+     5        25.1
+```
+
+At the start the noise scale is $2.7$, so a batch of about 3 already gives a gradient close to the full one. By epoch 5 it is $25.1$, because the full gradient has shrunk while the per-example gradients have not. Near the minimum the full gradient goes to zero and the statistic grows without limit, so it is only meaningful while the loss is still falling. This is a small convex model, so the numbers show the direction of the effect and not the size to expect in a real network. The paper also notes that the estimate depends on the learning rate being reasonable.
+
+</GoDeeper>
+
+## Does the batch size change what you learn? The generalization debate
+
+So far a bigger batch only changes **how fast** training goes. On the widget's model there is one lowest loss, and every setting that converges ends at it. A neural network's loss has many low regions, so the batch size could change **which** one training reaches, and a model that fits the training data equally well can do differently on new data (P3.A1). What is known?
+
+- **Keskar and others** (posted 2016, ICLR 2017) trained networks with large and small batches and reported that large batches ended with worse test accuracy. They found that large-batch solutions were in **sharp** minima, where the loss rises quickly when the weights move a little, and small-batch solutions in **flat** ones. They proposed that the noise of small batches is what steers training away from sharp minima.
+- **Goyal and others** (2017) found that on ImageNet much of the large-batch gap disappeared when the learning rate was scaled with the batch size and warmup was used, up to a batch of 8,192.
+- **Shallue and others** (posted 2018, JMLR 2019) trained many models and datasets over a wide range of batch sizes. They reported no evidence that larger batch sizes hurt test performance, and argued that conflicting reports come from differences in how the learning rate and other settings were tuned, and in the compute budget.
+
+So the claim "small batches generalize better" is an observation that held in some experiments with fixed settings, and it weakens when the learning rate is tuned for each batch size. It is not established as a rule, and it is not known to be absent either. The idea that noise acts as a regularizer is plausible and still being studied. P4.24 comes back to generalization puzzles. What you can rely on is practical: a fair comparison tunes $\eta$ for each batch size, and with a fixed $\eta$ a bigger batch is a different training run, not just a faster one.
+
+## The two ends: $B = 1$ and full batch
+
+- **$B = 1$** is pure stochastic gradient descent. It takes the most steps, uses the least memory, and has the noisiest steps: the faint line in the widget. It usually leaves parallel hardware underused, and layers that need statistics over a batch cannot work with a batch of one (P4.19).
+- **$B = N$** is full-batch gradient descent. It has no sampling noise, one step per epoch, and needs the activations of every example at once. At the same $\eta$ it falls far behind in the widget, because a step is a good one but there are so few of them.
+
+Almost all practical training sits in between, where the noise is small enough to use a large $\eta$ and the batch is small enough to fit and to give many steps.
+
+## Gradient accumulation: a bigger batch than memory allows
+
+Suppose you want a batch of 256 but only 64 examples fit in memory. P2.7 pointed out that if you forget `zero_grad`, gradients add up in `.grad`. Adding gradients on purpose is a trick called **gradient accumulation**, which lets you simulate a larger batch than fits in memory. The algorithm:
+
+1. Split the batch into $m$ **micro-batches** (here $m = 4$ micro-batches of 64).
+2. For each micro-batch, compute its loss, **divide it by $m$**, and call `backward()`. The gradient is added to `.grad`.
+3. After $m$ micro-batches, take **one** optimizer step and then zero the gradients.
+
+Why divide by $m$? Each micro-batch loss is a *mean* over its own 64 examples. The mean over all 256 is the average of the four micro-batch means: $\tfrac14(\text{mean}_1 + \dots + \text{mean}_4)$. Adding four gradients without dividing gives $4$ times the right answer, which is the same as multiplying the learning rate by $4$.
+
+The cell checks it in NumPy for the three-weight model: four micro-batches of 64 against one batch of 256, then the two mistakes that are easy to make.
+
+<CodeRunner client:visible title="Try it: accumulated gradients equal the big-batch gradient" code={`
+import numpy as np
+
+rng = np.random.default_rng(0)
+N, d = 256, 3
+X = rng.standard_normal((N, d))
+y = (rng.random(N) < 0.5).astype(float)
+w = np.array([0.5, -1.0, 0.2])
+
+def mean_grad(idx):
+    """Gradient of the mean loss over the examples in idx."""
+    p = 1 / (1 + np.exp(-(X[idx] @ w)))
+    return X[idx].T @ (p - y[idx]) / len(idx)
+
+big = mean_grad(np.arange(N))                  # one batch of 256
+
+# four micro-batches of 64: add up the gradients of (loss / 4)
+acc = np.zeros(d)
+for k in range(4):
+    acc += mean_grad(np.arange(k * 64, (k + 1) * 64)) / 4
+print("big batch:  ", np.round(big, 4))
+print("accumulated:", np.round(acc, 4))
+print(f"largest difference: {np.abs(big - acc).max():.1e}")
+
+# forgetting the division by 4
+raw = sum(mean_grad(np.arange(k * 64, (k + 1) * 64)) for k in range(4))
+print("without /4, too big by", round(raw[0] / big[0], 3), "times")
+
+# unequal pieces: 100 + 100 + 56 examples
+cuts = [0, 100, 200, 256]
+parts = [np.arange(a, b) for a, b in zip(cuts[:-1], cuts[1:])]
+naive = sum(mean_grad(p) for p in parts) / 3
+fair = sum(mean_grad(p) * len(p) / N for p in parts)
+print(f"equal weights: {np.abs(big - naive).max():.1e}")
+print(f"weighted by size: {np.abs(big - fair).max():.1e}")
+`} />
+
+```text
+big batch:   [ 0.1199 -0.2029  0.0219]
+accumulated: [ 0.1199 -0.2029  0.0219]
+largest difference: 8.3e-17
+without /4, too big by 4.0 times
+equal weights: 7.0e-03
+weighted by size: 5.6e-17
+```
+
+The accumulated gradient matches the big-batch gradient to rounding ($10^{-17}$ in 64-bit floats). Dividing by $m$ matters, and so does weighting when the pieces are unequal: if the last micro-batch is smaller, weight each piece's loss by its share of the examples, $n_k/N$, instead of $1/m$.
+
+The same thing in PyTorch. Two steps on batches of 128 are compared with the same 256 examples as eight micro-batches of 32, one step per four (run locally with PyTorch 2.9.1, no shuffling so that both see the examples in the same order):
+
+```python
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
+
+torch.manual_seed(0)
+x = torch.randn(256, 3)
+y = (torch.rand(256, 1) < 0.5).float()
+data = TensorDataset(x, y)
+loss_fn = nn.BCEWithLogitsLoss()
+
+def make():
+    torch.manual_seed(1)
+    return nn.Linear(3, 1)
+
+# plain loop: batches of 128, one step per batch
+plain = make()
+opt = torch.optim.SGD(plain.parameters(), lr=0.1)
+for xb, yb in DataLoader(data, batch_size=128, shuffle=False):
+    opt.zero_grad()
+    loss_fn(plain(xb), yb).backward()
+    opt.step()
+
+# accumulation: batches of 32, one step per 4 batches
+model = make()
+opt = torch.optim.SGD(model.parameters(), lr=0.1)
+m = 4                                       # micro-batches per step
+opt.zero_grad()
+for k, (xb, yb) in enumerate(DataLoader(data, batch_size=32, shuffle=False)):
+    loss = loss_fn(model(xb), yb) / m       # divide by the number of micro-batches
+    loss.backward()                         # adds to .grad
+    if (k + 1) % m == 0:
+        opt.step()
+        opt.zero_grad()
+
+diff = max((a - b).abs().max().item()
+           for a, b in zip(plain.parameters(), model.parameters()))
+print("two steps of 128 against 8 micro-batches of 32")
+print(f"largest weight difference: {diff:.1e}")
+```
+
+```text
+two steps of 128 against 8 micro-batches of 32
+largest weight difference: 1.5e-08
+```
+
+The $1.5\times10^{-8}$ is float32 rounding: the weights agree to the precision of the numbers.
+
+**What accumulation does not do.**
+
+- **It does not save time.** The same number of forward and backward passes happen. It trades speed for memory: one optimizer step now takes $m$ passes.
+- **It cannot copy layers that mix the examples of a batch.** Batch normalization (P4.19) computes its statistics over the examples it sees, so with micro-batches it uses the statistics of 64 examples, not of 256. The result is not the big-batch result, however carefully you divide.
+- **Count in optimizer steps.** A learning-rate schedule and warmup (P4.14) should advance once per optimizer step, not once per micro-batch, or the schedule runs $m$ times too fast. A logged loss is the divided value, so multiply by $m$ to read the batch mean.
+
+## The batch size and learning rate go together
+
+The pair $(B, \eta)$ is what matters, not $B$ alone. In practice:
+
+- **Compare at equal examples seen**, as the widget does, or at equal epochs. At equal steps a larger batch has seen more data.
+- **Pick a batch that fits and keeps the hardware busy, then tune $\eta$ for it.** If you change $B$ later, start from the scaling rule for your optimizer, add warmup if the jump is large, and check a few rates (P4.23).
+- **Powers of two are a habit.** Sizes such as 32, 64 and 128 are convenient for memory layouts and are what most code uses. A batch of 100 works the same way mathematically.
+- **A noisy loss curve is not a bug.** The loss on a single batch jumps around, especially for small $B$. Read the trend, or the loss on a fixed validation set (P4.22).
+
+## The recipe in one place
+
+<Depth>
+<Tab name="Intuition">
+
+Think of a survey. A small survey is cheap and a little off each time. A huge survey is expensive and very accurate, but once the answer is already accurate enough, asking more people changes little. Training takes many small surveys in a row and adjusts after each. A small batch means many cheap adjustments that are a bit shaky. A bigger batch means fewer, steadier adjustments, so each one can be bolder, which is the idea of the scaling rule. There is a size past which steadier no longer helps, because the shakiness is already small next to the true direction. That size is the critical batch size.
+
+</Tab>
+<Tab name="Math">
+
+Mini-batch step: $\boldsymbol{\theta}\leftarrow\boldsymbol{\theta}-\eta\,\hat{\mathbf{g}}_B$, with $\hat{\mathbf{g}}_B=\frac1B\sum_{i\in\text{batch}}\nabla L_i$. Steps per epoch: $N/B$.
+
+- **Linear scaling.** $k$ steps of rate $\eta$ with gradient $\mathbf{g}$ give $k\eta\,\mathbf{g}$; one step at batch $kB$ with rate $k\eta$ gives the same if the gradient is unchanged.
+- **Mean and sum.** $\eta_{\text{sum}}\sum_i\nabla L_i = B\,\eta_{\text{sum}}\,\hat{\mathbf{g}}_B$, so a sum with $\eta_{\text{sum}}$ is a mean with $B\eta_{\text{sum}}$.
+- **Critical batch size (a fitted model).** $S = S_{\min}(1+B_{\text{crit}}/B)$, $E = BS$, $B_{\text{crit}} = E_{\min}/S_{\min}$. Equivalently $\left(\tfrac{S}{S_{\min}}-1\right)\left(\tfrac{E}{E_{\min}}-1\right)=1$.
+- **Noise scale.** $B_{\text{simple}} = \operatorname{tr}\Sigma/\lVert\mathbf{G}\rVert^2$, and the expected squared error of a batch gradient is $\operatorname{tr}\Sigma/B$ for independent draws.
+- **Accumulation.** With micro-batches of sizes $n_1,\dots,n_m$ and $N=\sum n_k$: $\mathbf{g}=\sum_k\frac{n_k}{N}\,\mathbf{g}_k$, which is $\frac1m\sum_k\mathbf{g}_k$ when all $n_k$ are equal.
+
+</Tab>
+<Tab name="Code">
+
+A summed loss against a mean loss in PyTorch, with the learning rates tied by $B$ (run locally with PyTorch 2.9.1; $B=32$, so $\eta_{\text{mean}} = 32\,\eta_{\text{sum}}$):
+
+```python
+import torch
+from torch import nn
+
+torch.manual_seed(0)
+x = torch.randn(32, 3)
+y = (torch.rand(32, 1) < 0.5).float()
+
+def one_step(reduction, lr):
+    torch.manual_seed(1)
+    model = nn.Linear(3, 1)
+    opt = torch.optim.SGD(model.parameters(), lr=lr)
+    nn.BCEWithLogitsLoss(reduction=reduction)(model(x), y).backward()
+    grad = model.weight.grad.clone()
+    opt.step()
+    return grad, model.weight.detach().clone()
+
+g_mean, w_mean = one_step("mean", 0.032)      # lr = 0.001 * 32
+g_sum, w_sum = one_step("sum", 0.001)
+print("gradient ratio sum / mean:", (g_sum / g_mean).flatten())
+print("weights after one step differ by", (w_mean - w_sum).abs().max().item())
+```
+
+```text
+gradient ratio sum / mean: tensor([32., 32., 32.])
+weights after one step differ by 0.0
+```
+
+The batch size itself is set in the data loader (`DataLoader(data, batch_size=B)`), not in the optimizer (P2.7).
+
+</Tab>
+</Depth>
+
+## Try it in code
+
+The first cell is the widget's experiment in plain NumPy: logistic regression on 256 made-up points, 20 epochs, four batch sizes, once with the fixed rate $0.03$ and once with the rate scaled as $0.03\,B/8$. The data comes from NumPy's random numbers, so its numbers are not the widget's, but the pattern is the same.
+
+<CodeRunner client:visible title="Try it: batch size at matched examples seen" code={`
+import numpy as np
+
+# Made-up data: two overlapping blobs, N = 256 points, logistic regression.
+rng = np.random.default_rng(0)
+N = 256
+y = (rng.random(N) < 0.5).astype(float)
+centre = np.where(y[:, None] == 1, [1.5, 1.2], [-1.5, -1.2])
+X = np.column_stack([centre + 2.0 * rng.standard_normal((N, 2)), np.ones(N)])
+
+def loss(w, idx):
+    z = X[idx] @ w
+    return np.mean(np.logaddexp(0, z) - y[idx] * z)
+
+def grad(w, idx):
+    p = 1 / (1 + np.exp(-(X[idx] @ w)))
+    return X[idx].T @ (p - y[idx]) / len(idx)
+
+def train(B, eta, epochs=20, seed=1):
+    r = np.random.default_rng(seed)
+    w = np.array([-2.0, 2.0, 0.0])
+    for _ in range(epochs):
+        order = r.permutation(N)              # shuffle every epoch
+        for s in range(N // B):
+            w = w - eta * grad(w, order[s * B:(s + 1) * B])
+    return w
+
+everything = np.arange(N)
+print("20 epochs = 5120 examples seen")
+print("   B  steps  eta=0.03  scaled")
+for B in [1, 8, 64, 256]:
+    a = loss(train(B, 0.03), everything)
+    b = loss(train(B, 0.03 * B / 8), everything)
+    print(f"{B:4d} {20 * N // B:6d}    {a:.4f}  {b:.4f}")
+`} />
+
+```text
+20 epochs = 5120 examples seen
+   B  steps  eta=0.03  scaled
+   1   5120    0.3670  0.3642
+   8    640    0.3642  0.3642
+  64     80    0.6983  0.3642
+ 256     20    1.7954  0.3642
+```
+
+What to notice:
+
+- **With one fixed $\eta$**, the large batches are far behind after the same examples: $0.698$ at $B = 64$ and $1.795$ at $B = 256$, against $0.364$ at $B = 8$. $B = 1$ ends at $0.367$, a little above the others: with a constant $\eta$ it hovers in its noise ball (P1.F4).
+- **With the scaled $\eta$**, all four end at $0.3642$ to four digits. That is the linear rule on a smooth convex problem, the easiest case for it.
+
+<Misconception>
+“Doubling the batch size halves the training time.” It halves the number of steps only while the batch is well below the critical batch size and the learning rate is scaled. Beyond that the steps barely fall. The time per step also rises once the hardware is full, and the examples used can grow a lot (the table of the critical batch size above).
+</Misconception>
+
+<Misconception>
+“Small batches always generalize better, because their noise finds flat minima.” Some early experiments found large batches worse. Later work found that with the learning rate (and warmup) tuned for each batch size, the gap often shrinks or disappears. The honest summary is that it depends on the setting and the tuning, and it is still debated.
+</Misconception>
+
+<Misconception>
+“Gradient accumulation gives exactly the same result as a real large batch, for any model.” For a model whose loss is an average over independent examples, it matches to rounding. A layer that uses statistics of the whole batch, such as batch normalization, sees only the micro-batch, so the results differ. And without dividing by the number of micro-batches it is wrong by that factor.
+</Misconception>
+
+<Quiz questions={[
+  {
+    q: 'You train with plain SGD at batch size 64 and learning rate 0.1. You move to batch size 512 and use the linear scaling rule. What learning rate do you start with?',
+    options: ['0.8', '0.1', '0.28', '0.0125'],
+    answer: 0,
+    explain: 'The batch is 8 times larger, so the linear rule multiplies the rate by 8: $0.1\\times 8 = 0.8$. Keeping $0.1$ ignores the rule. The value $0.28$ is the square-root guess, $0.1\\sqrt{8}$, which is meant for Adam-style optimizers. The value $0.0125$ divides by 8, the wrong direction.',
+  },
+  {
+    q: 'A model is trained with a loss that is the SUM over the batch, not the mean. The batch size grows by a factor of 16 and the linear scaling rule is applied. What should happen to the learning rate of the summed loss?',
+    options: ['It stays the same', 'It is multiplied by 16', 'It is divided by 16', 'It is multiplied by 4'],
+    answer: 0,
+    explain: 'A summed loss with rate $\\eta$ is the same step as a mean loss with rate $B\\eta$. The rule says the mean-loss rate should grow in proportion to $B$, and $B\\eta_{\\text{sum}}$ already does, so $\\eta_{\\text{sum}}$ stays. Multiplying by 16 would count the scaling twice, and dividing by 16 or multiplying by 4 does not follow from either form of the rule.',
+  },
+  {
+    q: 'In a model of large-batch training, the critical batch size is 64. What is the main effect of raising the batch size from 64 to 1024?',
+    options: ['The steps fall only a little, while many more examples are used', 'The steps needed fall about 16 times, at no extra cost in the number of examples used', 'The number of examples needed falls about 16 times, because each step is more accurate', 'The final loss is always lower, because the gradient of each step is more accurate'],
+    answer: 0,
+    explain: 'Above the critical batch size the steps needed approach their minimum, so more examples in a batch buy little. With $S = S_{\\min}(1+64/B)$, going from 64 to 1024 cuts the steps from $2S_{\\min}$ to about $1.06\\,S_{\\min}$, while the examples grow about 8.5 times. A 16-fold cut in steps would need the regime below the critical size. Fewer examples is the opposite of what happens, and the model says nothing about a lower final loss.',
+  },
+  {
+    q: 'Gradient accumulation uses 8 micro-batches per optimizer step. Each micro-batch loss is a mean over its own examples. What must be done to the loss before backward() so that the step matches one big batch?',
+    options: ['Divide it by 8', 'Multiply it by 8', 'Nothing, the gradients average themselves', 'Divide it by the micro-batch size'],
+    answer: 0,
+    explain: 'Gradients are added in `.grad`, so eight means added up are eight times the mean over the big batch. Dividing each loss by 8 fixes it. Multiplying makes it 64 times too big. Nothing is done automatically, and dividing by the micro-batch size would be right only for a summed loss.',
+  },
+  {
+    q: 'Which statement about batch size and generalization is best supported by the studies in this lesson?',
+    options: ['It depends on tuning: some large-batch results were worse, and tuned ones often matched', 'Small batches always reach flatter minima, so they always generalize better than large ones', 'Large batches always generalize as well as small ones as long as the learning rate is scaled', 'Batch size has no effect on which solution training finds, only on how long it takes'],
+    answer: 0,
+    explain: 'Keskar and others reported a gap, while Goyal and others and Shallue and others found that tuning removed much or all of it, so the picture is mixed. The other three are absolute claims that the evidence does not support: the gap is not universal, scaling does not guarantee a match, and the batch size can change which solution is found.',
+  },
+]} />
+
+## Exercises
+
+1. A data set has $N = 51{,}200$ examples. How many steps are there in one epoch, and in 10 epochs, with $B = 256$? How many with $B = 32$? <Answer>$51{,}200/256 = 200$ steps per epoch, so $2000$ steps in 10 epochs. With $B = 32$ it is $1600$ steps per epoch and $16{,}000$ in 10 epochs. Both see $512{,}000$ examples.</Answer>
+2. SGD with $\eta = 0.05$ works well at $B = 128$. Using the linear rule, what is a starting $\eta$ at $B = 1024$? For Adam with $\eta = 0.05$ at $B = 128$, what is the square-root guess? <Answer>The batch is $k = 8$ times larger. Linear: $0.05\times8 = 0.4$. Square root: $0.05\times\sqrt{8}\approx0.141$. Both are first guesses to test.</Answer>
+3. You want an effective batch of 128 but only 16 examples fit. How many micro-batches per step, and what should each loss be divided by? What happens if you forget the division with plain SGD? <Answer>$128/16 = 8$ micro-batches, so divide each loss by $8$. Without it the gradient is $8$ times too big, which acts like a learning rate $8$ times larger.</Answer>
+4. In the critical-batch model with $S_{\min} = 500$ and $B_{\text{crit}} = 100$, find the steps and the examples for $B = 25$ and $B = 400$. <Answer>$S = 500(1+100/B)$. For $B = 25$: $S = 2500$ and $E = 62{,}500$. For $B = 400$: $S = 625$ and $E = 250{,}000$. The larger batch saves four times the steps and costs four times the examples.</Answer>
+5. You have 100 examples split into micro-batches of 40, 40 and 20. What weights multiply the three mean losses so that the sum equals the mean over all 100? <Answer>Each weight is the share of examples, $n_k/N$: $0.4$, $0.4$ and $0.2$. Using $1/3$ each would give the small piece too much influence.</Answer>
+6. A summed-loss run uses $B = 32$ and $\eta_{\text{sum}} = 0.001$. What mean-loss learning rate gives the same step? <Answer>The sum equals $32$ times the mean, so $0.001\times32 = 0.032$. The PyTorch block of this lesson confirms the gradient ratio of $32$.</Answer>
+
+**Next:** P4.14 covers learning-rate schedules and warmup, which are the other half of the batch-size and learning-rate pair. P4.19 explains batch normalization, the layer that accumulation cannot copy, and P10.B6 shows how very large batches are spread across many devices.
