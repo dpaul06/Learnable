@@ -141,7 +141,7 @@
   </div>
   <p class="widget-hint">{mode === 'move' ? 'Move' : 'Resize (right and bottom edges)'} box {sel}: drag it, drag a corner dot, or use the arrows (on the keyboard, Shift makes steps of 5; the keys A and B pick the box). The x axis points right and the y axis points down.</p>
 
-  <ul class="calc" role="status" data-testid="iou-readout">
+  <ul class="calc" role="status" aria-live={drag ? 'off' : 'polite'} data-testid="iou-readout">
     <li><span class="ca">A</span> = {fmt(A)}, area = {A[2] - A[0]} × {A[3] - A[1]} = <b>{P.areaA}</b></li>
     <li><span class="cb">B</span> = {fmt(B)}, area = {B[2] - B[0]} × {B[3] - B[1]} = <b>{P.areaB}</b></li>
     {#if P.hasOverlap}
@@ -160,7 +160,6 @@
   .frame { fill: var(--bg-elev); stroke: var(--c-axis); stroke-width: 0.5; }
   .gl { stroke: var(--c-grid); stroke-width: 0.35; }
   .tk { font-size: 4px; fill: var(--text-muted); }
-  .axl { font-size: 4.2px; fill: var(--text-muted); font-style: italic; }
   .bx { stroke-width: 1; touch-action: none; cursor: grab; }
   .bx.sel { stroke-width: 1.6; }
   .ba { fill: color-mix(in srgb, var(--c-value) 14%, transparent); stroke: var(--c-value); }
