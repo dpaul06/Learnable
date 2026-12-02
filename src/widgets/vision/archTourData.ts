@@ -61,7 +61,7 @@ export const ARCHS: Arch[] = [
   {
     id: 'resnet', name: 'ResNet-50', short: 'ResNet', year: 2015,
     authors: 'He, Zhang, Ren, Sun', title: 'Deep Residual Learning for Image Recognition', venue: 'arXiv 2015, CVPR 2016',
-    idea: 'Each block adds its input to its output, y = x + F(x), so very deep networks train. Deeper versions use 1×1, 3×3, 1×1 bottleneck blocks.',
+    idea: 'Each block adds its input to its output, y = x + F(x), so very deep networks train without the training error getting worse. Deeper versions use 1×1, 3×3, 1×1 bottleneck blocks.',
     params: 25557032, paramsSource: 'the torchvision version',
     blockTitle: 'One bottleneck block (first stage)', blockNote: 'Each convolution is followed by batch normalization. ResNet-50 has 3, 4, 6, 3 such blocks in its four stages.',
     segs: [r('input x', 'in', '256×56×56'), r('conv 1×1, 64', 'conv', '64×56×56'), r('conv 3×3, 64', 'conv', '64×56×56'), r('conv 1×1, 256', 'conv', '256×56×56'), r('add, then ReLU', 'op', '256×56×56')],
@@ -111,7 +111,7 @@ export const fmtInt = (n: number): string => n.toString().replace(/\B(?=(\d{3})+
 export const LOG_MIN = 4;
 export const LOG_MAX = Math.log10(3e8);
 export const logFrac = (n: number): number => Math.min(1, Math.max(0, (Math.log10(n) - LOG_MIN) / (LOG_MAX - LOG_MIN)));
-export const LOG_TICKS = [1e6, 1e7, 1e8].map((v) => ({ v, label: v === 1e6 ? '1M' : v === 1e7 ? '10M' : '100M' }));
+export const LOG_TICKS = [1e4, 1e5, 1e6, 1e7, 1e8].map((v) => ({ v, label: v === 1e4 ? '10K' : v === 1e5 ? '100K' : v === 1e6 ? '1M' : v === 1e7 ? '10M' : '100M' }));
 
 // ---- block diagram layout (pure, unit-tested) -------------------------------------------------------------------------
 export interface Box { x: number; y: number; w: number; h: number; label: string; shape?: string; tone: Tone }

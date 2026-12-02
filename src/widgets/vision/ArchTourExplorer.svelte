@@ -36,14 +36,15 @@
     {/each}
   </div>
 
-  <div class="widget-row views">
+  <div class="widget-row views" role="group" aria-label="View">
     <button type="button" class="btn btn-small" class:active={view === 'block'} aria-pressed={view === 'block'} data-testid="tour-view-block" onclick={() => (view = 'block')}>Block diagram</button>
     <button type="button" class="btn btn-small" class:active={view === 'compare'} aria-pressed={view === 'compare'} data-testid="tour-view-compare" onclick={() => (view = 'compare')}>Compare sizes</button>
     <button type="button" class="btn btn-small" data-testid="tour-prev" onclick={() => go(idx - 1)}>Previous</button>
     <button type="button" class="btn btn-small" data-testid="tour-next" onclick={() => go(idx + 1)}>Next</button>
   </div>
 
-  <div class="info" aria-live="polite">
+  <p class="sr" aria-live="polite" data-testid="tour-live">{a.name}, {a.year}: {fmtInt(a.params)} parameters</p>
+  <div class="info">
     <h4 class="ttl" data-testid="tour-title">{a.name}, {a.year}</h4>
     <p class="paper" data-testid="tour-paper">{a.authors}. <i>{a.title}</i>. {a.venue}.</p>
     <p class="idea" data-testid="tour-idea"><b>Key idea.</b> {a.idea}</p>
@@ -95,6 +96,7 @@
 </div>
 
 <style>
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; margin: 0; }
   .tl { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
   .tlb { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 48px; padding: 4px 4px; line-height: 1.15; }
   .tlb .nm { font-weight: 600; font-size: 0.82rem; overflow-wrap: anywhere; text-align: center; }
@@ -120,7 +122,7 @@
   .ln { stroke: var(--c-axis); stroke-width: 1.5; fill: none; }
   .ln.skip { stroke-dasharray: 4 3; }
   .ah { fill: var(--c-axis); }
-  .axis { position: relative; height: 1.1rem; margin: 0 calc(4px + 4.1rem) 0 calc(4px + 5.9rem); font-size: 0.7rem; color: var(--text-muted); }
+  .axis { position: relative; height: 1.1rem; margin: 0 calc(4px + 4.1rem) 0 calc(4px + 5.9rem); font-size: 0.6rem; letter-spacing: -0.02em; color: var(--text-muted); }
   .axis span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
   .crow { display: grid; grid-template-columns: 5.4rem 1fr 3.6rem; align-items: center; gap: 0.5rem; width: 100%; min-height: 44px; padding: 2px 4px; margin: 1px 0; border: 1.5px solid transparent; border-radius: 8px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
   .crow.sel { border-color: var(--accent); background: var(--accent-soft); }
