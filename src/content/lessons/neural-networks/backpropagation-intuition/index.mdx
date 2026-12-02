@@ -1,0 +1,331 @@
+---
+id: P4.7
+title: "Backpropagation: intuition"
+description: A network makes one mistake and has millions of weights. Learn how the blame for the loss can be handed back to every weight in a single backward sweep, and why that beats nudging each weight and re-running the network.
+minutes: 25
+difficulty: 2
+prerequisites: [P1.C3, P1.F3, P4.3, P4.6]
+whyItMatters:
+  summary: "Training a network means changing every weight a little in the direction that lowers the loss. Backpropagation is how the network finds out, for every weight at once, how much that weight matters and in which direction."
+  uses:
+    - text: "Every gradient-descent step on a network needs the gradient for each weight; backpropagation supplies all of them, and optimizers such as Adam then decide how to use them."
+      lesson: P4.13
+    - text: "PyTorch's loss.backward() runs this backward sweep on whatever computation you wrote."
+      lesson: P2.6
+    - text: "Vanishing and exploding gradients are the blame being multiplied smaller or larger on its way back through many layers."
+      lesson: P4.16
+objectives:
+  - Explain the credit-assignment problem and why nudging each weight and re-running the network is too slow
+  - Use "rates multiply along a path" on a short chain, and read a gradient as the blame of a weight
+  - Describe the forward and backward passes on a computation graph, with the local rules for add, multiply and a nonlinearity and the rule that blames add
+  - Say what backpropagation produces, what it costs, and what is done with the result
+summary:
+  - "A network has one loss number and many weights. The **credit-assignment problem** is to find how much each weight is responsible for the loss. The answer for one weight is its **gradient** $\\partial L/\\partial w$: how much $L$ changes per unit nudge of $w$. Its sign gives the direction, its size the sensitivity."
+  - "The slow way is to nudge each weight and re-run the network: one extra forward pass per weight. A million weights means a million extra passes for a single training step."
+  - "Along a chain of steps, the rates multiply. For $a=3x$ and $L=a^2$ at $x=2$: $\\mathrm{d}L/\\mathrm{d}x=3\\times12=36$."
+  - "Backpropagation runs the network forward and stores the values, then sweeps backward from the loss. Each node multiplies the blame arriving from above by its own local rate. Add copies the blame, multiply swaps (each input gets the blame times the other input), a nonlinearity scales it by its slope. If a value is used twice, its blames add."
+  - "One backward sweep gives every gradient, and typically costs a small multiple of one forward pass, whatever the number of weights. This is reverse-mode automatic differentiation: one output (the loss), many inputs (the weights)."
+  - "Backpropagation only computes gradients. The learning is the update step that uses them (gradient descent, P1.F3; better optimizers, P4.13)."
+  - "A weight's blame depends on its input and on everything between it and the loss, not on how large the weight is."
+reviewed: 2026-12-02
+---
+import BackpropBlame from '../../../../widgets/neural-networks/BackpropBlame.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+A network has just made a wrong prediction. The loss is one number. Inside the network are thousands, or millions, of weights, and training has to change them so that the next loss is smaller. But **which weights are to blame for this mistake, and by how much?**
+
+This is the **credit-assignment problem** (or blame-assignment problem). A weight near the input and a weight near the output both affect the result, through different routes, and nobody told the network which one did the damage. **Backpropagation** answers the question for every weight at once, by sending the blame backward from the loss through the network in a single sweep.
+
+This lesson builds the picture with small numbers. P4.8 then follows every number through a complete example, and P4.9 turns the rules into code.
+
+## A network small enough to see
+
+Two inputs, two hidden units and one output, written as formulas (a hidden unit adds up its weighted inputs, then squashes the sum with the sigmoid $\sigma$; P4.3 and P4.4 introduce these units in full):
+
+$$
+\begin{aligned}
+z_1 &= w_{11}x_1 + w_{12}x_2, & h_1 &= \sigma(z_1) \\
+z_2 &= w_{21}x_1 + w_{22}x_2, & h_2 &= \sigma(z_2) \\
+\hat{y} &= v_1 h_1 + v_2 h_2, & L &= (\hat{y} - y)^2
+\end{aligned}
+$$
+
+Here $w_{jk}$ is the weight from input $k$ into hidden unit $j$, and $v_j$ is the weight from hidden unit $j$ to the output. We leave out biases to keep the picture small (a bias is a weight whose input is always 1). That makes **6 weights**. Take the input $(x_1, x_2) = (1, 2)$, the target $y = 1$, and the weights $w_{11} = 0.5$, $w_{12} = -0.3$, $w_{21} = 0.8$, $w_{22} = 0.2$, $v_1 = 1$, $v_2 = -1.5$.
+
+Going forward: $z_1 = -0.1$, $h_1 = 0.475$, $z_2 = 1.2$, $h_2 = 0.769$, so $\hat{y} = -0.678$ and the loss is $L = 2.81$. The prediction is far from the target $1$. Which of the 6 weights should change, in which direction, and how much?
+
+## What "blame" means: the gradient
+
+The answer for one weight is its **gradient** $\partial L/\partial w$ (P1.C4, P1.C5): how much the loss changes per unit change of that weight, with all other weights held fixed. It carries two pieces of information:
+
+- the **sign** gives the direction: a negative gradient means that raising the weight lowers the loss;
+- the **size** says how sensitive the loss is to that weight right now.
+
+For this network $\partial L/\partial v_2 = -2.58$ (you will see where it comes from below). So raising $v_2$ by $0.01$ should change the loss by about $-2.58 \times 0.01 = -0.026$, a small drop. In this lesson we call the gradient of a value its **blame**: a large size means that nudging it matters a lot, and the sign says which way to nudge.
+
+## The slow way: nudge and re-run
+
+Here is a method that needs no new ideas. To find the blame of $v_2$, change $v_2$ by a tiny amount $\varepsilon$, run the whole network forward again, and see how much the loss moved. Divide by $\varepsilon$. This **finite-difference** method (P1.C2, P1.C4) works, and it gives the right answer.
+
+The cost is the problem. Every weight needs its own nudge and its own forward pass:
+
+- 6 weights: 6 extra forward passes;
+- a network with a million weights: a million extra forward passes;
+- and that is for **one** training step. Training takes many steps.
+
+Real networks cannot be trained this way. We need all the blames from a cost that does not grow with the number of weights.
+
+## The key idea: rates multiply along a path
+
+Take a short chain. A value $x$ goes into one step, $a = 3x$, and then another, $L = a^2$. At $x = 2$: $a = 6$ and $L = 36$.
+
+Nudge $x$ up by a tiny amount. The first step makes $a$ move **3 times** as much as $x$. The second step, at $a=6$, makes $L$ move $2a = 12$ times as much as $a$. So $L$ moves $3 \times 12 = 36$ times as much as $x$: the **rates multiply**. This is the chain rule (P1.C3). A check by nudging: at $x = 2.01$ we get $a = 6.03$ and $L = 36.3609$, a rise of $0.3609$, which is about $36 \times 0.01$.
+
+An everyday picture is a chain of currency exchanges. If one dollar buys 3 euros and one euro buys 12 yen, one dollar buys $3 \times 12 = 36$ yen. P1.C3 used gears for the same idea. Where does the picture break? Exchange rates stay fixed, but the rate of a step in a network depends on where you stand, for example the $2a$ above used $a = 6$, and it is only right for tiny nudges. Also, real exchange rates are positive, while a rate here can be negative (the output goes the other way), or zero (then nothing gets through, and the whole product is zero).
+
+Now the useful part. Start **at the end** and walk back. The loss has blame $\partial L/\partial L = 1$. One step back, $a$ has blame $12$. One more step back, $x$ has blame $12 \times 3 = 36$. Each step back multiplies by one more rate, and **every value on the way gets its blame as a by-product**. In a network, the weights sit at different depths along many paths. Walking back from the loss once shares the work among all of them. Starting from each weight and walking forward would repeat the shared part of every path again and again, which is the nudging cost in disguise.
+
+<KeyIdea>
+Start at the loss and walk backward. At each step, the blame so far is multiplied by the rate of that step. One walk gives the blame of every value on the way.
+</KeyIdea>
+
+## Forward, then backward, on a graph
+
+To do this for any computation, write it as a **computation graph** (P1.C10): one box for each small calculation, with arrows for the values passed on. Then:
+
+1. **Forward pass.** Compute the values from the inputs to the loss, and **store** them, because the backward pass will need them.
+2. **Backward pass.** Start at the loss with blame $1$. Go through the boxes in reverse order. Each box takes the blame arriving from above, multiplies it by its **local rate**, and hands the result to its inputs.
+
+A local rate says how a box's output changes when one input changes, ignoring everything else. Three kinds of box cover most of what you will meet. (P4.8 gives the full table and the exact derivative rules.)
+
+- **Add** copies the blame to each input, unchanged.
+- **Multiply** swaps: each input gets the blame times the **other** input.
+- **A nonlinearity**, such as the sigmoid or ReLU, scales the blame by its slope at the value it was given. The sigmoid's slope is never above $0.25$. ReLU's slope is $1$ or $0$.
+
+One more rule handles branching: **if a value is used in more than one place, the blames from each use add up.**
+
+In our network a hidden unit hides an add and some multiplies inside one box. For a weight, the rules reduce to this: its blame is the blame at the sum it feeds, times the value it multiplied.
+
+Below is the graph of our network. **Play** it, or press **Step** one at a time. Values go forward in blue. Blame goes backward in orange, and the thicker an edge, the larger the blame it carries. The table lists each weight with its gradient.
+
+<Figure caption="Blame flowing backward. The forward pass (blue) computes every value from the inputs to the loss. The backward pass (orange) starts at the loss with blame 1 and hands blame back through the square, the output sum, the sigmoids and the first-layer weights. Edge width and the bars show the size of each gradient; the numbers show size and sign. After the backward pass, pick a weight and run the nudge test: it changes that weight by a small ε, re-runs the whole forward pass, and compares the real change in the loss with gradient × ε. With Lite Mode on, Play shows the finished result without animation. On a phone the graph runs top to bottom.">
+  <BackpropBlame client:visible />
+</Figure>
+
+Things to try:
+
+1. Press **Play** and watch the blue values go forward, then the orange blame come back. Which weight gets the loudest blame, and which the quietest?
+2. Run the nudge test on $v_2$ with $\varepsilon = 0.01$, then on $w_{11}$. The real change in the loss should be close to gradient $\times\ \varepsilon$. Then try $\varepsilon = 0.1$ and $\varepsilon = 0.001$.
+3. Move the **Output weight $v_2$** slider to $0$. Which gradients become $0$, and why?
+
+## Reading the numbers
+
+The widget's default numbers give the following, from the loss backward:
+
+- **Square.** $\partial L/\partial \hat{y} = 2(\hat{y} - y) = 2 \times (-1.678) = -3.36$. The prediction is too low, so raising $\hat{y}$ would lower the loss.
+- **Output sum (multiply swaps).** The blame on $v_1$ is $-3.36 \times h_1 = -1.59$, and on $v_2$ it is $-3.36 \times h_2 = -2.58$. Each hidden unit receives the blame times its output weight: $-3.36 \times 1 = -3.36$ for $h_1$ and $-3.36 \times (-1.5) = +5.03$ for $h_2$. The signs differ, because $v_2$ is negative: raising $h_2$ would push $\hat{y}$ down.
+- **Sigmoids (scale by the slope).** The slopes are $0.249$ and $0.178$, so the blame on $z_1$ is $-3.36 \times 0.249 = -0.84$ and on $z_2$ it is $5.03 \times 0.178 = +0.90$.
+- **First-layer weights (multiply swaps).** The blame on $w_{11}$ is $-0.84 \times x_1 = -0.84$ and on $w_{12}$ it is $-0.84 \times x_2 = -1.67$. For unit 2: $w_{21}$ gets $+0.90$ and $w_{22}$ gets $+1.79$.
+- **A value used twice.** The input $x_1$ feeds both hidden units, so its blame is the sum of two blames: $0.5 \times (-0.84) + 0.8 \times 0.90 = -0.42 + 0.72 = 0.30$. (Inputs are data, so we do not use this number. The same rule matters for a hidden value that feeds many units.)
+
+Two things to notice. The blame got smaller as it passed the sigmoids, because their slope is at most $0.25$: a preview of a problem in deep networks (P4.16). And the **smallest weight in the network, $w_{22} = 0.2$, has a larger blame than $v_1 = 1$**. The size of a weight says little about the size of its blame. The blame depends on the input the weight multiplies and on the route to the loss.
+
+## What the blame is used for
+
+Backpropagation **measures**. The next step uses the measurements. Gradient descent (P1.F3) moves each weight against its gradient, $w \leftarrow w - \eta\,\partial L/\partial w$. With a learning rate $\eta = 0.1$, one step on all 6 weights lowers the loss in this example from $2.81$ to about $1.38$. Training repeats three steps: forward pass, backward pass, update. Optimizers such as momentum and Adam (P4.13) change the update step, but they take the same gradients.
+
+## Why one backward sweep is cheap
+
+- **Shared work.** The blame at $\hat{y}$ is computed once and used for all the weights below it. The blame at $z_1$ serves $w_{11}$ and $w_{12}$. In a deep network, the blame at each layer is computed once and reused by everything in the layers beneath. Nothing is recomputed per weight.
+- **The cost.** A standard result in automatic differentiation is that the gradient of one output costs a small constant multiple of one forward pass, and the multiple does not grow with the number of weights. For networks dominated by large matrix products, the backward sweep alone is often described as roughly twice the forward pass. These are rules of thumb, not exact figures. So a million weights cost about a forward pass and a backward sweep, not a million extra forward passes.
+- **Its name.** Computing derivatives by sweeping from the output back to the inputs is **reverse-mode automatic differentiation**. Sweeping the other way, from the inputs forward, is **forward mode**, and it needs one sweep per input. A network has one output (the loss) and many inputs (the weights), so reverse mode wins. P1.C10 compares the two modes.
+- **The price.** The backward pass needs the values from the forward pass, so training keeps them in memory. This is one reason training needs more memory than running a trained network (P4.8).
+
+## Where the idea came from
+
+The reverse sweep has a history older than neural networks, and who deserves the credit is debated. Linnainmaa described reverse-mode differentiation of programs in 1970. Werbos described how to use it to train networks in a 1974 thesis. A 1986 paper by Rumelhart, Hinton and Williams in *Nature* made backpropagation widely known and showed that hidden units can learn useful internal representations. Treat these as milestones, not as a complete record.
+
+<Depth>
+<Tab name="Intuition">
+
+Picture a company. A customer complains about the final product. The complaint goes back to the last department, which looks at how much its own work mattered, and passes a share of the complaint to each team that fed it, according to how strongly that team's output affected the result. Those teams pass it back to theirs, and so on. In the end, every person has a number that says how much their work mattered for this complaint, and in which direction they should change it.
+
+Where does the picture break? These numbers are not shares of a pie: they do not add up to the complaint, and they can be negative. They also describe only tiny changes from the way things are now. And the blame at a step depends on the values stored from the forward pass, so the process is not a free-floating "error signal": it is arithmetic on stored numbers.
+
+</Tab>
+<Tab name="Math">
+
+The blame of $w_{11}$ is the chain-rule product of the rates along the path from $w_{11}$ to the loss:
+
+$$
+\begin{gathered}
+\frac{\partial L}{\partial w_{11}} = \\
+\frac{\partial L}{\partial \hat{y}}\cdot\frac{\partial \hat{y}}{\partial h_1} \\
+\cdot\,\frac{\partial h_1}{\partial z_1}\cdot\frac{\partial z_1}{\partial w_{11}} \\
+= 2(\hat{y}-y)\cdot v_1\cdot h_1(1-h_1)\cdot x_1
+\end{gathered}
+$$
+
+With the numbers: $(-3.36)\times 1\times 0.249\times 1 = -0.84$. The backward pass computes the product from the left, and every partial product is reused. For example, $2(\hat y - y)\,v_1\,h_1(1-h_1)$ serves both $w_{11}$ (times $x_1$) and $w_{12}$ (times $x_2$).
+
+When a value feeds several places, the contributions add (the multivariable chain rule, P1.C4):
+
+$$
+\frac{\partial L}{\partial x_1} = \frac{\partial L}{\partial z_1}\,w_{11} + \frac{\partial L}{\partial z_2}\,w_{21}
+$$
+
+</Tab>
+<Tab name="Code">
+
+PyTorch records the operations of the forward pass and `backward()` sweeps through them in reverse. It gives the same gradients as the widget:
+
+```python
+import torch
+
+x, y = torch.tensor([1.0, 2.0]), torch.tensor(1.0)
+W = torch.tensor([[0.5, -0.3], [0.8, 0.2]], requires_grad=True)
+v = torch.tensor([1.0, -1.5], requires_grad=True)
+
+h = torch.sigmoid(W @ x)    # forward pass
+L = (v @ h - y) ** 2
+L.backward()                # one backward sweep
+
+print(round(L.item(), 4))   # 2.8149
+print(W.grad)  # [[-0.8368, -1.6736], [0.8954, 1.7908]]
+print(v.grad)  # [-1.5939, -2.5788]
+```
+
+</Tab>
+</Depth>
+
+## Try it: backprop against nudging
+
+This cell builds the same network in NumPy. It computes all 6 blames in one backward sweep, then finds each one the slow way by nudging every weight and re-running the forward pass, and counts the extra forward passes. Last, it takes one gradient-descent step.
+
+<CodeRunner client:visible title="Try it: one backward sweep against 6 nudges" code={`
+import numpy as np
+
+x = np.array([1.0, 2.0])               # inputs
+y = 1.0                                # target
+W = np.array([[0.5, -0.3],             # row j: weights into hidden unit j
+              [0.8,  0.2]])
+v = np.array([1.0, -1.5])              # output weights
+
+def forward(W, v):
+    z = W @ x
+    h = 1 / (1 + np.exp(-z))
+    return z, h, v @ h
+
+def loss(W, v):
+    return (forward(W, v)[2] - y) ** 2
+
+# backward pass: all 6 blames
+z, h, yhat = forward(W, v)
+g_yhat = 2 * (yhat - y)                # square rule
+g_v = g_yhat * h                       # multiply swaps
+g_h = g_yhat * v
+g_z = g_h * h * (1 - h)                # slope of the sigmoid
+g_W = np.outer(g_z, x)                 # multiply swaps
+print("loss", round(loss(W, v), 4))
+print("backprop w:", g_W.round(4).tolist())
+print("backprop v:", g_v.round(4).tolist())
+
+# slow way: nudge each, re-run forward
+eps, runs = 1e-6, 0
+num_W, num_v = np.zeros((2, 2)), np.zeros(2)
+for j in range(2):
+    for k in range(2):
+        W2 = W.copy(); W2[j, k] += eps
+        num_W[j, k] = (loss(W2, v) - loss(W, v)) / eps
+        runs += 1
+for j in range(2):
+    v2 = v.copy(); v2[j] += eps
+    num_v[j] = (loss(W, v2) - loss(W, v)) / eps
+    runs += 1
+print("nudged  w:", num_W.round(4).tolist())
+print("nudged  v:", num_v.round(4).tolist())
+print("extra forward passes:", runs)
+
+# one descent step (learning rate 0.1)
+lr = 0.1
+print("loss after one step:", round(loss(W - lr * g_W, v - lr * g_v), 4))
+`} />
+
+The two methods agree to four decimals. The nudging needed 6 extra forward passes, and with a million weights it would need a million. Try changing `y` to another target, or one of the weights: the two methods keep agreeing.
+
+<GoDeeper title="The blame can shrink on its way back">
+
+Every sigmoid multiplies the blame by a slope of at most $0.25$. In the widget the slopes were $0.249$ and $0.178$. If a signal passes through ten sigmoid layers, the slopes alone can shrink it by a factor of $0.25^{10} \approx 10^{-6}$, so the weights near the input get almost no blame and learn very slowly. The weights multiply the blame too, and they can make it larger instead, which then grows without limit. This is the problem of **vanishing and exploding gradients** (P4.16). Part of the cure is a different choice of activation (P4.4) and of starting weights (P4.12), and another part is residual connections (P4.20).
+
+</GoDeeper>
+
+<GoDeeper title="Forward mode: the same idea in the other direction">
+
+Instead of starting at the loss and moving back, you can start at one input and carry its effect forward: "if I nudge this input, how much does each later value move?" This is **forward mode**. One forward-mode sweep gives the effect of **one** input on **all** the outputs. To get the effect of all $n$ weights on one loss, you need $n$ sweeps, no better in spirit than nudging each weight. Reverse mode gives the effect of **all** inputs on **one** output in a single sweep. A training loss is one output and the weights are the inputs, which is why backpropagation is reverse mode. Forward mode is the better choice when there are few inputs and many outputs. P1.C10 gives the pass counts.
+
+</GoDeeper>
+
+<Misconception>
+"Backpropagation is how the network learns." Backpropagation only computes the gradients. The learning is the update that uses them: gradient descent or a variant such as Adam. You can swap the optimizer without changing backpropagation.
+</Misconception>
+
+<Misconception>
+"The error travels backward through the network along the same wires, like a signal." The backward pass is a second calculation, run after the first. It multiplies by local rates and uses numbers saved from the forward pass, such as the input a weight multiplied and the slope of each sigmoid. Nothing travels through the wires of the network, and the process is just the chain rule written in a convenient order.
+</Misconception>
+
+<Misconception>
+"The biggest weight gets the biggest blame." In the widget, $w_{22} = 0.2$ gets a larger blame than $v_1 = 1$. A weight's blame depends on the input it multiplies and on the route from it to the loss, not on its own size.
+</Misconception>
+
+<Quiz questions={[
+  {
+    q: 'A network has $2{,}000{,}000$ weights. To measure the effect of each weight on the loss by nudging it once and re-running the forward pass, how many extra forward passes are needed?',
+    options: ['$1$', '$2{,}000{,}000$', '$1{,}000$', '$4{,}000{,}000$'],
+    answer: 1,
+    explain: 'Each weight needs its own nudged forward pass, so there is one extra pass per weight: 2,000,000. A single pass cannot serve all of them, because nudging all weights at once mixes their effects together. The factor of 4,000,000 would belong to a two-sided nudge, which uses two passes per weight.',
+  },
+  {
+    q: 'A chain computes $a = 5x$ and then $L = a^2$. At $x = 1$, what is $\\partial L/\\partial x$?',
+    options: ['$10$', '$50$', '$15$', '$25$'],
+    answer: 1,
+    explain: 'The rates multiply. Going from x to a has rate 5, and going from a to L has rate 2a = 10 at a = 5. So the answer is 5 × 10 = 50. Adding the rates would give 15, which is wrong. The value 10 forgets the first step, and 25 is the value of L.',
+  },
+  {
+    q: 'A value $x$ is used in two places. The blames arriving at $x$ from the two uses are $3$ and $-1$. What is the blame of $x$?',
+    options: ['$3$', '$-1$', '$2$', '$1$'],
+    answer: 2,
+    explain: 'When a value is used in more than one place, the blames from each use add: 3 + (−1) = 2. Taking only one of them ignores the other path, and averaging (which gives 1) is not the chain rule.',
+  },
+  {
+    q: 'A model has one loss and $10{,}000$ weights. Why is a backward sweep from the loss better than sweeping forward from each weight?',
+    options: [
+      'One sweep covers every weight; forward needs one sweep per weight',
+      'It does not need a forward pass at all',
+      'Finite differences always give wrong answers',
+      'It only computes gradients for the first layer',
+    ],
+    answer: 0,
+    explain: 'There is one output and many inputs, so a single reverse sweep reuses the shared work and covers every weight. The forward pass is still needed first, because the backward pass uses its stored values. Finite differences are not wrong, only slow.',
+  },
+  {
+    q: 'What does the backward pass of backpropagation produce?',
+    options: [
+      'The gradient of the loss with respect to each weight',
+      'The new weights after training',
+      'The best learning rate',
+      'The network’s prediction',
+    ],
+    answer: 0,
+    explain: 'Backpropagation gives gradients: how the loss changes if each weight is nudged. The new weights come from an update rule that uses those gradients, the learning rate is chosen separately, and the prediction comes from the forward pass.',
+  },
+]} />
+
+## Exercises
+
+1. Let $a = 4x$, $c = a^2$ and $L = 3c$. At $x = 1$, find $\partial L/\partial x$ by multiplying the rates from the end. Then check by writing $L$ as a function of $x$. <Answer>$\partial L/\partial c = 3$, $\partial c/\partial a = 2a = 8$ at $a = 4$, and $\partial a/\partial x = 4$. So $3 \times 8 \times 4 = 96$. Check: $L = 3(4x)^2 = 48x^2$, whose slope is $96x = 96$ at $x = 1$.</Answer>
+2. In the widget, set $v_2$ to $0$ and run the backward pass. Which first-layer gradients become $0$, and does $v_2$ itself still get blame? <Answer>$w_{21}$ and $w_{22}$ become $0$, because the blame reaching hidden unit 2 is the blame at $\hat{y}$ times $v_2 = 0$, so nothing is handed back to them. But $v_2$ itself still gets $\partial L/\partial \hat{y}\times h_2$, which is about $-0.81$: changing $v_2$ would change the output.</Answer>
+3. Run the nudge test on $v_2$ with $\varepsilon = 0.1$, then $0.001$. Why does the agreement with gradient $\times\ \varepsilon$ get better as $\varepsilon$ shrinks? <Answer>At $\varepsilon = 0.1$ the real change is $-0.2520$ against $-0.2579$ predicted. At $0.001$ both are $-0.0026$. The gradient is the slope of the loss at the current weights, and the loss curve bends away from its tangent line, so a smaller nudge stays closer to the tangent.</Answer>
+4. A network has 3 million weights. How many extra forward passes does nudging every weight once need, and how many backward sweeps does backpropagation need? <Answer>Nudging needs 3 million extra forward passes. Backpropagation needs one backward sweep (after the forward pass), which typically costs a small multiple of a forward pass.</Answer>
+5. Let $f = a\cdot b + a$ with $a = 2$ and $b = 5$. Find $\partial f/\partial a$ and $\partial f/\partial b$. <Answer>The value $a$ is used twice. The multiply node sends it blame $b = 5$, and the add node sends it blame $1$. They add to $6$. For $b$, the multiply node gives $a = 2$. Check: $f = ab + a$, so $\partial f/\partial a = b + 1 = 6$ and $\partial f/\partial b = a = 2$.</Answer>
+
+**Next:** in P4.8 you will follow every number through a different tiny model, a single neuron, and see the same rules in a complete forward pass, backward pass and weight update. P4.9 turns them into a small autograd engine.
