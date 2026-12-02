@@ -260,3 +260,48 @@ test('P5.6: pooling widget keyboard selection and phone fit', async ({ page }) =
   expect(await attr(w, 'data-m')).toBe(2);
   await expect(out).toHaveAttribute('aria-label', /Selected row 2, column 1/);
 });
+
+test('P5.6: buttons that reach their limit keep focus, and the Row choice survives a change of layer', async ({ page }) => {
+  const w = await openRf(page);
+  const active = () => page.evaluate(() => (document.activeElement as HTMLElement | null)?.getAttribute('data-testid'));
+  // the stride of layer 1 is at its minimum: the minus button stays focused and does nothing
+  const minus = t(w, 'rf-L1-s-minus');
+  await minus.focus();
+  await page.keyboard.press('Enter');
+  expect(await active()).toBe('rf-L1-s-minus');
+  await expect(minus).toHaveAttribute('aria-disabled', 'true');
+  expect(await attr(w, 'data-sizes')).toEqual([15, 13, 6, 4]);
+  // pushing a plus button to its limit keeps focus on it
+  const plus = t(w, 'rf-L1-k-plus');
+  await plus.focus();
+  for (let i = 0; i < 4; i++) await page.keyboard.press('Enter');
+  expect(await active()).toBe('rf-L1-k-plus');
+  await expect(plus).toHaveAttribute('aria-disabled', 'true');
+  await expect(t(w, 'rf-L1-k-val')).toHaveText('5');
+  // Row slider: a high row in layer 1, look at layer 3 (fewer rows), come back: the row is still the one chosen
+  await t(w, 'rf-look-1').click();
+  const rowSlider = w.getByRole('slider', { name: 'Row' });
+  await rowSlider.focus();
+  await page.keyboard.press('End');
+  const high = (await attr(w, 'data-sel'))[1];
+  expect(high).toBeGreaterThan(5);
+  await t(w, 'rf-look-3').click();
+  expect((await attr(w, 'data-sel'))[1]).toBeLessThan(high);
+  await t(w, 'rf-look-1').click();
+  expect((await attr(w, 'data-sel'))[1]).toBe(high);
+  // pooling widget: shift buttons at the limit keep focus
+  const pw = await openPool(page);
+  const right = t(pw, 'pw-right');
+  await right.focus();
+  for (let i = 0; i < 4; i++) await page.keyboard.press('Enter');
+  expect(await active()).toBe('pw-right');
+  await expect(right).toHaveAttribute('aria-disabled', 'true');
+  expect(await attr(pw, 'data-shift')).toBe(2);
+  const reset = t(pw, 'pw-reset');
+  await reset.focus();
+  await page.keyboard.press('Enter');
+  expect(await active()).toBe('pw-reset');
+  expect(await attr(pw, 'data-shift')).toBe(0);
+  await page.keyboard.press('Enter');
+  expect(await active()).toBe('pw-reset');
+});

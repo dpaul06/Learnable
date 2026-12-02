@@ -80,7 +80,7 @@
 
 <div class="widget rfs" data-testid="rf-root" data-sizes={JSON.stringify(sz)} data-r={JSON.stringify(ch.r)} data-j={JSON.stringify(ch.j)}
   data-sel={JSON.stringify([l, R, C])} data-rows={JSON.stringify(rows.map((s) => [...s].sort((a, b) => a - b)))}
-  data-cols={JSON.stringify(cols.map((s) => [...s].sort((a, b) => a - b)))} data-rf={rf} data-seen={seenCount} aria-label={label}>
+  data-cols={JSON.stringify(cols.map((s) => [...s].sort((a, b) => a - b)))} data-rf={rf} data-seen={seenCount} role="group" aria-label={label}>
   <div class="widget-row" role="group" aria-label="Presets">
     {#each presets as pr (pr.name)}
       <button type="button" class="btn btn-small" data-testid="rf-preset" onclick={() => apply(pr.v)}>{pr.name}</button>
@@ -102,11 +102,11 @@
             {@const off = f === 'd' && L.kind !== 'conv'}
             <div class="step" class:off>
               <span class="slab" id={`rf-lab-${i}-${f}`}>{nm}</span>
-              <button type="button" class="sb" aria-label={`Decrease ${nm} of layer ${i + 1}`} disabled={off || L[f as Field] <= lim[f as Field][0]}
-                data-testid={`rf-L${i + 1}-${f}-minus`} onclick={() => bump(i, f as Field, -1)}>−</button>
+              <button type="button" class="sb" aria-label={`Decrease ${nm} of layer ${i + 1}`} aria-disabled={off || L[f as Field] <= lim[f as Field][0]}
+                data-testid={`rf-L${i + 1}-${f}-minus`} onclick={() => { if (!off) bump(i, f as Field, -1); }}>−</button>
               <output class="sv" aria-labelledby={`rf-lab-${i}-${f}`} data-testid={`rf-L${i + 1}-${f}-val`}>{off ? 1 : L[f as Field]}</output>
-              <button type="button" class="sb" aria-label={`Increase ${nm} of layer ${i + 1}`} disabled={off || L[f as Field] >= lim[f as Field][1]}
-                data-testid={`rf-L${i + 1}-${f}-plus`} onclick={() => bump(i, f as Field, 1)}>+</button>
+              <button type="button" class="sb" aria-label={`Increase ${nm} of layer ${i + 1}`} aria-disabled={off || L[f as Field] >= lim[f as Field][1]}
+                data-testid={`rf-L${i + 1}-${f}-plus`} onclick={() => { if (!off) bump(i, f as Field, 1); }}>+</button>
             </div>
           {/each}
         </div>
@@ -127,12 +127,12 @@
         {/each}
       </div>
       <div class="sliders">
-        <Slider label="Row" bind:value={selR} min={0} max={sz[l] - 1} step={1} digits={0} format={(v) => String(Math.min(v, sz[l] - 1) + 1)} />
-        <Slider label="Column" bind:value={selC} min={0} max={sz[l] - 1} step={1} digits={0} format={(v) => String(Math.min(v, sz[l] - 1) + 1)} />
+        <Slider label="Row" value={R} oninput={(v) => (selR = v)} min={0} max={sz[l] - 1} step={1} digits={0} format={(v) => String(v + 1)} />
+        <Slider label="Column" value={C} oninput={(v) => (selC = v)} min={0} max={sz[l] - 1} step={1} digits={0} format={(v) => String(v + 1)} />
       </div>
     </div>
 
-    <p class="readout" data-testid="rf-readout">Neuron <b>row {R + 1}, column {C + 1}</b> of layer {l} sees <b>{spanR}×{spanR}</b> of the {INPUT}×{INPUT} input{#if seenCount < spanR * spanR}, but only <b>{seenCount}</b> of those {spanR * spanR} pixels count: the dilation leaves holes{:else if spanR === INPUT}: the whole input{:else}, {seenCount} of {INPUT * INPUT} pixels{/if}.</p>
+    <p class="readout" role="status" data-testid="rf-readout">Neuron <b>row {R + 1}, column {C + 1}</b> of layer {l} sees <b>{spanR}×{spanR}</b> of the {INPUT}×{INPUT} input{#if seenCount < spanR * spanR}, but only <b>{seenCount}</b> of those {spanR * spanR} pixels count: the dilation leaves holes{:else if spanR === INPUT}: the whole input{:else}, {seenCount} of {INPUT * INPUT} pixels{/if}.</p>
 
     <div class="panel formula" data-testid="rf-formula">
       <div class="ftitle">r<sub>ℓ</sub> = r<sub>ℓ−1</sub> + (k<sub>eff</sub> − 1) · j<sub>ℓ−1</sub>, and j<sub>ℓ</sub> = j<sub>ℓ−1</sub> · s<sub>ℓ</sub>; k<sub>eff</sub> = d(k − 1) + 1</div>
@@ -195,7 +195,7 @@
   .step.off { opacity: 0.45; }
   .slab { flex: 1 1 auto; font-size: 0.85rem; }
   .sb { min-width: 44px; min-height: 44px; border: 1px solid var(--c-grid); border-radius: 6px; background: var(--bg); color: var(--text); font-size: 1.2rem; cursor: pointer; }
-  .sb:disabled { opacity: 0.35; cursor: default; }
+  .sb[aria-disabled="true"] { opacity: 0.35; cursor: default; }
   .sv { min-width: 1.4rem; text-align: center; font-family: var(--font-mono); font-weight: 700; color: var(--accent); }
   .sliders { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.2rem 0.9rem; margin: 0.4rem 0 0.2rem; }
   .pick { margin-top: 0.4rem; }

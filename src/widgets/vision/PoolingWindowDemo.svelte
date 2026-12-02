@@ -51,7 +51,7 @@
 </script>
 
 <div class="widget pwd" data-testid="pw-root" data-out={JSON.stringify(P.out)} data-grad={JSON.stringify(G)} data-m={m}
-  data-changed={nChanged} data-moved={moved} data-shift={shift} data-kind={kind} data-k={k} data-s={s} data-img={img} data-view={view} aria-label={label}>
+  data-changed={nChanged} data-moved={moved} data-shift={shift} data-kind={kind} data-k={k} data-s={s} data-img={img} data-view={view} role="group" aria-label={label}>
   <div class="widget-row" role="group" aria-label="Image">
     <button type="button" class="btn btn-small" class:active={img === 'stroke'} aria-pressed={img === 'stroke'} data-testid="pw-img-stroke" onclick={() => (img = 'stroke')}>A stroke</button>
     <button type="button" class="btn btn-small" class:active={img === 'dot'} aria-pressed={img === 'dot'} data-testid="pw-img-dot" onclick={() => (img = 'dot')}>One bright pixel</button>
@@ -68,17 +68,17 @@
   </div>
   <div class="widget-row" role="group" aria-label="Shift the image">
     <span class="lab">Shift</span>
-    <button type="button" class="btn btn-small" aria-label="Shift one pixel left" disabled={shift <= -2} data-testid="pw-left" onclick={() => (shift = Math.max(-2, shift - 1))}>◀ left</button>
+    <button type="button" class="btn btn-small" aria-label="Shift one pixel left" aria-disabled={shift <= -2} data-testid="pw-left" onclick={() => (shift = Math.max(-2, shift - 1))}>◀ left</button>
     <output class="shv" data-testid="pw-shift">{shift > 0 ? `+${shift}` : shift < 0 ? `−${-shift}` : '0'} px</output>
-    <button type="button" class="btn btn-small" aria-label="Shift one pixel right" disabled={shift >= 2} data-testid="pw-right" onclick={() => (shift = Math.min(2, shift + 1))}>right ▶</button>
-    <button type="button" class="btn btn-small" disabled={shift === 0} data-testid="pw-reset" onclick={() => (shift = 0)}>Reset</button>
+    <button type="button" class="btn btn-small" aria-label="Shift one pixel right" aria-disabled={shift >= 2} data-testid="pw-right" onclick={() => (shift = Math.min(2, shift + 1))}>right ▶</button>
+    <button type="button" class="btn btn-small" aria-disabled={shift === 0} data-testid="pw-reset" onclick={() => (shift = 0)}>Reset</button>
   </div>
   <div class="widget-row" role="group" aria-label="What to show">
     <button type="button" class="btn btn-small" class:active={view === 'values'} aria-pressed={view === 'values'} data-testid="pw-view-values" onclick={() => (view = 'values')}>Values</button>
     <button type="button" class="btn btn-small" class:active={view === 'grad'} aria-pressed={view === 'grad'} data-testid="pw-view-grad" onclick={() => (view = 'grad')}>Gradient of the sum of the outputs</button>
   </div>
 
-  <p class="readout" data-testid="pw-readout">Output size: ⌊({N} − {k}) / {s}⌋ + 1 = <b>{m}×{m}</b>. {#if shift === 0}The image is not shifted.{:else}After shifting by {shift > 0 ? shift : -shift} pixel{Math.abs(shift) === 1 ? '' : 's'}, <b>{nChanged} of {m * m}</b> outputs differ from the unshifted image{nChanged === 0 ? ': the output did not change.' : '.'}{#if moved} The shift is a multiple of the stride, so the output is the unshifted output moved by {Math.abs(q)} cell{Math.abs(q) === 1 ? '' : 's'} {q > 0 ? 'right' : 'left'}.{/if}{/if}</p>
+  <p class="readout" role="status" data-testid="pw-readout">Output size: ⌊({N} − {k}) / {s}⌋ + 1 = <b>{m}×{m}</b>. {#if shift === 0}The image is not shifted.{:else}After shifting by {shift > 0 ? shift : -shift} pixel{Math.abs(shift) === 1 ? '' : 's'}, <b>{nChanged} of {m * m}</b> outputs differ from the unshifted image{nChanged === 0 ? ': the output did not change.' : '.'}{#if moved} The shift is a multiple of the stride, so the output is the unshifted output moved by {Math.abs(q)} cell{Math.abs(q) === 1 ? '' : 's'} {q > 0 ? 'right' : 'left'}.{/if}{/if}</p>
   {#if (m - 1) * s + k < N}<p class="widget-hint">The last {N - ((m - 1) * s + k)} column(s) and row(s) of the image are never read (the floor of P5.4).</p>{/if}
 
   <div class="grids">
@@ -134,6 +134,7 @@
 
 <style>
   .widget-row .active { border-color: var(--accent); background: var(--accent-soft); }
+  .btn[aria-disabled="true"] { opacity: 0.45; cursor: default; }
   .lab { font-size: 0.85rem; color: var(--text-muted); }
   .shv { min-width: 3.4rem; text-align: center; font-family: var(--font-mono); font-weight: 700; color: var(--accent); }
   .readout { margin: 0.4rem 0; font-size: 0.95rem; }
