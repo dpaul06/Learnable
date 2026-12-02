@@ -26,8 +26,8 @@ summary:
   - "The layers differ only in which numbers share one mean and variance: a feature across the batch (BatchNorm), one example across its features (LayerNorm), a group of channels (GroupNorm), one channel (InstanceNorm). RMSNorm is LayerNorm without the mean and without $\\beta$."
   - "BatchNorm uses batch statistics in training and stored running averages in inference, so call `model.eval()` for prediction. Small batches give noisy statistics, and gradient accumulation does not reproduce a large batch."
   - "LayerNorm, GroupNorm and RMSNorm do not depend on other examples, which is why transformers and small-batch vision use them."
-  - "Normalization makes a deep network much less sensitive to the weight scale and often allows larger learning rates. Why it helps is partly debated."
-reviewed: 2026-12-02
+  - "Normalization makes a deep network much less sensitive to the weight scale and can allow larger learning rates. Why it helps is partly debated."
+reviewed: 2026-12-03
 ---
 import NormTensorCube from '../../../../widgets/neural-networks/NormTensorCube.svelte';
 import CodeRunner from '../../../../components/CodeRunner.svelte';
@@ -37,13 +37,13 @@ P4.12 showed that the size of the starting weights decides what happens to a sig
 There is another way to keep the scale steady: **measure it and fix it at every layer**. After each linear layer, subtract the mean of the numbers and divide by their spread. Whatever the weights did, the next layer receives numbers of a standard size. On the same kind of ten-layer ReLU network (the first code cell below), the standard deviation of the last layer's output is:
 
 - Without normalization, weights with standard deviation $0.01$ give $1.4\times10^{-13}$, and with standard deviation $1$ they give $1.4\times10^{7}$.
-- With normalization after every linear layer, **every** weight scale from $0.01$ to $10$ gives about $0.59$.
+- With normalization after every linear layer, **every** weight scale from $0.01$ to $10$ gives about $0.59$ (BatchNorm) or $0.60$ (LayerNorm).
 
 That is a normalization layer. This lesson explains the recipe, and then the five common versions: BatchNorm, LayerNorm, GroupNorm, InstanceNorm and RMSNorm. They share one recipe and differ in a single choice, which numbers are standardized together.
 
 ## The recipe: standardize, then rescale
 
-You met the operation in P1.D2 and P1.D4: **standardizing** a list of numbers subtracts their mean and divides by their standard deviation. For the seven values $2,3,3,5,7,8,30$ of P1.D2 the mean is $8.29$. P1.D2 divided by the sample standard deviation $s=9.83$ (which divides by $n-1$) and got $-0.64$, $-0.54$, $-0.54$, $-0.33$, $-0.13$, $-0.03$, $2.21$. A normalization layer divides by the standard deviation with $n$ in place of $n-1$ (P1.D4's $\sigma$, which is $9.10$ here), so the same seven values become $-0.69$, $-0.58$, $-0.58$, $-0.36$, $-0.14$, $-0.03$, $2.39$. Same operation, slightly different divisor.
+You met the operation in P1.D2 and P1.D4: **standardizing** subtracts the mean and divides by the standard deviation. For the seven values $2,3,3,5,7,8,30$ of P1.D2, dividing by $s=9.83$ (with $n-1$) gave $-0.64$, $-0.54$, $-0.54$, $-0.33$, $-0.13$, $-0.03$, $2.21$. A normalization layer divides by $\sigma=9.10$ (with $n$), which gives $-0.69$, $-0.58$, $-0.58$, $-0.36$, $-0.14$, $-0.03$, $2.39$.
 
 For a set of $m$ numbers $z_1,\dots,z_m$ that share one statistic, a normalization layer computes
 
@@ -58,7 +58,7 @@ $$
 
 Three details:
 
-- **$\epsilon$** is a tiny constant, $10^{-5}$ in the PyTorch layers below. If all the numbers are equal, $\sigma^2=0$, and without $\epsilon$ the division would fail. With it, the output is $0$, not NaN.
+- **$\epsilon$** is a tiny constant, $10^{-5}$ in PyTorch's BatchNorm, LayerNorm and GroupNorm (`nn.RMSNorm` defaults to the machine epsilon of the data type, about $10^{-7}$ in float32). If all the numbers are equal, $\sigma^2=0$, and without $\epsilon$ the division would fail. With it, the output is $0$, not NaN.
 - **$\gamma$ and $\beta$** are learned parameters, one pair per feature (or channel). Without them, every layer would be forced to output mean $0$ and variance $1$, which may be the wrong thing for the next layer. With them, the layer *can* choose any mean and spread, including the original ones: setting $\gamma=\sqrt{\sigma^2+\epsilon}$ and $\beta=\mu$ gives back $z_k$. Training decides.
 - **Gradients flow through $\mu$ and $\sigma^2$.** They are computed from the numbers, so they are part of the computation graph (P4.8).
 
@@ -119,16 +119,18 @@ What to see, for this $4\times4\times3$ tensor:
 - **InstanceNorm:** one example and one channel: $16$ statistics over $3$ numbers. It is GroupNorm with one channel per group (4 groups here), and was first used for image style transfer.
 - **RMSNorm:** the same boxes as LayerNorm, but the mean is not removed.
 
-### The same four rules for an image batch
+### The same rules for an image batch
 
-For a batch of shape $(N,C,H,W)$ the rules are as follows, with the number of statistics and the size of each set:
+For a batch of shape $(N,C,H,W)$, the number of statistics and the size of each set:
 
-- **BatchNorm:** $C$ statistics, each over $N\cdot H\cdot W$ numbers.
-- **LayerNorm over $(C,H,W)$ (the image form):** $N$ statistics, each over $C\cdot H\cdot W$ numbers.
-- **GroupNorm with $G$ groups:** $N\cdot G$ statistics, each over $(C/G)\cdot H\cdot W$ numbers. $C$ must be divisible by $G$.
-- **InstanceNorm:** $N\cdot C$ statistics, each over $H\cdot W$ numbers.
+| Layer | Statistics | Numbers each |
+|---|---|---|
+| BatchNorm | $C$ | $N\cdot H\cdot W$ |
+| LayerNorm (image form) | $N$ | $C\cdot H\cdot W$ |
+| GroupNorm, $G$ groups | $N\cdot G$ | $(C/G)\cdot H\cdot W$ |
+| InstanceNorm | $N\cdot C$ | $H\cdot W$ |
 
-In every case, the learned $\gamma$ and $\beta$ are **one pair per channel** (BatchNorm, GroupNorm, InstanceNorm if enabled) or one per element of the normalized shape (LayerNorm). They are not per statistic.
+The learned $\gamma$ and $\beta$ are one pair per channel (or one per element of the normalized shape in LayerNorm), not per statistic.
 
 ### What the layers do not do
 
@@ -161,7 +163,7 @@ $$
 
 Note that this is the **reverse** of the usual meaning of momentum (P4.13), where a value such as $0.9$ is the weight kept on the *old* value. In PyTorch's BatchNorm, $m$ is the weight of the *new* batch, so $m=0.1$ keeps $90$ percent of the old average. The running mean starts at $0$ and the running variance at $1$. After one batch of a feature with true mean $5$, the running mean is only $0.5$ (the PyTorch run below shows $0.5$ for feature 1). It takes a few dozen batches to get close: the second code cell shows $0.47$ after 1 batch, $3.17$ after 10 and $5.06$ after 50, for a feature with true mean $5$. One more detail: PyTorch normalizes a training batch with the variance that divides by $N$, but stores the *unbiased* variance (dividing by $N-1$) in the running average. The run below shows a running variance of $6.67$ for feature 1, which is $\tfrac43\times5$.
 
-**Why `model.eval()` matters.** `model.train()` and `model.eval()` (P2.7) switch BatchNorm between the two behaviours. If you forget `model.eval()` when predicting, each prediction depends on the other examples in the test batch (and the running averages are updated by test data). In training mode, PyTorch's BatchNorm refuses a batch with a single value per channel. If you forget `model.train()` after evaluation, the layer uses stale running averages during training.
+**Why `model.eval()` matters.** `model.train()` and `model.eval()` (P2.7) switch BatchNorm between the two behaviours. If you forget `model.eval()` when predicting, each prediction depends on the other examples in the test batch (and the running averages are updated by test data). In training mode, PyTorch's BatchNorm refuses a batch with a single value per channel.
 
 **Train and inference are close, not equal.** In the PyTorch run below, feature 1 gives $-1.342$ for the first example in training mode and $-1.162$ in eval mode after the running averages have settled: the divisor uses the batch variance $5$ in one case and the stored unbiased variance $6.67$ in the other. With realistic batch sizes the two are much closer.
 
@@ -171,13 +173,13 @@ Note that this is the **reverse** of the usual meaning of momentum (P4.13), wher
 
 ## LayerNorm
 
-LayerNorm (Ba, Kiros and Hinton, 2016) standardizes **one example at a time**, over its features. It has no batch in it: the output for an example is the same whether the batch holds 1 or 1000 examples, and the layer computes the same thing in training and in inference. The paper's abstract states this, and its experiments are mostly on recurrent networks, where batch statistics are awkward because sequences have different lengths.
+LayerNorm (Ba, Kiros and Hinton, 2016) standardizes **one example at a time**, over its features. It has no batch in it: the output for an example is the same whether the batch holds 1 or 1000 examples, and the layer computes the same thing in training and in inference. The paper's experiments are mostly on recurrent networks, where batch statistics are awkward because sequences have different lengths.
 
 In a transformer (P7.7) each token is a vector of $C$ features, and LayerNorm standardizes each token's vector separately, which is the LayerNorm box of the widget. $\gamma$ and $\beta$ have one entry per feature. This is why transformers use LayerNorm (or RMSNorm), and not BatchNorm: the statistics do not depend on the other sequences in the batch, on the length of the sequence, or on padding. In the cube, this form has $N\cdot L$ statistics. For images, the original form averages over $(C,H,W)$ together, which the cube shows as GroupNorm with one group.
 
 ## GroupNorm and InstanceNorm
 
-GroupNorm (Wu and He, 2018) was designed for vision with small batches. It splits the $C$ channels into $G$ groups and standardizes each group of each example over its channels and positions. Like LayerNorm, it uses no other examples, so its accuracy does not drop at small batch sizes, and it computes the same thing in training and inference. The two extremes are known layers: $G=1$ is LayerNorm over $(C,H,W)$, and $G=C$ (one channel per group) is **InstanceNorm** (Ulyanov, Vedaldi and Lempitsky, 2016), which was introduced for fast image stylization. The widget's "4 groups" is exactly InstanceNorm. A common choice for $G$ is 32, when $C$ allows it; the best value depends on the network.
+GroupNorm (Wu and He, 2018) was designed for vision with small batches. It splits the $C$ channels into $G$ groups and standardizes each group of each example over its channels and positions. Like LayerNorm, it uses no other examples, so its accuracy stays much steadier at small batch sizes, and it computes the same thing in training and inference. The two extremes are known layers: $G=1$ is LayerNorm over $(C,H,W)$, and $G=C$ (one channel per group) is **InstanceNorm** (Ulyanov, Vedaldi and Lempitsky, 2016), which was introduced for fast image stylization. The widget's "4 groups" is exactly InstanceNorm. A common choice for $G$ is 32, when $C$ allows it; the best value depends on the network.
 
 ## RMSNorm
 
@@ -196,7 +198,7 @@ The LLaMA paper (Touvron et al., 2023) states that it uses RMSNorm on the input 
 
 ## Where does the layer go?
 
-Conventions vary, and none is a law. For a convolution or linear layer followed by an activation, the original BatchNorm paper normalizes the pre-activation, so the order is linear, BatchNorm, ReLU. That is the common order in many convolutional networks, and some architectures place the normalization after the activation instead. Because normalization subtracts the mean of each feature, the bias $b$ of the linear layer before it has no effect, so such layers often have no bias (a Go-deeper box shows why).
+Conventions vary, and none is a law. The original BatchNorm paper normalizes the pre-activation (linear, BatchNorm, ReLU), a common order in convolutional networks, and some architectures normalize after the activation instead. Because normalization subtracts the mean of each feature, the bias $b$ of the linear layer before it has no effect, so such layers often have no bias (a Go-deeper box shows why).
 
 In a transformer block, the original transformer (Vaswani et al., 2017) normalizes after adding each sub-layer's output to its input, called **post-norm**. GPT-2 moved the LayerNorm to the input of each sub-block, called **pre-norm**, and many large models since then do the same. P7.7 compares them.
 
@@ -204,11 +206,11 @@ In a transformer block, the original transformer (Vaswani et al., 2017) normaliz
 
 The ten-layer experiment of the opening shows the first effect: the scale of the signal no longer depends on the scale of the weights. P4.12 gave rules for choosing the starting weights, and these layers make training much less sensitive to the choice (not independent of it: the learning rate, the first steps and the choice of $\gamma,\beta$ still matter).
 
-A second effect is on the learning rate. A short training run on a toy problem shows it (the second static block below, with 5 seeds each): 8 hidden layers of 32 ReLU units, 200 full-batch steps of plain gradient descent, and the accuracy on the 512 training points.
+A second effect is on how fast the network trains. A short training run on a toy problem shows it (the second static block below, with 5 seeds each): 8 hidden layers of 32 ReLU units, 200 full-batch steps of plain gradient descent, and the accuracy on the 512 training points.
 
 At learning rates $0.01$, $0.1$ and $0.5$ the accuracy was: without normalization $0.50$, $0.75$, $0.85$; with BatchNorm $1.00$, $1.00$, $1.00$; with LayerNorm $0.99$, $0.95$, $0.80$.
 
-This is one small problem, not a benchmark. It shows BatchNorm trained well at every learning rate here, and that the effect of LayerNorm is not a guarantee: at the largest learning rate it did worse than no normalization on this problem. Claims that normalization "allows much higher learning rates" are common, and are often, though not always, true.
+This is one small problem, not a benchmark. It shows that the unnormalized network, at a small learning rate, had not learned anything after 200 steps ($0.50$ is chance), while BatchNorm reached $1.00$ at every learning rate tried. The run does not test whether normalization lets you use larger learning rates: the unnormalized network never diverged here. LayerNorm helped at the small rates, and at $0.5$ it was no better than no normalization ($0.80$ against $0.85$, with the seeds overlapping).
 
 **Why it helps is partly debated.** The BatchNorm paper explained the benefit as reducing *internal covariate shift*: the distribution of each layer's inputs keeps changing as the earlier layers learn, and normalizing keeps it steady. A later study (Santurkar et al., NeurIPS 2018) found that stabilizing the input distributions contributes little, and argued that the main effect is a smoother loss landscape, with gradients that predict better what happens after a step. Other explanations exist, and "it reduces internal covariate shift" is best treated as the original motivation, not a settled explanation.
 
@@ -221,17 +223,6 @@ A normalization layer is a **thermostat** between layers. The weights before it 
 
 </Tab>
 <Tab name="Math">
-
-For a set of $m$ numbers with mean $\mu$ and variance $\sigma^2$:
-
-$$
-\begin{aligned}
-\hat z_k&=\frac{z_k-\mu}{\sqrt{\sigma^2+\epsilon}},\\
-y_k&=\gamma\hat z_k+\beta .
-\end{aligned}
-$$
-
-The sets for each layer are listed in the section on image batches above. RMSNorm is $y_j=\gamma_j z_j/\sqrt{\tfrac1d\sum_j z_j^2+\epsilon}$: one set per vector, no mean and no $\beta$.
 
 Scaling the numbers of a set by $a>0$ leaves $\hat z$ unchanged up to $\epsilon$, so the layer is **scale-invariant**: that is why the weight scale of the layer before it stops mattering. Adding a constant to the set also leaves $\hat z$ unchanged for the layers that subtract the mean, but not for RMSNorm.
 
@@ -419,10 +410,6 @@ The running mean reaches $0.47$, $3.17$ and $5.06$ after 1, 10 and 50 batches, a
 
 <Misconception>
 It is tempting to think that a normalization layer always outputs numbers with mean $0$ and variance $1$, so the next layer only ever sees standardized values. That is true of $\hat z$, before the learned scale and shift. The output $y=\gamma\hat z+\beta$ has mean $\beta$ and standard deviation about $|\gamma|$, and $\gamma$ and $\beta$ are trained. They start at $1$ and $0$ in PyTorch, and the network is free to move them, even to the point of undoing the normalization.
-</Misconception>
-
-<Misconception>
-It is tempting to think that BatchNorm and LayerNorm differ only in a detail, and that either can replace the other. They differ in a way that changes the model: BatchNorm makes each example's output depend on the other examples in the batch (in training), and LayerNorm does not. That changes what happens with small batches, with batch size 1 at inference, with gradient accumulation and with variable-length sequences. Swapping one for the other changes the model, so the choice is part of the design.
 </Misconception>
 
 ## Quiz
