@@ -1,6 +1,7 @@
 <script lang="ts">
   // P4.22: gallery of eight real training runs (lossCurves.json, made by tests/data/P4.22-reference.py).
   // Explore mode: tap a chart to read what it says. Quiz mode: pick the diagnosis of a shuffled curve.
+  import { tick } from 'svelte';
   import { mulberry32 } from '../probability/dice';
   import { withBase } from '../../lib/base';
   import { CURVES, INFO, BY_KEY, CHANCE, EVERY, STEPS, YMAX, type CurveKey } from './lossCurveInfo';
@@ -26,6 +27,9 @@
   let score = $state(0);
   let answered = $state(0);
   let nextBtn = $state<HTMLButtonElement | null>(null);
+  let qHead = $state<HTMLElement | null>(null);
+  let finalEl = $state<HTMLElement | null>(null);
+  let live = $state('');
 
   function shuffle<T>(a: T[], rnd: () => number): T[] {
     const b = a.slice();
@@ -49,11 +53,15 @@
     picked = k;
     answered += 1;
     if (k === cur) score += 1;
+    live = `${k === cur ? 'Correct' : 'Not correct'}. The diagnosis is ${BY_KEY[cur].title}. Score ${score} of ${answered}.`;
     queueMicrotask(() => nextBtn?.focus());
   }
-  function next() {
+  async function next() {
     picked = null;
     qi += 1;
+    live = qi >= order.length ? `All curves done. You answered ${score} of ${order.length} correctly.` : `Curve ${qi + 1} of ${order.length}.`;
+    await tick();
+    (qi >= order.length ? finalEl : qHead)?.focus();
   }
   function reshuffle() {
     seed += 1;
@@ -61,6 +69,8 @@
     picked = null;
     score = 0;
     answered = 0;
+    live = 'Shuffled. Curve 1 of 8.';
+    tick().then(() => qHead?.focus());
   }
 </script>
 
@@ -83,6 +93,7 @@
 {/snippet}
 
 <div class="widget lg" data-testid="lg-root" data-mode={mode} data-open={openKeys.join(',')} data-quiz-key={mode === 'quiz' ? cur : ''} data-score={score} data-answered={answered}>
+  <p class="sr-only" aria-live="polite" data-testid="lg-live">{live}</p>
   <div class="row" role="group" aria-label="Mode">
     <button type="button" class="btn btn-small tog" aria-pressed={mode === 'explore'} data-testid="lg-mode-explore" onclick={() => (mode = 'explore')}>Explore</button>
     <button type="button" class="btn btn-small tog" aria-pressed={mode === 'quiz'} data-testid="lg-mode-quiz" onclick={() => (mode = 'quiz')}>Quiz me</button>
@@ -101,7 +112,7 @@
     <div class="grid-cards">
       {#each INFO as info, n (info.key)}
         <div class="card" class:on={open[info.key]}>
-          <button type="button" class="chartbtn" aria-pressed={!!open[info.key]} aria-controls={`lg-d-${info.key}`} data-testid={`lg-card-${info.key}`} onclick={() => (open[info.key] = !open[info.key])}>
+          <button type="button" class="chartbtn" aria-pressed={!!open[info.key]} aria-controls={open[info.key] ? `lg-d-${info.key}` : undefined} data-testid={`lg-card-${info.key}`} onclick={() => (open[info.key] = !open[info.key])}>
             <span class="head"><b>Curve {String.fromCharCode(65 + n)}</b>{#if open[info.key]}: {info.title}{:else}<span class="q"> What does this curve say?</span>{/if}</span>
             {@render chart(info.key, false)}
             {#if clipped(info.key)}<span class="note">Loss above {YMAX} is cut off at the top.</span>{/if}
@@ -119,10 +130,10 @@
   {:else}
     <div class="quiz" data-testid="lg-quiz">
       {#if done}
-        <p class="read" data-testid="lg-final">You answered {score} of {order.length} correctly.</p>
+        <p class="read" tabindex="-1" bind:this={finalEl} data-testid="lg-final">You answered {score} of {order.length} correctly.</p>
         <button type="button" class="btn btn-small" data-testid="lg-reshuffle" onclick={reshuffle}>Shuffle and start again</button>
       {:else}
-        <p class="hint">Curve {qi + 1} of {order.length}. What is the diagnosis?</p>
+        <p class="hint" tabindex="-1" bind:this={qHead} data-testid="lg-qhead">Curve {qi + 1} of {order.length}. What is the diagnosis?</p>
         {@render chart(cur, true)}
         {#if clipped(cur)}<p class="note">Loss above {YMAX} is cut off at the top.</p>{/if}
         <div class="opts" role="group" aria-label="Diagnosis options">
@@ -178,4 +189,6 @@
   .opt.right { border-color: var(--c-good); background: var(--accent-soft); font-weight: 700; }
   .opt.wrong { border-color: var(--c-bad); }
   .read { margin: 0.5rem 0; }
+  .quiz [tabindex='-1']:focus { outline: none; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 </style>

@@ -23,7 +23,10 @@ export const INFO: Info[] = [
     title: 'Healthy training',
     says: 'Both losses start near 0.69, the value of a model that says 50/50 (ln 2), and fall together. The validation loss stays a little above the training loss. That small gap is normal.',
     fix: 'Nothing to fix. Keep training until the validation loss stops improving.',
-    lessons: [{ id: 'P4.17', name: 'Regularization for neural nets', href: '/neural-networks/regularization-for-neural-nets/' }],
+    lessons: [
+      { id: 'P4.14', name: 'Learning-rate schedules', href: '/neural-networks/learning-rate-schedules/' },
+      { id: 'P4.17', name: 'Regularization for neural nets', href: '/neural-networks/regularization-for-neural-nets/' },
+    ],
   },
   {
     key: 'low_lr',

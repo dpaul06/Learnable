@@ -83,8 +83,11 @@ test('P4.22 gallery: explore mode opens and closes diagnoses, with links', async
   await expect(card).toHaveAttribute('aria-pressed', 'false');
   await expect(card).toContainText('What does this curve say?');
   await expect(card).not.toContainText('Overfitting');
+  await expect(card).not.toHaveAttribute('aria-controls', /./);
   await card.click();
   await expect(card).toHaveAttribute('aria-pressed', 'true');
+  await expect(card).toHaveAttribute('aria-controls', 'lg-d-overfit');
+  await expect(w.locator('#lg-d-overfit')).toBeVisible();
   await expect(card).toContainText('Overfitting');
   await expect(t(w, 'lg-detail-overfit')).toContainText('step 35');
   await expect(t(w, 'lg-detail-overfit').locator('a').first()).toHaveAttribute('href', /regularization-for-neural-nets/);
@@ -129,11 +132,16 @@ test('P4.22 gallery: quiz mode shuffles, scores, and keeps focus on a usable con
     await expect(t(w, 'lg-feedback')).toBeVisible();
     await expect(t(w, 'lg-next')).toBeFocused();
     await expect(w).toHaveAttribute('data-score', String(right));
+    await expect(t(w, 'lg-live')).toContainText('Score');
     await t(w, 'lg-next').click();
+    // focus moves to the next question heading, or to the final score
+    await expect(t(w, i < 7 ? 'lg-qhead' : 'lg-final')).toBeFocused();
   }
   expect(new Set(seen).size).toBe(8);
   await expect(t(w, 'lg-final')).toContainText(`${right} of 8`);
+  await expect(t(w, 'lg-live')).toContainText(`${right} of 8`);
   await t(w, 'lg-reshuffle').first().click();
+  await expect(t(w, 'lg-qhead')).toBeFocused();
   await expect(w).toHaveAttribute('data-answered', '0');
   expect(errors).toEqual([]);
 });
