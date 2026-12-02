@@ -1,0 +1,413 @@
+---
+id: P4.20
+title: Residual connections
+description: Why adding a layer's input to its output lets very deep networks train. The degradation problem, the residual block, the identity term in the backward pass, and the ways real networks keep the sum of paths under control (zero-initialized last layers, scaled branches, normalization). A widget shows the gradient at every depth with and without skips, then trains both stacks.
+minutes: 40
+difficulty: 2
+prerequisites: [P4.16, P4.8, P4.19, P1.C7]
+whyItMatters:
+  summary: "A residual connection adds a layer's input to its output, so the gradient has a direct path back through the whole stack and very deep networks become trainable. The change is one addition, and it is in almost every deep network in use."
+  uses:
+    - text: "Residual networks put a skip connection around every pair of convolutions, which is how image models with tens or hundreds of layers are trained."
+      lesson: P5.9
+    - text: "Every transformer block adds the output of attention and of the feed-forward part back to its input."
+      lesson: P7.7
+    - text: "Large language models keep one running vector that each layer reads from and adds to."
+      lesson: P10.A4
+    - text: "The product of Jacobians that makes gradients fade or blow up gets an identity term when a skip is added."
+      lesson: P4.16
+objectives:
+  - Describe the degradation problem and explain why it is not overfitting
+  - Write a residual block, explain “learning the residual”, and say when a projection is needed
+  - Derive the backward pass through a residual block, expand the product over blocks, and say what the identity term does and does not guarantee
+  - Name the ways real networks keep the sum of paths under control (zero-initialized last layer, scaled branch, normalization) and show their effect in the widget
+summary:
+  - "Deeper plain networks can have higher training error than shallower ones, so the problem is optimization and not overfitting. He et al. (2016) fixed it with blocks that compute $\\mathbf{y}=\\mathbf{x}+F(\\mathbf{x})$: the block only has to learn the residual $F$, and $F=0$ gives the identity."
+  - "The backward step through a block is $\\mathbf{g}_{\\ell-1}=\\mathbf{g}_\\ell+\\mathbf{J}_\\ell^\\top\\mathbf{g}_\\ell$, because $\\partial\\mathbf{y}/\\partial\\mathbf{x}=\\mathbf{I}+\\mathbf{J}$. The product over blocks contains a term $\\mathbf{I}$ with no factors at all, so the gradient has a direct path to every block, whatever the depth."
+  - "One number per block: with $J=0.5$ and 20 blocks, a plain stack multiplies the gradient by $0.5^{20}\\approx9.5\\times10^{-7}$ and a residual stack by $1.5^{20}\\approx3325$. The skip removes the fading and lets growth appear. A skip also does not forbid cancellation: with $J=-0.5$ the residual stack gives $9.5\\times10^{-7}$ again."
+  - "Real networks keep the sum under control by starting each branch small: a zero-initialized last layer in every branch (zero $\\gamma$ of the last BatchNorm, Fixup), a branch scaled by about $1/\\sqrt{N}$ (GPT-2), normalization inside the branch (P4.19), and a modest learning rate with warmup."
+  - "Transformers use the same idea in pre-norm form, $\\mathbf{x}\\leftarrow\\mathbf{x}+F(\\mathrm{LN}(\\mathbf{x}))$, so the skip path carries $\\mathbf{x}$ unnormalized. The shapes of $\\mathbf{x}$ and $F(\\mathbf{x})$ must match, or a projection adjusts $\\mathbf{x}$."
+reviewed: 2026-12-03
+---
+import ResidualGradientFlow from '../../../../widgets/neural-networks/ResidualGradientFlow.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+In 2015, He, Zhang, Ren and Sun trained two plain networks on CIFAR-10 (small colour images in ten classes): one with 20 layers and one with 56. The 56-layer network, which can represent everything the 20-layer one can, ended with a **higher training error**, and therefore a higher test error. A bigger model that does worse on the data it was trained on is not overfitting. Something stops the training.
+
+Their fix was a single addition. Each block of layers gets a copy of its own input added to its output, and the deep networks then trained and got better with depth. You can see the same effect in the widget below with numbers. In a stack of 24 plain blocks at weight scale $0.8$, the gradient at the input is $3.9\times10^{-7}$ times the gradient at the output. Add the “$+\mathbf{x}$” to every block and the ratio becomes 25. Zero-initialize the last layer of each block and it is exactly 1.
+
+This lesson explains why the addition works, why it does not work alone, and what real networks do about that.
+
+## The degradation problem
+
+A plain network is a stack of layers, each feeding the next. Take a shallow plain network and make it deeper by adding layers. You might expect the training error to stay the same or go down: the deeper network could copy the shallow one and make every added layer an **identity** (output equal to input). That network exists, so the best deep network cannot be worse on the training data than the shallow one.
+
+Yet the experiments of He et al. showed the opposite:
+
+- On CIFAR-10, a 56-layer plain network had higher training error than a 20-layer one.
+- On ImageNet, a 34-layer plain network had higher training error than an 18-layer one throughout training, and training three times longer did not remove the gap.
+
+They called this the **degradation problem**: as depth grows, accuracy saturates and then drops, and it drops on the training set, so the cause is not overfitting. The optimizer cannot find a solution that is known to exist. Stacked nonlinear layers are poor at learning the identity.
+
+One more point from the same paper corrects a common guess. The authors argue that the degradation is **unlikely to be caused by vanishing gradients**. Their plain networks used BatchNorm (P4.19), which keeps the forward signal at a healthy size, and they checked that the backward gradients also had healthy norms. So the identity path is not only a vanishing-gradient repair. It also gives the network an easy way to carry a signal forward unchanged.
+
+## The residual block
+
+A **residual block** computes
+
+$$
+\mathbf{y}=\mathbf{x}+F(\mathbf{x}),
+$$
+
+where $F$ is a few ordinary layers (the **branch**) and the plain addition of $\mathbf{x}$ is the **skip connection**. A tiny example: if $\mathbf{x}=(1,0)$ and the branch outputs $F(\mathbf{x})=(0.80,1.20)$, the block outputs $(1.80,1.20)$. This is the example of the linear-algebra map (P1.B2). The addition is an element-wise sum, so $\mathbf{x}$ and $F(\mathbf{x})$ must have the same shape.
+
+**Learning the residual.** Suppose the best function for this part of the network is $H(\mathbf{x})$. A plain block must learn $H$ itself. A residual block learns $F=H-\mathbf{x}$, the difference from its input. If the best $H$ is close to the identity, then $F$ only has to be close to zero, and zero is easy to reach: set the weights of the last layer of the branch to zero, or let them shrink. He et al. state this as a hypothesis (it is easier to push the residual to zero than to fit an identity with a stack of nonlinear layers) and back it with experiments. The block can represent exactly the same functions as a plain block, since $H=\mathbf{x}+F$. What changes is how easily the optimizer finds a good one.
+
+**When the shapes differ.** If a block changes the width (or the number of channels in an image), $\mathbf{x}$ cannot be added to $F(\mathbf{x})$ directly. The standard fix is a **projection shortcut**: pass $\mathbf{x}$ through a linear layer (a $1\times1$ convolution for images, P5.5) so that its shape matches. ResNets use identity shortcuts everywhere else, and the original paper found that projections everywhere helped only a little.
+
+In the original ResNet block, the branch is convolution, BatchNorm, ReLU, convolution, BatchNorm, and a ReLU is applied after the addition. BatchNorm follows almost every convolution in these networks, and that is part of the recipe (P4.19).
+
+## The backward pass: an identity term
+
+Now the part that matters for training. Write $\mathbf{J}=\partial F/\partial\mathbf{x}$ for the Jacobian of the branch (P1.C7), as in P4.16. The derivative of $\mathbf{x}+F(\mathbf{x})$ with respect to $\mathbf{x}$ is the identity matrix plus the derivative of $F$:
+
+$$
+\frac{\partial\mathbf{y}}{\partial\mathbf{x}}=\mathbf{I}+\mathbf{J}.
+$$
+
+The gradient (P4.8) therefore passes back through a block as
+
+$$
+\mathbf{g}_{\ell-1}=(\mathbf{I}+\mathbf{J}_\ell)^\top\mathbf{g}_\ell=\mathbf{g}_\ell+\mathbf{J}_\ell^\top\mathbf{g}_\ell .
+$$
+
+The incoming gradient $\mathbf{g}_\ell$ is copied unchanged, and the part that goes through the weights is added to it. In a plain block only the second term exists.
+
+**Many blocks.** The Jacobian of $K$ blocks in a row is a product, and for three blocks it expands exactly as in P4.16:
+
+$$
+\begin{aligned}
+&(\mathbf{I}+\mathbf{J}_3)(\mathbf{I}+\mathbf{J}_2)(\mathbf{I}+\mathbf{J}_1)\\
+&=\mathbf{I}+\mathbf{J}_3+\mathbf{J}_2+\mathbf{J}_1\\
+&\quad+\mathbf{J}_3\mathbf{J}_2+\mathbf{J}_3\mathbf{J}_1+\mathbf{J}_2\mathbf{J}_1\\
+&\quad+\mathbf{J}_3\mathbf{J}_2\mathbf{J}_1 .
+\end{aligned}
+$$
+
+There are $2^3=8$ terms, one for each way to send the signal through some blocks and around the others. The first term is $\mathbf{I}$: the path that goes around every block. It has no factors, so the gradient that travels along it arrives at layer 1 with the same size it had at the output, however many blocks there are. A plain stack has only the last term, the one that passes through every block.
+
+<KeyIdea>
+A residual block turns the factor $\mathbf{J}$ into $\mathbf{I}+\mathbf{J}$. The product over blocks then contains the identity path, which delivers the output gradient to every block unchanged, so the gradient cannot fade to nothing through depth.
+</KeyIdea>
+
+### One number per block
+
+Take the simplest case from P4.16: every block has the same Jacobian, a single number $J$, and there are 20 blocks. The gradient is multiplied by $J^{20}$ in a plain stack and by $(1+J)^{20}$ in a residual stack:
+
+- $J=0.5$: plain $0.5^{20}\approx9.5\times10^{-7}$, residual $1.5^{20}\approx3325$.
+- $J=0.05$: plain $0.05^{20}\approx10^{-26}$, residual $1.05^{20}\approx2.65$.
+- $J=-0.5$: plain $9.5\times10^{-7}$, residual $(1-0.5)^{20}=9.5\times10^{-7}$.
+
+The first two lines show two things at once. The skip removes the fading: a plain stack with a factor of 0.05 per block has nothing left, a residual stack keeps a gradient of about 2.65. It also lets the gradient grow: with $J=0.5$ the residual stack multiplies by 3325, and the larger the Jacobians, the faster. The third line is a warning in the other direction. The identity term is always there, but the other terms can be negative and cancel it. Here $1+J=0.5$ and the total fades again. The identity path guarantees one term of the sum, not the sum.
+
+So the skip is a necessary start and not a finish. Real Jacobians are matrices with both signs, and the size of the sum depends on how large $\mathbf{J}$ is. The rest of the lesson is about keeping it small enough.
+
+## See it: gradient flow with and without skips
+
+The widget builds a stack of 4 to 24 blocks. Each block has two weight layers and a ReLU, $F(\mathbf{h})=\mathbf{W}_2\,\mathrm{relu}(\mathbf{W}_1\mathbf{h})$ with 12 units, and a **plain** block outputs $F(\mathbf{h})$ while a **residual** block outputs $\mathbf{h}+F(\mathbf{h})$. The task is a made-up regression on 32 points. The top chart sends one backward pass from the output (right) to the input (left) at initialization, and each orange bar is the length of the gradient at that depth. The bottom chart trains the plain stack and the residual stack for 300 steps and draws both loss curves.
+
+<Figure caption="Gradient flow with and without skips. Top: the length of the gradient at the input and after every block, from one backward pass at initialization, on a log scale (orange bars). With skips on, the long arrow is the direct path, the small arcs are the skips around the blocks, and the dashed line is the length that the direct path alone delivers. Switch skips on, zero-init the last layer of each block, or scale the branch by one over the square root of the number of blocks. Bottom: the same stack trained by gradient descent, plain (dashed, circle) against residual (solid, square). In Lite Mode, Play shows the final bars at once and training draws only the finished curves.">
+  <ResidualGradientFlow client:visible />
+</Figure>
+
+What the widget shows with its default random weights (seed 1; running the same algorithm in NumPy reproduces every number):
+
+1. **Skip off, 24 blocks, weight scale ×0.8.** The gradient is $0.628$ at the output and $2.45\times10^{-7}$ at the input, a ratio of $3.9\times10^{-7}$, or about $\times0.54$ per block. The first blocks get almost nothing.
+2. **Skip on.** The ratio becomes 25: the gradient is $19.96$ at the output and $499$ at the input. The dashed line shows what the identity path delivers, $19.96$ at every depth, and the bars above it are the other terms. The fading is gone, and the gradient has grown instead.
+3. **Zero-init last layer.** With the last layer of every branch set to zero, $F=0$ at the start, every block is the identity, and every bar is exactly the same height: ratio 1. The gradient then reaches every block unchanged, and training can begin from there.
+4. **Branch ÷ √blocks.** Each branch's last layer is scaled by $1/\sqrt{24}$, and the ratio is $1.32$.
+5. **Raise the scale to ×1.0 with skips on.** The ratio is 1633 and the loss before training is $2.7\times10^{6}$. With skips off at ×1.0 the plain ratio is $0.0175$. A larger scale makes $\mathbf{J}$ larger, and a skip then adds the terms up instead of cancelling them.
+6. **Training at learning rate 0.003** (24 blocks, ×0.8). The plain stack stays at a loss of $1.56$ for all 300 steps. That is the loss of predicting 0 for every point (the mean of $y^2$): its output is almost zero and its gradients are too small to move the early layers. The residual stack with no other change **blows up**: the loss is $1577$ at the start and $5\times10^{57}$ after one step. With zero-init the final loss is $0.0133$, and with the branch scale it is $0.00878$.
+7. **Shallower.** At 8 blocks and ×0.8 the residual stack trains without any help (final loss $0.00731$), because there are fewer terms to add up, while the plain stack is still at $1.56$.
+
+These are one made-up task, one learning rate and one set of seeds, and nothing was tuned: a carefully tuned plain network would do better than the plain curve here. What the run shows is the pattern. A skip stops the fading, it can make the sum too large, and starting each branch small fixes that.
+
+## Keeping the sum under control
+
+The identity term is one path out of $2^K$. The sum of the others can be large when the branches are large, as items 2, 5 and 6 above show. Real networks therefore start each branch small, so that the sum starts close to the identity and grows only as the branches learn.
+
+A model shows the size. Suppose the branch Jacobians are independent numbers with mean 0 and standard deviation $s$ (a simplification: real Jacobians are matrices and are not independent). Then the mean square of $\prod(1+J_\ell)$ over $K$ blocks is $(1+s^2)^K$, because each factor multiplies the mean square by $1+s^2$. With $s=0.2$ and 20 blocks the root mean square is $1.48$, while the plain product is about $10^{-14}$. For the sum to stay bounded as the depth grows, $s^2$ has to shrink like $1/K$, which means $s\propto1/\sqrt{K}$. With $s=0.5/\sqrt{20}$ the value is $1.13$. The same reasoning applies to the forward signal: each block adds a branch to the running vector, so its size grows with depth unless the branches are small.
+
+The methods used in practice all make the branch small at the start:
+
+- **Zero-initialize the last layer of each branch.** The block starts as the identity. Goyal et al. (2017) did this for ResNets by setting $\gamma=0$ in the last BatchNorm of every residual block, so that the signal “initially propagates through the identity shortcut”, and found it eased optimization. Fixup (Zhang, Dauphin and Ma, ICLR 2019) uses the same rule and adds a scaling of the other layers.
+- **Scale the branch by about $1/\sqrt{N}$**, for $N$ residual layers. The GPT-2 paper states that it scales the weights of residual layers at initialization by $1/\sqrt{N}$ (P4.12). This is the $s\propto1/\sqrt{K}$ of the model above. The widget's “Branch ÷ √blocks” switch does exactly this.
+- **Normalization in the branch** (P4.19). BatchNorm in a ResNet block and LayerNorm in a transformer block keep the branch's input at a standard size. They fix the size of the branch's input and not of its output, so they do not replace the two methods above.
+- **A modest learning rate and warmup** (P4.14). A large step can undo a careful start.
+
+A branch that starts at zero still learns: its last layer receives a gradient from the first step (the gradient of $\mathbf{W}_2$ is the incoming gradient times the branch's hidden activations, neither of which is zero), and the first layers of the branch receive gradient as soon as $\mathbf{W}_2$ moves.
+
+## Where it appears
+
+**Residual networks** are the family of image models built from the block above. He et al. trained residual nets with up to 152 layers on ImageNet, an ensemble of which won the 2015 ImageNet classification competition, and reported residual networks of over 1000 layers on CIFAR-10. P5.9 puts them in the tour of CNN architectures.
+
+**Pre-activation.** In a follow-up (ECCV 2016) the same group moved BatchNorm and ReLU to the start of the branch so that nothing sits after the addition. Then $\mathbf{x}_{\ell+1}=\mathbf{x}_\ell+F(\mathbf{x}_\ell)$ exactly, and they showed that the signals pass directly between any two blocks, forward and backward.
+
+**Transformers.** A transformer block applies the same idea twice. In the pre-norm form that GPT-2 used (P4.19),
+
+$$
+\begin{aligned}
+\mathbf{x}&\leftarrow\mathbf{x}+\mathrm{Attention}\bigl(\mathrm{LN}(\mathbf{x})\bigr),\\
+\mathbf{x}&\leftarrow\mathbf{x}+\mathrm{MLP}\bigl(\mathrm{LN}(\mathbf{x})\bigr).
+\end{aligned}
+$$
+
+The LayerNorm is inside the branch, so the skip path carries $\mathbf{x}$ unnormalized from the input to the output of the stack. The original transformer was post-norm, $\mathrm{LN}(\mathbf{x}+F(\mathbf{x}))$, which puts a LayerNorm on the skip path itself. P7.7 builds the block and compares the two, and P10.A4 treats the running vector as a place where layers read and write.
+
+<GoDeeper title="Pre-activation ResNets: the exact identity path">
+
+If both the skip and the function applied after the addition are identities, then $\mathbf{x}_{\ell+1}=\mathbf{x}_\ell+F(\mathbf{x}_\ell)$ for every block, and unrolling gives $\mathbf{x}_K=\mathbf{x}_\ell+\sum_{i=\ell}^{K-1}F(\mathbf{x}_i)$ for any earlier block $\ell$. The chain rule then gives
+$$
+\frac{\partial\mathcal{E}}{\partial\mathbf{x}_\ell}=\frac{\partial\mathcal{E}}{\partial\mathbf{x}_K}\left(1+\frac{\partial}{\partial\mathbf{x}_\ell}\sum_{i=\ell}^{K-1}F(\mathbf{x}_i)\right),
+$$
+where $\mathcal{E}$ is the loss (the paper's symbol). The first term, $\partial\mathcal{E}/\partial\mathbf{x}_K$, reaches every block directly. In the original block, the ReLU after the addition sits on the skip path, so the gradient meets a ReLU slope (0 or 1) at every block along the way. The authors report that the pre-activation form trained a 1001-layer network on CIFAR-10 and gave better results than the original.
+
+</GoDeeper>
+
+<GoDeeper title="Residual networks as a crowd of short paths">
+
+Expanding the product gives $2^K$ paths, each passing through some blocks and around the others. Veit, Wilber and Belongie (NeurIPS 2016) used this view to explain several observations. Deleting a single block from a trained ResNet at test time cost only a little accuracy, whereas deleting any single layer from a 15-layer VGG network (a plain stack) dropped it to chance level. And in a 110-layer ResNet, most of the gradient came from paths only 10 to 34 blocks long: the long paths exist but carry almost none of it. They concluded that residual networks do not so much learn one very deep function as a collection of paths of many lengths that behave a little like an ensemble. This is a way to look at the network, and not a complete account of why it trains.
+
+</GoDeeper>
+
+<GoDeeper title="Highway networks, DenseNet and other ways to connect layers">
+
+**Highway networks** (Srivastava, Greff and Schmidhuber, 2015) came first and use a learned gate to decide how much of the input to carry and how much to transform. They trained hundreds of layers with plain gradient descent. A residual block is the ungated case: the carry is always the full input, which is simpler and has no extra parameters. The same carry idea appears in gated recurrent cells (P6.7). **DenseNet** (Huang et al., CVPR 2017) connects each layer to all earlier layers by **concatenating** their feature maps instead of adding them. **U-Net** skips, which join an early feature map to a later one in image segmentation, are covered in P5.13.
+
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A residual stack is a **motorway beside a winding road**. The winding road (the branch $F$) can change the traffic on the way: it picks things up and puts new things down. The motorway carries the traffic straight through, and at every junction the two flows are added. A message from the last block to the first can go along the motorway without passing a single junction, which is why it arrives at full size.
+
+The picture breaks in two places. The flows are **added**, not chosen between, so a big winding-road flow shows up in the total, which is why a skip alone can make the gradient too large. And the motorway only helps while it is clear: in a post-norm transformer, the skip path passes through a LayerNorm at every block, and the clean road is gone.
+
+</Tab>
+<Tab name="Math">
+
+Unrolling $\mathbf{h}_\ell=\mathbf{h}_{\ell-1}+F_\ell(\mathbf{h}_{\ell-1})$ over $K$ blocks gives the **forward sum**
+
+$$
+\mathbf{h}_K=\mathbf{h}_0+\sum_{\ell=1}^{K}F_\ell(\mathbf{h}_{\ell-1}).
+$$
+
+Writing $\mathbf{J}_\ell=\partial F_\ell/\partial\mathbf{h}_{\ell-1}$, the Jacobian of the whole stack is $\partial\mathbf{h}_K/\partial\mathbf{h}_0=(\mathbf{I}+\mathbf{J}_K)\cdots(\mathbf{I}+\mathbf{J}_1)$, which expands into the sum over all $2^K$ subsets of blocks of the ordered product of their $\mathbf{J}$, starting with $\mathbf{I}$. The gradient is its transpose times $\mathbf{g}_K$:
+
+$$
+\mathbf{g}_0=\mathbf{g}_K+\sum_\ell\mathbf{J}_\ell^\top\mathbf{g}_K+\cdots .
+$$
+
+In the widget a block is $F(\mathbf{h})=\mathbf{W}_2\mathbf{D}\mathbf{W}_1\mathbf{h}$ locally, with $\mathbf{D}=\mathrm{diag}(\phi'(\mathbf{W}_1\mathbf{h}))$ the ReLU slopes (0 or 1), so $\mathbf{J}=\mathbf{W}_2\mathbf{D}\mathbf{W}_1$. If the branch outputs have independent zero-mean contributions, their variances add: with branch variance $c$ times the input's, $\mathrm{Var}(\mathbf{h}_K)\approx(1+c)^K\mathrm{Var}(\mathbf{h}_0)$, and $c=1/K$ gives $(1+1/K)^K\to e$. This is the reason for the $1/\sqrt{K}$ scale on the branch weights, since a branch output that is linear in its weights has variance scaling as the weights squared.
+
+</Tab>
+<Tab name="Code">
+
+A pre-norm residual block in PyTorch. The last layer of the branch starts at zero, so the block starts as the identity.
+
+```python
+import torch
+import torch.nn as nn
+
+class ResBlock(nn.Module):
+    """Pre-norm residual block: y = x + F(LayerNorm(x))."""
+    def __init__(self, d, zero_init=True):
+        super().__init__()
+        self.norm = nn.LayerNorm(d)
+        self.fc1 = nn.Linear(d, 4 * d)
+        self.fc2 = nn.Linear(4 * d, d)
+        if zero_init:                    # the branch starts as F = 0
+            nn.init.zeros_(self.fc2.weight)
+            nn.init.zeros_(self.fc2.bias)
+
+    def forward(self, x):
+        return x + self.fc2(torch.relu(self.fc1(self.norm(x))))
+
+torch.manual_seed(0)
+d = 4
+block = ResBlock(d)
+x = torch.randn(3, d)
+print("shapes:", tuple(x.shape), "->", tuple(block(x).shape))
+print("parameters:", sum(p.numel() for p in block.parameters()))
+print("zero-init: block(x) == x ?", torch.equal(block(x), x))
+
+J = torch.autograd.functional.jacobian(block, x[0])
+print("dy/dx at init is the identity ?", torch.allclose(J, torch.eye(d)))
+
+nn.init.normal_(block.fc2.weight, std=0.5)   # a branch with weights
+J = torch.autograd.functional.jacobian(block, x[0])
+print("dy/dx row 0, branch on:", J[0].detach().numpy().round(2))
+
+deep = nn.Sequential(*[ResBlock(d) for _ in range(50)])   # 50 blocks
+x = torch.randn(1, d, requires_grad=True)
+deep(x).sum().backward()
+print("50 blocks, zero-init, grad of sum:", x.grad[0].numpy())
+```
+
+Output from a local run with PyTorch 2.9.1:
+
+```text
+shapes: (3, 4) -> (3, 4)
+parameters: 156
+zero-init: block(x) == x ? True
+dy/dx at init is the identity ? True
+dy/dx row 0, branch on: [ 2.25  1.07 -0.8  -1.52]
+50 blocks, zero-init, grad of sum: [1. 1. 1. 1.]
+```
+
+The 156 parameters are the LayerNorm's $\gamma$ and $\beta$ ($8$), the first linear layer ($4\cdot16+16=80$) and the second ($16\cdot4+4=68$). After 50 zero-initialized blocks the gradient of the output sum at the input is still exactly $(1,1,1,1)$. A block is an ordinary module: the only unusual line is `x + ...`.
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The first cell is the scalar picture: one Jacobian number per block, then random Jacobians with standard deviation $s$ to check the $(1+s^2)^K$ rule. The second trains a 24-block plain stack and a residual stack on the same made-up task as the widget, with its own NumPy random numbers, so the figures differ from the widget's.
+
+<CodeRunner client:visible title="One number per block, and random Jacobians" code={`
+import numpy as np
+L = 20
+print("one number per block, 20 blocks")
+for J in (0.5, -0.5, 0.05):
+    print(f"J = {J:5}:  J^20 = {J**L:.2e}   (1+J)^20 = {(1 + J)**L:.4g}")
+
+rng = np.random.default_rng(0)
+print("random J with mean 0 and std s")
+for s in (0.2, 0.5 / np.sqrt(L)):
+    J = rng.normal(0, s, size=(200000, L))
+    rms = np.sqrt(np.mean(np.prod(1 + J, axis=1) ** 2))
+    print(f"s = {s:.3f}: residual rms {rms:.3f}, "
+          f"theory {(1 + s**2)**(L/2):.3f}, plain {s**L:.1e}")
+`} />
+
+Running the cell gives, for $J=0.5$, $-0.5$ and $0.05$: $J^{20}=9.54\times10^{-7}$, $9.54\times10^{-7}$ and $9.5\times10^{-27}$ in the plain stack, and $(1+J)^{20}=3325$, $9.5\times10^{-7}$ and $2.653$ in the residual stack. For random Jacobians with $s=0.2$ the root mean square of the residual product is $1.477$ (theory $1.480$) against about $10^{-14}$ for the plain one. With $s=0.5/\sqrt{20}$ it is $1.131$ (theory $1.132$).
+
+<CodeRunner client:visible title="Plain, residual and zero-init: gradients and training" code={`
+import numpy as np
+n, B, L = 12, 32, 24                     # width, points, blocks
+rng = np.random.default_rng(0)
+X = np.vstack([rng.normal(size=(2, B)), np.ones(B)])
+y = np.sin(2 * X[0]) + 0.5 * X[1] ** 2 - 0.25   # made-up target
+
+def make(g=0.8, zero=False):
+    P = {"E": rng.normal(size=(n, 3)) / np.sqrt(3),
+         "r": rng.normal(size=n) / np.sqrt(n),
+         "W1": [rng.normal(size=(n, n)) * g * np.sqrt(2 / n) for _ in range(L)],
+         "W2": [rng.normal(size=(n, n)) * g * np.sqrt(1 / n) for _ in range(L)]}
+    if zero:
+        P["W2"] = [np.zeros((n, n)) for _ in range(L)]
+    return P
+
+def run(P, skip):
+    """Return the loss, the gradients and the gradient length at each depth."""
+    hs, zs = [P["E"] @ X], []
+    for W1, W2 in zip(P["W1"], P["W2"]):
+        z = W1 @ hs[-1]; zs.append(z)
+        f = W2 @ np.maximum(z, 0)
+        hs.append(hs[-1] + f if skip else f)
+    e = P["r"] @ hs[-1] - y
+    dy = 2 * e / B
+    G = np.outer(P["r"], dy)
+    grad = {"r": hs[-1] @ dy, "W1": [None] * L, "W2": [None] * L}
+    lens = [np.linalg.norm(G)]
+    for l in range(L - 1, -1, -1):
+        grad["W2"][l] = G @ np.maximum(zs[l], 0).T
+        dz = (P["W2"][l].T @ G) * (zs[l] > 0)
+        grad["W1"][l] = dz @ hs[l].T
+        back = P["W1"][l].T @ dz
+        G = G + back if skip else back
+        lens.append(np.linalg.norm(G))
+    grad["E"] = G @ X.T
+    return np.mean(e ** 2), grad, lens[::-1]   # lens[0] is at the input
+
+def train(P, skip, lr=0.003, steps=300):
+    out = []
+    for t in range(steps + 1):
+        loss, g, _ = run(P, skip)
+        out.append(loss)
+        if not np.isfinite(loss) or loss > 1e6:
+            break
+        P["E"] -= lr * g["E"]; P["r"] -= lr * g["r"]
+        for l in range(L):
+            P["W1"][l] -= lr * g["W1"][l]
+            P["W2"][l] -= lr * g["W2"][l]
+    return out
+
+np.seterr(all="ignore")
+print("loss if we predict 0:", round(np.mean(y ** 2), 3))
+print("gradient length at depth 0, 8, 16, 24")
+for name, skip, zero in [("plain", 0, 0), ("residual", 1, 0), ("res+zero", 1, 1)]:
+    r = run(make(zero=zero), skip)[2]
+    print(f"{name:9s}", " ".join(f"{r[k]:.2g}" for k in (0, 8, 16, 24)))
+
+print("training loss at step 0, 100, 300")
+for name, skip, zero in [("plain", 0, 0), ("residual", 1, 0), ("res+zero", 1, 1)]:
+    ls = train(make(zero=zero), skip)
+    tag = "" if len(ls) > 300 else f" (blew up at step {len(ls) - 1})"
+    print(f"{name:9s}", " ".join(f"{ls[min(k, len(ls) - 1)]:.3g}" for k in (0, 100, 300)) + tag)
+`} />
+
+Running the cell gives: predicting 0 for every point has loss $0.449$. The gradient length at depths 0, 8, 16 and 24 is $8.3\times10^{-8}$, $1.5\times10^{-5}$, $0.005$ and $0.23$ for the plain stack, $200$, $66$, $19$ and $4.6$ for the residual stack, and $0.44$ at every depth for the zero-initialized one. In training, the plain stack stays at $0.449$ (it predicts about 0 and the early layers do not move), the residual stack starts at $639$ and blows up at step 1, and the zero-initialized one goes from $0.577$ to $0.16$ at step 100 and $0.0795$ at step 300.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that skip connections are a trick against vanishing gradients and nothing more. The ResNet paper reports that its plain networks, trained with BatchNorm, still had healthy gradient norms and still degraded, so something besides the size of the gradient was wrong. And a skip does not guarantee a gradient of a good size: the widget's stack with skips at weight scale ×1.0 has a gradient 1633 times larger at the input than at the output. A skip gives the network an easy identity and a path with no factors on it. How large the other paths are is a separate question, answered by the initialization and the scale of the branches.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A 56-layer plain network has a higher training error than a 20-layer one. Why does this rule out overfitting as the explanation?',
+    options: ['Overfitting needs a low training error, but here it is higher', 'Overfitting only happens in networks with fewer than 20 layers, never in deeper ones', 'Overfitting cannot be measured on the training set, only on the test set', 'A deeper network always has fewer parameters, so it cannot overfit at all'],
+    answer: 0,
+    explain: 'An overfit model fits the training data well and fails on new data, so its training error is low. A deeper network that has a higher training error is not fitting the data it was given, and the shallower network could be copied by it with identity layers, so the optimizer is failing. Overfitting does not depend on being below 20 layers, it can be measured on the training set (that is how it is spotted), and a deeper network has more parameters, not fewer.'
+  },
+  {
+    q: 'A stack of 4 residual blocks has $F(x)=0.5x$ in every block (single numbers). By what factor is the gradient multiplied between the output and the input?',
+    options: ['$1.5^4\\approx5.06$', '$0.5^4\\approx0.063$', '$1+4\\cdot0.5=3$', '$1.5$'],
+    answer: 0,
+    explain: 'Each block has the derivative $1+0.5=1.5$ and the factors multiply, so four blocks give $1.5^4=5.0625$. The value $0.5^4$ is what a plain stack of these branches would give. The value $3$ adds the four terms of order one and drops all the products of two or more branches, which are part of the expansion. The value $1.5$ is one block only.'
+  },
+  {
+    q: 'The last layer of the branch in every residual block is initialized to zero. What does the network compute at the start of training?',
+    options: ['The identity: each block copies its input to its output', 'Zero for every input, because the last layer of the branch outputs zero', 'The same as a plain network of the same depth and the same weights', 'A random output, because the earlier layers still have random weights'],
+    answer: 0,
+    explain: 'With the last layer at zero, the branch $F(\\mathbf{x})$ is zero, so each block outputs $\\mathbf{x}+0=\\mathbf{x}$ and the gradient goes through unchanged. The stack as a whole outputs its input, not zero, because the skip path carries the input. It is not the same as a plain network, in which a zero last layer would make every output zero. The layers before the last still have random weights, but their output is multiplied by zero until the last layer learns.'
+  },
+  {
+    q: 'In the widget, 24 blocks with skip connections at weight scale ×1.0 give a gradient at the input that is about 1633 times the gradient at the output. Which statement is correct?',
+    options: ['The identity path is intact, but the other paths add a larger amount', 'The identity path was removed by the large weights, so the gradient grew', 'This cannot happen, because a skip connection fixes the size of the gradient', 'The extra size comes from the loss function and not from the blocks'],
+    answer: 0,
+    explain: 'The identity term of the product is still there and equal to the output gradient. The other terms, which pass through some of the branches, are large when the branches are large, and they are added to it. The weights do not remove the identity path. A skip fixes the fading, not the size of the sum. The loss sets the gradient at the output and is the same with and without skips, so it does not explain the growth between output and input.'
+  },
+  {
+    q: 'In a pre-norm transformer block, $\\mathbf{x}\\leftarrow\\mathbf{x}+\\mathrm{Attention}(\\mathrm{LN}(\\mathbf{x}))$. Where does the LayerNorm sit with respect to the skip path?',
+    options: ['Inside the branch, so the skip path carries $\\mathbf{x}$ unnormalized', 'On the skip path, so $\\mathbf{x}$ is normalized at every block', 'After the addition, normalizing the sum', 'There is no LayerNorm in this form'],
+    answer: 0,
+    explain: 'In this form the LayerNorm normalizes only the input of the branch, and $\\mathbf{x}$ is added back as it is, so the skip path has no normalization on it. A LayerNorm applied to the sum, $\\mathrm{LN}(\\mathbf{x}+F(\\mathbf{x}))$, is the original post-norm form, which puts the normalization on the skip path. The formula has one LayerNorm, applied to the input of the attention.'
+  },
+]} />
+
+## Exercises
+
+1. Ten blocks each have the Jacobian $J=0.3$ (a single number). What is the gradient factor of a plain stack and of a residual stack? <Answer>Plain: $0.3^{10}=5.9\times10^{-6}$. Residual: $1.3^{10}\approx13.8$. The skip changes a fading gradient into a mildly growing one.</Answer>
+2. A residual block has the Jacobian $\mathbf{J}=\mathrm{diag}(0.5,-1)$. The incoming gradient is $\mathbf{g}=(1,1)$. What is the gradient passed back? Which part of it is lost, and why? <Answer>$(\mathbf{I}+\mathbf{J})^\top\mathbf{g}=\mathrm{diag}(1.5,0)\,(1,1)=(1.5,0)$. The second component is lost: $1+(-1)=0$, so the branch exactly cancels the skip in that direction. The identity path is present but not guaranteed to survive the other terms.</Answer>
+3. A block takes a vector of 64 numbers, and its branch outputs 128 numbers. What goes wrong with $\mathbf{x}+F(\mathbf{x})$, and what is the usual fix? What does the fix do to the identity path? <Answer>The vectors have different lengths, so they cannot be added. A projection shortcut uses a $128\times64$ matrix $\mathbf{W}_s$ (a linear layer, or a $1\times1$ convolution for images) and computes $\mathbf{W}_s\mathbf{x}+F(\mathbf{x})$. The skip path then multiplies the gradient by $\mathbf{W}_s^\top$ and is no longer an exact identity, which is why ResNets use projections only where the shape changes.</Answer>
+4. Each block adds a branch whose output has a variance $c$ times the variance of its input, so the variance of the running vector is multiplied by $1+c$ per block. What is the total factor after 24 blocks with $c=1$ and with $c=1/24$? <Answer>$2^{24}\approx1.7\times10^{7}$ with $c=1$, and $(1+1/24)^{24}\approx2.66$ with $c=1/24$. Scaling the branch so that its variance is about $1/K$ of the input's keeps the total near a constant, which is the $1/\sqrt{K}$ scale on the branch's weights.</Answer>
+5. A zero-initialized last layer makes the whole branch output zero at the start. Why does the branch still learn? <Answer>The gradient of the last layer's weights is the incoming gradient times the hidden activations of the branch, and neither is zero, so those weights move on the first step. Once they are not zero, the first layers of the branch receive gradient too. The zero only removes the branch's contribution to the output, not its gradient.</Answer>
+
+**Next:** P4.21 turns to embedding layers, which look up a learned vector for each token or category. P7.7 puts residual connections, LayerNorm and attention together in one transformer block, P5.9 meets ResNet in the tour of CNN architectures, and P10.A4 views the running vector as a residual stream.
