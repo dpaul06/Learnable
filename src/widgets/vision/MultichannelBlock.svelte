@@ -114,7 +114,7 @@
     {/each}
     <text x={oxOut + (M * cs + (cout - 1) * dx) / 2} y={VH - 4} class="lab" text-anchor="middle">output volume</text>
   </svg>
-  <p class="widget-hint">Front slice = channel 0 (numbers shown). The window block spans every input channel. Each output slice is the feature map of one kernel block.</p>
+  <p class="widget-hint">Front slice = channel 0; the output slice with numbers is output 0. The window block spans every input channel. Each output slice is the feature map of one kernel block.</p>
 
   <div class="widget-row">
     <span class="cap inline">Show kernel block:</span>
