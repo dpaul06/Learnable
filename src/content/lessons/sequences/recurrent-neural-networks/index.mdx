@@ -1,0 +1,407 @@
+---
+id: P6.5
+title: Recurrent Neural Networks
+description: A network that reads a sequence one token at a time and carries a hidden state. Why a window of fixed size is not enough, the Elman update with its shapes and its mapping to PyTorch nn.RNN, a full hand-computed example, one set of weights shared by all time steps (parameter counts), unrolling as a deep network, many-to-one and many-to-many outputs with padding and loss over time, the RNN as a language model with teacher forcing compared with an n-gram model, and what a fixed-size state can and cannot remember. A widget unrolls a cell across a sentence, and a second one steps through a trained parity network.
+minutes: 45
+difficulty: 2
+prerequisites: [P6.1, P6.2, P4.3, P4.4, P4.8]
+whyItMatters:
+  summary: "Text, audio and sensor readings arrive as sequences of any length, and the order carries meaning. A recurrent network reads them one step at a time and keeps a fixed-size state, so one small set of weights handles every length, which a table of counts or a network on a fixed window cannot do."
+  uses:
+    - text: "A character-level language model uses this cell to read the letters so far and predict the next one, which lets it generate names."
+      lesson: P6.10
+    - text: "An encoder-decoder model for translation reads the source sentence with a recurrent network and hands its final state to a second one."
+      lesson: P6.11
+    - text: "Transformers were designed to remove one limit of this cell, that a step cannot start before the step before it is done."
+      lesson: P7.1
+objectives:
+  - "Compute one step and a whole sequence of the update $\\mathbf{h}_t=\\tanh(\\mathbf{W}_{xh}\\mathbf{x}_t+\\mathbf{W}_{hh}\\mathbf{h}_{t-1}+\\mathbf{b}_h)$ by hand, with its shapes, and map it to the weights and biases of PyTorch `nn.RNN`"
+  - Count the parameters of a recurrent layer, and say why the count does not depend on the sequence length
+  - Choose the output pattern (many-to-one, many-to-many, one-to-many), mask padding in the state and the loss, and set up the inputs and targets of a language model with teacher forcing
+  - Say what a fixed-size hidden state can and cannot remember, and why that leads to the next lessons
+summary:
+  - "A recurrent network keeps a **hidden state** $\\mathbf{h}_t$ of $d_h$ numbers. At each step it reads one token vector and updates the state: $\\mathbf{h}_t=\\tanh(\\mathbf{W}_{xh}\\mathbf{x}_t+\\mathbf{W}_{hh}\\mathbf{h}_{t-1}+\\mathbf{b}_h)$, starting from $\\mathbf{h}_0=\\mathbf{0}$. An output is a readout of the state, $\\mathbf{y}_t=\\mathbf{W}_{hy}\\mathbf{h}_t+\\mathbf{b}_y$."
+  - "**The same weights are used at every step**, so the parameter count, $d_h(d+d_h+1)$ for the cell, does not depend on the length $T$. For $d=100$ and $d_h=128$, PyTorch's `nn.RNN` has $29{,}440$ parameters (it keeps two bias vectors) for any $T$, while a first layer on a window of $T=20$ tokens already has $256{,}128$."
+  - "**Unrolling** draws the loop as $T$ copies of the cell joined by the state: a deep network with shared weights, with an input entering at every layer. Order matters: reading the same three vectors in another order gives another final state."
+  - "**Output patterns:** many-to-one (classify from one state), many-to-many (tag every token, or predict the next token with teacher forcing), one-to-many (P6.10, P6.11). With padding, read the state at each sentence's last real token, and average the loss over real tokens only. In PyTorch `nn.RNN` the input is $(T,N,d)$ by default and $(N,T,d)$ with `batch_first=True`."
+  - "A recurrent **language model** gives next-token probabilities from the state, so its context is not cut at $n-1$ tokens. On a task where the answer lies 6 tokens back, a trigram model has perplexity $2.00$ at that token and a small trained RNN $1.00$."
+  - "The state is a fixed-size **summary**, rewritten at every step. A bit such as parity fits and can be kept for any length, but the trace of one early token fades, here from a change of $1.52$ after one step to $0.0017$ after ten. Why it fades in training, and what repairs it, are the subjects of P6.6 and P6.7."
+reviewed: 2026-12-04
+---
+import RnnUnroll from '../../../../widgets/sequences/RnnUnroll.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+The previous lessons ended with the same complaint. An n-gram model (P6.2) looks back at most $n-1$ tokens, so in “the keys to the old cabinet are on the table” it cannot connect *are* to *keys*. A longer window needs a table that grows like $V^n$. What we want is a model that reads the sentence from left to right and keeps **a running summary** of what it has read, whatever the length.
+
+That is a recurrent neural network (RNN): a small network applied again and again, with a summary passed from each step to the next. We build it, compute it by hand, watch it learn a task, and ask what a summary of fixed size can hold.
+
+## Why sequences need something new
+
+Three facts about sequences make an ordinary network (an MLP, P4.3) awkward:
+
+- **The length varies.** An MLP has a fixed number of inputs. “Yes.” has 2 tokens and a paragraph has hundreds.
+- **The order matters.** “the dog saw the cat” and “the cat saw the dog” have the same bag of words (P6.1) and different meanings.
+- **A pattern can appear anywhere.** If the model learns what “not” does at position 4, that should apply at position 40 too.
+
+The first attempt is to cut a window of the last $k$ tokens, turn each into a vector of $d$ numbers (an embedding, P4.21), join them into one vector of $kd$ numbers and feed an MLP. This has the limit of the n-gram model, a context of $k$ tokens, and a worse problem. The weights that read position 1 and the weights that read position 2 are different numbers, so what the network learns about “cat” at one position says nothing about “cat” at another. The size of the first layer also grows with $k$.
+
+The fix for both is to use **one** small set of weights at every position, applied one token at a time, with something carried between the steps. That something is the hidden state.
+
+## A state carried from step to step
+
+Picture a reader with a notepad that has room for a few numbers. At each word the reader looks at the word and at the notepad, then crosses out the notepad and writes a new set of numbers. The reader never looks back at earlier words, only at the notepad. After the last word, the notepad is all the reader has.
+
+Where the picture breaks: a human chooses what to write, while the network applies a fixed rule set by training and rewrites **every** number at every step.
+
+The notepad is the **hidden state** $\mathbf{h}_t$, a vector of $d_h$ numbers ($d_h$ is the *hidden size*, chosen by us, usually between a few dozen and a few thousand). Hidden means that it is neither the input nor the target. The vector $\mathbf{x}_t$ is the token read at step $t$, of size $d$, and $T$ is the length of the sequence.
+
+## The cell: one update rule
+
+The simplest recurrent cell, called the **Elman** network after Jeffrey Elman (1990), has this update:
+
+$$
+\begin{aligned}
+\mathbf{h}_t&=\tanh\!\big(\mathbf{W}_{xh}\mathbf{x}_t\\
+&\qquad+\mathbf{W}_{hh}\mathbf{h}_{t-1}+\mathbf{b}_h\big),\\
+\mathbf{h}_0&=\mathbf{0}.
+\end{aligned}
+$$
+
+Read it as an MLP layer with two inputs, the new token $\mathbf{x}_t$ and the old state $\mathbf{h}_{t-1}$, each with its own weight matrix. The $\tanh$ (P4.4) squeezes every number into $(-1,1)$, so the state cannot grow without bound. The state before the first token is $\mathbf{h}_0$, set to zeros.
+
+An output at step $t$ is a readout of the state, an ordinary linear layer:
+
+$$
+\mathbf{y}_t=\mathbf{W}_{hy}\mathbf{h}_t+\mathbf{b}_y.
+$$
+
+The shapes, for a single sequence:
+
+- $\mathbf{x}_t$: $(d,)$, $\mathbf{h}_t$: $(d_h,)$, $\mathbf{y}_t$: $(d_y,)$.
+- $\mathbf{W}_{xh}$: $(d_h,d)$, $\mathbf{W}_{hh}$: $(d_h,d_h)$, $\mathbf{b}_h$: $(d_h,)$.
+- $\mathbf{W}_{hy}$: $(d_y,d_h)$, $\mathbf{b}_y$: $(d_y,)$.
+
+**Mapping to PyTorch.** The documentation of `torch.nn.RNN` writes $h_t=\tanh(W_{ih}x_t+b_{ih}+W_{hh}h_{t-1}+b_{hh})$. So $W_{ih}$ is our $\mathbf{W}_{xh}$ (“input to hidden”), $W_{hh}$ is the same, and the two biases are one number per unit added together: $\mathbf{b}_h=b_{ih}+b_{hh}$. The second bias is redundant (it only adds a constant). `nn.RNN` computes only the states; the readout $\mathbf{W}_{hy}$ is a separate `nn.Linear`.
+
+## One step by hand
+
+Take $d=2$, $d_h=2$ and these weights, chosen to make the arithmetic easy:
+
+$$
+\begin{aligned}
+\mathbf{W}_{xh}&=\begin{bmatrix}1&-1\\0&1\end{bmatrix},\\
+\mathbf{W}_{hh}&=\begin{bmatrix}0.5&0\\0.5&0.5\end{bmatrix},\\
+\mathbf{b}_h&=\begin{bmatrix}0\\0.5\end{bmatrix}.
+\end{aligned}
+$$
+
+The readout is $\mathbf{W}_{hy}=[\,1\ \ {-1}\,]$ with $\mathbf{b}_y=0$, and the sequence has three vectors: $\mathbf{x}_1=(1,0)$, $\mathbf{x}_2=(0,1)$ and $\mathbf{x}_3=(1,1)$.
+
+**Step 1.** The state is $\mathbf{h}_0=\mathbf{0}$, so the recurrent term is zero. $\mathbf{W}_{xh}\mathbf{x}_1=(1,0)$. Adding the bias gives $\mathbf{a}_1=(1,\,0.5)$, and $\mathbf{h}_1=\tanh(\mathbf{a}_1)=(0.7616,\,0.4621)$.
+
+**Step 2.** The input part is $\mathbf{W}_{xh}\mathbf{x}_2=(-1,1)$. The state part is $\mathbf{W}_{hh}\mathbf{h}_1=(0.5\cdot0.7616,\ 0.5\cdot0.7616+0.5\cdot0.4621)=(0.3808,\,0.6119)$. With the bias, $\mathbf{a}_2=(-0.6192,\,2.1119)$ and $\mathbf{h}_2=(-0.5506,\,0.9711)$.
+
+**Step 3.** In the same way, $\mathbf{a}_3=(-0.2753,\,1.7103)$ and $\mathbf{h}_3=(-0.2685,\,0.9367)$.
+
+The outputs $y_t=h_{t,1}-h_{t,2}$ are $0.2995$, $-1.5217$ and $-1.2052$. The Try it cell below recomputes all of this with NumPy.
+
+**Order matters.** Read the same three vectors as $\mathbf{x}_2,\mathbf{x}_1,\mathbf{x}_3$ and the final state is $(0.2685,\,0.9663)$ instead of $(-0.2685,\,0.9367)$. The first number changes sign. A bag of words would not tell the two orders apart.
+
+## Watch it read a sentence
+
+The numbers above are random-looking. To see what a state *does*, the widget uses weights that are set by hand so that each hidden unit has a visible job. The input is a hand-made code of two numbers per word: the first is 1 for “not”, “never” and “no”, the second is 1 for “the”, “a” and “an”, and every other word is $(0,0)$ (a real model learns its word vectors, P4.21). Three hidden units each have a job:
+
+- **h₁ remembers a negation.** It listens to the input and also to itself.
+- **h₂ says that the current word is an article.**
+- **h₃ says that the previous word was an article.** It reads h₂ from the step before, which is the only way to know the last word.
+
+<Figure caption="A recurrent cell unrolled across a sentence. Each column is one time step; each row is a hidden unit (blue positive, pink negative); the y rows are yes (●) or no (○). Step or play through the sentence, press a column or the slider to jump, and press a row label h₁, h₂ or h₃ to see the arithmetic of that unit. The weight matrices underneath are the same at every step. The last slider changes the weight with which h₁ listens to itself. In Lite Mode nothing is animated and the whole grid is shown at once.">
+  <RnnUnroll client:visible task="words" />
+</Figure>
+
+Things to try, with the first sentence:
+
+1. Step to $t=4$, the word “not”, with $\mathbf{x}=(1,0)$. Select h₁: $\mathbf{W}_{xh}\mathbf{x}=3.000$, so $h_1=\tanh(3)=0.995$, and the first output turns to yes.
+2. Step on to $t=9$. The next five words have $\mathbf{x}$ with a 0 in the first place, yet h₁ stays at $0.995$: the sum is $\mathbf{W}_{hh}\mathbf{h}_{t-1}=3\cdot0.995=2.985$, so the unit feeds itself. This is how a state carries “there was a negation” across five words.
+3. Look at h₂ and h₃. h₂ is $0.995$ at the two “the” words ($t=1$ and $t=7$) and h₃ is $0.995$ at $t=2$ and $t=8$, one step later, because $\mathbf{W}_{hh}$ copies h₂ into h₃. The cell remembers the previous word through the recurrent weights.
+4. Back on Sentence 1, lower the self-loop of h₁. At $0.5$ the memory fades at once: h₁ goes $0.995$, $0.460$, $0.226$ and the output is no from the first word after “not”. At $1.0$ it fades slowly ($0.995$, $0.760$, $0.641$, $0.565$, $0.512$, $0.472$) and the output turns to no at the last word. At $2.0$ and above it settles at a steady value ($0.958$ at $2.0$). Memory is a matter of what the recurrent weights do.
+
+## One set of weights for the whole sequence
+
+The weights $\mathbf{W}_{xh}$, $\mathbf{W}_{hh}$ and $\mathbf{b}_h$ are the same at step 1 and at step $T$. A cell has $d_h(d+d_h+1)$ parameters, and with a readout $d_y(d_h+1)$ more. None of them involves $T$.
+
+- The worked example ($d=2$, $d_h=2$) has $4+4+2=10$ parameters in the cell and $3$ in the readout.
+- The widget ($d=2$, $d_h=3$): $6+9+3=18$, and $8$ in the readout.
+- `nn.RNN(100, 128)` has $12{,}800+16{,}384+128+128=29{,}440$ parameters, whether $T$ is 5 or 500.
+- The window MLP above, with $d=100$ and $128$ units, has $T\cdot d\cdot128+128$ numbers in its first layer alone: $256{,}128$ for $T=20$ and $640{,}128$ for $T=50$.
+
+This is **parameter sharing across time**, the idea of the convolution (P5.2) applied along time. It is what lets one trained network read any length, and what lets it apply what it knows about “not” wherever “not” appears. The price is compute that grows with $T$, and one more cost: step $t$ needs $\mathbf{h}_{t-1}$, so the steps cannot be done at the same time. P7.1 returns to this.
+
+**Unrolling.** A loop is hard to draw, so we copy the cell once per time step and join the copies by the state: $\mathbf{h}_0\to$ cell $\to\mathbf{h}_1\to$ cell $\to\mathbf{h}_2\to\cdots$. The widget's grid is this picture, one column per copy. The unrolled network is a deep network with $T$ layers, with two differences from the MLP of P4.3: every layer has **the same weights**, and a new input $\mathbf{x}_t$ enters at every layer. Training is then ordinary backpropagation (P4.8) through the unrolled network, and the gradient of a shared weight adds the contributions of all copies. That is backpropagation through time, the subject of P6.6.
+
+## What to do with the outputs
+
+The same cell serves different tasks, depending on which states are read.
+
+- **Many-to-one.** Read the whole sequence, use one state to decide: the label of a review, the language of a sentence. The state of the last real token is the summary and feeds a classifier. Another option is to average (or take the maximum of) all the states.
+- **Many-to-many, same length.** Produce an output at every step. Tagging each word with its part of speech is one case. Next-token prediction, the language model of P6.2, is the other, and is the next section.
+- **One-to-many.** One input, then a sequence out: a model that is given a topic and writes text. The output at each step is fed back as the next input. P6.10 does this with letters. Sequences of different lengths in and out (translation) are P6.11.
+
+**Loss over time.** With an output at every step, the loss of a sequence is the average of the per-step losses, $L=\frac1T\sum_{t=1}^{T}L_t$ (the cross-entropy of P4.6 for classes or tokens). A sum is also used. The average keeps the loss on the same scale for short and long sequences.
+
+**Padding.** A batch is padded to a common length (P6.1), and the cell keeps running over the padding. In the example above, adding two zero vectors after $\mathbf{x}_3$ changes the state from $\mathbf{h}_3=(-0.2685,\,0.9367)$ to $\mathbf{h}_5=(-0.0666,\,0.6496)$. So for a many-to-one task, read the state at each sentence's last *real* position (the index $\text{length}-1$), not the last position of the batch. For a loss, use the mask of P6.1 and average over the real tokens only. For a batch with 3 real tokens of loss $1,2,3$ and 5 real tokens of loss $1$ each, the average over the 8 real tokens is $11/8=1.375$. Averaging over all 10 cells, with the padding counted as loss $0$, would give $1.1$, a wrong number that also changes with the amount of padding.
+
+## The RNN as a language model
+
+A language model (P6.2) gives the probability of the next token. A recurrent version has three parts: an embedding layer (P4.21) that turns the id of each token into $\mathbf{x}_t$, the recurrent cell, and a readout $\mathbf{W}_{hy}\mathbf{h}_t+\mathbf{b}_y$ with $d_y=V$ scores, turned into probabilities by a softmax (P4.6). The state $\mathbf{h}_t$ summarises the tokens up to $t$, and $p(w_{t+1}\mid w_1,\dots,w_t)=\mathrm{softmax}(\mathbf{y}_t)$.
+
+**Teacher forcing.** To train, feed the model the true text, and ask for the next token at every step. For “the cat sat on the mat .” with the markers of P6.1, the inputs and the targets are the same sequence shifted by one:
+
+- inputs: `<bos> the cat sat on the mat .` (8 tokens)
+- targets: `the cat sat on the mat . <eos>` (8 tokens)
+
+At step $t$ the model sees the true token $w_t$, whatever it would have predicted. The loss is the average cross-entropy over the real positions, and $\mathrm{e}^{L}$ is the perplexity of P6.2.
+
+**What is different from counting.** The state is a function of *every* token so far, not the last $n-1$, and similar words can share what is learned through their vectors. To see the first point, take a toy language with 6 kinds of token: a first token $X$ (A or B), five filler tokens (a, b or c at random), the marker `?`, and then the same $X$ again. The answer lies six tokens back. A trigram model, counted on 5,000 such sequences, sees only the two tokens before: after `c ?` it has no way to know whether A or B came first, so at the last token its perplexity is $2.00$. A small RNN (8-dimensional embeddings, 16 hidden units, 566 parameters, trained for 1,500 steps, a few seconds on a CPU) reaches $1.0007$ on new sequences: the state carried the first token across the fillers. On all six scored tokens the trigram model gets perplexity $3.40$ and the RNN $2.08$, which is the best possible value for this language ($3^{2/3}=2.08$, since each filler is a free choice among 3).
+
+<GoDeeper title="A small run on the lesson's own text">
+
+The same model on the 8 sentences of P6.1 (embedding size 8, 16 hidden units, 774 parameters) starts at perplexity $15.1$, close to the uniform value $V=14$. After 300 full-batch steps its perplexity on these 62 tokens is $1.31$, against $2.05$ for the bigram and $1.53$ for the trigram model of P6.2 on the same text. This is training perplexity, so it shows only that the model has fitted its text, and P6.2 explained why that says little about new text. The code is in the Code tab.
+
+</GoDeeper>
+
+## What the state can and cannot remember
+
+The state has $d_h$ numbers, each between $-1$ and $1$, rewritten at every step. That sets three limits.
+
+- **It is a summary, not a copy.** A fixed number of values cannot store a sentence of any length word for word. The cell keeps what training found useful for its task, and loses the rest. Some tasks need little: the parity of a list of bits needs one bit, however long the list is (the next section). A task that needs the exact first words of a long text after many more words does not fit a small state.
+- **Old traces fade.** In the worked example, change $\mathbf{x}_1$ from $(1,0)$ to $(-1,0)$ and feed zero vectors after $\mathbf{x}_3$. The states differ by $1.523$ after step 1, $0.149$ after step 3, $0.0505$ after step 5 and $0.0017$ after step 10: the early input is overwritten by the later steps. A large enough weight from a unit to itself in $\mathbf{W}_{hh}$ lets it hold a value, as the slider of the widget showed, but training has to find it, and that is hard. The reason is a product of many factors of the same weights during backpropagation, which P6.6 analyses.
+- **Steps are one after the other.** The state at $t$ needs the state at $t-1$, so a long sequence takes $T$ steps in a row (P7.1).
+
+The next lessons repair the second limit: P6.7 adds gates that decide what to keep, and P6.8 does it with fewer parts.
+
+## A tiny RNN that learns parity
+
+Hand-set weights show the mechanism. Can a network *find* such weights? Take a task with a checkable answer: read a string of bits and report, after every bit, whether the number of 1s so far is odd (the **running parity**). For “1011” the answers are odd, odd, even, odd. An n-gram cannot do it, because every bit can flip the answer. A state that stores one bit can.
+
+The network has $d=1$ (the bit), $d_h=8$ hidden units and one output, $88+9=97$ numbers ($89$ in the widget below, which adds the two PyTorch biases into one). It was trained with PyTorch on random bit strings of length 1 to 8 for 5,000 steps (batches of 64, Adam with learning rate $0.02$, gradient norm clipped to 1; about 7.5 seconds on a CPU), with a loss on the output at every step. The training used backpropagation through time (P6.6), and the result is a trained set of weights. Then it was tested on 2,000 new random strings of length 8 and of length 20, which are longer than anything it saw in training: every output was right, and exhaustively for all $2^{12}$ strings of length 12 with the weights rounded to two decimals, as shipped here, and for random strings of length 100.
+
+<Figure caption="The trained parity network. Add bits, or press a preset, and step through them. The y row is ● when the model says that the number of 1s so far is odd. Row labels show the arithmetic of one unit. The weights were found by gradient descent and are the same at every step. In Lite Mode nothing is animated.">
+  <RnnUnroll client:visible task="parity" />
+</Figure>
+
+Things to try:
+
+1. Press **11111111**. The answers alternate odd, even, odd, even, as they should. The units h₂, h₃ and h₆ change sign with every bit, with values between $0.87$ and $1.00$ in size.
+2. Select h₁ and compare $\mathbf{W}_{xh}\mathbf{x}$ and $\mathbf{W}_{hh}\mathbf{h}_{t-1}$. Neither alone decides the new state, the sum does, and no unit stores “the number of ones” in a form that is easy to read. A trained state is usually not easy to interpret.
+
+<GoDeeper title="The training code, and a failed recipe">
+
+It is not guaranteed. With 4 hidden units and the same recipe, none of 4 starting seeds got every step right (the best reached $96.7\%$ of steps at length 8 and $85.5\%$ at length 20, the rest between $74\%$ and $80\%$ at length 8), and all 4 seeds with 8 units did.
+
+PyTorch layout: the default $(T,N,d)$, so the bits are $(T,N,1)$.
+
+```python
+import torch, torch.nn as nn
+torch.manual_seed(0)
+g = torch.Generator().manual_seed(1000)
+rnn, head = nn.RNN(1, 8), nn.Linear(8, 1)
+ps = [*rnn.parameters(), *head.parameters()]
+opt = torch.optim.Adam(ps, lr=0.02)
+for step in range(5000):
+    T = int(torch.randint(1, 9, (1,), generator=g))
+    x = torch.randint(0, 2, (T, 64, 1),
+                      generator=g).float()
+    y = x.squeeze(-1).cumsum(0) % 2      # (T, N)
+    out, _ = rnn(x)                      # (T, N, 8)
+    loss = nn.functional.binary_cross_entropy_with_logits(
+        head(out).squeeze(-1), y)
+    opt.zero_grad(); loss.backward()
+    nn.utils.clip_grad_norm_(ps, 1.0)
+    opt.step()
+```
+
+The loss on one batch was $0.717$ at step 0, $0.036$ at step 250, and between $0.0000$ and $0.0011$ at the checks from step 750 on. Training by gradient descent through the unrolled network (P6.6) is why this works; the gradient clipping is also explained there.
+
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Think of the state as a **running average** with learned mixing. The simplest running average is $h_t=(1-\alpha)h_{t-1}+\alpha x_t$: the old summary shrinks a little and the new item is added. The recurrent cell does the same kind of thing with matrices: $\mathbf{W}_{hh}$ decides how the old summary is carried and $\mathbf{W}_{xh}$ how the new word is added, and the $\tanh$ keeps the numbers bounded.
+
+Where it breaks: the rule must be the same at every step, so it cannot treat early and late positions differently.
+
+</Tab>
+<Tab name="Math">
+
+Substituting the first step into the second shows how the shared weights nest:
+
+$$
+\begin{aligned}
+\mathbf{h}_2&=\tanh\!\Big(\\
+&\quad\mathbf{W}_{xh}\mathbf{x}_2+\mathbf{b}_h\\
+&\quad+\mathbf{W}_{hh}\tanh\!\big(\mathbf{W}_{xh}\mathbf{x}_1\\
+&\quad\qquad+\mathbf{b}_h\big)\Big).
+\end{aligned}
+$$
+
+The state $\mathbf{h}_t$ is a function of $\mathbf{x}_1,\dots,\mathbf{x}_t$ and the single parameter set $\boldsymbol{\theta}=\{\mathbf{W}_{xh},\mathbf{W}_{hh},\mathbf{b}_h\}$.
+
+**Parameters:** $d_h(d+d_h+1)$ for the cell and $d_y(d_h+1)$ for the readout. PyTorch's `nn.RNN` has $d_h(d+d_h+2)$ because of the second bias.
+
+**Cost:** each step is two matrix-vector products, $d_hd+d_h^2$ multiply-adds. For $d=100$ and $d_h=128$ that is $29{,}184$ per step, and $T$ times that for a sequence, one step after the other.
+
+**A batch** of $N$ sequences, step $t$, in the layout $(N,d)$: $\mathbf{H}_t=\tanh(\mathbf{X}_t\mathbf{W}_{xh}^\top+\mathbf{H}_{t-1}\mathbf{W}_{hh}^\top+\mathbf{b}_h)$, with $\mathbf{X}_t$ of shape $(N,d)$ and $\mathbf{H}_t$ of shape $(N,d_h)$. The matrices are transposed because each state is a row.
+
+**Language model loss** over a batch with the mask $m_{n,t}\in\{0,1\}$ of real positions, with $\ell_{n,t}$ the cross-entropy of the next token:
+
+$$
+\begin{aligned}
+\mathcal{L}&=\frac{\sum_{n,t}m_{n,t}\,\ell_{n,t}}{\sum_{n,t}m_{n,t}},\\
+\text{perplexity}&=\mathrm{e}^{\mathcal{L}}.
+\end{aligned}
+$$
+
+</Tab>
+<Tab name="Code">
+
+The cell of the worked example in PyTorch, with the weights copied in. Layout: `nn.RNN` takes $(T,N,d)$ by default, so one sequence is $(3,1,2)$.
+
+```python
+import torch, torch.nn as nn
+rnn = nn.RNN(input_size=2, hidden_size=2)
+with torch.no_grad():
+    rnn.weight_ih_l0.copy_(torch.tensor([[1., -1.], [0., 1.]]))
+    rnn.weight_hh_l0.copy_(torch.tensor([[.5, 0.], [.5, .5]]))
+    rnn.bias_ih_l0.copy_(torch.tensor([0., .5]))
+    rnn.bias_hh_l0.zero_()
+x = torch.tensor([[1., 0.], [0., 1.], [1., 1.]])
+out, h_n = rnn(x[:, None, :])        # (T, N=1, d)
+print(out.shape, h_n.shape)
+print(out[:, 0])
+print(torch.equal(out[-1], h_n[0]))
+```
+
+Running it prints:
+
+```text
+torch.Size([3, 1, 2]) torch.Size([1, 1, 2])
+tensor([[ 0.7616,  0.4621],
+        [-0.5506,  0.9711],
+        [-0.2685,  0.9367]],
+       grad_fn=<SelectBackward0>)
+True
+```
+
+These are the hand-computed states. `output` holds the state at **every** step, of shape $(T,N,d_h)$, and `h_n` is the state at the **last** position of the input, of shape $(\text{layers},N,d_h)$, here $(1,1,2)$. With `batch_first=True` the input and `output` become $(N,T,d)$ and $(N,T,d_h)$, and `h_n` keeps its layout. With a padded batch, `h_n` is the state after the padding: use `output` at the last real index, or packed sequences (a PyTorch feature that skips the padding). Several stacked layers (`num_layers`, P6.9) add a layer axis to `h_n`: for `nn.RNN(2, 5, num_layers=2, batch_first=True)` and a $(4,7,2)$ input, `output` is $(4,7,5)$ and `h_n` is $(2,4,5)$.
+
+The language model of the previous section, with the padding mask (`ignore_index`) in the loss:
+
+```python
+# ids: 13 words and <eos>=13 (targets), <bos>=14 (input only)
+emb = nn.Embedding(15, 8)
+rnn = nn.RNN(8, 16, batch_first=True)
+head = nn.Linear(16, 14)
+def loss_fn(inp, tgt):             # both (N, T)
+    out, _ = rnn(emb(inp))         # (N, T, 16)
+    return nn.functional.cross_entropy(
+        head(out).reshape(-1, 14), tgt.reshape(-1),
+        ignore_index=-100)         # padding targets
+```
+
+With Adam (learning rate $0.02$, gradient clipping at 1) and all 8 sentences in one batch, the loss was $2.7155$ (perplexity $15.1$) at step 1, $0.3208$ at step 50 and $0.2699$ at step 300 (perplexity $1.31$), in about 2 seconds on a CPU.
+
+</Tab>
+</Depth>
+
+<GoDeeper title="More about the cell: initial state, ReLU, one matrix">
+
+- **The initial state.** $\mathbf{h}_0=\mathbf{0}$ is the default of PyTorch. It can instead be a learned vector, or the final state of the previous batch of a long text (the “stateful” way, which P6.6 comes back to).
+- **Other nonlinearities.** `nn.RNN` accepts `nonlinearity='relu'`. A ReLU state is not bounded, so it can grow, and tanh remains the usual choice for this cell. P6.7 shows the gated cells that replace it in practice.
+- **One matrix.** Joining the two inputs, $[\mathbf{x}_t;\mathbf{h}_{t-1}]$ of size $d+d_h$, and the two matrices, $\mathbf{W}=[\mathbf{W}_{xh}\ \ \mathbf{W}_{hh}]$ of shape $(d_h,d+d_h)$, gives the same update with one matrix product. Many implementations do this.
+- **Initialisation.** How to start $\mathbf{W}_{hh}$ matters more here than in a feed-forward network, because the same matrix is applied at every step. Orthogonal initialisation (P4.12) is a common choice; the reason is the subject of P6.6.
+
+</GoDeeper>
+
+## Try it in Python
+
+This cell is the update of the worked example in plain NumPy. Layout: one sequence $(T,d)$, a state $(d_h,)$. It prints the states, the outputs, the final state for the other order of the tokens, the states with two padding vectors added, and the parameter counts.
+
+<CodeRunner client:visible title="An RNN by hand with NumPy" code={`
+import numpy as np
+Wxh = np.array([[1., -1.], [0., 1.]])   # (d_h, d)
+Whh = np.array([[.5, 0.], [.5, .5]])    # (d_h, d_h)
+bh = np.array([0., .5])
+Why = np.array([[1., -1.]]); by = np.array([0.])
+X = np.array([[1, 0], [0, 1], [1, 1]], float)   # (T, d)
+
+def run(X):
+    h = np.zeros(2); hs = []
+    for x in X:
+        h = np.tanh(Wxh @ x + Whh @ h + bh)
+        hs.append(h)
+    return np.array(hs)                  # (T, d_h)
+
+H = run(X)
+print(np.round(H, 4))
+print(np.round(H @ Why.T + by, 4).ravel())
+print(np.round(run(X[[1, 0, 2]])[-1], 4))
+pad = np.vstack([X, np.zeros((2, 2))])
+print(np.round(run(pad)[[2, 4]], 4))
+n = Wxh.size + Whh.size + bh.size
+print(n, n + Why.size + by.size)
+`} />
+
+Running it prints the states and outputs of the hand example, the swapped-order state $(0.2685, 0.9663)$, the states $\mathbf{h}_3$ and $\mathbf{h}_5$, and the counts $10$ and $13$. With `Whh` set to zero the final state no longer depends on the order of $\mathbf{x}_1$ and $\mathbf{x}_2$: it has no memory.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that an RNN has a different set of weights for each word, one layer per time step, so that a longer text means a bigger model. The unrolled picture invites this, because it shows $T$ copies of the cell. The copies are one cell: the same numbers are used at every step, and the model for a 5-token sentence and for a 500-token text has the same $29{,}440$ parameters (for `nn.RNN(100, 128)`). What grows with $T$ is the computation, not the parameters.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A recurrent layer reads sequences with $d=100$ and has $128$ hidden units. A project doubles the length of its sequences from $T=20$ to $T=40$. What happens to the number of parameters of the layer?',
+    options: ['It stays the same, because every step uses the same weights and only the work grows', 'It doubles, because each extra time step needs its own copy of the weights of the cell', 'It grows a little, because the longer text adds a few more rows to the state matrix', 'It halves, because a longer sequence lets the weights be shared between more steps'],
+    answer: 0,
+    explain: 'The weights $\\mathbf{W}_{xh}$, $\\mathbf{W}_{hh}$ and $\\mathbf{b}_h$ are used at every step, so $T$ does not appear in the count. Only the amount of computation doubles. A copy per step is how a window network on $T$ tokens grows, not a recurrent cell. The state keeps $d_h$ numbers at any length. Sharing does not remove parameters when $T$ grows, it makes the count independent of $T$.',
+  },
+  {
+    q: 'A batch of sentences of different lengths is padded with zero vectors on the right, and an RNN reads it to classify each sentence. Which state should go to the classifier?',
+    options: ['The state at each sentence’s last real token, because the padding steps keep changing the state after it', 'The state at the last position of the batch, because every sentence has been read to the same length by then', 'The state at the first token, because it is the only one that is the same for every sentence', 'The average of the states over the padding, because that part has the most steps'],
+    answer: 0,
+    explain: 'After the real tokens the cell keeps updating on the padding, and the state drifts (in the lesson from $(-0.2685,\\,0.9367)$ to $(-0.0666,\\,0.6496)$). The final position of the batch is that drifted state for the short sentences. A state taken at the very start has seen almost none of the sentence. The padding steps carry no information about it.',
+  },
+  {
+    q: 'A recurrent language model is trained with teacher forcing on the sentence “the cat sat .” with markers. What are the inputs and targets, in order?',
+    options: ['Inputs `<bos> the cat sat .` and targets `the cat sat . <eos>`, because each target is the true next token', 'Inputs `the cat sat .` and targets `the cat sat .`, because the model learns to copy each token that it has just read', 'Inputs `<bos> the cat sat .` and targets `<eos> . sat cat the`, because the model learns to read the text backwards from its end', 'Inputs that are the model’s own earlier predictions, because the model must learn to use its own output'],
+    answer: 0,
+    explain: 'Teacher forcing feeds the true tokens as inputs, and the target at each step is the token that follows in the true text, so the inputs and targets are the same sequence shifted by one. Copying the input would be an easy task with no language in it. Reverse order is not the task. Feeding back the model’s own predictions is how text is generated after training, not how teacher forcing trains.',
+  },
+  {
+    q: 'A tiny RNN with a hidden state of 16 numbers reads a long text. Which statement about what the state can hold is correct?',
+    options: ['It holds a fixed-size summary rewritten at each step, so details that did not help the task can be lost', 'It holds the whole text, because the state at the last step is a function of every token that was read in the text', 'It holds exactly the last 16 tokens, because each one of its numbers is the stored value of one token of the text', 'It holds nothing but the last token, because the state is replaced completely at every step'],
+    answer: 0,
+    explain: 'The state is a function of all earlier tokens, but 16 numbers cannot store an arbitrarily long text word for word, and each step overwrites them, so what is kept depends on the weights. That is a function of the whole text, not a copy of it. The numbers are not tokens. It also keeps more than the last token: the lesson’s widget carries a negation across five words.',
+  },
+  {
+    q: 'You pass a batch of 4 sequences of 7 steps, with 2 numbers per step, to `nn.RNN(2, 5)` created with the default settings. Which input shape is correct?',
+    options: ['$(7,4,2)$, because the default layout puts time first, then the batch, then the features', '$(4,7,2)$, because the default layout puts the batch first, then time, then the features of each step', '$(4,2,7)$, because the default layout puts the numbers of each step before time', '$(7,2,4)$, because the default layout puts time first and the batch last'],
+    answer: 0,
+    explain: 'The default of `nn.RNN` is time, batch, features. The layout with the batch first is only used when `batch_first=True` is passed. Neither the features before time nor the batch last is a layout that PyTorch uses for recurrent layers.',
+  },
+]} />
+
+## Exercises
+
+1. A cell has one hidden unit with $W_{xh}=2$, $W_{hh}=0.5$ and $b_h=0$. Compute $h_1$ and $h_2$ for $x_1=1$ and $x_2=0$. <Answer>$h_1=\tanh(2\cdot1+0.5\cdot0)=\tanh(2)=0.9640$. $h_2=\tanh(2\cdot0+0.5\cdot0.9640)=\tanh(0.4820)=0.4479$. The second input is zero, so the new state comes from the old one only.</Answer>
+2. How many parameters does `nn.RNN(10, 20)` have, and how many with a `nn.Linear(20, 5)` readout on top? <Answer>The input weights give $20\cdot10=200$, the recurrent weights $20\cdot20=400$, and the two biases $20+20=40$: $640$. The readout has $5\cdot20+5=105$. Together $745$, for any sequence length.</Answer>
+3. A batch has two sentences, padded to $T=5$. The first has 3 real tokens with per-token losses $1.0$, $2.0$ and $3.0$. The second has 5 real tokens with loss $1.0$ each. What is the masked average loss, and what is the perplexity? <Answer>The real losses add up to $6+5=11$ over $8$ real tokens: $11/8=1.375$. The perplexity is $\mathrm{e}^{1.375}=3.96$.</Answer>
+
+**Next:** P6.6 trains this cell. It unrolls the loop and backpropagates through the $T$ copies, shows why the gradient of an early step shrinks or grows as it travels back, and what is done about it. P6.7 then replaces the cell with gates that decide what to keep.
