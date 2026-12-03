@@ -128,7 +128,7 @@
     <li><span class="sw sp">−</span> pixel made lighter</li>
     <li>◀ predicted class after</li>
   </ul>
-  <p class="widget-hint">The network is the 64-32-10 network of P4.10, trained on 1,257 of the 1,797 scikit-learn digits; the test digits shown here are ones it classifies correctly. Every perturbed pixel is clipped to the range 0 to 1, so a pixel that is already white cannot get lighter, and the third picture can change by less than ε.</p>
+  <p class="widget-hint">The network is the 64-32-10 network of P4.10. Perturbed pixels are clipped to 0 to 1, so a pixel already at the limit cannot move and the third picture can change by less than ε.</p>
 </div>
 
 <style>

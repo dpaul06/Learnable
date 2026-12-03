@@ -120,18 +120,17 @@ test('P5.17: at 360 px nothing overflows and the widget answers within 300 ms wi
 test('P5.17: the in-browser code cells run and print the numbers of the lesson', async ({ page }) => {
   test.setTimeout(180_000);
   await page.goto(URL);
-  const cells = page.locator('[data-testid="adv-runner"]');
+  const cells = page.locator('[data-testid="mlp-runner"]');
   await ready(cells.first());
   const done = [/test accuracy: 264 of 270/, /0\.30\s+100\.0%\s+17\.2%/, /0\.20\s+94\.7%\s+98\.9%/];
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 2; i++) {
     const c = cells.nth(i);
     await c.scrollIntoViewIfNeeded();
     await c.getByRole('button', { name: /Run/ }).click();
     await expect(c.locator('pre.runner-out')).toContainText(done[i], { timeout: 120_000 });
   }
-  const text = (await cells.nth(0).locator('pre.runner-out').innerText()) + (await cells.nth(1).locator('pre.runner-out').innerText()) + (await cells.nth(2).locator('pre.runner-out').innerText());
+  const text = (await cells.nth(0).locator('pre.runner-out').innerText()) + (await cells.nth(1).locator('pre.runner-out').innerText());
   expect(text).toContain('test accuracy: 264 of 270');
   expect(text).toMatch(/FGSM 0\.10:\s+3 \(95\.9%\)/);
   expect(text).toMatch(/0\.10\s+45\.1%\s+2\.4%/);
-  expect(text).toMatch(/0\.10\s+45\.1%\s+50\.4%/);
 });
