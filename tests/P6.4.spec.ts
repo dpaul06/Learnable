@@ -221,7 +221,7 @@ test('P6.4: the GloVe Python cell runs and prints the numbers of the lesson', as
   test.setTimeout(300000);
   await page.goto(URL);
   const cell = page.locator('.runner').first();
-  await cell.scrollIntoViewIfNeeded();
+  await ready(cell); // the island must be hydrated, or the click does nothing
   await cell.locator('.btn-primary').first().click();
   await expect(cell).toContainText('nonzero: 76 of 169', { timeout: 240000 });
   await expect(cell).toContainText('the 4.0');
