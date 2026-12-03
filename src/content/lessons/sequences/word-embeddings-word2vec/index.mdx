@@ -1,0 +1,374 @@
+---
+id: P6.3
+title: "Word embeddings: word2vec"
+description: How to learn a short vector for every word from raw text, with no labels. The distributional hypothesis, the skip-gram task (a word predicts its neighbours) and CBOW, the two vectors per word and the dot-product score, why a full softmax over the vocabulary is too slow, negative sampling with its gradient step, the noise distribution and subsampling of frequent words, and how to read the result with cosine similarity. A widget trains a small skip-gram model in the browser and shows the words drifting into groups.
+minutes: 45
+difficulty: 2
+prerequisites: [P6.1, P6.2, P4.21, P1.B3]
+whyItMatters:
+  summary: "Counting words, as in P6.1 and P6.2, treats “cat” and “dog” as unrelated symbols. Word2vec gives each word a short vector learned from the words around it, so words used in the same way get nearby vectors and what is learned about one carries to the other."
+  uses:
+    - text: "Analogies such as king − man + woman, nearest-neighbour search and the study of bias in embeddings all work on word vectors like the ones trained here."
+      lesson: P6.4
+    - text: "A recurrent network reads a text one word vector at a time, and those vectors can come from a table learned like this one."
+      lesson: P6.5
+    - text: "A transformer starts from a learned table of token vectors, a larger relative of the table trained here, and attention then mixes them."
+      lesson: P7.3
+objectives:
+  - Turn a sentence into skip-gram (centre, context) pairs for a given window, and say what CBOW predicts instead
+  - Describe the two vectors per word, the dot-product score, and why a softmax over the whole vocabulary is expensive
+  - Compute one negative-sampling update by hand, and explain the noise distribution (counts to the power 0.75) and subsampling of frequent words
+  - Read word vectors with cosine similarity, say which matrix is used as the embedding, and name what a static word vector cannot do
+summary:
+  - "The **distributional hypothesis**: words that appear in similar contexts have similar meanings. In the 8 sentences of P6.1, the count vectors of “cat” and “dog” (window 2) have cosine $0.91$, and “cat” and “mat” $0.69$."
+  - "**Skip-gram** turns text into (centre, context) pairs (the 8 sentences give $168$ pairs for a window of 2) and predicts the context word from the centre word. **CBOW** does the reverse: it predicts the centre word from the average of its context vectors."
+  - "The model has two matrices of shape $(V,d)$: a centre vector $\\mathbf{v}_w$ and a context vector $\\mathbf{u}_w$ per word. The score of a pair is the dot product $\\mathbf{u}_o\\cdot\\mathbf{v}_c$. A softmax over the vocabulary needs $V$ scores per pair, about $3\\times10^7$ multiply-adds for $V=100{,}000$ and $d=300$."
+  - "**Negative sampling** turns it into $k+1$ yes/no questions: one real context word (push its score up) and $k$ random words from the noise distribution $\\propto\\text{count}^{0.75}$ (push theirs down). It changes $k+2$ rows per pair. **Subsampling** drops word $w$ with probability $1-\\sqrt{t/f(w)}$, so very frequent words such as “the” stop dominating."
+  - "Read vectors with cosine similarity. Usually the centre matrix is kept as the embedding. A word2vec vector is static: “bank” has one vector for all its senses, and a word never seen in training has none."
+reviewed: 2026-12-04
+---
+import W2vTrain from '../../../../widgets/sequences/W2vTrain.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+At the end of the last lesson, a count-based model had a problem: seeing “the cat sat” said nothing about “the dog sat”. To the counts, *cat* and *dog* are two unrelated symbols, just like two one-hot vectors in P6.1.
+
+But look at the words around them. Both follow “the” and “a”, and both are followed by *sat* and *saw*. That is a signal: what a word is used with tells us something about the word. In this lesson a small model learns a short vector for each word from this signal alone, with no labels. The result is **word2vec**, introduced by Mikolov and co-authors at Google in 2013.
+
+## Know a word by its company
+
+The linguist J. R. Firth wrote in 1957: “You shall know a word by the company it keeps.” The same idea appears earlier in Zellig Harris’s 1954 paper on distributional structure. It is called the **distributional hypothesis**: words that appear in similar contexts tend to have similar meanings.
+
+We can test it by counting. Take the 8 sentences of P6.1 (13 kinds of token, including the full stop). For each word, count which tokens appear within 2 positions of it, on either side. For *cat* and *dog* this gives:
+
+- *cat*, $15$ neighbours in total: the $5$, a $2$, on $2$, sat $2$, saw $2$, “.” $1$, and $1$.
+- *dog*, $19$ neighbours in total: the $4$, a $3$, “.” $2$, on $2$, ran $2$, sat $2$, saw $2$, and $1$, to $1$.
+
+Write each list as a count vector with one entry per token (13 entries). The cosine similarity (P1.B3) of the *cat* and *dog* vectors is $0.91$. For *cat* and *mat* it is $0.69$, and for *cat* and *on* it is $0.57$. So words used alike get vectors that point the same way, even in 8 sentences.
+
+This works, but it does not scale. A real vocabulary has about $10^5$ words, so a count vector has $10^5$ entries, almost all zero: the sparsity problem of P6.2 again. Word2vec instead learns a dense vector of a few hundred numbers per word, chosen so that the vector of a word can **predict** the words near it.
+
+## The skip-gram task: a word predicts its neighbours
+
+Slide a window over the text. Each word in turn is the **centre word** $c$. Every word within $m$ positions of it (the **window**) is a **context word** $o$. Each pair $(c,o)$ is one training example. This is the **skip-gram** task: given the centre word, predict one context word.
+
+For “the cat sat on the mat .” and a window of $m=2$, the centre word *sat* gives four pairs:
+
+$$
+\begin{aligned}
+&(\text{sat},\text{the}),\ (\text{sat},\text{cat}),\\
+&(\text{sat},\text{on}),\ (\text{sat},\text{the}).
+\end{aligned}
+$$
+
+The whole sentence gives $22$ pairs, and the 8 sentences give $168$ pairs for $m=2$ ($92$ for $m=1$). Pairs here do not cross sentence boundaries. A pair does not say that the two words mean the same. It says that they were near each other once.
+
+The reverse task is **CBOW** (continuous bag of words): the context words together predict the centre word. The model averages the vectors of the context words (their order is lost, hence “bag of words”, as in P6.1) and predicts the centre word from that average. Mikolov et al. used four words on each side in their CBOW experiments. This lesson trains skip-gram; both give word vectors.
+
+## Two vectors per word
+
+Skip-gram gives each word **two** vectors of $d$ numbers:
+
+- $\mathbf{v}_w$, the **centre vector** (“input vector”), used when $w$ is the centre word;
+- $\mathbf{u}_w$, the **context vector** (“output vector”), used when $w$ is a context word.
+
+They are the rows of two matrices, $\mathbf{W}_{\text{in}}$ and $\mathbf{W}_{\text{out}}$, each of shape $(V,d)$ for vocabulary size $V$. Finding $\mathbf{v}_c$ is the embedding lookup of P4.21: row $c$ of $\mathbf{W}_{\text{in}}$, the same as a one-hot vector times the matrix. The **score** of a pair is a dot product:
+
+$$
+s(c,o)=\mathbf{u}_o\cdot\mathbf{v}_c .
+$$
+
+A large score says “$o$ is likely near $c$”. To turn scores into probabilities over all $V$ words, the plain way is a softmax:
+
+$$
+p(o\mid c)=\frac{\exp(\mathbf{u}_o\cdot\mathbf{v}_c)}{\sum_{w=1}^{V}\exp(\mathbf{u}_w\cdot\mathbf{v}_c)} .
+$$
+
+This is the softmax and cross-entropy of P3.A8 and P4.6, with the centre word as input and the context word as label. The trouble is the sum in the denominator. For **one** pair it needs a dot product with every context vector. With $V=100{,}000$ and $d=300$ that is $V\cdot d=3\times10^{7}$ multiply-adds just for the scores, and the gradient reaches all $V$ context vectors too. A corpus gives billions of pairs. Mikolov et al. (2013) describe two ways around this: a tree-shaped output layer called the hierarchical softmax (named in a Go-deeper box below), and the simpler idea that follows.
+
+## Negative sampling: replace one huge question by a few small ones
+
+Instead of “which of the $V$ words is the context word?”, ask yes/no questions: “is $o$ a real neighbour of $c$?” For one training pair we ask it about
+
+- the **real** context word $o$, where the answer should be yes, and
+- $k$ **negative** words $n_1,\dots,n_k$ drawn at random from a noise distribution, where the answer should be no.
+
+A yes/no probability from a score is the sigmoid $\sigma(x)=1/(1+\mathrm{e}^{-x})$ (P1.A5, P3.A7). The loss for one pair is the logistic loss of all $k+1$ questions:
+
+$$
+\begin{aligned}
+L&=-\log\sigma(\mathbf{u}_o\cdot\mathbf{v}_c)\\
+&\quad-\sum_{j=1}^{k}\log\sigma(-\mathbf{u}_{n_j}\cdot\mathbf{v}_c).
+\end{aligned}
+$$
+
+Minimising $L$ makes the dot product with the real word large and positive, and with each negative word large and negative. The negatives are *sampled*, not checked: a random word can happen to be a real neighbour too, which is rare when the vocabulary is large.
+
+### One update by hand
+
+Use $d=2$ and $k=2$. The centre word is *cat* with $\mathbf{v}=(0.5,-0.2)$. The real context word is *sat* with $\mathbf{u}_o=(0.4,0.3)$. The two negatives are *rug* with $\mathbf{u}_{n_1}=(0.6,-0.1)$ and *to* with $\mathbf{u}_{n_2}=(-0.3,0.2)$. These numbers are made up.
+
+The three dot products are $0.14$, $0.32$ and $-0.19$. The loss is
+
+$$
+\begin{aligned}
+L&=\underbrace{-\log\sigma(0.14)}_{0.626}\underbrace{-\log\sigma(-0.32)}_{0.866}\\
+&\quad\underbrace{-\log\sigma(0.19)}_{0.603}=2.094 .
+\end{aligned}
+$$
+
+Write $s_o=\sigma(\mathbf{u}_o\cdot\mathbf{v}_c)$ and $s_j=\sigma(\mathbf{u}_{n_j}\cdot\mathbf{v}_c)$. The gradients (orange, as everywhere on this site) follow from the chain rule of P4.8, using $\sigma'(x)=\sigma(x)(1-\sigma(x))$:
+
+<div className="c-grad">
+
+$$
+\begin{aligned}
+\frac{\partial L}{\partial\mathbf{u}_o}&=(s_o-1)\,\mathbf{v}_c,\\
+\frac{\partial L}{\partial\mathbf{u}_{n_j}}&=s_j\,\mathbf{v}_c,\\
+\frac{\partial L}{\partial\mathbf{v}_c}&=(s_o-1)\,\mathbf{u}_o+\sum_{j=1}^{k}s_j\,\mathbf{u}_{n_j}.
+\end{aligned}
+$$
+
+</div>
+
+In words: for the real word, $\sigma-1$ is negative, so a gradient step moves $\mathbf{u}_o$ towards $\mathbf{v}_c$ and $\mathbf{v}_c$ towards $\mathbf{u}_o$. For a negative word, $\sigma$ is positive, so $\mathbf{u}_{n_j}$ is pushed away from $\mathbf{v}_c$. Only $k+2$ rows change: $\mathbf{v}_c$, $\mathbf{u}_o$ and the $k$ rows $\mathbf{u}_{n_j}$. The softmax would have updated all $V$ context rows.
+
+Here the coefficients are $\sigma(0.14)-1=-0.465$ for the real word, and $\sigma(0.32)=0.579$ and $\sigma(-0.19)=0.453$ for the negatives. With learning rate $\eta=0.5$ and the update $x\leftarrow x-\eta\,\partial L/\partial x$ (P1.F3), the vectors become $\mathbf{v}=(0.487,-0.147)$, $\mathbf{u}_{\text{sat}}=(0.516,0.253)$, $\mathbf{u}_{\text{rug}}=(0.455,-0.042)$ and $\mathbf{u}_{\text{to}}=(-0.413,0.245)$. The dot products are now $0.214$, $0.228$ and $-0.237$, and the loss fell from $2.094$ to $1.987$. After $10$ repeats of the step on this one pair the loss is $0.146$.
+
+### Which negatives? The noise distribution
+
+The negatives are drawn from $P_n(w)\propto\text{count}(w)^{0.75}$. Drawing in proportion to the plain counts would pick “the” far too often. The power $0.75$ flattens the distribution a little: frequent words are drawn less often than their share of the text, rare words more often. In the 8 sentences, “the” is $0.204$ of the tokens and gets $0.167$ of the draws, and “rug” is $0.019$ and gets $0.028$. Mikolov et al. (2013, second paper) tried several choices and report that the unigram distribution to the power $3/4$ outperformed the plain unigram and the uniform distributions on every task they tried. They also report that $k$ between $5$ and $20$ is useful for small training sets, and $2$ to $5$ for large ones.
+
+## Frequent words: subsampling
+
+In real text a few words fill a large share of the pairs: “the” is $27\%$ of the tokens of our widget corpus (Zipf’s law in P6.1). Pairs such as (cat, the) say little about *cat*, and there are far more of them than needed. So before the pairs are made, each token of a word $w$ is **dropped** with probability
+
+$$
+P(\text{drop } w)=\max\Bigl(0,\ 1-\sqrt{\frac{t}{f(w)}}\Bigr),
+$$
+
+where $f(w)$ is the share of the tokens that are $w$ and $t$ is a threshold. Mikolov et al. (2013) say that $t$ is typically around $10^{-5}$, for corpora of billions of words. Our corpus is tiny, so the widget uses $t=0.01$. Then “the” ($f=0.267$) is dropped with probability $0.81$, “cat” ($f=0.019$) with $0.27$, and “walks” ($f=0.004$, below $t$) not at all. The result is fewer pairs, and a larger share of them about informative words. A dropped word also leaves the window, so the words next to it move closer together.
+
+## Watch it learn
+
+The widget trains a skip-gram model with negative sampling in your browser, with the recipe above and **two numbers per word** ($d=2$), so that the vectors can be drawn as they are, without a projection. The corpus is written for the lesson: $300$ short sentences made by code from 7 templates ($1{,}419$ tokens, $39$ kinds of word). Five *animals*, five *foods* and five *places* are interchangeable inside the templates, for example “the cat chases the dog”, “we cook the rice” and “she goes to the park”. The model is never told the groups. An *epoch* is one pass over all pairs. The learning rate falls from $0.05$ to $0$ over $100$ epochs, and the starting numbers are random.
+
+<Figure caption="Training a skip-gram model with negative sampling. Each point is a word at its two numbers: animals are circles, foods squares and places triangles; the small grey dots are the other 24 words. Play or step through the epochs, drag the slider to go back, and pick a word to see its path and its nearest neighbours by cosine.">
+  <W2vTrain client:visible />
+</Figure>
+
+Things to try (with the settings the page starts with, start A):
+
+- At epoch $0$ the vectors are random. Only $5$ of the $15$ words have their nearest group word in their own group, about what chance gives ($4.3$).
+- Press Play. By epoch $5$ it is $14$ of $15$, and from epoch $10$ it is $15$ of $15$. After $100$ epochs the mean cosine is $0.99$ inside a group and $0.48$ between groups, and the loss per pair has fallen from $3.62$ (epoch $1$) to $2.28$. It does not reach $0$, because a centre word does not fully determine which neighbour comes next.
+- Pick *cat*. Its trail shows where it travelled. Its nearest group words are horse ($0.99$), dog ($0.98$), cow ($0.92$), pig ($0.91$) and, fifth, river ($0.91$). Two numbers per word are tight, so the result is good but not clean.
+- Switch Subsampling to Off. The pairs per epoch rise from about $1{,}400$ to $3{,}876$. The nearest-word score still reaches $15$ of $15$, but the mean cosine between different groups is $0.97$, so the groups point in nearly the same direction. One possible reading is that pairs with very frequent words dominate. This is one corpus and one start: the other two starts give $0.74$ and $0.99$.
+- Try Random start B and C. Both reach $15$ of $15$ by epoch $100$, but at epoch $10$ only $10$ and $8$ words are right: a different road to the same kind of picture. Window and negatives $k$ change the picture too, and no single setting is best. Do not read a rule from one run.
+
+In Lite Mode, or with reduced motion, the Play and Step buttons are replaced by “Show epoch 0” and “Show epoch 100”.
+
+## Reading the result
+
+**Cosine similarity.** To compare two words, compare their vectors by the cosine of the angle between them (P1.B3), not by distance: the length of a vector depends on other things, such as how often the word occurs. The neighbour list of the widget is this cosine, ranked.
+
+**Which matrix is the embedding?** After training there are two vectors per word. The usual choice is the centre matrix $\mathbf{W}_{\text{in}}$: row $w$ is the embedding of word $w$, a table like the one of P4.21. The context matrix is normally set aside, and some work averages or adds the two.
+
+**Why do similar contexts give similar vectors?** *Cat* and *dog* are centre words in pairs with the same context words (the, sat, saw, …). Each update moves $\mathbf{v}_{\text{cat}}$ and $\mathbf{v}_{\text{dog}}$ towards the same context vectors and away from the same noise words. Vectors that receive similar pushes end up similar. The exact version of this argument is in the first Go-deeper box below.
+
+**Sizes.** Real vectors have $d$ of about $100$ to $300$ numbers. The vectors released with the 2013 papers have $300$ numbers for $3$ million words and phrases and were trained on about $100$ billion words of Google News text. Mikolov et al. (first paper) found that a larger window improves the vectors but increases the cost of training. To draw real vectors you project them to 2D, for example with PCA, as in the second paper’s figure of countries and capitals, or with t-SNE (P3.C4). P6.4 explores real embedding spaces.
+
+**A vector for a sentence.** A simple baseline is the average of the word vectors. With the made-up vectors of P1.B3, $\text{cat}=(0.9,0.8,0.1)$ and $\text{dog}=(0.8,0.9,0.2)$, the average for “cat dog” is $(0.85,0.85,0.15)$. The average ignores order, so “dog bites man” and “man bites dog” get the same vector.
+
+**What word2vec cannot do.** A word2vec vector is **static**: one vector per word, however it is used. *Bank* in “river bank” and in “bank loan” has one vector, a blend of its uses. A word that never occurred in training has no vector at all, and a misspelling is a new word. Subword vocabularies (P10.A2) help with the second problem. The transformers of Part 7 compute a different vector for each occurrence of a word (self-attention, P7.2 and P7.3; the encoder-only family in P7.10), which addresses the first.
+
+<GoDeeper title="Why it works: a matrix-factorisation view">
+
+Levy and Goldberg (2014) showed that skip-gram with negative sampling is close to factorising a table. Let the PMI (pointwise mutual information) of a pair $(w,c)$ be $\log\frac{p(w,c)}{p(w)\,p(c)}$, where $p(w,c)$ is the share of pairs that are $(w,c)$. In their analysis, with noise drawn from the plain unigram distribution and vectors with enough numbers to fit, the optimum of the loss satisfies
+
+$$
+\mathbf{u}_c\cdot\mathbf{v}_w=\mathrm{PMI}(w,c)-\log k .
+$$
+
+So the matrix of dot products is a **shifted PMI matrix**, and $\mathbf{W}_{\text{in}}$ and $\mathbf{W}_{\text{out}}$ are a low-rank factorisation of it. Two words with similar rows in the PMI matrix, meaning similar contexts, get similar centre vectors. This is the exact form of “similar contexts, similar vectors”. The same paper reports that an exact factorisation of a related matrix with SVD does as well as SGNS on word-similarity tasks, while SGNS is better on analogy questions.
+
+</GoDeeper>
+
+<GoDeeper title="Details of the original recipe">
+
+The first paper used a window that **varies**: for each word, a number $R$ is drawn between $1$ and the maximum distance $C$, and only $R$ words on each side are used, so closer words are used more often. The widget uses a fixed window, which is simpler. For huge corpora the authors trained for a single epoch, with the learning rate falling linearly towards zero. The **hierarchical softmax** replaces the flat softmax by a binary tree over the words, so that a pair needs about $\log_2 V$ scores instead of $V$.
+
+The released word2vec program (`word2vec.c`) starts the context vectors at zero and the centre vectors at small random numbers, writes out the centre vectors, and has defaults of 100 numbers per word, a window of 5, 5 negatives and $t=10^{-3}$. Its subsampling keeps a token with probability $(\sqrt{f/t}+1)\,t/f$, slightly different from the paper’s formula above. The widget starts both matrices at small random numbers, which gets the first epochs going faster.
+
+</GoDeeper>
+
+<Depth>
+<Tab name="Intuition">
+
+Imagine the words as guests and the sentences as parties. For each party we write down who stood near whom. Two guests who keep standing next to the same people are probably alike, so we give them seats at the same table. Word2vec does the seating with numbers: words with the same neighbours get nearby vectors.
+
+Where the picture breaks: a guest wears one costume at every party. A word with two senses, such as *bank*, is one guest who stands next to the people of both senses, and gets one seat in between.
+
+</Tab>
+<Tab name="Math">
+
+The skip-gram objective for a text $w_1,\dots,w_T$ and window $m$ is to maximise the average log probability
+
+$$
+\frac1T\sum_{t=1}^{T}\ \sum_{\substack{-m\le j\le m\\ j\ne0}}\log p(w_{t+j}\mid w_t),
+$$
+
+with the softmax probability
+
+$$
+p(o\mid c)=\frac{\exp(\mathbf{u}_o\cdot\mathbf{v}_c)}{\sum_{w}\exp(\mathbf{u}_w\cdot\mathbf{v}_c)} .
+$$
+
+For the full softmax and one pair, the loss is $L=-\mathbf{u}_o\cdot\mathbf{v}_c+\log\sum_w\exp(\mathbf{u}_w\cdot\mathbf{v}_c)$, and its gradient with respect to the centre vector is
+
+<div className="c-grad">
+
+$$
+\frac{\partial L}{\partial\mathbf{v}_c}=-\mathbf{u}_o+\sum_{w=1}^{V}p(w\mid c)\,\mathbf{u}_w .
+$$
+
+</div>
+
+The real context vector is pulled in, and the *expected* context vector under the model is pushed out. The sum over $V$ words is the cost. Negative sampling replaces that expectation by $k$ draws from $P_n$, with a sigmoid for each draw, and gives the three gradients shown earlier.
+
+Cost per pair: $(k+1)d$ multiply-adds for the scores and about as many for the updates, against $Vd$ for the softmax. With $V=100{,}000$, $d=300$ and $k=5$ that is $1{,}800$ against $30{,}000{,}000$ for the scores, a ratio of about $17{,}000$. Shapes: $\mathbf{W}_{\text{in}}$ and $\mathbf{W}_{\text{out}}$ are $(V,d)$, so the model has $2Vd$ numbers ($6\times10^{7}$ for the sizes above).
+
+</Tab>
+<Tab name="Code">
+
+The hand example of this lesson in NumPy. Layout: vectors are 1D arrays of length $d=2$; the negatives are the rows of a $(k,d)$ array.
+
+```python
+import numpy as np
+sig = lambda x: 1 / (1 + np.exp(-x))
+v = np.array([0.5, -0.2])                    # centre: cat
+u_o = np.array([0.4, 0.3])                   # real context: sat
+u_n = np.array([[0.6, -0.1], [-0.3, 0.2]])   # negatives: rug, to
+eta = 0.5
+
+def loss(v, u_o, u_n):
+    return -np.log(sig(u_o @ v)) - np.log(sig(-(u_n @ v))).sum()
+
+g_o = sig(u_o @ v) - 1                       # gradient coefficients
+g_n = sig(u_n @ v)
+v2 = v - eta * (g_o * u_o + g_n @ u_n)
+u_o2 = u_o - eta * g_o * v
+u_n2 = u_n - eta * np.outer(g_n, v)
+print(round(loss(v, u_o, u_n), 3), round(loss(v2, u_o2, u_n2), 3))
+```
+
+Output from a local run:
+
+```text
+2.094 1.987
+```
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The cell trains the same kind of model with plain NumPy on the 8 sentences of P6.1: $13$ kinds of token, $168$ pairs for a window of $2$, vectors of $d=4$ numbers, $k=5$ negatives, noise $\propto\text{count}^{0.75}$ and no subsampling. Layout: `Vc` and `Uo` are the $(V,d)$ matrices $\mathbf{W}_{\text{in}}$ and $\mathbf{W}_{\text{out}}$. It needs only NumPy.
+
+<CodeRunner client:visible title="Skip-gram with negative sampling on 8 sentences" code={`
+import numpy as np, re
+text = ["the cat sat on the mat.", "the dog sat on the rug.", "the cat saw the dog.",
+        "a dog saw a cat.", "the cat and the dog ran.", "a cat sat on a mat.",
+        "the dog ran to the mat.", "a dog sat on the mat."]
+sents = [re.findall(r"\\w+|[^\\w\\s]", s) for s in text]
+words = sorted({w for s in sents for w in s})
+ix = {w: i for i, w in enumerate(words)}
+V, d, k, window, eta = len(words), 4, 5, 2, 0.05
+count = np.array([sum(s.count(w) for s in sents) for w in words], float)
+noise = count**0.75 / (count**0.75).sum()
+
+pairs = [(ix[s[i]], ix[s[j]]) for s in sents for i in range(len(s))
+         for j in range(max(0, i-window), min(len(s), i+window+1)) if j != i]
+print(len(pairs), "pairs, V =", V)
+
+def sigmoid(x): return 1 / (1 + np.exp(-x))
+def cos(a, b): return a @ b / np.linalg.norm(a) / np.linalg.norm(b)
+
+def train(seed, epochs=150):
+    rng = np.random.default_rng(seed)
+    Vc = rng.uniform(-0.5/d, 0.5/d, (V, d))   # centre vectors v_w
+    Uo = np.zeros((V, d))                      # context vectors u_w
+    for e in range(epochs):
+        total = 0.0
+        for n in rng.permutation(len(pairs)):
+            c, o = pairs[n]
+            neg = rng.choice(V, k, p=noise)
+            ids = np.concatenate(([o], neg))
+            y = np.array([1.0] + [0.0]*k)
+            s = sigmoid(Uo[ids] @ Vc[c])
+            total -= np.log(np.where(y == 1, s, 1 - s)).sum()
+            g = s - y                           # gradient of the loss
+            gv = g @ Uo[ids]
+            np.subtract.at(Uo, ids, eta * np.outer(g, Vc[c]))
+            Vc[c] -= eta * gv
+        if e in (0, epochs-1):
+            print("epoch", e+1, "loss per pair", round(total/len(pairs), 3))
+    return Vc
+
+Vc = train(0)
+for a, b in [("cat", "dog"), ("cat", "mat"), ("cat", "on"), ("sat", "ran")]:
+    print(a, b, round(cos(Vc[ix[a]], Vc[ix[b]]), 2))
+`} />
+
+Running the cell prints $168$ pairs, then the loss per pair at epoch $1$ ($4.157$, close to $6\ln2=4.159$, the value for scores near zero with $1$ real word and $5$ negatives) and at epoch $150$ ($2.381$). The cosines are $0.99$ for *cat* and *dog*, $0.65$ for *cat* and *mat*, $0.2$ for *cat* and *on*, and $0.99$ for *sat* and *ran*. Seeds 1 to 5 gave $0.98$ to $1.0$, $0.60$ to $0.67$ and $0.11$ to $0.26$ for the first three pairs. Eight sentences are far too few for the numbers to mean much, but the order is the one the distributional hypothesis predicts. Try another seed, or $d=2$.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that two words with close vectors mean almost the same thing. The training signal is only *which words appear nearby*. Words that fill the same slots in sentences get close vectors, whether or not they mean the same. For example, “hot” and “cold” both fit “the soup is ___”, and nothing in the loss pushes their vectors apart.
+</Misconception>
+
+<Misconception>
+It is tempting to picture word2vec as a deep network that reads whole sentences. The models of Mikolov et al. have no hidden non-linear layer: a lookup, a dot product, and a sigmoid or softmax. They are shallow on purpose, which is why they can train on billions of words. Word order and sentence meaning are not in these vectors.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'The sentence is “a dog saw a cat .” and the window is $m=1$. Which pairs does the skip-gram task make for the centre word “saw”?',
+    options: ['“saw” with “dog” and “saw” with “a”, because those are the words directly before it and after it', '“saw” with “dog”, “a” and “cat”, because the pairs cover the whole sentence around the centre word', '“dog” with “saw” and “a” with “saw”, because the neighbours are the centre words in skip-gram', '“saw” with “dog” only, because in skip-gram only the word before the centre word is a context word'],
+    answer: 0,
+    explain: 'Skip-gram makes one pair $(c,o)$ for each context word within the window, with the centre word first. A window of 1 reaches only the word before and the word after. The word “cat” is two positions away. Pairs with the neighbours as centre words belong to other centre positions, and the window covers both sides.',
+  },
+  {
+    q: 'Why is training with a full softmax over the vocabulary slow for a large vocabulary?',
+    options: ['The denominator needs the score of each of the $V$ words for every pair, and the gradient needs them', 'The softmax needs the vectors of all the words to be stored twice, which is slow for a large vocabulary', 'The numerator needs a long chain of dot products, one for each word of the sentence it comes from', 'The softmax can be computed for one pair at a time only, so the pairs of a text cannot share any work'],
+    answer: 0,
+    explain: 'The sum in the denominator runs over all $V$ context vectors, for each training pair, and the gradient reaches all of them. Storage is not the problem, the numerator is a single dot product, and the cost comes from the size of the vocabulary and not from the way pairs are processed.',
+  },
+  {
+    q: 'One training pair is processed with $k=5$ negative samples. How many word vectors change in this single update?',
+    options: ['Seven: the centre vector, the real context vector and the vectors of the five negative words drawn', 'Six: the centre vector and the five negative context vectors, because a real word only gives the target', 'Five: the context vectors of the five negative words, because the real pair is already close to correct', '$V+1$: the centre vector and every context vector, because the softmax needs a gradient for each of them'],
+    answer: 0,
+    explain: 'The gradients of the loss are non-zero for $\\mathbf{v}_c$, for $\\mathbf{u}_o$ and for each $\\mathbf{u}_{n_j}$, so $1+1+5=7$ rows change. The real word is pulled towards the centre word, so it changes too, and a real pair that is not yet perfect gives gradient. Updating $V+1$ rows is the cost of the full softmax, which negative sampling avoids.',
+  },
+  {
+    q: 'With threshold $t=0.01$, which of these words is the most likely to be dropped by subsampling?',
+    options: ['“the” with a token share of $0.27$, because its frequency is furthest above the threshold $t$', '“cat” with a token share of $0.02$, because it is above $t$ and appears in many sentences', '“walks” with a token share of $0.004$, because a rare word carries the least information', '“sleeps” with a token share of $0.035$, because its drop probability is the highest of the four'],
+    answer: 0,
+    explain: 'The drop probability is $1-\\sqrt{t/f}$, which grows as $f$ gets larger than $t$: about $0.81$ for a share of $0.27$, $0.47$ for $0.035$, $0.29$ for $0.02$, and $0$ for $0.004$, which is below $t$. So the most frequent word is the most likely to go, and a rare word is not dropped. “sleeps” has a lower drop probability than “the”, not the highest.',
+  },
+  {
+    q: 'A word2vec model is trained on a large corpus. What does it give for the word “bank” in “she sat on the river bank” and in “the bank gave her a loan”?',
+    options: ['The same vector in both sentences, because a word2vec vector depends on the word and not on the sentence', 'Two different vectors, because the words around “bank” differ in the two sentences when the model reads them', 'Two different vectors, because training keeps one vector for each sense of a word with several meanings', 'No vector in either sentence, because a word with two meanings gets pairs that cancel out in training'],
+    answer: 0,
+    explain: 'After training, the table has one row for each word, so every use of “bank” gets that row. The words around “bank” are used only during training, and then they all move the same row. Word2vec does not split senses, and a word with many senses still gets a vector, a blend of its uses.',
+  },
+]} />
+
+## Exercises
+
+1. List the skip-gram pairs for the centre word “to” in “the dog ran to the mat .” with a window of $m=2$. <Answer>The tokens are the (0), dog (1), ran (2), to (3), the (4), mat (5) and “.” (6). “to” is at position 3, so the context words are at positions 1, 2, 4 and 5: (to, dog), (to, ran), (to, the), (to, mat). Four pairs.</Answer>
+2. Take $d=2$, $k=1$, $\eta=1$, centre vector $\mathbf{v}=(1,0)$, real context vector $\mathbf{u}_o=(0,1)$ and one negative $\mathbf{u}_n=(0,-1)$. Compute the loss, one update of all three vectors, and the loss after it. <Answer>Both dot products are $0$, so $L=-\log\sigma(0)-\log\sigma(0)=2\ln2=1.386$. The coefficients are $\sigma(0)-1=-0.5$ for the real word and $\sigma(0)=0.5$ for the negative. Then $\partial L/\partial\mathbf{v}=-0.5\,(0,1)+0.5\,(0,-1)=(0,-1)$, $\partial L/\partial\mathbf{u}_o=-0.5\,(1,0)$ and $\partial L/\partial\mathbf{u}_n=0.5\,(1,0)$. With $\eta=1$: $\mathbf{v}=(1,1)$, $\mathbf{u}_o=(0.5,1)$, $\mathbf{u}_n=(-0.5,-1)$. The new dot products are $1.5$ and $-1.5$, so $L=-2\log\sigma(1.5)=0.403$.</Answer>
+3. In the 8 sentences, “the” occurs $11$ times and “rug” once. How many times more likely is “the” than “rug” to be drawn as a negative sample with $P_n\propto\text{count}^{0.75}$? How many times with plain counts? <Answer>The normalising constant cancels in the ratio, so it is $11^{0.75}/1^{0.75}=6.04$ times, against $11$ times for plain counts.</Answer>
+
+**Next:** P6.4 takes real word vectors and explores the space: analogies such as king − man + woman, GloVe, and the biases that embeddings pick up from text. P6.5 starts the recurrent networks, which read a sequence of such vectors one word at a time.
