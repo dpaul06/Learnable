@@ -194,7 +194,8 @@
   .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin: 0.4rem 0; }
   .card { display: flex; flex-direction: column; gap: 2px; text-align: left; padding: 4px; border: 1.5px solid var(--c-axis); border-radius: 8px; background: var(--bg-elev); color: inherit; font: inherit; cursor: pointer; min-height: 44px; min-width: 0; }
   .card.sel { border-color: var(--accent); background: var(--accent-soft); }
-  .card.out { opacity: 0.55; cursor: default; }
+  .card.out { opacity: 0.85; border-style: dashed; cursor: default; }
+  .card.out .thumb { opacity: 0.5; }
   .thumb { width: 100%; height: auto; border-radius: 4px; }
   .cn { font-size: 0.74rem; font-weight: 700; overflow-wrap: anywhere; line-height: 1.2; }
   .cm { font-size: 0.7rem; color: var(--text-muted); overflow-wrap: anywhere; line-height: 1.2; }
