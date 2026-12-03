@@ -1,0 +1,393 @@
+---
+id: P6.7
+title: LSTM
+description: The long short-term memory cell. A separate cell state that is updated by adding, and three sigmoid gates (forget, input, output) plus a tanh candidate that decide what to erase, write and show. The full equations with shapes and their mapping to PyTorch nn.LSTM, one step by hand, why the additive path gives the gradient a factor near 1 instead of the product of P6.6, the forget-gate bias, the parameter count, what nn.LSTM returns, and the echo task again with honest counts. A widget steps through a hand-set cell and lets you hold the forget gate.
+minutes: 45
+difficulty: 3
+prerequisites: [P6.5, P6.6, P4.4]
+whyItMatters:
+  summary: "A plain recurrent cell rewrites its whole state at every step, so the trace of an early token fades and the gradient that should teach the network to keep it fades too. The LSTM keeps a separate memory that is changed by adding and erasing under the control of learned gates, which gives both the memory and the gradient a path that does not shrink at every step."
+  uses:
+    - text: "The GRU is a cell with the same idea and fewer parts: one gate pair instead of three gates and a separate memory."
+      lesson: P6.8
+    - text: "A character-level language model reads text one letter at a time, and its recurrent cell can be a gated cell such as this one."
+      lesson: P6.10
+    - text: "An encoder-decoder model for translation squeezes a sentence into one state, and gated cells were a common choice for that state before attention and transformers."
+      lesson: P6.11
+objectives:
+  - "Write the LSTM update (three gates, a candidate, a cell state and an output), compute one step by hand with its shapes, and map the weights to PyTorch `nn.LSTM`"
+  - "Explain what each gate does, why the forget gate near 1 keeps a value, and why the additive update gives the gradient a path with a factor $\\mathbf{f}_t$ per step instead of the product of P6.6"
+  - "Count the parameters of an LSTM layer ($4d_h(d+d_h+2)$ in PyTorch), say what `output`, `h_n` and `c_n` hold, and set the forget-gate bias to 1"
+  - "Say what the LSTM improved on the echo task, what it did not, and what limits remain"
+summary:
+  - "The LSTM keeps two vectors: a **cell state** $\\mathbf{c}_t$ (the memory) and a **hidden state** $\\mathbf{h}_t$ (what the cell shows). The memory is updated by adding: $\\mathbf{c}_t=\\mathbf{f}_t\\odot\\mathbf{c}_{t-1}+\\mathbf{i}_t\\odot\\mathbf{g}_t$, and the output is $\\mathbf{h}_t=\\mathbf{o}_t\\odot\\tanh(\\mathbf{c}_t)$."
+  - "The **gates** $\\mathbf{f}_t$ (forget), $\\mathbf{i}_t$ (input) and $\\mathbf{o}_t$ (output) are sigmoids, so every entry lies in $(0,1)$ and acts as a soft switch. The **candidate** $\\mathbf{g}_t$ is a $\\tanh$ of the plain cell of P6.5. All four are computed from $\\mathbf{x}_t$ and $\\mathbf{h}_{t-1}$. PyTorch stacks them in the order $i,f,g,o$: weights of shape $(4d_h,d)$ and $(4d_h,d_h)$, and two bias vectors."
+  - "**Gradient path.** With the gates held fixed, $\\partial\\mathbf{c}_t/\\partial\\mathbf{c}_{t-1}=\\mathrm{diag}(\\mathbf{f}_t)$. Across $k$ steps the factor is the product of $k$ forget gates: $0.99^{20}=0.82$ where a plain cell loses about half per step. The full Jacobian has more terms, so this is a design reason, not a guarantee."
+  - "**Cost.** `nn.LSTM(100, 128)` has $4\\cdot128\\cdot(100+128+2)=117{,}760$ parameters, four times the $29{,}440$ of `nn.RNN(100, 128)`. A **forget-gate bias** of 1 at the start is a common choice (Jozefowicz et al., 2015)."
+  - "**Echo task.** Under the P6.6 recipe (1,500 steps) the LSTM was no better than the plain cell at 20 and 30 fillers (0 of 10 each). With 6,000 steps it solved 20 fillers in 10 of 10 runs, against 3 of 10 for the plain cell. Gates make long memories easier to learn, not certain. The state still has a fixed size and the steps are still one after the other."
+reviewed: 2026-12-04
+---
+import LstmGates from '../../../../widgets/sequences/LstmGates.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+P6.6 ended with a diagnosis. A plain recurrent cell (P6.5) rewrites its whole state at every step, and the gradient that has to teach it to keep something is multiplied at every step by $\mathbf{W}_{hh}^\top$ and the slope of a $\tanh$. At the usual starting weights that cut the gradient to about half per step, and on the echo task a small network found the answer in 10 of 10 runs with 1 filler and in 0 of 10 with 20. This lesson changes the cell so that remembering is the easy thing to do: a memory that is **changed by adding and erasing**, not rewritten.
+
+## A notebook with an eraser
+
+P6.5 pictured a notepad that is crossed out and rewritten at every word. Now give the reader a second thing: a **notebook** that holds the memory. At each word the reader makes three decisions, each a number between 0 (no) and 1 (yes):
+
+1. **Forget:** how much of what is in the notebook to keep?
+2. **Input:** how much of a new note to write into it?
+3. **Output:** how much of the notebook to show on the notepad?
+
+The old notebook is scaled by the first number, the new note by the second, and the two are **added**. If the first number is 1 and the second is 0, the notebook does not change at all, and nothing is rewritten.
+
+Where the picture breaks: the reader chooses with a pen, while the network computes each of the three numbers with a small layer, from the current word and the notepad, and does this for every entry of the notebook at once. The numbers are not on or off; $0.9$ means “keep 90 percent”.
+
+## Gates: soft switches
+
+A **gate** is a vector of numbers in $(0,1)$ that multiplies another vector entry by entry ($\odot$, the entry-by-entry product of P6.6). It is made with the sigmoid $\sigma(z)=1/(1+\mathrm{e}^{-z})$ of P4.4: any score $z$ goes in, and a number strictly between 0 and 1 comes out. Multiplying by a gate entry of $1$ keeps a value, by $0$ removes it, and by $0.9$ shrinks it by a tenth. A gate is a **soft** switch because the value can be anywhere between.
+
+A gate is computed like a layer of P4.3. Its score is a weighted sum of the current input $\mathbf{x}_t$ and the previous hidden state $\mathbf{h}_{t-1}$, plus a bias, passed through $\sigma$. The LSTM has three gates and one more vector, the **candidate** $\mathbf{g}_t$, which is the new note. All four have size $d_h$.
+
+## The cell: the full update
+
+The state has two parts: the **cell state** $\mathbf{c}_t$, the notebook, and the **hidden state** $\mathbf{h}_t$, the notepad, both of size $d_h$ and both $\mathbf{0}$ at the start. Hochreiter and Schmidhuber introduced the LSTM in 1997. The version below, with a forget gate, is the one in PyTorch and in most code.
+
+$$
+\begin{aligned}
+\mathbf{i}_t&=\sigma(\mathbf{W}_{xi}\mathbf{x}_t+\mathbf{W}_{hi}\mathbf{h}_{t-1}+\mathbf{b}_i),\\
+\mathbf{f}_t&=\sigma(\mathbf{W}_{xf}\mathbf{x}_t+\mathbf{W}_{hf}\mathbf{h}_{t-1}+\mathbf{b}_f),\\
+\mathbf{g}_t&=\tanh(\mathbf{W}_{xg}\mathbf{x}_t+\mathbf{W}_{hg}\mathbf{h}_{t-1}+\mathbf{b}_g),\\
+\mathbf{o}_t&=\sigma(\mathbf{W}_{xo}\mathbf{x}_t+\mathbf{W}_{ho}\mathbf{h}_{t-1}+\mathbf{b}_o),\\
+\mathbf{c}_t&=\mathbf{f}_t\odot\mathbf{c}_{t-1}+\mathbf{i}_t\odot\mathbf{g}_t,\\
+\mathbf{h}_t&=\mathbf{o}_t\odot\tanh(\mathbf{c}_t).
+\end{aligned}
+$$
+
+Read it from the bottom. The output is the gated, squashed memory. The memory is the old memory scaled by the forget gate, plus the candidate scaled by the input gate. The candidate $\mathbf{g}_t$ is exactly the cell of P6.5, a $\tanh$ of $\mathbf{W}_x\mathbf{x}_t+\mathbf{W}_h\mathbf{h}_{t-1}+\mathbf{b}$: the plain cell lives on inside the LSTM as the thing that proposes what to write.
+
+**Shapes** for one sequence: $\mathbf{x}_t$ is $(d,)$, all of $\mathbf{i}_t,\mathbf{f}_t,\mathbf{g}_t,\mathbf{o}_t,\mathbf{c}_t,\mathbf{h}_t$ are $(d_h,)$, each $\mathbf{W}_{x\cdot}$ is $(d_h,d)$, each $\mathbf{W}_{h\cdot}$ is $(d_h,d_h)$ and each bias is $(d_h,)$.
+
+**Mapping to PyTorch.** The documentation of `torch.nn.LSTM` writes the same six equations. It stacks the four weight blocks into one matrix per input, in the order **input, forget, cell (our $\mathbf{g}$), output**, so $i,f,g,o$:
+
+- `weight_ih_l0` is $\mathbf{W}_x=[\mathbf{W}_{xi};\mathbf{W}_{xf};\mathbf{W}_{xg};\mathbf{W}_{xo}]$ of shape $(4d_h,d)$.
+- `weight_hh_l0` is $\mathbf{W}_h$ of shape $(4d_h,d_h)$, stacked the same way.
+- `bias_ih_l0` and `bias_hh_l0` are two vectors of shape $(4d_h,)$. As in `nn.RNN`, only their sum matters, $\mathbf{b}=b_{ih}+b_{hh}$.
+
+One matrix product gives all four scores at once, $\mathbf{z}_t=\mathbf{W}_x\mathbf{x}_t+\mathbf{W}_h\mathbf{h}_{t-1}+\mathbf{b}$, which is then cut into four pieces of size $d_h$. Rows $0$ to $d_h-1$ are the input gate, the next $d_h$ rows the forget gate, then the candidate, then the output gate.
+
+## One step by hand
+
+Take $d=1$ and $d_h=1$, so every weight is one number. The weights, chosen so that the arithmetic is short:
+
+| Gate | $W_x$ | $W_h$ | $b$ |
+|---|---|---|---|
+| input $i$ | 1 | 1 | 0 |
+| forget $f$ | 1 | 0.5 | 1 |
+| candidate $g$ | 2 | 1 | 0 |
+| output $o$ | 1 | 0 | 0 |
+
+The inputs are $x_1=1$, $x_2=0$ and $x_3=-1$, and $h_0=c_0=0$.
+
+**Step 1.** The scores are $a_i=1\cdot1+1\cdot0+0=1$, $a_f=1+0+1=2$, $a_g=2$ and $a_o=1$. So $i_1=\sigma(1)=0.7311$, $f_1=\sigma(2)=0.8808$, $g_1=\tanh(2)=0.9640$ and $o_1=\sigma(1)=0.7311$. The memory is $c_1=0.8808\cdot0+0.7311\cdot0.9640=0.7048$ and the output is $h_1=0.7311\cdot\tanh(0.7048)=0.7311\cdot0.6074=0.4440$.
+
+**Step 2.** The input is $0$, so only the state speaks: $a_i=0.4440$, $a_f=0.5\cdot0.4440+1=1.2220$, $a_g=0.4440$ and $a_o=0$. The gates are $i_2=0.6092$, $f_2=0.7724$, $g_2=0.4170$ and $o_2=0.5$. The memory is $c_2=0.7724\cdot0.7048+0.6092\cdot0.4170=0.5444+0.2540=0.7984$: about three quarters of the old memory is kept and a smaller note is added. The output is $h_2=0.5\cdot\tanh(0.7984)=0.3316$.
+
+**Step 3.** The same arithmetic with $x_3=-1$ gives $i_3=0.3388$, $f_3=0.5414$, $g_3=-0.9313$ and $o_3=0.2689$. The candidate is now negative, so $c_3=0.5414\cdot0.7984+0.3388\cdot(-0.9313)=0.4322-0.3156=0.1166$ and $h_3=0.0312$.
+
+Notice that $c_t$ and $h_t$ differ: the output gate scales and squashes the memory. The Try it cell and the Code tab recompute these numbers.
+
+## Watch a cell remember
+
+The numbers above are arbitrary. To see what the gates are *for*, the widget uses a cell with hand-set weights on the echo task of P6.5: a first token $A$ or $B$, some filler tokens $a$, $b$ or $c$, then the marker `?`, and the cell must still know the first token at the `?` step. The input is three numbers: $+1$ for $A$ and $-1$ for $B$ in the first place (and $0$ otherwise), $1$ in the second place for $A$ or $B$ (a marker for “a value to store”), and $1$ in the third place for `?`. One unit has these jobs, with no recurrent weights, so each gate reads only the current token:
+
+- **Input gate:** open ($0.99$) on $A$ or $B$, nearly closed ($0.01$) on everything else.
+- **Candidate:** $\tanh(3)\approx1$ for $A$, $-1$ for $B$ and $0$ for fillers, so the note is the sign of the first token.
+- **Forget gate:** $\sigma(5)=0.993$ for every token: keep nearly everything.
+- **Output gate:** open only on `?`.
+
+<Figure caption="One hand-set LSTM cell on the echo task. Each row is a step: its token, the forget gate f, the input gate i, the candidate g, the output gate o, the cell state c and the output h (blue positive, pink negative, darker is larger, two decimals). Step through the sequence, choose the first token and the number of fillers, and hold the forget gate at a fixed value instead of its own. At the end, the orange column shows how much of a change in c at each step would reach the last cell state along the cell state alone, with the gates held fixed. In Lite Mode the whole table is shown at once.">
+  <LstmGates client:visible />
+</Figure>
+
+Things to try:
+
+1. With the defaults (first token $A$, 5 fillers, the gate's own value), press **Step** once. The input gate is $0.99$ and the candidate $1.00$, so $c_1=0.99$. The output gate is $0.01$, so $h_1\approx0$: the cell holds the value without showing it.
+2. Step through the five fillers. The input gate is $0.01$ and the candidate $0.00$, so nothing is written. The forget gate $0.99$ shrinks $c$ a little each step, from $0.98$ to $0.96$. The output stays $0.00$.
+3. Step to the `?`. The output gate opens, $h=0.73$, and the readout $y=4h=2.94$ says that the first token was $A$. Press **Starts with B**: the memory is $-0.99$ (pink) and the answer is $B$.
+4. Hold the forget gate at $0.9$. The memory falls to $0.52$ at the `?`, and $y=1.91$ still reads $A$. At $0.5$ it falls to $0.02$ and $y=0.06$: no answer. At $0$ the memory is wiped at step 2.
+5. Pick 10 fillers and hold the gate at $0.9$: $c=0.31$ and $y=1.19$, only just an answer. A forget gate of $0.9$ is a memory with a short life: after 11 steps 31 percent of it is left.
+6. Reach the last row and read the orange column. With the gate's own value, a change of $c_1$ reaches the last cell state at $0.96$. Held at $0.5$ it reaches it at $0.016$. Keep that column in mind for the next section.
+
+## Why adding helps the gradient
+
+In a plain cell the gradient that crosses one step is multiplied by $\mathrm{diag}(1-\mathbf{h}_t^2)\mathbf{W}_{hh}$ (P6.6). Look at the LSTM's memory update instead: $\mathbf{c}_t=\mathbf{f}_t\odot\mathbf{c}_{t-1}+\mathbf{i}_t\odot\mathbf{g}_t$. If the gates are treated as fixed numbers, $\mathbf{c}_{t-1}$ enters only through the first term, and a change in it is simply scaled entry by entry by $\mathbf{f}_t$:
+
+$$
+\frac{\partial\mathbf{c}_t}{\partial\mathbf{c}_{t-1}}=\mathrm{diag}(\mathbf{f}_t).
+$$
+
+There is no weight matrix and no $\tanh$ slope on this path. Across $k$ steps the backward factor is the product of $k$ forget gates, entry by entry, and each forget gate is a number that the network can learn to place near 1:
+
+- A forget gate of $0.99$ at every step leaves $0.99^{20}=0.82$ after 20 steps and $0.99^{50}=0.61$ after 50.
+- At $0.9$ it leaves $0.12$ after 20 steps and $0.005$ after 50.
+- At $0.5$ it leaves $9.5\times10^{-7}$ after 20 steps, about what the plain cell lost at its default start in P6.6 (about half per step).
+
+The orange column of the widget is this product. The widget's own gate, $0.993$, leaves $0.96$ across 6 steps and $0.87$ across 20. This is the same idea as the skip connection of P4.20, $\mathbf{x}+F(\mathbf{x})$, which also gives the gradient an additive path. A highway network (P4.20) added a gate to that path, and the LSTM's forget gate is the same kind of gate along time.
+
+Two cautions. First, **the full Jacobian has more terms.** The gates themselves are computed from $\mathbf{h}_{t-1}$, and $\mathbf{h}_{t-1}$ depends on $\mathbf{c}_{t-1}$, so a change in $\mathbf{c}_{t-1}$ also travels through the gates and the candidate. The Math tab gives the extra terms. The additive term $\mathrm{diag}(\mathbf{f}_t)$ is the part the design makes easy to keep near 1; it is a reason the LSTM trains better on long gaps, not a theorem that it does. Second, **only $\mathbf{f}\approx1$ gives this.** A gate that the network sets to $0.5$ for a unit is a short memory, as in the widget, and the network decides this per unit and per step.
+
+**Starting value of the forget gate.** At the start of training the gates sit near $\sigma(0)=0.5$, a short memory. Gers, Schmidhuber and Cummins (2000) added the forget gate to the 1997 cell, which had only input and output gates. Jozefowicz, Zaremba and Sutskever (2015) compared many recurrent cells and found that giving the forget gate a **bias of 1** at the start, so that $\sigma(1)=0.73$ and the memory begins as a long one, closed the gap between the LSTM and the GRU (P6.8) on some, but not all, of their tasks. It is a common choice, not a law. PyTorch does **not** do it: `nn.LSTM` starts every weight and bias uniformly in $\pm1/\sqrt{d_h}$, so the forget gate starts near $0.5$ and the bias is set by hand (Code tab).
+
+## The cost: four times the parameters
+
+The four blocks each have $d_h(d+d_h)$ weights, and each has a bias. A plain cell in PyTorch has $d_h(d+d_h+2)$ parameters (P6.5), and the LSTM has four times as many:
+
+$$
+4\,d_h\,(d+d_h+2).
+$$
+
+- The worked example ($d=1$, $d_h=1$): $4\cdot1\cdot4=16$ numbers, the 4 weights, 4 recurrent weights and 8 bias entries of `nn.LSTM(1, 1)`.
+- `nn.LSTM(100, 128)` has $4\cdot128\cdot(100+128+2)=117{,}760$ parameters, against $29{,}440$ for `nn.RNN(100, 128)`. As in P6.5, neither depends on the sequence length.
+- Each step also costs about four times as many multiply-adds, since the four scores are one product with $4d_h$ rows.
+
+## What nn.LSTM returns
+
+`nn.LSTM` takes the same input layout as `nn.RNN`: $(T,N,d)$ by default and $(N,T,d)$ with `batch_first=True`. It returns `output, (h_n, c_n)`.
+
+- `output` holds $\mathbf{h}_t$ **at every step**: shape $(T,N,d_h)$, or $(N,T,d_h)$ with `batch_first=True`. A readout or the next layer reads this.
+- `h_n` is $\mathbf{h}$ at the last position of the input and `c_n` is $\mathbf{c}$ at the last position, each of shape $(\text{layers},N,d_h)$. The cell state at the *other* steps is not returned, and nothing downstream reads $\mathbf{c}_t$ directly: **the memory is internal, and the hidden state is the interface.**
+- The initial state is a pair `(h_0, c_0)`, both zeros by default. Carrying a state across chunks (P6.6) means carrying **both** and detaching both.
+- Padding works as in P6.5: with a padded batch, `h_n` and `c_n` are the values after the padding, so use `output` at the last real index (or packed sequences).
+
+The memory $\mathbf{c}_t$ is not squashed by a $\tanh$: each step adds something in $(-1,1)$ times a gate in $(0,1)$, so $\mathbf{c}_t$ can grow past 1 in size (at most $t$ after $t$ steps), while $\mathbf{h}_t$ always lies in $(-1,1)$.
+
+## The echo task again
+
+P6.6 trained a small plain network on the echo task and counted successes: the final-token perplexity must fall below $1.1$ (a network with no memory cannot beat $2.00$). Here is the **same recipe** with `nn.LSTM` instead of `nn.RNN`: embedding of size 8, 16 hidden units, Adam with learning rate $0.01$, gradient clipping at 1, 1,500 steps of 64 sequences, a loss at every position, 10 seeds per number of fillers. The LSTM columns are one run of this set of seeds for each setting; the first is PyTorch's default start, the second sets the forget-gate bias to 1.
+
+| Fillers | `nn.RNN` | LSTM | LSTM, bias 1 |
+|---|---|---|---|
+| 1 | 10/10 | 10/10 | 10/10 |
+| 3 | 10/10 | 10/10 | 10/10 |
+| 5 | 9/10 | 9/10 | 10/10 |
+| 10 | 8/10 | 8/10 | 10/10 |
+| 15 | 6/10 | 8/10 | 6/10 |
+| 20 | 0/10 | 0/10 | 0/10 |
+| 30 | 0/10 | 0/10 | 0/10 |
+
+This is not the result that the design suggests. Under this recipe the LSTM is **not** better than the plain cell at the longest gaps: the differences at 5 to 15 fillers are two or fewer runs out of 10, which is about what the choice of seeds changes, and both fail at 20 and 30. (For 20 fillers, the final perplexities of the LSTM runs lie between $1.10$ and $3.46$; for 30 fillers every run lies near $2.0$, a network that has not found the memory.) The recipe gives 1,500 steps, and a long gap seems to need more of them. With **6,000 steps** and everything else the same:
+
+| Fillers (6,000 steps) | `nn.RNN` | LSTM | LSTM, bias 1 |
+|---|---|---|---|
+| 20 | 3/10 | 10/10 | 9/10 |
+| 30 | 0/10 | 2/10 | 3/10 |
+
+So the gates matter, but through speed and reliability: at a gap of 20 the same budget that rarely suffices for the plain cell gave the LSTM a memory in 10 of 10 runs. No experiment here tested the cause. Nothing in these runs shows that bias 1 helps in general: it gave more successes at 5 and 10 fillers in the first table, fewer at 15, and the same or fewer in the second.
+
+The gradient to the cell state is where this should show. At the starting weights the gradient 21 steps back is about 40 times that of the plain cell with PyTorch's default start, and thousands of times with a forget-gate bias of 1, as the box below reports.
+
+<GoDeeper title="Gradient to the cell state at the starting weights">
+
+The same measurement as in P6.6: the length of the gradient of the loss at the `?` step, with respect to the state $k$ steps back, averaged over seeds 0 to 4 and 512 sequences, at the **starting** weights. For 20 fillers the state after the first token is 21 steps back. The first four lines are the gradient with respect to the cell state $\mathbf{c}$, the last line the one with respect to $\mathbf{h}$, the quantity that P6.6 measured for the plain cell.
+
+- **PyTorch's default start, $\mathbf{c}$:** $0.26$ at the `?` step, then $0.138$, $0.077$, $0.018$ at 5 steps back, $2.3\times10^{-3}$ at 10 steps and $3.2\times10^{-5}$ at 21 steps. At the start the forget gate is near $0.5$, so the gradient still falls by about half per step.
+- **Forget-gate bias 1, $\mathbf{c}$:** $0.24$, $0.177$, $0.133$, $0.067$ at 5 steps back, $0.029$ at 10 steps and $4.9\times10^{-3}$ at 21 steps. It falls by about a quarter per step at first, as $\sigma(1)=0.73$ predicts for the gate alone.
+- **At 21 steps back, with respect to $\mathbf{h}$:** $3.0\times10^{-7}$ for the plain cell (P6.6), $1.3\times10^{-5}$ for the LSTM with the default start and $1.6\times10^{-3}$ with bias 1.
+
+So at the start the bias moves the gradient at 21 steps back from $10^{-5}$ to $10^{-3}$. That alone was not enough to make 1,500 steps suffice in the first table, so the speed of learning depends on more than the size of this gradient, and these values are for the starting weights only. No experiment here tested the cause.
+
+</GoDeeper>
+
+## Limits that remain
+
+- **Gates reduce the problem, they do not remove it.** A forget gate below 1 still shrinks a memory (a gate of $0.99$ halves a value in about 69 steps), the table above shows training failing at long gaps, and exploding gradients are still possible, so clipping (P6.6) is still used with LSTMs.
+- **The state has a fixed size.** The memory has $d_h$ numbers, and a sentence cannot be stored word for word in it. P6.11 shows what this does to translation, and P6.12 repairs it with attention.
+- **Steps are still one after the other.** $\mathbf{h}_t$ needs $\mathbf{h}_{t-1}$, so the cell cannot read the whole sequence in parallel, and the four-fold cost per step makes it slower than a plain cell. P7.1 returns to this.
+- **Other gated cells.** The GRU (P6.8) merges the memory and the output and uses two gates. Peephole connections, which let the gates read $\mathbf{c}_{t-1}$ as well, are a variant that `nn.LSTM` does not have.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Think of a bathtub with a tap and a drain. The water level is the memory $c$. The forget gate is how far the drain is open (keep $f$ of the water each minute), the input gate is how far the tap is open, and the candidate is the temperature of what comes out of the tap. The output gate is a window that lets you read the level. A plain cell is a bathtub that is emptied and refilled completely at every step. With the drain nearly shut and the tap nearly shut, the level stays where it is for a long time.
+
+Where it breaks: the real cell has many tubs side by side, each with its own gates, and the gates are set by what the network has just read.
+
+</Tab>
+<Tab name="Math">
+
+With $\mathbf{z}_t=\mathbf{W}_x\mathbf{x}_t+\mathbf{W}_h\mathbf{h}_{t-1}+\mathbf{b}$ cut into $[\mathbf{z}^i;\mathbf{z}^f;\mathbf{z}^g;\mathbf{z}^o]$:
+
+$$
+\begin{aligned}
+\mathbf{i}_t&=\sigma(\mathbf{z}^i),\ \ \mathbf{f}_t=\sigma(\mathbf{z}^f),\\
+\mathbf{g}_t&=\tanh(\mathbf{z}^g),\ \ \mathbf{o}_t=\sigma(\mathbf{z}^o),\\
+\mathbf{c}_t&=\mathbf{f}_t\odot\mathbf{c}_{t-1}+\mathbf{i}_t\odot\mathbf{g}_t,\\
+\mathbf{h}_t&=\mathbf{o}_t\odot\tanh(\mathbf{c}_t).
+\end{aligned}
+$$
+
+**Parameters:** $4d_h(d+d_h+2)$ in PyTorch, $4d_h(d+d_h+1)$ with one bias vector.
+
+**The full Jacobian of the cell state.** Write $\mathbf{D}_{t-1}=\mathrm{diag}\big(\mathbf{o}_{t-1}\odot(1-\tanh^2\mathbf{c}_{t-1})\big)$, so that $\partial\mathbf{h}_{t-1}/\partial\mathbf{c}_{t-1}=\mathbf{D}_{t-1}$ (the gate $\mathbf{o}_{t-1}$ does not depend on $\mathbf{c}_{t-1}$). The gates at step $t$ read $\mathbf{h}_{t-1}$ through the blocks $\mathbf{W}_{h\cdot}$. Define the slope vectors $\mathbf{a}_f=\mathbf{c}_{t-1}\odot\mathbf{f}_t\odot(1-\mathbf{f}_t)$, $\mathbf{a}_i=\mathbf{g}_t\odot\mathbf{i}_t\odot(1-\mathbf{i}_t)$ and $\mathbf{a}_g=\mathbf{i}_t\odot(1-\mathbf{g}_t^2)$. Then
+
+$$
+\begin{aligned}
+\frac{\partial\mathbf{c}_t}{\partial\mathbf{c}_{t-1}}&=\mathrm{diag}(\mathbf{f}_t)\\
+&\quad+\big[\mathrm{diag}(\mathbf{a}_f)\mathbf{W}_{hf}\\
+&\qquad+\mathrm{diag}(\mathbf{a}_i)\mathbf{W}_{hi}\\
+&\qquad+\mathrm{diag}(\mathbf{a}_g)\mathbf{W}_{hg}\big]\\
+&\quad\cdot\,\mathbf{D}_{t-1}.
+\end{aligned}
+$$
+
+The first term is the additive path. The others go through $\mathbf{h}_{t-1}$ and are products of a recurrent matrix with slopes, as in the plain cell. A check in 64-bit arithmetic on random weights ($d=3$, $d_h=4$) agrees with automatic differentiation to $6\times10^{-17}$, and the first term alone differs from the true Jacobian by up to $0.19$ there, so the extra terms are not negligible in general.
+
+**Backward recursion along the memory.** With the loss gradient $\partial L/\partial\mathbf{c}_t$ known from later steps, the part that travels along the additive path is $\mathbf{f}_t\odot\partial L/\partial\mathbf{c}_t$ at $\mathbf{c}_{t-1}$, and $\partial L/\partial\mathbf{c}_t$ also receives $\mathbf{o}_t\odot(1-\tanh^2\mathbf{c}_t)\odot\partial L/\partial\mathbf{h}_t$ from the output of step $t$.
+
+**Memory length.** A constant forget gate $f$ leaves $f^k$ of a value after $k$ steps, so it halves in $\ln(0.5)/\ln f$ steps: $69$ for $f=0.99$ and $6.6$ for $f=0.9$.
+
+</Tab>
+<Tab name="Code">
+
+The cell of the worked example in PyTorch, with the weights copied in, in the stacked order $i,f,g,o$. Layout: $(T,N,d)$, so one sequence is $(3,1,1)$.
+
+```python
+import torch, torch.nn as nn
+lstm = nn.LSTM(input_size=1, hidden_size=1)
+with torch.no_grad():
+    lstm.weight_ih_l0.copy_(torch.tensor([[1.], [1.], [2.], [1.]]))
+    lstm.weight_hh_l0.copy_(torch.tensor([[1.], [.5], [1.], [0.]]))
+    lstm.bias_ih_l0.copy_(torch.tensor([0., 1., 0., 0.]))
+    lstm.bias_hh_l0.zero_()
+x = torch.tensor([1., 0., -1.])[:, None, None]
+out, (h_n, c_n) = lstm(x)
+print(out.flatten(), h_n.flatten(), c_n.flatten())
+print(out.shape, h_n.shape, c_n.shape)
+```
+
+Running it prints:
+
+```text
+tensor([0.4440, 0.3316, 0.0312], grad_fn=<ViewBackward0>) tensor([0.0312], grad_fn=<ViewBackward0>) tensor([0.1166], grad_fn=<ViewBackward0>)
+torch.Size([3, 1, 1]) torch.Size([1, 1, 1]) torch.Size([1, 1, 1])
+```
+
+These are the hand-computed values: `output` holds $h_1,h_2,h_3$ and `c_n` is $c_3=0.1166$. With `batch_first=True` the input and `output` become $(N,T,\cdot)$ and the states keep their layout, $(\text{layers},N,d_h)$.
+
+Parameter shapes and counts, and the forget-gate bias set to 1 (the forget block is rows $d_h$ to $2d_h-1$; the second bias is set to zero so the total is 1):
+
+```python
+H = 128
+lstm = nn.LSTM(100, H)
+print([tuple(p.shape) for p in lstm.parameters()])
+print(sum(p.numel() for p in lstm.parameters()))
+with torch.no_grad():
+    lstm.bias_ih_l0[H:2*H].fill_(1.0)
+    lstm.bias_hh_l0[H:2*H].zero_()
+```
+
+```text
+[(512, 100), (512, 128), (512,), (512,)]
+117760
+```
+
+A model for the echo task is the model of P6.5 with the cell exchanged: `nn.Embedding(6, 8)`, `nn.LSTM(8, 16, batch_first=True)` and `nn.Linear(16, 6)`. The training loop is the one in P6.6, with `out, _ = lstm(emb(x))`.
+
+</Tab>
+</Depth>
+
+<GoDeeper title="Where the extra terms come from, and variants">
+
+- **Extra terms.** If every recurrent block of the gates were zero ($\mathbf{W}_{hi}=\mathbf{W}_{hf}=\mathbf{W}_{hg}=\mathbf{0}$), the gates would read only the input and the first term of the Jacobian in the Math tab would be exact. The widget's cell is built that way, so its orange column is exact for it.
+- **Peepholes** let the gates read the cell state too, which `nn.LSTM` does not do. **`proj_size`** in `nn.LSTM` adds a matrix that projects $\mathbf{h}_t$ to a smaller size.
+- **Stacking and bidirectional** versions are P6.9.
+
+</GoDeeper>
+
+## Try it in Python
+
+This cell is the update of the worked example in plain NumPy. Layout: one sequence $(T,d)$ with $d=1$, stacked weights of shape $(4d_h,\cdot)$ in the order $i,f,g,o$. It prints the gates and the states of the three steps, the parameter counts of the two `nn.LSTM` sizes above (divided by 4 for the plain cell), and how much of a memory is left after 6 steps at a forget gate of $0.9$ and of $0.5$.
+
+<CodeRunner client:visible title="An LSTM cell by hand with NumPy" code={`
+import numpy as np
+sig = lambda z: 1 / (1 + np.exp(-z))
+# rows of the stacked matrices: i, f, g, o
+Wx = np.array([[1.], [1.], [2.], [1.]])  # (4 d_h, d)
+Wh = np.array([[1.], [.5], [1.], [0.]])  # (4 d_h, d_h)
+b = np.array([0., 1., 0., 0.])           # (4 d_h,)
+X = np.array([[1.], [0.], [-1.]])        # (T, d)
+
+def step(x, h, c):
+    z = Wx @ x + Wh @ h + b
+    i, f, g, o = sig(z[0]), sig(z[1]), np.tanh(z[2]), sig(z[3])
+    c = f * c + i * g
+    return o * np.tanh(c), c, (i, f, g, o)
+
+h = np.zeros(1); c = np.zeros(1)
+for t, x in enumerate(X, 1):
+    h, c, gt = step(x, h, c)
+    print("step", t, "i,f,g,o", np.round(gt, 3))
+    print("   c, h", round(c[0], 4), round(h[0], 4))
+
+d, dh = 100, 128
+print(4 * dh * (d + dh + 2), dh * (d + dh + 2))
+v = 1.0
+for _ in range(6):
+    v = 0.9 * v
+print(round(v, 4), round(0.5 ** 6, 4))
+`} />
+
+Running it prints the gates and states of the hand example, the counts $117{,}760$ and $29{,}440$, and $0.5314$ and $0.0156$. Try changing the forget bias in `b` from $1$ to $5$ and watch $c_3$ change, or setting `Wh` to zeros so that the gates read only the input.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that the LSTM solved the vanishing gradient, so that its memory is permanent and its training reliable. Only part of that is true. The additive path lets the gradient and the memory survive many steps *when a forget gate is near 1*, and the network has to learn to put it there. A forget gate of $0.9$ keeps $0.12$ of a value after 20 steps, and in the lesson's runs an LSTM trained for 1,500 steps failed on the echo task with 20 fillers in all 10 seeds. The cell is a better design for long memories, not a guarantee of them.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'In one unit of an LSTM the cell value is $1$ and the input gate is $0$ at every step. The forget gate is $0.9$ at every step. What is the cell value after 6 steps?',
+    options: ['About $0.53$, because each step multiplies the old value by $0.9$ and adds nothing', 'Exactly $0.9$, because the forget gate fixes the value at its own level, whatever it was before', 'Exactly $1$, because a closed input gate means that nothing about the cell changes at all', 'Exactly $0$, because a forget gate below $1$ erases the value at the first step'],
+    answer: 0,
+    explain: 'With the input gate at $0$ the new term $\\mathbf{i}_t\\odot\\mathbf{g}_t$ is $0$, so $c_t=0.9\\,c_{t-1}$ and after 6 steps $c=0.9^6=0.531$. The forget gate is a multiplier of the old value, not a level to set it to. The input gate being closed stops writing, but the forget gate still scales the old value. A gate of $0.9$ keeps 90 percent, it does not erase.',
+  },
+  {
+    q: 'In the LSTM, which gate decides how much of the cell state is shown in the output $\\mathbf{h}_t$?',
+    options: ['The output gate, because it multiplies $\\tanh(\\mathbf{c}_t)$ to form the output $\\mathbf{h}_t$ of the step', 'The forget gate, because it is the one that multiplies the memory in the update of the cell state at each step', 'The input gate, because it decides how much of the new candidate reaches the memory at each step', 'The candidate, because it holds the new note that is passed on to the next step of the reading'],
+    answer: 0,
+    explain: 'The output gate multiplies $\\tanh(\\mathbf{c}_t)$ to give $\\mathbf{h}_t$, so with it near $0$ the cell holds a value without showing it, as in the widget before the `?`. The forget gate multiplies the old memory inside the update, and does not touch $\\mathbf{h}_t$ directly. The input gate scales what is written into the memory. The candidate is a proposal for what to write, and it is not a gate.',
+  },
+  {
+    q: 'How many parameters does `nn.LSTM(10, 20)` have in PyTorch, which keeps two bias vectors?',
+    options: ['$2{,}560$, because four blocks of 20 rows each have 10 and 20 weights and two biases', '$640$, because the gates only rescale the cell and add no weights of their own to the layer', '$2{,}480$, because each row needs only one bias and four blocks of 20 rows are used in all', '$1{,}280$, because only the forget and the input gate have weights of their own in the layer'],
+    answer: 0,
+    explain: 'The count is $4d_h(d+d_h+2)=4\\cdot20\\cdot32=2{,}560$. The value $640$ is the count of `nn.RNN(10, 20)`: the LSTM has four times as many. Every gate and the candidate has its own weights. The value $2{,}480$ would be right for one bias vector, but PyTorch has two. The value $1{,}280$ forgets that the output gate and the candidate have weights too.',
+  },
+  {
+    q: 'With the gates held fixed, how is the gradient at $\\mathbf{c}_t$ carried back to $\\mathbf{c}_{t-1}$ along the cell state?',
+    options: ['Scaled by $\\mathbf{f}_t$ entry by entry, because $\\mathbf{c}_{t-1}$ enters only through $\\mathbf{f}_t\\odot\\mathbf{c}_{t-1}$', 'Multiplied by $\\mathbf{W}_{hh}^\\top$ and a $\\tanh$ slope, because the cell is a plain recurrent cell with only extra labels on it', 'Passed back unchanged, because an addition always copies the gradient to each of its inputs as it is, with no factor', 'Set to zero, because the cell state is a memory and not a trained quantity of the network at all, so nothing flows'],
+    answer: 0,
+    explain: 'The derivative of $\\mathbf{f}_t\\odot\\mathbf{c}_{t-1}+\\mathbf{i}_t\\odot\\mathbf{g}_t$ with respect to $\\mathbf{c}_{t-1}$ is $\\mathrm{diag}(\\mathbf{f}_t)$ when the gates are fixed, so the gradient is scaled by the forget gate. That matrix-and-slope product is the plain cell of P6.6, which is what the additive path avoids. The addition passes the gradient on, but the first term is a product with $\\mathbf{f}_t$, so it is not unchanged. The cell state takes part in the gradient like every other value.',
+  },
+  {
+    q: 'An LSTM is trained on the echo task with the recipe of this lesson. With 20 fillers and 1,500 steps no seed succeeds, and with 6,000 steps 10 of 10 do. What does this support?',
+    options: ['Gates make long memories easier to learn, not instant, because the same gap needed more than 1,500 steps', 'The LSTM can remember any gap, because its forget gate never lowers the value of the memory it holds', 'The LSTM cannot use gaps longer than 5 fillers, because its state has a fixed size of 16 numbers in all', 'The first token was lost in the output gate, because that gate stays closed after the first step of reading'],
+    answer: 0,
+    explain: 'The result changed with the number of steps and nothing else, so the 1,500-step failure was a matter of training time, and the plain cell under the same 6,000 steps succeeded in 3 of 10 runs. A forget gate below $1$ lowers the memory at each step, so the cell cannot remember any gap. The fixed size of 16 numbers did not stop the runs that succeeded. The output gate opens at the `?` in the widget, and does not erase the memory.',
+  },
+]} />
+
+## Exercises
+
+1. One unit has $f=0.8$, $i=0.5$, $g=0.6$, $o=0.5$ and the old memory $c_{t-1}=1$. Compute $c_t$ and $h_t$. <Answer>$c_t=0.8\cdot1+0.5\cdot0.6=0.8+0.3=1.1$. The output is $h_t=0.5\cdot\tanh(1.1)=0.5\cdot0.8005=0.4002$. Note that $c_t=1.1$ is larger than $1$: the memory is not squashed, only the output is.</Answer>
+2. How many parameters do `nn.LSTM(50, 64)` and `nn.RNN(50, 64)` have, and what is their ratio? <Answer>The LSTM has $4\cdot64\cdot(50+64+2)=29{,}696$ and the plain cell $64\cdot(50+64+2)=7{,}424$. The ratio is exactly $4$, for any sequence length.</Answer>
+3. A unit has a forget gate of $\sigma(1)=0.731$ at every step, the value that a bias of 1 gives when the other terms are $0$. How much of a memory is left after 10 steps? How does that compare with a forget gate of $\sigma(5)=0.993$? <Answer>$0.731^{10}=0.044$, so about 4 percent is left, against $0.993^{10}=0.935$. A bias of 1 gives a memory with a life of a few steps at the start. Training can raise the gate, and a larger bias starts it nearer to a long memory. This is why the choice of the starting bias is a matter of tuning, not of right and wrong.</Answer>
+
+**Next:** P6.8 keeps the idea of gates and cuts the parts: the GRU has no separate memory and two gates instead of three. P6.9 then reads a sequence in both directions and stacks layers.
