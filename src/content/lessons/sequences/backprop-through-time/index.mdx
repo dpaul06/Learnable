@@ -1,0 +1,412 @@
+---
+id: P6.6
+title: Backprop through time
+description: How a recurrent network is trained. Unroll the loop, then run ordinary backpropagation on the unrolled graph; the gradient of a shared weight is the sum of its contributions at every step. A full backward pass by hand on the lesson's three-step example, checked in NumPy and PyTorch. Why the gradient that travels back many steps is a product of Jacobians that shrinks or grows geometrically, what that does to learning over long distances, gradient clipping for recurrent networks, truncated backpropagation through time with carried states, and where the remedies are taught. A widget shows gradient strength against distance back in time, and a second one shows which losses a truncated chunk can reach.
+minutes: 45
+difficulty: 3
+prerequisites: [P6.5, P4.8, P4.16]
+whyItMatters:
+  summary: "A recurrent network learns by sending the error signal backwards through every step it took, and that signal is multiplied by the same matrix again and again. Whether it fades or grows decides what a recurrent network can learn over long distances, and it is the reason for the gates and shortcuts that came after it."
+  uses:
+    - text: "Gated cells such as the LSTM were designed so that this backward signal can pass many steps without fading."
+      lesson: P6.7
+    - text: "Attention lets a decoder look straight at any position of the source sentence, so the error signal does not have to travel back through every step in between."
+      lesson: P6.12
+    - text: "Attention and transformers give distant positions a direct path to each other, so the backward signal does not have to cross many steps."
+      lesson: P7.1
+objectives:
+  - "Unroll a recurrent network and run backpropagation on it by hand: the recursion for $\\partial L/\\partial\\mathbf{h}_t$, the pre-activation gradient $\\boldsymbol{\\delta}_t$, and the gradient of each shared weight as a sum over time steps"
+  - "Explain why the gradient that crosses $k$ steps is a product of $k$ Jacobians, and how the size of $\\mathbf{W}_{hh}$ and the slope of $\\tanh$ make it shrink or grow geometrically"
+  - Say what vanishing and exploding gradients do to training over long distances, and use gradient clipping by global norm for the exploding case
+  - Describe truncated backpropagation through time, the cost and memory it saves, what it can no longer learn, and where gating and attention take over
+summary:
+  - "**Backpropagation through time (BPTT)** is ordinary backpropagation (P4.8) on the network unrolled over the $T$ steps. The weights are shared, so the gradient of $\\mathbf{W}_{hh}$ is the **sum** over time steps of $\\boldsymbol{\\delta}_t\\mathbf{h}_{t-1}^\\top$."
+  - "The backward recursion is $\\partial L/\\partial\\mathbf{h}_{t-1}=\\mathbf{W}_{hy}^\\top e_{t-1}+\\mathbf{W}_{hh}^\\top\\boldsymbol{\\delta}_t$ with $\\boldsymbol{\\delta}_t=(1-\\mathbf{h}_t^2)\\odot\\partial L/\\partial\\mathbf{h}_t$: the error at the step plus what arrives from the future."
+  - "Crossing $k$ steps multiplies the gradient by $k$ Jacobians $\\mathrm{diag}(1-\\mathbf{h}_j^2)\\mathbf{W}_{hh}$. If the largest singular value of $\\mathbf{W}_{hh}$ is below $1$, the length falls at least like that value to the power $k$. A stretching matrix with little saturation can make it grow instead."
+  - "**Vanishing** gradients leave long-range dependencies without a training signal: in the echo task a small RNN succeeded in 10 of 10 runs with 1 filler and 0 of 10 with 20. **Clipping by global norm** tames explosions and does not repair vanishing."
+  - "**Truncated BPTT** backpropagates only inside chunks of $k$ steps and carries the state forward, detached: memory falls from $T$ states to $k$, but dependencies longer than a chunk get no gradient. Gates (P6.7, P6.8) and attention (P6.12, P7.1) are the remedies for long distances."
+reviewed: 2026-12-04
+---
+import BpttGradDistance from '../../../../widgets/sequences/BpttGradDistance.svelte';
+import BpttTruncMap from '../../../../widgets/sequences/BpttTruncMap.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+The previous lesson ended with two loose ends. A recurrent network (P6.5) trained on the echo task found a way to carry a token across five filler tokens, but in the same lesson the trace of an early input faded to $0.0017$ in ten steps, and we were told that training has a hard time with that. How does training reach back through the steps at all, and why does it fail when the steps are many? Both answers come from one algorithm, **backpropagation through time**, and from one number: how big the gradient is after it has travelled back $k$ steps.
+
+## Unroll, then backpropagate
+
+P6.5 drew the loop as $T$ copies of one cell, joined by the hidden state: an ordinary deep network, except that every copy has the same weights and an input enters at every layer. P4.8 showed how to compute gradients for any such graph.
+
+**Backpropagation through time (BPTT)** is that: unroll the network over the $T$ steps of one sequence, run the forward pass, then run backpropagation on the unrolled graph from the last step to the first.
+
+We use the setting of P6.5: $\mathbf{h}_t=\tanh(\mathbf{W}_{xh}\mathbf{x}_t+\mathbf{W}_{hh}\mathbf{h}_{t-1}+\mathbf{b}_h)$, $y_t=\mathbf{W}_{hy}\mathbf{h}_t+b_y$ and $\mathbf{h}_0=\mathbf{0}$. There is a loss at every step, and the loss of the sequence is their **sum**, $L=\sum_{t=1}^{T}L_t$ (P6.5 also averaged; dividing by $T$ only divides every gradient by $T$). To keep the arithmetic short, $L_t=\tfrac12(y_t-s_t)^2$ with a target $s_t$, so the error at step $t$ is $e_t=y_t-s_t$.
+
+**The example.** Take the weights and the inputs $\mathbf{x}_1=(1,0)$, $\mathbf{x}_2=(0,1)$, $\mathbf{x}_3=(1,1)$ of P6.5, with $\mathbf{W}_{hy}=[\,1\ \ {-1}\,]$, and choose the targets $s_1=0$, $s_2=-1$ and $s_3=0$. The forward pass was done there: $\mathbf{h}_1=(0.7616,\,0.4621)$, $\mathbf{h}_2=(-0.5506,\,0.9711)$, $\mathbf{h}_3=(-0.2685,\,0.9367)$ and $y=0.2995$, $-1.5217$, $-1.2052$. So the errors are $e=(0.2995,\,-0.5217,\,-1.2052)$, the step losses are $0.0448$, $0.1361$ and $0.7263$, and $L=0.9072$.
+
+## The backward recursion
+
+Let $\mathbf{a}_t=\mathbf{W}_{xh}\mathbf{x}_t+\mathbf{W}_{hh}\mathbf{h}_{t-1}+\mathbf{b}_h$ be the pre-activation, so $\mathbf{h}_t=\tanh(\mathbf{a}_t)$, and let $\boldsymbol{\delta}_t=\partial L/\partial\mathbf{a}_t$ be the gradient there (the blame of P4.8). The state $\mathbf{h}_{t-1}$ affects the loss in two ways: through its own output $y_{t-1}$, and through the next state $\mathbf{h}_t$, which reads it. Backpropagation adds the two routes:
+
+$$
+\begin{aligned}
+\frac{\partial L}{\partial\mathbf{h}_{t-1}}&=\mathbf{W}_{hy}^\top e_{t-1}+\mathbf{W}_{hh}^\top\boldsymbol{\delta}_t,\\
+\boldsymbol{\delta}_t&=(1-\mathbf{h}_t^2)\odot\frac{\partial L}{\partial\mathbf{h}_t}.
+\end{aligned}
+$$
+
+The second line uses the slope of $\tanh$, $1-\tanh^2$ (P4.4), and $\odot$ is the entry-by-entry product. The recursion starts at the last step, where there is no future, so $\partial L/\partial\mathbf{h}_T=\mathbf{W}_{hy}^\top e_T$. Read it as a relay: the gradient at a state is its own error plus what comes back from the future, and what comes back is the gradient of the next state, times $\tanh$'s slope, times $\mathbf{W}_{hh}^\top$. The same two factors are applied at every step.
+
+**Backward pass of the example.** Step 3 has no future, so $\partial L/\partial\mathbf{h}_3=\mathbf{W}_{hy}^\top e_3=(-1.2052,\ 1.2052)$. The $\tanh$ slopes at $\mathbf{h}_3$ are $1-\mathbf{h}_3^2=(0.9279,\,0.1226)$, so $\boldsymbol{\delta}_3=(-1.1183,\,0.1478)$.
+
+Step 2 has its own error, $\mathbf{W}_{hy}^\top e_2=(-0.5217,\ 0.5217)$, and the gradient that arrives from step 3, $\mathbf{W}_{hh}^\top\boldsymbol{\delta}_3=(-0.4853,\ 0.0739)$. Their sum is $\partial L/\partial\mathbf{h}_2=(-1.0070,\ 0.5956)$. The slopes are $(0.6969,\,0.0569)$, so $\boldsymbol{\delta}_2=(-0.7017,\,0.0339)$.
+
+Step 1: the own error is $(0.2995,\ -0.2995)$ and the gradient from step 2 is $\mathbf{W}_{hh}^\top\boldsymbol{\delta}_2=(-0.3339,\ 0.0169)$. The sum is $(-0.0344,\ -0.2825)$, the slopes are $(0.4200,\,0.7864)$, and $\boldsymbol{\delta}_1=(-0.0145,\,-0.2222)$.
+
+## One weight, many steps: the sum
+
+The matrix $\mathbf{W}_{hh}$ appears in every step: $T$ arrows carrying the same numbers. A value used in several places gets the **sum** of the gradients from each place (P4.8). So
+
+$$
+\begin{aligned}
+\frac{\partial L}{\partial\mathbf{W}_{hh}}&=\sum_{t=1}^{T}\boldsymbol{\delta}_t\,\mathbf{h}_{t-1}^\top,\\
+\frac{\partial L}{\partial\mathbf{W}_{xh}}&=\sum_{t=1}^{T}\boldsymbol{\delta}_t\,\mathbf{x}_t^\top,\\
+\frac{\partial L}{\partial\mathbf{b}_h}&=\sum_{t=1}^{T}\boldsymbol{\delta}_t.
+\end{aligned}
+$$
+
+Each term is the usual layer gradient: an outer product of the gradient at the output of the layer, $\boldsymbol{\delta}_t$, with the input of the layer, here $\mathbf{h}_{t-1}$. The readout $\mathbf{W}_{hy}$ is used at every step too, so its gradient is also a sum, $\sum_t e_t\mathbf{h}_t^\top$.
+
+In the example, the step-3 term of $\partial L/\partial\mathbf{W}_{hh}$ is $\boldsymbol{\delta}_3\mathbf{h}_2^\top=\begin{bmatrix}0.6157&-1.0860\\-0.0814&0.1435\end{bmatrix}$. The step-2 term is $\boldsymbol{\delta}_2\mathbf{h}_1^\top=\begin{bmatrix}-0.5344&-0.3243\\0.0258&0.0157\end{bmatrix}$. The step-1 term is zero, because $\mathbf{h}_0=\mathbf{0}$. The sum is
+
+$$
+\frac{\partial L}{\partial\mathbf{W}_{hh}}=\begin{bmatrix}0.0813&-1.4103\\-0.0556&0.1592\end{bmatrix}.
+$$
+
+The Try it cell below computes this in NumPy, and a finite difference (change one entry of $\mathbf{W}_{hh}$ by $\pm10^{-6}$ and watch $L$) gives $-1.4103$ for the entry in the first row and second column. PyTorch autograd, run on the same network and loss, gives the same matrix (the Code tab shows the run).
+
+## The gradient has to travel
+
+Look at the gradient of $L_3$, the loss at the last step, as it goes back. At $\mathbf{h}_3$ its length is $1.704$, one step back at $\mathbf{h}_2$ it is $0.491$, two steps back at $\mathbf{h}_1$ it is $0.167$. Step 3 sends a tenth of its gradient two steps back. With three steps this is mild. With thirty it decides what the network can learn.
+
+One step back multiplies by the Jacobian (P1.C7) of $\mathbf{h}_j=\tanh(\mathbf{W}_{hh}\mathbf{h}_{j-1}+\dots)$:
+
+$$
+\mathbf{J}_j=\frac{\partial\mathbf{h}_j}{\partial\mathbf{h}_{j-1}}=\mathrm{diag}(1-\mathbf{h}_j^2)\,\mathbf{W}_{hh}.
+$$
+
+After $k$ steps back from step $T$ the gradient has been multiplied by $k$ transposed Jacobians:
+
+$$
+\frac{\partial L_T}{\partial\mathbf{h}_{T-k}}=\mathbf{J}_{T-k+1}^\top\cdots\mathbf{J}_{T}^\top\,\frac{\partial L_T}{\partial\mathbf{h}_T}.
+$$
+
+This is the product of P4.16 with one change: there every layer had its own matrix, and here one $\mathbf{W}_{hh}$ is used again and again, so the eigenvalue picture of P1.B12 applies.
+
+**How big is it?** A matrix cannot stretch a vector by more than its largest singular value $\sigma_{\max}$ (P1.B13), and the slopes of $\tanh$ lie between $0$ and $1$, so they never stretch. Each step multiplies the length by at most $\sigma_{\max}(\mathbf{W}_{hh})$:
+
+$$
+\Big\|\frac{\partial L_T}{\partial\mathbf{h}_{T-k}}\Big\|\le\sigma_{\max}(\mathbf{W}_{hh})^{k}\,\Big\|\frac{\partial L_T}{\partial\mathbf{h}_T}\Big\|.
+$$
+
+If $\sigma_{\max}<1$ the gradient **vanishes** geometrically. In the example $\sigma_{\max}=0.809$, so over nine steps the bound is $0.809^9=0.148$. The real size of $\partial\mathbf{h}_{10}/\partial\mathbf{h}_1$ (its 2-norm, with zero inputs after step 3 as in P6.5) is $0.0019$, far below the bound, because the $\tanh$ slopes (as small as $0.057$) shrink it more. The same matrices explain P6.5's fading trace: $\partial\mathbf{h}_3/\partial\mathbf{h}_1$, $\partial\mathbf{h}_5/\partial\mathbf{h}_1$ and $\partial\mathbf{h}_{10}/\partial\mathbf{h}_1$ have lengths $0.1633$, $0.0543$ and $0.0019$, next to the forward changes $0.149$, $0.0505$ and $0.0017$ measured there. A change travelling forward and a gradient travelling backward are shrunk by the same matrices.
+
+**Can it grow?** Yes, if $\mathbf{W}_{hh}$ stretches. Without $\tanh$ the product is $(\mathbf{W}_{hh}^\top)^k$, and in the long run its size follows the spectral radius (the largest eigenvalue size, P1.B12) to the power $k$: growth above $1$, shrinking below. With $\tanh$ there is an extra limit: a saturated unit has a slope near $0$, which cuts the gradient. So growth needs a stretching matrix and states that stay away from $\pm1$. Pascanu, Mikolov and Bengio (2013) analysed this product and gave conditions of this kind, stated with the largest eigenvalue.
+
+## See it: gradient strength against distance
+
+The widget uses a fixed 8-unit network with $\mathbf{W}_{hh}=s\,\mathbf{Q}$, where $\mathbf{Q}$ is a fixed orthogonal matrix (it rotates and reflects without changing lengths), so every singular value of $\mathbf{W}_{hh}$ is exactly $s$. It reads 40 steps of fixed random input times a size $u$, and the gradient at the last step has length $1$. Each bar is the length of the gradient that reaches the state $k$ steps back. The open diamonds are what the length would be with no $\tanh$ at all: exactly $s^k$.
+
+<Figure caption="Gradient strength against distance back in time, for a small tanh recurrent network whose recurrent matrix is s times an orthogonal matrix. Bars: the length of the gradient that reaches the state k steps before the last one, on a log scale, when the gradient at the last step has length 1. Open diamonds: the same without tanh, s to the power k. Move the scale s and the input size u, or press a preset. The table under the chart lists every value. The picture is the same in Lite Mode: nothing here is animated.">
+  <BpttGradDistance client:visible />
+</Figure>
+
+Things to try:
+
+1. Start from the first preset, $s=0.7$ with small input: $0.0247$ at 10 steps back and $1.28\times10^{-5}$ at 30, about $0.69$ per step. Without $\tanh$ the diamond at $k=10$ is $0.7^{10}=0.0282$, so the slopes cost a further, small factor. Move $s$ to $0.9$ and the shrinking is much slower ($0.9^{10}=0.349$ without $\tanh$).
+2. Press **Edge (s 1, no input)**. With $u=0$ every state is $\mathbf{0}$, the slopes are exactly $1$, and the bars stay at $1$. Raise $u$ to $0.2$: the length at 10 steps falls to $0.315$ and the average slope to $0.85$.
+3. Press **Grows (s 1.5, no input)**. The $\tanh$ is in its linear part and the gradient is $1.5^k$: $57.7$ at 10 steps, $1.92\times10^{5}$ at 30. This is an exploding gradient.
+4. Press **Saturated (s 1.5, big input)**. The matrix stretches as much, yet the gradient is $0.0444$ at 10 steps and $6.5\times10^{-6}$ at 30. Big inputs push the units towards $\pm1$, where the slope is near $0$ (average slope $0.39$), and saturation wins.
+
+The widget is a controlled picture: equal singular values and random inputs. In a trained network the numbers differ, but the story is the same: a product of matrices that tends towards $0$ or $\infty$ unless it is held near $1$.
+
+## What vanishing does to learning
+
+The gradient of $\mathbf{W}_{hh}$ is a sum of many terms, and each loss $L_t$ sends a gradient to every earlier state. The terms from distant steps exist, but they are tiny next to the terms from near steps, so the sum is dominated by the last few steps. A network can still **represent** a long memory: the parity network of P6.5 holds a bit for any length. What fails is **finding** it by gradient descent.
+
+Take the echo task of P6.5: a first token $X$ (A or B), some filler tokens (a, b or c at random), then `?`, then $X$ again. The loss at the `?` step must send a gradient to the state after the first token, (fillers $+1$) steps back: 6 steps for P6.5's 5 fillers.
+
+A small recurrent network (embedding of size 8, 16 $\tanh$ units, Adam with learning rate $0.01$, clipping at $1$, 1,500 steps of 64 sequences, a loss at every position as in P6.5) was trained with 10 seeds for each number of fillers. The perplexity at the final token was measured on new sequences. A model that has not carried the first token cannot beat $2.00$ there. A run counts as a success below $1.1$.
+
+| Fillers | Steps back | Successes |
+|---|---|---|
+| 1 | 2 | 10 of 10 |
+| 3 | 4 | 10 of 10 |
+| 5 | 6 | 9 of 10 |
+| 10 | 11 | 8 of 10 |
+| 15 | 16 | 6 of 10 |
+| 20 | 21 | 0 of 10 |
+| 30 | 31 | 0 of 10 |
+
+For 20 fillers the final perplexities lie between $1.93$ and $2.41$, and for 30 between $2.00$ and $2.03$. Only the gap changed, and the network is not too small: the same one solved the gap of 5, and a hand-built network can hold a token for any gap. This is a result for this recipe and 1,500 steps. Longer training or other settings may succeed at some gaps, so it is not a proof that no tanh recurrent network can learn them.
+
+The gradients explain it. At the default starting weights of `nn.RNN` (uniform on $\pm0.25$ for 16 units), the gradient of the loss at the `?` step has an average length of $0.571$ at that state, $0.288$ one step back, $0.140$ two steps back, $0.0151$ five steps back and about $4\times10^{-4}$ ten steps back (averages over 5 seeds and 512 sequences). It falls by about half per step. For 20 fillers the state after the first token gets $3.0\times10^{-7}$ on average, tiny next to the terms from near steps, and Adam's per-weight rescaling (P4.13) does not tell which part of a gradient came from far back.
+
+## Exploding gradients and clipping
+
+The other end is a gradient that is too large. Take a network with one unit and no $\tanh$, $h_t=w\,h_{t-1}$ with $h_0=1$, and the loss $L=\tfrac12h_T^2=\tfrac12w^{2T}$. For $T=50$ the gradient is $\partial L/\partial w=50\,w^{99}$: $50$ at $w=1.0$ but $6.26\times10^{5}$ at $w=1.1$. A gradient descent step with learning rate $0.01$ from $w=1.1$ lands at $w=1.1-0.01\cdot626{,}391=-6262.8$, where the loss is astronomically larger and the next gradient overflows a 64-bit float. The direction was right, but the step was far too long: the loss surface has a cliff.
+
+**Clipping by global norm** (P4.16 explains the idea and the code) treats the gradients of all parameters as one vector $\mathbf{g}$ and rescales it when it is longer than a limit $c$:
+
+$$
+\mathbf{g}\leftarrow\mathbf{g}\cdot\min\!\Big(1,\ \frac{c}{\lVert\mathbf{g}\rVert}\Big).
+$$
+
+Pascanu, Mikolov and Bengio (2013) proposed it for recurrent networks, for exactly this cliff. In the toy, $c=1$ turns that step into a move of $\eta c=0.01$: $w$ goes $1.10$, $1.09$, $1.08$ and so on, and reaches the region where the gradient is below $1$ after 14 steps ($w=0.96$). In the worked example the gradient of all parameters together has length $3.874$, so with $c=1$ every entry is multiplied by $0.258$.
+
+Clipping does **not** lift a gradient that is too small: the factor is at most $1$. It is for explosions, not vanishing. Choose $c$ by watching the usual gradient norm (P4.16). In PyTorch, `clip_grad_norm_` goes after `loss.backward()` and before `optimizer.step()`, as in the parity training of P6.5.
+
+## Truncated BPTT: long sequences in pieces
+
+Full BPTT keeps every state for the backward pass, so memory grows with $T$. For $N=64$ sequences of $T=1{,}000$ steps with $d_h=512$ units in 32-bit numbers, the hidden states alone take $1000\cdot64\cdot512\cdot4=131{,}072{,}000$ bytes, about 131 MB (an implementation stores more), and one update needs a pass over 1,000 steps. A book of a million characters cannot be unrolled at all.
+
+**Truncated BPTT** cuts the text into chunks of $k$ steps (say $k=50$) and, for each chunk in order:
+
+1. Runs the forward pass over the chunk, starting from the state the previous chunk ended with.
+2. Backpropagates from the loss of this chunk only, back to the start of the chunk.
+3. Updates the parameters, then **detaches** the last state: keeps its numbers, cuts its link to the graph, so the next chunk treats it as a constant.
+
+Now only $k$ states are stored ($50\cdot64\cdot512\cdot4=6.55$ MB), and an update happens every $k$ steps. The work per epoch is about the same, since each step still runs forward once and backward once. What is lost is reach: a gradient travels at most $k-1$ steps back, less near the start of a chunk.
+
+In PyTorch the detach is one line. Layout $(N,T,d)$ with `batch_first=True`: a sequence of 8 steps in two chunks of 4, a loss at the last step. The code prints the length of the gradient that reaches each of the 8 inputs, with the state carried with its graph and detached:
+
+```python
+import torch, torch.nn as nn
+torch.manual_seed(0)
+rnn = nn.RNN(3, 4, batch_first=True)
+x = torch.randn(1, 8, 3, requires_grad=True)
+for detach in (False, True):
+    x.grad = None
+    h = torch.zeros(1, 1, 4)
+    out1, h = rnn(x[:, :4], h)        # chunk 1
+    if detach:
+        h = h.detach()                # cut the graph
+    out2, h = rnn(x[:, 4:], h)        # chunk 2
+    out2[:, -1].sum().backward()
+    print(x.grad.norm(dim=2)[0])
+```
+
+Running it gives, for the carried state, the lengths $0.002$, $0.003$, $0.005$, $0.009$, $0.017$, $0.031$, $0.117$ and $0.345$ for inputs 1 to 8, and with the detached state $0$, $0$, $0$, $0$, $0.017$, $0.031$, $0.117$, $0.345$. Detaching removes only what would have gone to the first chunk.
+
+The forward state is still **carried**, so the network can use information from far back when it predicts. What truncation removes is the training signal for it. This is the **stateful** way, and it needs the chunks of one stream in order, with the state reset at the end of each document. If chunks are shuffled, or each starts from $\mathbf{h}_0=\mathbf{0}$, the network sees only $k$ steps of context.
+
+<Figure caption="Which losses can reach which earlier steps when a sequence of 16 steps is cut into chunks of k. Rows: the step where a loss is computed. Columns: an earlier step. Orange cell: the gradient of that loss reaches that step; empty cell: the cut removed it. Move k and the distance d. The dots mark the cells at distance d (dark: reached, open: cut). The numbers say how many states are kept and how many losses can learn from an input d steps back.">
+  <BpttTruncMap client:visible />
+</Figure>
+
+Things to try:
+
+1. Set $k=16$. Nothing is cut: this is full BPTT, with all 16 states kept and every one of the $136$ cells filled.
+2. Set $k=4$ and $d=6$, the distance of the 5-filler echo task. No loss can learn from an input 6 steps back, and the verdict says so. Move $d$ down to $3$: only the losses at the last step of each chunk can (4 of 13).
+
+## The remedies, and where they are taught
+
+The cure for vanishing and exploding gradients depends on the cause, and none is complete on its own.
+
+- **Starting weights.** Start $\mathbf{W}_{hh}$ with singular values near $1$: an orthogonal matrix (P4.12) keeps lengths, as the widget shows at $s=1$ with little input. Le, Jaitly and Hinton (2015) proposed ReLU networks with $\mathbf{W}_{hh}$ started as the identity matrix (the IRNN) and reported results comparable to LSTM on four benchmarks. This helps at the start of training, and nothing holds it there afterwards.
+- **Clipping** (above) handles explosions only.
+- **Gates.** Update the state by *adding* a small change, with learned gates that decide what to keep, so the backward path has a factor close to $1$ instead of $\mathbf{W}_{hh}^\top$ times a slope. The LSTM is P6.7 and the GRU is P6.8.
+- **Shortcuts.** Give a later step a direct link to an earlier one: attention over earlier states (P6.12) and, in the extreme, the transformer (P7.1), where any two positions are one step apart. Skip connections (P4.20) are the same idea in depth.
+- **Truncation** (above) is not a remedy for vanishing: it trains on long sequences with fixed memory, at the price of short reach. **Gradient checkpointing** recomputes some states in the backward pass instead of storing them, which saves memory without cutting reach, at the price of time.
+
+<GoDeeper title="Why the size of the matrix is not enough: a transient">
+
+The bound above uses the largest singular value, not the largest eigenvalue, and for a good reason. Take $\mathbf{W}=\begin{bmatrix}0.5&10\\0&0.5\end{bmatrix}$. Its eigenvalues are both $0.5$ (spectral radius $0.5$), so in the long run $\mathbf{W}^k$ shrinks like $0.5^k$. Its largest singular value is $10.02$. The length of $\mathbf{W}^k$ (2-norm) is $10.02$ at $k=1$, $10.01$ at $k=2$, $3.1$ at $k=5$ and $0.195$ at $k=10$, against $0.5^{10}=0.00098$. For a few steps a matrix with a small spectral radius can still amplify, by a factor that the eigenvalues do not show. This is why the safe statement for vanishing uses singular values, and why the eigenvalue statement is about the long run. P1.B12 showed the same effect for a shear.
+
+</GoDeeper>
+
+<GoDeeper title="A trained network does not keep the initial decay">
+
+The gradient lengths above are for the starting weights. After training, the network changes them. In the 10-filler echo task, the run with seed 0 ended with perplexity $1.002$, and its gradient from the `?` step had length $0.0100$ at that state and $0.0075$ at the state 11 steps back, the one after the first token, instead of $2\times10^{-4}$ at the start. Training found weights in which the long path is not shrunk (the recurrent matrix and the slopes together keep the signal). In the 20-filler run with seed 0, which failed (perplexity $1.93$), the gradient was $1.28$ at the `?` step and $0.175$ 21 steps back, and little memory of the first token had been found. One seed is an example, not a rule.
+
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Think of a message passed down a line of $T$ people, each of whom repeats it at a different volume. If each person speaks at $0.9$ of the volume of the one before, the message is at $0.9^{30}=0.04$ after thirty people, almost nothing. If each speaks at $1.1$ times the volume, it is at $17$ times after thirty. Training by gradient descent listens to the message that comes back to the first person from a mistake at the last. The recurrent network is a line where everybody follows the same rule, which is why the factor is the same at every step.
+
+Where it breaks: each person also hears a new word (the input), which the picture leaves out, and the volume factor is not one number but a matrix that can stretch some directions and shrink others.
+
+</Tab>
+<Tab name="Math">
+
+The derivation of the recursion. Let $L=\sum_tL_t$ and $L_t$ depend on $\mathbf{h}_t$ through $y_t$ only. The total derivative of $L$ with respect to $\mathbf{h}_t$ has the direct route and the route through $\mathbf{h}_{t+1}$:
+
+$$
+\begin{aligned}
+\frac{\partial L}{\partial\mathbf{h}_t}&=\frac{\partial L_t}{\partial\mathbf{h}_t}+\Big(\frac{\partial\mathbf{h}_{t+1}}{\partial\mathbf{h}_t}\Big)^{\!\top}\frac{\partial L}{\partial\mathbf{h}_{t+1}}\\
+&=\mathbf{W}_{hy}^\top e_t+\mathbf{J}_{t+1}^\top\frac{\partial L}{\partial\mathbf{h}_{t+1}}.
+\end{aligned}
+$$
+
+**Temporal contributions.** Unrolling the recursion gives $\partial L/\partial\mathbf{h}_t=\sum_{s\ge t}\big(\mathbf{J}_{s}\cdots\mathbf{J}_{t+1}\big)^\top\partial L_s/\partial\mathbf{h}_s$, with the empty product equal to $\mathbf{I}$ for $s=t$. The loss at step $s$ reaches step $t$ through a product of $s-t$ Jacobians. The gradient of a weight is the sum over all $t$ and all $s\ge t$ of such terms. Terms with $s-t$ large are the long-range ones.
+
+**The bound.** $\lVert\mathbf{J}_j\rVert_2\le\max_i|1-h_{j,i}^2|\cdot\sigma_{\max}(\mathbf{W}_{hh})\le\sigma_{\max}(\mathbf{W}_{hh})$ for $\tanh$, so the length of a product of $k$ of them is at most $\sigma_{\max}^k$. For $\tanh$, the slope is at most $1$ (at $0$). For the logistic sigmoid it is at most $\tfrac14$, which is why the sigmoid gives a worse vanishing than $\tanh$ for the same matrix.
+
+**Without nonlinearity,** $\mathbf{J}_j=\mathbf{W}_{hh}$ and the product is $(\mathbf{W}_{hh}^\top)^k$. If $\mathbf{W}_{hh}=\mathbf{V}\boldsymbol\Lambda\mathbf{V}^{-1}$ is diagonalizable, its size is governed by $\max_i|\lambda_i|^k$ up to a constant that depends on $\mathbf{V}$.
+
+**Clipping:** $\mathbf{g}\leftarrow\mathbf{g}\min(1,c/\lVert\mathbf{g}\rVert)$. **Truncated BPTT** with chunk length $k$ keeps in the sum only the terms with $s$ and $t$ in the same chunk.
+
+**Cost.** Time per sequence: $O(T)$ forward and $O(T)$ backward, each step costing about $d_h(d+d_h)$ multiply-adds. Memory for the backward pass: $O(T\,d_h)$ per sequence, or $O(k\,d_h)$ with truncation.
+
+</Tab>
+<Tab name="Code">
+
+PyTorch checks the hand-made gradients of the example. Layout: `nn.RNN` input $(T,N,d)$ with $N=1$. The loss is $\tfrac12\sum_t(y_t-s_t)^2$.
+
+```python
+import torch, torch.nn as nn
+rnn, head = nn.RNN(2, 2), nn.Linear(2, 1)
+with torch.no_grad():
+    rnn.weight_ih_l0.copy_(torch.tensor([[1., -1.], [0., 1.]]))
+    rnn.weight_hh_l0.copy_(torch.tensor([[.5, 0.], [.5, .5]]))
+    rnn.bias_ih_l0.copy_(torch.tensor([0., .5]))
+    rnn.bias_hh_l0.zero_()
+    head.weight.copy_(torch.tensor([[1., -1.]]))
+    head.bias.zero_()
+x = torch.tensor([[1., 0.], [0., 1.], [1., 1.]])[:, None, :]
+s = torch.tensor([0., -1., 0.])
+out, _ = rnn(x)                          # (T, 1, 2)
+y = head(out).squeeze()                  # (T,)
+loss = 0.5 * ((y - s) ** 2).sum()
+loss.backward()
+print(round(loss.item(), 4))
+print(rnn.weight_hh_l0.grad)
+print(rnn.bias_ih_l0.grad)
+```
+
+Running it prints:
+
+```text
+0.9072
+tensor([[ 0.0813, -1.4103],
+        [-0.0556,  0.1592]])
+tensor([-1.8345, -0.0405])
+```
+
+The matrix is the sum of the step-3 and step-2 terms of the lesson, and the bias gradient is $\boldsymbol\delta_1+\boldsymbol\delta_2+\boldsymbol\delta_3=(-1.8345,\,-0.0405)$. (A second check in 64-bit numbers, with a hand-written unrolled loop and `backward()`, agrees with the NumPy backward pass to about $10^{-16}$.) PyTorch builds the unrolled graph as it runs the forward pass, and `loss.backward()` is BPTT: nothing else is needed.
+
+In training, the three calls go in this order, and `clip_grad_norm_` returns the length before clipping, which is worth logging:
+
+```python
+loss.backward()
+total = nn.utils.clip_grad_norm_(
+    list(rnn.parameters()) + list(head.parameters()), 1.0)
+optimizer.step()
+```
+
+For a long stream, the chunk loop of the previous section: `h = h.detach()` after each `optimizer.step()`, and `h` is passed back into the next call of the layer.
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The first cell is BPTT by hand for the example, in NumPy: forward pass, the backward recursion of this lesson, the gradient of every parameter as a sum over steps, and a finite-difference check of one entry. Layout: one sequence $(T,d)$, a state $(d_h,)$.
+
+<CodeRunner client:visible title="Backprop through time by hand" code={`
+import numpy as np
+Wxh = np.array([[1., -1.], [0., 1.]])    # (d_h, d)
+Whh = np.array([[.5, 0.], [.5, .5]])     # (d_h, d_h)
+bh = np.array([0., .5])
+Why = np.array([[1., -1.]]); by = np.array([0.])
+X = np.array([[1, 0], [0, 1], [1, 1]], float)   # (T, d)
+S = np.array([0., -1., 0.])                     # targets, (T,)
+
+def loss_and_grads(Wxh, Whh, bh, Why, by, show=True):
+    T = len(X); H = [np.zeros(2)]
+    for x in X:                                  # forward
+        H.append(np.tanh(Wxh @ x + Whh @ H[-1] + bh))
+    Y = np.array([(Why @ H[t] + by)[0] for t in range(1, T + 1)])
+    e = Y - S
+    L = 0.5 * np.sum(e ** 2)
+    g = dict(Wxh=0 * Wxh, Whh=0 * Whh, bh=0 * bh,
+             Why=0 * Why, by=0 * by)
+    delta_next = np.zeros(2)
+    for t in range(T, 0, -1):                    # backward in time
+        dh = Why[0] * e[t - 1] + Whh.T @ delta_next
+        delta = (1 - H[t] ** 2) * dh
+        g['Wxh'] += np.outer(delta, X[t - 1])
+        g['Whh'] += np.outer(delta, H[t - 1])    # sum over time
+        g['bh'] += delta
+        g['Why'] += e[t - 1] * H[t][None, :]
+        g['by'] += e[t - 1]
+        delta_next = delta
+        if show:
+            print(f"t={t} dL/dh={np.round(dh, 4)} delta={np.round(delta, 4)}")
+    return L, g
+
+L, g = loss_and_grads(Wxh, Whh, bh, Why, by)
+print("loss", round(L, 4))
+print("dL/dWhh")
+print(np.round(g['Whh'], 4))
+
+eps = 1e-6
+Wp = Whh.copy(); Wp[0, 1] += eps
+Wm = Whh.copy(); Wm[0, 1] -= eps
+Lp, _ = loss_and_grads(Wxh, Wp, bh, Why, by, show=False)
+Lm, _ = loss_and_grads(Wxh, Wm, bh, Why, by, show=False)
+print("finite difference", round((Lp - Lm) / (2 * eps), 4))
+flat = np.concatenate([v.ravel() for v in g.values()])
+print("global norm", round(np.linalg.norm(flat), 4))
+`} />
+
+It prints $\partial L/\partial\mathbf{h}_t$ and $\boldsymbol\delta_t$ for $t=3,2,1$ as above, the loss $0.9072$, the matrix $\partial L/\partial\mathbf{W}_{hh}$, the finite difference $-1.4103$ and the global norm $3.874$. Try changing the targets, or setting `Whh` to zeros: then $\boldsymbol\delta_t$ has no term from the future, and each loss reaches only its own step.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to read “vanishing gradients” as “a recurrent network cannot remember things from far back”. It is the learning that fails, not the memory: the network of P6.5 holds a parity bit for strings of length 100. Training gets almost no signal about a far dependency, so gradient descent often does not find the weights that hold it.
+</Misconception>
+
+<Misconception>
+It is also tempting to think that truncated BPTT makes the network forget everything older than $k$ steps. The state is carried between chunks, so the forward pass still uses it. Only the gradient is cut, so the network is not trained to store things for longer than $k$ steps.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A recurrent network is unrolled over $T=20$ steps and the loss is computed at every step. How is the gradient of the shared matrix $\\mathbf{W}_{hh}$ obtained?',
+    options: ['The sum over the 20 steps of $\\boldsymbol{\\delta}_t\\mathbf{h}_{t-1}^\\top$, because a reused value gets all its gradients added', 'The gradient at the last step only, because that step has seen the whole sequence through its state and so carries all of the error', 'The product over the 20 steps of the per-step gradients, because the steps are chained one after the other like the layers of a network', 'Twenty separate matrices, because each step has its own copy of the weights that is updated on its own'],
+    answer: 0,
+    explain: 'The unrolled graph has 20 arrows that carry the same numbers, and a value that is used in several places gets the sum of the gradients from each place. The last step does not see the others\' errors in its own term. A product would multiply gradients that should add. The copies are one set of weights, so there are no separate matrices to update.',
+  },
+  {
+    q: 'The recurrent matrix of a $\\tanh$ network has largest singular value $0.8$. The loss at step 30 sends a gradient back to step 10. Which statement is correct?',
+    options: ['At most $0.8^{20}\\approx0.012$ of its size at step 30, because each step back multiplies the length by at most $0.8$', 'Exactly $0.8^{20}$ of its size at step 30, because the slope of $\\tanh$ is $1$ at every step of the way back, whatever the states are', 'Larger than at step 30, because the same matrix is applied 20 more times and repeated use makes a signal grow', 'Unchanged, because the gradient of a shared weight does not depend on the distance'],
+    answer: 0,
+    explain: 'The slope of $\\tanh$ is at most $1$ and the matrix stretches no direction by more than $0.8$, so each step multiplies the length by at most $0.8$, which gives the bound $0.8^{20}=0.0115$. It would be exactly that only if every slope were $1$, which needs every state to be $0$. More applications of a matrix that shrinks make it smaller, not larger, and the distance does matter.',
+  },
+  {
+    q: 'During training the gradient norm is about $1$ for most steps, and a few times it reaches $10^{4}$ and throws the loss to a huge value. What is the most direct fix?',
+    options: ['Clip the global norm at a limit a little above the usual size, because only the rare huge gradients are scaled back', 'Make the recurrent matrix larger, because a larger matrix makes the gradient more stable from one step to the next one', 'Add more time steps to each sequence, because a longer unrolled network averages the large gradients out over time', 'Set the clipping limit far below the usual norm, because clipping also lifts the gradients that are too small'],
+    answer: 0,
+    explain: 'Clipping by global norm rescales a gradient that is longer than the limit and leaves the others alone, which is what a rare spike needs. A larger recurrent matrix makes the product grow, not more stable. A longer sequence adds more factors to the product. Clipping never raises a gradient, so it cannot help a gradient that is too small.',
+  },
+  {
+    q: 'A recurrent network learns an echo task with 2 filler tokens but not with 20, with everything else the same. Which explanation fits what this lesson showed?',
+    options: ['The gradient to the first token falls geometrically with the distance, so almost nothing of the signal is left after 21 steps back', 'The network has too few parameters for 20 fillers, because the parameter count of a recurrent layer grows with the length of the text', 'The loss function is different for 20 fillers, because a longer sequence needs another loss in order to be trained', 'The gradient of the shared weight is exactly zero for long sequences, because the sum over steps cancels out'],
+    answer: 0,
+    explain: 'The factor per step is below $1$ at the usual starting weights (about one half in the lesson\'s run), so after 21 steps almost nothing is left, and what is left is swamped by the near terms. The parameter count of a recurrent layer does not depend on the length, and the hand-built networks show that the size was not the limit. Nothing changed in the loss. The terms of a sum do not cancel in this way.',
+  },
+]} />
+
+## Exercises
+
+1. A network has one unit with $w_{hh}=0.8$, no input and $h_1=0.5$. Compute $h_2=\tanh(0.8h_1)$ and the derivative $\partial h_2/\partial h_1$. <Answer>$h_2=\tanh(0.4)=0.3799$. The derivative is $w_{hh}(1-h_2^2)=0.8\cdot(1-0.1443)=0.6845$. It is smaller than $w_{hh}=0.8$: the slope of $\tanh$ shrinks it again.</Answer>
+2. A stream of 600 steps is trained with truncated BPTT in chunks of $k=40$. How many chunks (parameter updates) is that, and what is the longest dependency that can send a gradient? Could a dependency of 50 steps be learned this way? <Answer>$600/40=15$ chunks. Within a chunk, a loss can reach back at most $k-1=39$ steps, so the longest distance is 39. A dependency of 50 steps never lies inside one chunk, so no loss can send it a gradient: it cannot be learned directly, although the carried state could use it if it came to exist.</Answer>
+
+**Next:** P6.7 changes the cell so that the state is updated by adding a small change under the control of gates, which gives the gradient a path that does not shrink at every step. P6.8 does it with fewer parts.
