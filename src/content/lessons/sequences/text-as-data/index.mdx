@@ -1,0 +1,456 @@
+---
+id: P6.1
+title: Text as data
+description: How a model gets text as numbers. Characters and bytes, normalising and splitting text into tokens, building a vocabulary from counts with a cut-off, integer ids, the unknown token and other special tokens, one-hot vectors and why they are too big, bag of words and what it loses, padding a batch with a mask, and Zipf's law. A widget turns any sentence you type into ids and one-hot rows.
+minutes: 40
+difficulty: 1
+prerequisites: [P1.B1, P2.3, P4.21]
+whyItMatters:
+  summary: "A model can only do arithmetic, so every sequence model starts by turning text into integers and the integers into vectors. The choices made here (what a token is, which tokens exist, how a batch is padded) decide what the model can and cannot represent."
+  uses:
+    - text: "Word2vec learns one vector per vocabulary entry, so it needs a vocabulary and a count for every word first."
+      lesson: P6.3
+    - text: "A character-level language model uses the character vocabulary and the shapes of this lesson to generate names."
+      lesson: P6.10
+    - text: "Every large language model reads token ids from a vocabulary, and the tokenizer that builds it is the subject of its own lesson."
+      lesson: P10.A2
+objectives:
+  - Turn a sentence into tokens, build a vocabulary with a cut-off, and encode text as ids with `<unk>`
+  - Write the one-hot matrix and the bag of words of a sentence with their shapes, and say what bag of words loses and why one-hot vectors are too big
+  - Pad a batch to shape $(N,T)$, build the mask, and say what goes wrong without it
+  - State Zipf's law, say what it implies for the cut-off, and compare character, word and subword tokens
+summary:
+  - "Text is normalised, split into **tokens** (characters, words or pieces) and mapped to integer **ids** by a **vocabulary** built from counts on the training text. Ids are labels, not quantities."
+  - "A word vocabulary keeps the words seen at least a chosen number of times; every other word becomes `<unk>`. Special tokens (`<pad>`, `<unk>`, `<bos>`, `<eos>`) take the first ids. The lesson's corpus has $V=14$ at cut-off 2."
+  - "A **one-hot** vector has length $V$ with a single 1. A sentence is a $(T,V)$ matrix and a batch $(N,T,V)$: 819.2 MB for $V=50{,}000$ and a $(32,128)$ batch, against 32.8 KB of ids, so models keep ids and look up vectors (P4.21)."
+  - "A **bag of words** sums the one-hot rows and ignores order: “the dog saw the cat.” and “the cat saw the dog.” give the same vector."
+  - "Batches are padded with `<pad>` to shape $(N,T)$, and a mask marks the real tokens. Averages and losses must use the mask."
+  - "Zipf's law: the count at rank $r$ is roughly $C/r$, so a few words cover most text and a long tail remains, and any cut-off leaves `<unk>` in new text. Characters give a tiny vocabulary and long sequences, words the opposite, subwords (P10.A2) sit between."
+reviewed: 2026-12-03
+---
+import TextOneHotTyper from '../../../../widgets/sequences/TextOneHotTyper.svelte';
+import TextVocabCutoff from '../../../../widgets/sequences/TextVocabCutoff.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+A neural network multiplies numbers. The sentence “the cat sat on the mat.” is not a number, and it is not even a fixed-size list of numbers: another sentence has a different length. To use text we need a rule that turns any text into integers, and a second rule that turns those integers into vectors.
+
+This lesson is the first rule. Its choices look like housekeeping but decide what a model can say: what counts as one piece of text, which pieces the model knows, and what happens to a piece it has never seen.
+
+## Characters, bytes and Unicode
+
+The smallest pieces of text are characters. A computer stores text with **Unicode**, a table that gives every character a number called its **code point**. Recent versions of Unicode assign more than 150,000 characters (version 16.0, from 2024, has 154,998), covering many writing systems and emoji.
+
+A file or a network message holds **bytes**, and a byte has only $2^8=256$ values. **UTF-8** is the most common way to write code points as bytes: a code point takes 1 to 4 bytes, and plain English letters take 1 byte. So the number of characters and the number of bytes can differ. This cell counts both.
+
+<CodeRunner client:visible title="Characters and bytes" code={`
+import unicodedata as ud
+
+for s in ["a", "é", "日", "😀", "café"]:
+    n = len(s.encode("utf-8"))
+    print(f"{s!r}: {len(s)} chars, {n} bytes")
+
+nfc = "café"                           # the accent is part of the e
+nfd = ud.normalize("NFD", nfc)         # e, then a separate accent mark
+print(len(nfc), len(nfd), nfc == nfd)
+print(ud.normalize("NFC", nfd) == nfc)
+print(ud.normalize("NFKC", "ﬁle"))     # the "fi" ligature
+`} />
+
+Running the cell gives: “a” is 1 character and 1 byte, “é” 1 and 2, “日” 1 and 3, “😀” 1 and 4, and “café” is 4 characters and 5 bytes. The same-looking “café” can also be stored as 5 code points (an “e” plus a separate accent), and Python says the two strings are not equal. **Normalisation** to the form called NFC makes them equal.
+
+Text is therefore a sequence of **tokens**, and what a token is stays our choice: a character, a byte, a word, or a piece of a word. The rest of the lesson builds the machinery for words, and the last section compares the options.
+
+<GoDeeper title="What counts as one character">
+
+The emoji “👍🏽” is a thumbs-up plus a skin-tone modifier: 2 code points and 8 bytes. A tokenizer that splits at code points, as the widget does in character mode, cuts it in two. Unicode defines NFC, NFD, NFKC and NFKD. The two “C” forms compose accents into single code points where they can, the two “D” forms split them, and the “K” forms also replace look-alikes such as the ligature “ﬁ” with plain letters. Pick one form and apply it to all text before tokenizing, or visually equal strings get different ids. NFC is a common default.
+
+</GoDeeper>
+
+## From a sentence to word tokens
+
+To get word tokens we apply two steps, and both are rules that someone chose.
+
+**Normalise.** Make equal things look equal. Lowercasing makes “The” and “the” one word, which shrinks the vocabulary, but it also merges things that differ: “US” (the country) and “us” (the pronoun), or “Apple” and “apple”. Whether to lowercase depends on the task. Unicode normalisation (above) is applied too.
+
+**Split.** A simple rule: a token is a run of letters and digits, or one punctuation mark. In Python, `re.findall(r"\w+|[^\w\s]", text)` does this. Punctuation becomes tokens of its own, which is useful because a full stop marks a sentence end. Every rule has cases it gets wrong:
+
+- “don't” becomes three tokens, `don`, `'` and `t`.
+- “U.S.A.” becomes six tokens (`u . s . a .`).
+- “state-of-the-art” becomes seven (four words and three hyphens).
+- A language that is written without spaces between words, such as Chinese or Japanese, needs a different method, because there is nothing to split on.
+
+Real tokenizers add rules for these cases, and subwords (below) remove many of them.
+
+## The vocabulary: counts, a cut-off and ids
+
+A **vocabulary** is the list of tokens the model knows, each with an integer **id**. It is built by counting on the **training text**.
+
+The lesson's corpus has 8 short sentences (“the cat sat on the mat.”, “the dog sat on the rug.”, and six more written for this lesson). Lowercased and split with the rule above, it has $54$ tokens of $13$ different kinds. The count of each kind:
+
+- the 11, `.` 8, dog 6, a 5, cat 5, mat 4, on 4, sat 4, ran 2, saw 2, and 1, rug 1, to 1.
+
+Words that occur once or twice give a model almost nothing to learn from, and each one adds an entry to every table that has one row per word. So the vocabulary keeps the words seen at least a chosen number of times, the **cut-off** (also called the minimum count). With cut-off 2, the words *and*, *rug* and *to* are dropped.
+
+Tokens that are not in the vocabulary all map to one shared entry, the **unknown token** `<unk>`. This keeps the vocabulary fixed, and it has a cost: “zebra” and “quokka” become the same id, and everything that distinguished them is gone.
+
+Next come the **special tokens**. They are not words, and they get the first ids:
+
+- `<pad>` fills short sequences up to a common length (see the batches section below).
+- `<unk>` stands for any token not in the vocabulary.
+- `<bos>` and `<eos>` mark the beginning and the end of a sequence. A language model needs a start to predict the first word from, and an end it can learn to produce when it should stop (P6.2, P6.10, P6.11).
+
+The names vary between libraries (BERT writes `[PAD]` and `[UNK]`, GPT-2 uses `<|endoftext|>`), but the roles are the same.
+
+Then the kept words are sorted by count (largest first, ties in alphabetical order, so that the result is the same on every run) and numbered. The lesson's vocabulary has $V=14$ entries:
+
+- 0 `<pad>`, 1 `<unk>`, 2 `<bos>`, 3 `<eos>`, 4 the, 5 `.`, 6 dog, 7 a, 8 cat, 9 mat, 10 on, 11 sat, 12 ran, 13 saw.
+
+**Encoding** replaces each token by its id: “the cat sat on the mat.” becomes $(4, 8, 11, 10, 4, 9, 5)$, a sequence of shape $(T,)$ with $T=7$. “the cat and the zebra ran.” becomes $(4, 8, 1, 4, 1, 12, 5)$: *and* and *zebra* are both id 1.
+
+Two things are easy to get wrong:
+
+- **Build the vocabulary on the training text only.** Counts from test text leak information about it (P3.A11 explains leakage), and real new text always has words the vocabulary lacks.
+- **The ids are labels.** Id 8 is not “bigger” than id 7. Another corpus or cut-off gives the same word another id. P4.21 uses a hand-made vocabulary in the order the, cat, sat, mat, where “cat” has id 1; here the order is by count, so “cat” has id 8.
+
+## See it: type a sentence
+
+Type any sentence below, or press an example. The widget uses the 14-entry word vocabulary above, or the vocabulary of characters in the same corpus (16 characters and the 4 special tokens). It shows the tokens with their ids, the one-hot matrix, and the sum of the rows.
+
+<Figure caption="Text as ids and one-hot rows (at most 120 characters read, 12 rows drawn). An unknown token gets a dashed chip with a question mark and id 1. The hot cell of each row is a filled square with a 1; the bottom row is the sum of the rows, the bag of words. In Lite Mode nothing is animated.">
+  <TextOneHotTyper client:visible />
+</Figure>
+
+Things to try:
+
+1. Press **the cat sat on the mat.** The row for “the” is hot in column 4 and the row for “cat” in column 8, as above. The sum row has a 2 under “the”: the word occurs twice.
+2. Press **Capital letters**. With Lowercase on, “The Cat” equals “the cat”. Switch Lowercase off: “The”, “Cat” and “Mat” are not in the vocabulary (the corpus is lowercase), so all three become `<unk>`.
+3. Press **A new word**. “and” (it occurs once, below the cut-off) and “zebra” (never seen) both get id 1.
+4. Press **Order: dog saw cat**, then **Order: cat saw dog**. The rows differ (the cat row and the dog row swap places) but the sum row does not change at all.
+5. Press **Emoji**: it is one unknown token, in word mode and in character mode.
+6. Switch to **Characters**. “the cat sat on the mat.” has 7 word tokens but 23 character tokens, and the vocabulary shrinks to 20 entries.
+
+## One-hot vectors, and why they are too big
+
+A **one-hot** vector for a token has length $V$ (the vocabulary size) with a 1 at the token's id and 0 everywhere else. With the four-word vocabulary of P4.21 (the, cat, sat, mat), “cat” is $(0,1,0,0)$, and the sentence “the cat sat” is the matrix
+
+$$
+\mathbf{S}=\begin{pmatrix}1&0&0&0\\0&1&0&0\\0&0&1&0\end{pmatrix},
+$$
+
+with one row per token. Its shape is $(T,V)=(3,4)$. This is the matrix $\mathbf{S}$ of P4.21, which showed that $\mathbf{S}$ times a table of word vectors is the same as looking the rows up. P1.B1 and P1.B15 introduced the vectors and that map; nothing is re-taught here. A batch of $N$ sentences with $T$ tokens each is a tensor of shape $(N,T,V)$.
+
+One-hot vectors are honest and exact, but they are a bad **input** for real vocabularies, for two reasons that the widget's tiny $V=14$ hides.
+
+**They are huge and almost empty.** One sentence of $7$ tokens with $V=50{,}000$ is a $(7,50{,}000)$ matrix with $350{,}000$ numbers, and $7$ of them are 1. A batch of 32 sentences of 128 tokens is $32\cdot128\cdot50{,}000=204{,}800{,}000$ numbers, which is $819.2$ MB in 32-bit floats. The same batch as integer ids, shape $(32,128)$ with 8 bytes per id, is $32.8$ KB.
+
+**They say nothing about meaning.** Any two different one-hot vectors are $\sqrt2$ apart with cosine similarity 0 (P4.21), so “cat” and “dog” look as unrelated as “cat” and “mat”.
+
+So real systems keep **ids**, shape $(N,T)$ of integers, and an embedding layer turns them into dense vectors of shape $(N,T,d)$ (P4.21). One-hot vectors survive as a way to think, as the target of a classifier over the vocabulary, and as the building block of the next idea.
+
+## Bag of words
+
+If you add up the one-hot rows of a sentence, you get one vector of length $V$ that says how many times each vocabulary entry occurs. This is the **bag of words**. For “the dog saw the cat.” the one-hot matrix has 6 rows (the, dog, saw, the, cat, `.`) and the bag is the sum row in the widget: a 2 for “the”, a 1 each for “.”, dog, cat and saw, and 0 for everything else. Its shape is $(V,)$ whatever the length of the sentence.
+
+Its strength: every text, short or long, becomes a vector of the same length, which classic models such as naive Bayes (P3.B2) can use directly. Its weakness is in the name: a bag has no order. “the dog saw the cat.” and “the cat saw the dog.” have the same bag, although they describe opposite events. A sequence model reads the ids in order instead.
+
+<GoDeeper title="Keeping some order: bags of word pairs">
+
+A bag of **bigrams** counts pairs of neighbouring tokens. For “the dog saw the cat” the pairs are (the, dog), (dog, saw), (saw, the), (the, cat), and for “the cat saw the dog” they are (the, cat), (cat, saw), (saw, the), (the, dog). The bags now differ. The price is size: with $V=50{,}000$ there are $50{,}000^2=2.5\times10^9$ possible pairs, so in practice only the pairs seen in training are kept. Counting such pairs, and turning the counts into a language model, is P6.2. Another common fix for plain counts is to weight each word by how rare it is across documents (**TF-IDF**), so that “the” counts for little. It is named here and not taught.
+
+</GoDeeper>
+
+## Batches: padding and the mask
+
+Sentences have different lengths, but a tensor is a rectangle. To batch them we **pad**: choose $T$ as the length of the longest sentence in the batch, and fill the short ones with the id of `<pad>` (0) at the end. (If a sentence is longer than the longest length a model allows, it is cut, or **truncated**.)
+
+Take three sentences of the lesson's corpus, with $T=7$ the length of the longest. As ids of shape $(N,T)=(3,7)$ they are
+
+$$
+\begin{pmatrix}4&8&11&10&4&9&5\\7&6&13&7&8&5&0\\4&6&12&5&0&0&0\end{pmatrix}.
+$$
+
+The rows are “the cat sat on the mat.”, “a dog saw a cat.” and “the dog ran.”. Of the $21$ positions, $17$ are real and $4$ are padding.
+
+A **mask** of the same shape is true (1) on real tokens and false (0) on padding:
+
+$$
+M_{n,t}=1\ \text{if}\ t<\ell_n,\ \text{else}\ 0,
+$$
+
+where $\ell_n$ is the length of sentence $n$ (counting $t$ from 0). Here the rows of the mask are $1111111$, $1111110$ and $1111000$.
+
+Suppose a model's loss per position is 2.0 on each real token and 0.1 on each padded position (made-up numbers). The plain mean over all 21 positions is $(17\cdot2.0+4\cdot0.1)/21=1.638$, which is wrong: the model is not being asked to predict padding. The masked mean, $\sum M\,L/\sum M$, divides by the 17 real positions and gives $2.0$. In attention, a mask also stops real tokens from looking at padding (P7.8). PyTorch's `nn.Embedding(..., padding_idx=0)` also keeps the padding row at zero and out of the gradient (P4.21), but that does not replace the mask.
+
+Shapes: this lesson uses the layout $(N,T)$, sequences along the second axis, which PyTorch calls `batch_first=True`. The RNN layers of P6.5 expect $(T,N)$ by default; check which convention each function uses.
+
+<GoDeeper title="Padding wastes work: sorting by length">
+
+Every padded position is computed and thrown away. Eight sentences with lengths $3, 12, 4, 11, 3, 12, 5, 10$, batched four at a time in this order, need $T=12$ in both batches: $96$ positions for $60$ real tokens, so $37.5\%$ is padding. Sorted by length first, the batches have lengths $3,3,4,5$ and $10,11,12,12$: $T=5$ and $T=12$, so $68$ positions and $11.8\%$ padding. Grouping sentences of similar length (**bucketing**) is a common trick. Padding at the end is usual; some models pad at the start. PyTorch can also store the sequences without padding in a “packed” form for recurrent layers, which P6.5 mentions.
+
+</GoDeeper>
+
+## Zipf's law, and what it does to the vocabulary
+
+How many words does a vocabulary need? Count the words of a real book. The widget below uses *Alice's Adventures in Wonderland* by Lewis Carroll (1865, public domain; text from Project Gutenberg with its licence header and footer removed). It has $35{,}400$ tokens (words and punctuation marks, lowercased, split by the rule above) of $2{,}698$ different kinds.
+
+Sort the kinds by count and list the count at some ranks:
+
+- rank 1 (the comma): 2,427 occurrences; rank 10 (“it”): 592; rank 100: 55; rank 1,000: 3; rank 2,000: 1.
+
+The count falls by a factor of roughly 10 (592 to 55) when the rank grows by a factor of 10. That is **Zipf's law**, named after the linguist George Zipf: in a large text, the count of the word at rank $r$ is roughly proportional to $1/r$. Rank times count stays between about 2,000 and 6,000 over the ranks above, while the rank itself changes 2,000-fold. On log-log axes that is a straight line of slope $-1$. For this book the measured slope is $-0.97$ over ranks 1 to 100 and $-1.18$ over ranks 1 to 1,000, so “roughly” is right: the law is a pattern, not an exact formula.
+
+Two consequences matter for models:
+
+- **A few words cover most of the text.** The 10 most frequent kinds are 30.5% of all tokens in the book, the top 100 are 66.7%.
+- **A long tail occurs once.** Of the $2{,}698$ kinds in the whole book, $1{,}191$ (44%) occur exactly once (such words are called **hapax legomena**). New text keeps bringing new kinds: the first 10% of the book has 739 kinds, the first half 1,879, the whole book 2,698.
+
+So a cut-off buys a smaller vocabulary at the price of `<unk>`, and the price never reaches zero. The widget builds the vocabulary from the first 80% of the book (the training text, 28,320 tokens) and measures `<unk>` on the last 20% (7,080 new tokens).
+
+<Figure caption="Rank against count for the words of Alice's Adventures in Wonderland (log-log axes, first 80% of the book), with a cut-off slider. Dashed pink line: the Zipf guide, count = 3012 / rank (3012 fitted on ranks 1 to 1,000). In Lite Mode nothing is animated.">
+  <TextVocabCutoff client:visible />
+</Figure>
+
+What to see:
+
+1. At cut-off 2 the vocabulary has $1{,}310$ words of the $2{,}374$ in the training text, 96.2% of the training tokens stay words, and **9.5%** of the new text becomes `<unk>`.
+2. Cut-off 1 keeps every training word, yet $6.8\%$ of the new text is unknown: it has 324 kinds that never occur in the training part.
+3. At cut-off 5 the vocabulary has 606 words and 15.0% of the new text is `<unk>`; at cut-off 10, 338 words and 19.7%. The 1,000 most frequent training words already cover 94.1% of the training tokens, and the remaining 1,374 kinds share the other 5.9%: that is the long tail.
+
+The practical answer is a vocabulary of tens of thousands of entries plus a token type that avoids the unknown word altogether, described next.
+
+## Characters, words or pieces
+
+What should a token be? There are three common answers.
+
+- **Characters** (or bytes). The vocabulary is tiny: the 16 characters of the lesson's corpus, 46 distinct characters in the lowercased text of *Alice* (letters, digits, punctuation and the space; 72 without lowercasing), or exactly 256 byte values, and with bytes nothing is ever unknown, because every text is bytes. The price is length: *Alice* has $144{,}009$ characters and $150{,}496$ bytes against $35{,}400$ word tokens, about 4.1 characters per word token. Sequences are long, and each token carries almost no meaning alone.
+- **Words.** Sequences are short and each token is meaningful. The price is a large vocabulary with a long tail, `<unk>` for rare and new words, and no sharing between related forms: “walk”, “walked” and “walking” are three unrelated ids.
+- **Subwords.** Frequent words stay whole and rare words are split into reusable pieces, so “unfriendliness” might become a few pieces. The vocabulary has tens of thousands of entries, sequences are only a little longer than words, and the unknown token almost never appears. GPT-2, for example, uses byte-level BPE with 50,257 entries. How the pieces are learned is P10.A2.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A vocabulary is a **cloakroom with numbered pegs**. Peg 0 holds the empty hangers that fill a rail to a standard length (`<pad>`), peg 1 any coat without a named peg (`<unk>`), and every other coat has its own peg. The number tells you where the coat hangs, nothing else: peg 8 is not “more” than peg 7.
+
+A one-hot vector is a **row of light switches with exactly one on**. A bag of words is the coats of a whole sentence thrown into a heap: you can count the coats of each kind, but not say who came in first. The cloakroom breaks in one place: no list of pegs can hold every coat that will ever arrive, because a stream of rare kinds keeps coming (Zipf's law).
+
+</Tab>
+<Tab name="Math">
+
+A vocabulary maps tokens to ids $\{0,\dots,V-1\}$. A sequence of $T$ tokens becomes $\mathbf{i}=(i_1,\dots,i_T)$, shape $(T,)$. Its one-hot matrix is $\mathbf{S}\in\{0,1\}^{T\times V}$ with $S_{t,k}=1$ if $k=i_t$ and $0$ otherwise. Each row has one 1, so $\mathbf{S}\mathbf{1}=\mathbf{1}$. Distinct one-hot rows $\mathbf{x}_i,\mathbf{x}_j$ have $\mathbf{x}_i\cdot\mathbf{x}_j=0$ and $\lVert\mathbf{x}_i-\mathbf{x}_j\rVert=\sqrt2$.
+
+The bag of words is the sum of the rows,
+
+$$
+\begin{aligned}
+\mathbf{b}&=\mathbf{S}^\top\mathbf{1}=\sum_{t=1}^{T}\mathbf{x}_t,\\
+\sum_k b_k&=T.
+\end{aligned}
+$$
+
+Permuting the rows of $\mathbf{S}$ does not change $\mathbf{b}$: that is the loss of order. For a padded batch with lengths $\ell_n$, the mask is $M_{n,t}=\mathbb{1}[t<\ell_n]$ and a per-position loss $L_{n,t}$ is averaged as
+
+$$
+\bar L=\frac{\sum_{n,t}M_{n,t}L_{n,t}}{\sum_{n,t}M_{n,t}}.
+$$
+
+Zipf's law: $f(r)\approx C/r^{s}$ with $s$ near 1, so $\log f(r)=\log C-s\log r$ is a line of slope $-s$ on log-log axes. The share of the text covered by the $V$ most frequent kinds is $\sum_{r\le V}f(r)/N$, and the cut-off chooses the point on that curve.
+
+</Tab>
+<Tab name="Code">
+
+The same objects in PyTorch (2.9.1; shapes in comments, $(N,T)$ layout). `F.one_hot` returns integers, so convert with `.float()` before a matrix product. The padded batch and mask are those of the lesson.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.nn.utils.rnn import pad_sequence
+
+seqs = [torch.tensor([4, 8, 11, 10, 4, 9, 5]),
+        torch.tensor([7, 6, 13, 7, 8, 5]),
+        torch.tensor([4, 6, 12, 5])]
+V = 14
+
+ids = pad_sequence(seqs, batch_first=True, padding_value=0)   # (N, T)
+lengths = torch.tensor([len(s) for s in seqs])
+mask = torch.arange(ids.shape[1])[None, :] < lengths[:, None]  # (N, T)
+print("ids ", tuple(ids.shape), ids.dtype)
+print("mask", tuple(mask.shape), mask.dtype)
+
+onehot = F.one_hot(ids, num_classes=V)                         # (N, T, V)
+print("one-hot", tuple(onehot.shape), onehot.dtype)
+
+emb = nn.Embedding(V, 3, padding_idx=0)                        # (N, T, d)
+out = emb(ids)
+print("embedded", tuple(out.shape))
+print("pad row", emb.weight[0].tolist())
+
+bag = onehot.sum(dim=1)                                        # (N, V)
+print("bag", tuple(bag.shape))
+print("count of id 7 (a):", bag[1, 7].item())
+
+loss = torch.where(mask, 2.0, 0.1)                             # made-up
+print("masked mean", (loss * mask).sum().item() / mask.sum().item())
+print("default pad_sequence:",
+      tuple(pad_sequence(seqs).shape))        # (T, N)
+```
+
+Output from a local run with PyTorch 2.9.1:
+
+```text
+ids  (3, 7) torch.int64
+mask (3, 7) torch.bool
+one-hot (3, 7, 14) torch.int64
+embedded (3, 7, 3)
+pad row [0.0, 0.0, 0.0]
+bag (3, 14)
+count of id 7 (a): 2
+masked mean 2.0
+default pad_sequence: (7, 3)
+```
+
+`pad_sequence` pads with `padding_value` and, by default, returns $(T,N)$; `batch_first=True` gives $(N,T)$. The bag of the second sentence (“a dog saw a cat.”) has a 2 at id 7 (“a”).
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The first cell is the whole pipeline on the lesson's corpus. The second builds the padded batch and the mask and computes the size of a one-hot batch. Both need only Python and NumPy.
+
+<CodeRunner client:visible title="Corpus to vocabulary, ids, one-hot and bag" code={`
+import re
+from collections import Counter
+import numpy as np
+
+corpus = [
+    "the cat sat on the mat.", "the dog sat on the rug.",
+    "the cat saw the dog.", "a dog saw a cat.",
+    "the cat and the dog ran.", "a cat sat on a mat.",
+    "the dog ran to the mat.", "a dog sat on the mat.",
+]
+
+def tokenize(s):
+    return re.findall(r"\\w+|[^\\w\\s]", s.lower())
+
+counts = Counter(t for s in corpus for t in tokenize(s))
+print("tokens", sum(counts.values()), "types", len(counts))
+
+specials = ["<pad>", "<unk>", "<bos>", "<eos>"]
+kept = sorted((w for w, n in counts.items() if n >= 2),
+              key=lambda w: (-counts[w], w))
+itos = specials + kept                      # id -> token
+stoi = {w: i for i, w in enumerate(itos)}   # token -> id
+V = len(itos)
+print("V =", V)
+print(" ".join(f"{i}:{w}" for i, w in enumerate(itos[:7])))
+print(" ".join(f"{i}:{w}" for i, w in enumerate(itos) if i >= 7))
+
+def encode(s):
+    return [stoi.get(t, stoi["<unk>"]) for t in tokenize(s)]
+
+for s in ["The cat sat on the mat.", "the cat and the zebra ran."]:
+    print(encode(s))
+
+ids = np.array(encode("the dog saw the cat."))      # shape (T,)
+X = np.eye(V)[ids]                                  # one-hot, (T, V)
+print("ids", ids.shape, "one-hot", X.shape, "ones", int(X.sum()))
+print("bag", X.sum(axis=0).astype(int))
+
+other = np.array(encode("the cat saw the dog."))
+print("same bag:", np.array_equal(np.bincount(ids, minlength=V),
+                                  np.bincount(other, minlength=V)))
+print("same sequence:", np.array_equal(ids, other))
+`} />
+
+Running the cell prints 54 tokens of 13 types, $V=14$, the vocabulary listed above, the ids $(4,8,11,10,4,9,5)$ and $(4,8,1,4,1,12,5)$, a $(6,14)$ one-hot matrix with 6 ones, the bag `[0 0 0 0 2 1 1 0 1 0 0 0 0 1]`, and that the two sentences with swapped nouns have the same bag and different sequences.
+
+<CodeRunner client:visible title="Padding, the mask and the size of one-hot" code={`
+import numpy as np
+
+PAD = 0
+batch = [[4, 8, 11, 10, 4, 9, 5],     # the cat sat on the mat .
+         [7, 6, 13, 7, 8, 5],         # a dog saw a cat .
+         [4, 6, 12, 5]]               # the dog ran .
+N = len(batch)
+lengths = np.array([len(s) for s in batch])
+T = lengths.max()
+
+ids = np.full((N, T), PAD)                          # (N, T), all padding
+for n, s in enumerate(batch):
+    ids[n, :len(s)] = s
+mask = np.arange(T)[None, :] < lengths[:, None]     # (N, T), True = real
+print(ids)
+print(mask.astype(int))
+print("real", mask.sum(), "of", mask.size)
+
+# made-up loss per position: 2.0 on real tokens, 0.1 on padding
+loss = np.where(mask, 2.0, 0.1)
+print("mean over all positions", loss.mean().round(4))
+print("masked mean", ((loss * mask).sum() / mask.sum()).round(4))
+
+# one-hot batch, shape (N, T, V), float32
+V = 50_000
+nbytes = 32 * 128 * V * 4
+print("one-hot (32,128,V):", nbytes / 1e6, "MB")
+print("ids (32,128) int64:", 32 * 128 * 8 / 1e3, "KB")
+`} />
+
+Running the cell prints the id array and mask shown above, “real 17 of 21”, a plain mean of $1.6381$ against a masked mean of $2.0$, and the sizes $819.2$ MB and $32.768$ KB.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to read the ids as quantities: “cat” is 8 and “mat” is 9, so they must be similar. The ids come from sorting counts and have no size or distance. A model fed raw ids as ordinary numbers would treat 9 as halfway between 8 and 10, which is meaningless. That is why ids go into a lookup table (P4.21) or become one-hot vectors.
+</Misconception>
+
+<Misconception>
+It is tempting to think that a large enough vocabulary removes the unknown token. The widget shows otherwise: keeping every word of the training text (cut-off 1) still leaves 6.8% of the new text unknown, because new text brings words that were never seen. Zipf's law explains why: the tail never ends. What helps is a different kind of token (subwords, P10.A2) or bytes.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A vocabulary with an `<unk>` entry was built from the training text. A new sentence contains a word that is not in the vocabulary. What does encoding do with that word?',
+    options: ['It gives the word the id of `<unk>`, because it has no entry of its own', 'It gives the word the id of `<pad>`, because 0 is the id for anything the model should ignore', 'It gives the word the id of the most similar known word, because the lookup compares meanings', 'It appends a new id at the end, because the vocabulary grows whenever a new word arrives'],
+    answer: 0,
+    explain: 'The vocabulary is fixed once built, so every token without an entry gets the `<unk>` id, and different unknown words share it. The `<pad>` id is for filling short sequences. Encoding is a table lookup and compares no meanings. A growing vocabulary would change the size of every table with one row per entry.'
+  },
+  {
+    q: 'Which pair of sentences has the same bag-of-words vector?',
+    options: ['“the dog saw the cat” and “the cat saw the dog”, because the word counts are equal', '“the dog saw the cat” and “a dog saw a cat”, because the sentences are close in meaning', '“a cat sat” and “a cat sat sat”, because the extra word is only a repeat of an earlier one', '“the cat ran” and “the dog ran”, because they have the same length and the same structure'],
+    answer: 0,
+    explain: 'A bag of words only counts tokens, so reordering the words of a sentence leaves it unchanged. “a dog saw a cat” uses “a” where the first uses “the”, so the counts for two entries differ, whatever the meaning. The sentence with an extra “sat” has a 2 where the other has a 1. “cat” and “dog” are different entries, so the two counts differ in two places even though the sentences have the same shape.'
+  },
+  {
+    q: 'A batch of 3 sentences is padded to length 7, and a loss is averaged over all 21 positions. What is wrong with it?',
+    options: ['The 4 padding positions count as real tokens, because the mean ignores the mask', 'The loss is divided by 7 instead of 3, because the sentences have different lengths', 'The padding changes the ids of the real tokens, because the shorter sentences are shifted right', 'The mean is always 0, because padding positions have an id of 0 and zero times anything is zero'],
+    answer: 0,
+    explain: 'Without a mask, the average includes positions that hold no text, so the number depends on how much padding the batch has. The mean divides by the 21 positions summed, not by 7 or 3. Padding at the end does not move the real tokens, and the id 0 is a label, not a factor in the loss.'
+  },
+  {
+    q: 'In a large text the word at rank 10 occurs 600 times. According to Zipf’s law, about how often does the word at rank 100 occur?',
+    options: ['About 60 times, because the count is roughly one over the rank', 'About 300 times, because the count falls by half for every ten ranks', 'About 590 times, because the count falls by one for every step in rank', 'About 6,000 times, because later ranks hold the longer and rarer words'],
+    answer: 0,
+    explain: 'If the count is about $C/r$, then rank 100 has a tenth of the count of rank 10, so about 60. In the lesson’s book, ranks 10 and 100 have 592 and 55 occurrences. A fall by half per ten ranks, a fall by one per rank, and an increase for later ranks all disagree with that pattern: counts fall by large factors, and rarer words are not more frequent.'
+  },
+  {
+    q: 'Compared with word tokens, character tokens give which trade-off?',
+    options: ['A much smaller vocabulary and longer sequences, because words are spelled out', 'A much smaller vocabulary and shorter sequences, because letters are shorter than words', 'A much larger vocabulary and longer sequences, because there are more characters than words', 'A much larger vocabulary and shorter sequences, because each character carries more meaning'],
+    answer: 0,
+    explain: 'A language has a few dozen letters but tens of thousands of words, so the character vocabulary is small. Each word then takes several tokens (about 4 per word in the lesson’s book), so sequences are longer. The other options pair the two quantities the wrong way round: more tokens per text always comes with fewer kinds of token, and the reverse.'
+  },
+]} />
+
+## Exercises
+
+1. With the four-word vocabulary the=0, cat=1, sat=2, mat=3, write the ids and the one-hot matrix of “the mat sat”. What is its shape? <Answer>The ids are $(0,3,2)$. The matrix has rows $(1,0,0,0)$, $(0,0,0,1)$ and $(0,0,1,0)$, and its shape is $(T,V)=(3,4)$.</Answer>
+2. A batch of $16$ sentences of $64$ tokens with $V=30{,}000$. How many bytes do the one-hot rows take in float32, and how many do the ids take in int64? <Answer>One-hot: $16\cdot64\cdot30{,}000\cdot4=122{,}880{,}000$ bytes, about $122.9$ MB. Ids: $16\cdot64\cdot8=8{,}192$ bytes.</Answer>
+3. With the lesson's 14-entry vocabulary, encode “a cat and a dog ran.” and give its bag of words (as id: count). <Answer>The ids are $(7,8,1,7,6,12,5)$, because “and” is not in the vocabulary. The bag has id 7 twice and ids 1, 5, 6, 8 and 12 once each; all other entries are 0, and the counts add up to $T=7$.</Answer>
+4. Three sentences have lengths $5$, $2$ and $3$. Give $T$, the mask and the share of positions that are padding. <Answer>$T=5$. The mask rows are $11111$, $11000$ and $11100$. There are $15$ positions and $10$ real tokens, so $5$ of $15$, one third, is padding.</Answer>
+5. Give one reason to lowercase text before building a vocabulary and one reason not to. <Answer>For: “The” and “the” become one entry, so the vocabulary is smaller and each word is seen more often. Against: it merges words that differ, such as “US” and “us” or “Apple” and “apple”, and capitals can carry meaning, for example the start of a name.</Answer>
+
+**Next:** P6.2 counts neighbouring tokens to build the simplest language model, P6.3 learns a vector for every vocabulary entry from the words around it, and P6.10 trains a model on character ids. P10.A2 shows how subword vocabularies such as BPE are built, and P7.8 uses a padding mask inside attention.
