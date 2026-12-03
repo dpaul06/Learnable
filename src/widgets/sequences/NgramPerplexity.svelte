@@ -57,7 +57,7 @@
     </div>
     <p class="read" data-testid="np-read">{#if res.test === null}A token of the held-out text has probability <b>0</b> under this model, so its perplexity is infinite.{' '}{/if}Held-out tokens whose {order === 1 ? 'word' : order === 2 ? 'word pair' : 'word triple'} never occurs in the training text: <b data-testid="np-unseen">{pct(res.unseen)}</b>.</p>
   {/if}
-  <p class="widget-hint">Log scale. A hatched bar with the word infinite means a held-out token has probability zero. The first two tokens of each text are not scored. <b>&lt;unk&gt;</b> is predicted like any word; the held-out text has more of it (9.1% against 3.6%).</p>
+  <p class="widget-hint">Log scale. A hatched bar with the word infinite means a held-out token has probability zero. The first two tokens of each text are not scored. Best values read off this text are optimistic: the lesson picks them on one half and reports the other. <b>&lt;unk&gt;</b> is predicted like any word; the held-out text has more of it (9.1% against 3.6%).</p>
 </div>
 
 <style>
