@@ -2,7 +2,7 @@
 
 *Machine learning and deep learning, explained visually, from basic math to LLMs.* (Repository: [`dpaul06/Learnable`](https://github.com/dpaul06/Learnable).)
 
-**Read it here: [learnable-3wf.pages.dev](https://learnable-3wf.pages.dev/)**
+**Read it here: [learnable.d4dummies.com](https://learnable.d4dummies.com/)**
 
 
 A free, visual, mobile-friendly website that teaches machine learning and deep learning, from basic math to advanced LLM concepts, through interactive widgets, animations, diagrams, short videos and clear text.

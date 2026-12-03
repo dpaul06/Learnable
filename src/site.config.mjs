@@ -1,5 +1,5 @@
 // Change the site name and URL here. Everything else reads from this file.
-// The site is hosted on Cloudflare Pages at https://learnable-3wf.pages.dev: the deploy job in
+// The site is hosted on Cloudflare Pages at https://learnable.d4dummies.com: the deploy job in
 // .github/workflows/ci.yml sets SITE_URL to that address and BASE_PATH=/. With your own domain,
 // change SITE_URL there. (BASE_PATH lets the site live under a sub-path, e.g. /Learnable.)
 export const SITE = {
