@@ -28,12 +28,12 @@ const even = (ws: string[]) => ws.filter((_, i) => i % 2 === 0);
 const odd = (ws: string[]) => ws.filter((_, i) => i % 2 === 1);
 
 test('P6.4: the shipped data are small and have the shape the lesson describes', () => {
-  expect(V).toBe(993);
+  expect(V).toBe(992);
   expect(DIM).toBe(50);
-  expect(WORDS.length).toBe(993);
-  expect(new Set(WORDS).size).toBe(993);
+  expect(WORDS.length).toBe(992);
+  expect(new Set(WORDS).size).toBe(992);
   expect(statSync('src/widgets/sequences/embSubset.ts').size).toBeLessThan(100_000);
-  expect(new Set(GROUPS.flatMap((g) => g.words)).size).toBe(233);
+  expect(new Set(GROUPS.flatMap((g) => g.words)).size).toBe(232);
   expect(GROUPS.length).toBe(11);
   expect(grp('jobs').length).toBe(40);
 });
@@ -66,7 +66,7 @@ test('P6.4: PCA keeps the shares of spread and neighbours that the lesson quotes
   expect(view(grp('verbs')).near).toBeCloseTo(0.67, 2);
   expect(view(grp('jobs')).near).toBeCloseTo(0.395, 2);
   const all = Array.from({ length: V }, (_, i) => i);
-  expect(pca(all).keptTotal).toBeCloseTo(0.137, 2);
+  expect(pca(all).keptTotal).toBeCloseTo(0.136, 3);
 });
 
 test('P6.4: the bias measurements match the lesson', () => {

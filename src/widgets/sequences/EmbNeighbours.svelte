@@ -40,7 +40,7 @@
   <div class="widget-row" role="group" aria-label="Which words to search">
     <span class="lab">Search among</span>
     <button type="button" class="btn btn-small" class:active={mode === 'page'} aria-pressed={mode === 'page'} data-testid="emb-nn-page" onclick={() => setMode('page')}>{V} words on this page</button>
-    <button type="button" class="btn btn-small" class:active={mode === 'full'} aria-pressed={mode === 'full'} data-testid="emb-nn-full" onclick={() => setMode('full')}>{loading ? 'Loading…' : 'All 400,000 words'}</button>
+    <button type="button" class="btn btn-small" class:active={mode === 'full'} aria-pressed={mode === 'full'} data-testid="emb-nn-full" onclick={() => setMode('full')}>{loading ? 'Loading…' : 'All 400,000 words (34 KB)'}</button>
   </div>
   {#if failed}<p class="status" role="alert">The 400,000-word lists could not be loaded. The page search still works.</p>{/if}
   <ol class="near" data-testid="emb-nn-list" aria-label={`Nearest words to ${word} by cosine, ${mode === 'full' ? 'among 400,000 words' : `among ${V} words`}`}>
@@ -52,7 +52,7 @@
       </li>
     {/each}
   </ol>
-  <p class="widget-hint">The word itself is never listed. The 400,000-word lists exist for the {HAND.length} words in the menu.</p>
+  <p class="widget-hint">The word itself is never listed. Neighbours reflect the news and encyclopedia text GloVe was trained on. Among the {V} page words the neighbours can be weaker than among all 400,000; those lists exist for the {HAND.length} words in the menu.</p>
 </div>
 
 <style>

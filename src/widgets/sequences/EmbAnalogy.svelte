@@ -7,7 +7,7 @@
   type Full = { analogies: Record<string, { excl: [string, number][]; incl: [string, number][] }> };
   const PRESETS: [string, string, string][] = [
     ['man', 'king', 'woman'], ['france', 'paris', 'italy'], ['walk', 'walked', 'swim'], ['big', 'bigger', 'small'],
-    ['germany', 'berlin', 'japan'], ['man', 'uncle', 'woman'], ['man', 'doctor', 'woman'], ['man', 'programmer', 'woman'],
+    ['germany', 'berlin', 'japan'], ['man', 'uncle', 'woman']
   ];
   let a = $state('man');
   let b = $state('king');
@@ -72,7 +72,7 @@
   {:else if isPreset && !failed}
     <p class="widget-hint">Loading the 400,000-word answers…</p>
   {:else}
-    <p class="widget-hint">The 400,000-word answers are precomputed for the eight example questions only. Pick one of them to compare.</p>
+    <p class="widget-hint">The 400,000-word answers are precomputed for the six example questions only. Pick one of them to compare.</p>
   {/if}
   <p class="widget-hint">Cosine between the answer vector and the word. The page words are a sample, so the best page word can differ from the best of 400,000.</p>
 </div>
