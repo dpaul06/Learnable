@@ -216,14 +216,16 @@ test('P6.4: bias widget numbers, direction choice and removal', async ({ page })
 });
 
 test('P6.4: the GloVe Python cell runs and prints the numbers of the lesson', async ({ page }) => {
-  test.setTimeout(150000);
+  // The cell downloads Pyodide on first use and trains three small models, so allow for a slow
+  // first run when many tests share the machine.
+  test.setTimeout(300000);
   await page.goto(URL);
   const cell = page.locator('.runner').first();
   await cell.scrollIntoViewIfNeeded();
   await cell.locator('.btn-primary').first().click();
-  await expect(cell).toContainText('nonzero: 76 of 169', { timeout: 120000 });
+  await expect(cell).toContainText('nonzero: 76 of 169', { timeout: 240000 });
   await expect(cell).toContainText('the 4.0');
   await expect(cell).toContainText('saw 1.5');
-  await expect(cell).toContainText('seed 0 cat-dog 1.0 cat-on -1.0', { timeout: 120000 });
+  await expect(cell).toContainText('seed 0 cat-dog 1.0 cat-on -1.0', { timeout: 240000 });
   await expect(cell).toContainText('seed 2 cat-dog 0.99 cat-on 1.0');
 });
