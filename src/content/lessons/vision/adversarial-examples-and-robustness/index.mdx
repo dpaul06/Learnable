@@ -1,0 +1,400 @@
+---
+id: P5.17
+title: Adversarial examples and robustness
+description: A small, targeted change to every pixel, far too small to matter to a person, can make a trained network change its answer. What an adversarial example is (an L-infinity budget epsilon), why a network that is almost linear in its many inputs is easy to push, the fast gradient sign method (FGSM) with hand numbers, stronger iterative attacks (PGD), white-box and black-box settings and transfer, defences and why many failed, and robustness to ordinary corruptions. A widget attacks a digit network in your browser.
+minutes: 40
+difficulty: 2
+prerequisites: [P5.7, P5.8, P4.8, P4.10, P1.B4]
+whyItMatters:
+  summary: "A network can be right on every test picture and still be wrong on a picture that was changed in a way no person would care about. So test accuracy alone does not say how a model behaves when its input is not exactly the kind it was tested on."
+  uses:
+    - text: "The gradient of the loss with respect to the input pixels, the same quantity that a saliency map shows, is the whole of the FGSM attack."
+      lesson: P5.8
+    - text: "Adversarial training adds the worst-case changed copy of each training image, so it is data augmentation with the changes chosen by the attacker."
+      lesson: P4.18
+    - text: "A deployed vision model meets noise, weather and new cameras as well as attackers, and watching for such shifts is part of monitoring."
+      lesson: P12.5
+    - text: "Probing a model for inputs that break it, before someone else does, is the idea behind red-teaming of language models."
+      lesson: P10.G3
+objectives:
+  - Define an adversarial example with a norm budget and say what the pixel scale of the budget is
+  - Compute an FGSM step by hand for a small linear model and explain with numbers why the same budget moves a model with many inputs much further than a model with few
+  - Write FGSM and PGD as short programs, and say what changes between untargeted and targeted, white-box and black-box attacks
+  - Name what adversarial training costs, why many proposed defences turned out to be broken, and how robustness to ordinary corruptions differs from robustness to an attacker
+summary:
+  - "An **adversarial example** is an input $\\mathbf{x}'$ within a small budget of a real input $\\mathbf{x}$, usually $\\lVert\\mathbf{x}'-\\mathbf{x}\\rVert_\\infty\\le\\varepsilon$ (no pixel moves by more than $\\varepsilon$), that the model classifies wrongly. Always say the pixel scale: $\\varepsilon=8/255\\approx0.031$ on photographs in the range $0$ to $1$, and $0.1$ on the digit pictures of this lesson."
+  - "**FGSM** (Goodfellow et al. 2015) takes one step of size $\\varepsilon$ along the sign of the gradient of the loss with respect to the **pixels**: $\\mathbf{x}'=\\mathrm{clip}(\\mathbf{x}+\\varepsilon\\,\\mathrm{sign}(\\nabla_{\\mathbf{x}}L))$. For a linear model the logit moves by $\\varepsilon\\lVert\\mathbf{w}\\rVert_1$, which grows in proportion to the number of inputs, while random signs move it only in proportion to its square root."
+  - "On the 64-32-10 digit network of P4.10, FGSM changed the prediction for 45.1% of the 264 correctly classified test digits at $\\varepsilon=0.1$, random signs of the same size for 2.4%. Ten steps of PGD (repeat small steps, project back into the budget) raised 45.1% to 50.4%."
+  - "A **white-box** attacker sees the model; a **black-box** attacker only queries it, and relies on examples **transferring** between models. Adversarial training (train on the worst-case change of each image) is the best-supported defence, with costs: more computation and lower clean accuracy."
+  - "Defences that only hide or break the gradient give a false sense of security: Athalye et al. (2018) found that 7 of 9 defences accepted at ICLR 2018 relied on obfuscated gradients and got around them. Robustness to ordinary corruptions (ImageNet-C) is a different property from robustness to an adversary."
+reviewed: 2026-12-03
+---
+import AdversarialEpsilonFlip from '../../../../widgets/vision/AdversarialEpsilonFlip.svelte';
+import AdversarialDigitsRunner from '../../../../widgets/vision/AdversarialDigitsRunner.svelte';
+
+The small network of P4.10 reads $8\times8$ pictures of handwritten digits and is right on 264 of its 270 test digits. Take the first test digit, a 2. The network says “2” with 99.7% confidence. Now move every pixel by at most $0.05$ on the scale from 0 (white) to 1 (full ink), in a direction chosen with the network's own gradient. The network still says 2, but only 81% sure. At $0.10$ it says **3, with 95.9% confidence**. A person would still read the picture as a 2. Change the same pixels by the same amount in random directions, and the network stays at 2: in 2,000 random tries at $0.10$ it never changed its answer.
+
+This lesson is about that gap. A **trained network can be very accurate and still fragile**, and the fragility can be found with the tools you already have: backpropagation and the gradient. We will find out what the changes are, why they work, how to make them, and what is (and is not) known about defending against them.
+
+## What is an adversarial example?
+
+A network $f$ classifies an input $\mathbf{x}$ correctly. An **adversarial example** is a nearby input $\mathbf{x}'$ that the network classifies wrongly, although a person would still give $\mathbf{x}'$ the same label as $\mathbf{x}$. “Nearby” needs a number, so we pick a norm (P1.B4) and a **budget** $\varepsilon$:
+
+$$\lVert\mathbf{x}'-\mathbf{x}\rVert_\infty\le\varepsilon$$
+
+The $L_\infty$ norm is the largest absolute entry, so this says: **no pixel may change by more than $\varepsilon$**. It is the budget used in most of the work below. Other norms are used too: Szegedy et al. measured the total size of the change with the $L_2$ norm, and an $L_0$ budget limits how many pixels may change at all.
+
+**Say the pixel scale every time.** A budget of “8” means nothing without it. In this lesson pixel values are floats from $0$ to $1$ (shape $(N,C,H,W)$ for batches in PyTorch, P5.1). A photograph stored as 8-bit integers from 0 to 255 and divided by 255 has $\varepsilon=8/255\approx0.031$. The digit pictures here come as ink counts from 0 to 16, divided by 16, so $\varepsilon=0.1$ is $1.6$ ink levels of 16.
+
+A small $\varepsilon$ is only a **stand-in** for “a person would not care”. On an $8\times8$ digit, $\varepsilon=0.1$ is faint but visible if you look for it. On a $224\times224$ photograph, a change of 8 levels in 255 is usually hard to see. The $L_\infty$ ball is a convenient model of “nearly the same picture”, not a definition of it.
+
+### Where the idea comes from
+
+Szegedy et al. (“Intriguing properties of neural networks”, ICLR 2014) reported that a hardly perceptible change, found by **optimising the input** to maximise the network's error, makes a trained network misclassify an image. They also reported that the same change can make a **different** network, trained on a different subset of the data, misclassify the same image. Goodfellow, Shlens and Szegedy (“Explaining and harnessing adversarial examples”, ICLR 2015) gave a cheap way to make such examples, FGSM, and an explanation based on linearity. Both are below.
+
+## Why a network with many inputs is easy to push
+
+Start with the smallest model that shows the effect: a linear score for one class, $z=\mathbf{w}\cdot\mathbf{x}+b$, followed by a sigmoid (P3.A7). Let the input have 4 numbers:
+
+$$\mathbf{w}=(2,\,-1,\,3,\,-2),\qquad b=-1.7,\qquad \mathbf{x}=(0.8,\,0.2,\,0.7,\,0.1),\qquad \text{true class }y=1.$$
+
+The score is $z=1.6+(-0.2)+2.1+(-0.2)-1.7=1.6$, so $\sigma(z)=0.832$: the model says “class 1” with probability 0.83. Which way should each input move to **lower** $z$ the most? Down where $w_i$ is positive, up where it is negative. That is $-\mathrm{sign}(w_i)$. Move every input by $\varepsilon=0.1$ that way:
+
+$$\mathbf{x}'=\mathbf{x}-0.1\cdot\mathrm{sign}(\mathbf{w})=(0.7,\,0.3,\,0.6,\,0.2),\qquad z'=1.4-0.3+1.8-0.4-1.7=0.8.$$
+
+The score fell by $0.8=\varepsilon\,(|2|+|-1|+|3|+|-2|)=\varepsilon\lVert\mathbf{w}\rVert_1$, and the probability fell from 0.83 to 0.69. At $\varepsilon=0.2$ the score is 0 (a coin flip, probability 0.5), and at $\varepsilon=0.25$ it is $-0.4$ (probability 0.40, the wrong class). Each input moved by at most 0.25 of its range of 1, and the answer flipped.
+
+The key fact is that the **best change in the score is $\varepsilon\lVert\mathbf{w}\rVert_1$**: every input contributes its full $|w_i|\varepsilon$, because every input is pushed in the direction that helps. Now count what happens with more inputs. Give each weight the size $|w_i|=0.1$ (a small weight) and take $\varepsilon=0.03$, about $8/255$:
+
+- $n=4$ inputs: the aligned change is $0.03\cdot0.1\cdot4=0.012$.
+- $n=64$ (this lesson's digits): $0.19$.
+- $n=784$ (a $28\times28$ picture): $2.35$.
+- $n=3072$ (a $32\times32$ colour picture): $9.22$.
+
+The aligned change grows **in proportion to $n$**. Random signs behave differently: the pluses and minuses of $\sum_i w_i s_i$ partly cancel, and the typical size of the change is $\varepsilon\lVert\mathbf{w}\rVert_2=\varepsilon\cdot0.1\sqrt n$, which grows only with $\sqrt n$. A simulation of 20,000 random sign patterns gives typical sizes of $0.006$, $0.024$, $0.084$ and $0.166$ for the four values of $n$. At 3,072 inputs the aligned change is about 55 times the random one, and 9.2 is a huge change of a score whose usual range is a few units.
+
+<KeyIdea>
+A tiny change in each of many inputs adds up. If every change is aimed (the sign of its weight) the total grows with the number of inputs $n$; if the changes are random the total grows only with $\sqrt n$. This is the linearity explanation of Goodfellow et al. (2015).
+</KeyIdea>
+
+That paper argues that this linear behaviour is the **primary cause** of the vulnerability of neural networks, and that ReLU networks, which are made of linear pieces, are “too linear to resist” an aimed change. It is an explanation supported by experiments, not a theorem about every deep network. What it gives us for sure is a recipe.
+
+## FGSM: one step along the sign of the input gradient
+
+The linear example had a special case where the best direction was $-\mathrm{sign}(\mathbf{w})$. A network is not linear, but near $\mathbf{x}$ it is almost linear, and the role of $\mathbf{w}$ is played by the **gradient of the loss with respect to the input**, $\mathbf{g}=\nabla_{\mathbf{x}}L(\boldsymbol{\theta},\mathbf{x},y)$. The **fast gradient sign method** (FGSM) is
+
+$$\mathbf{x}'=\mathrm{clip}\big(\mathbf{x}+\varepsilon\,\mathrm{sign}(\mathbf{g})\big),\qquad \mathbf{g}=\nabla_{\mathbf{x}}L(\boldsymbol{\theta},\mathbf{x},y).$$
+
+Four points about it:
+
+- **The gradient is with respect to the pixels, not the weights.** Training asks how the loss changes with $\boldsymbol{\theta}$ and steps downhill. The attack keeps $\boldsymbol{\theta}$ fixed, asks how the loss changes with $\mathbf{x}$ and steps **uphill** ($+$, not $-$). Backpropagation (P4.8) already computes it: it passes through the first layer and does not stop there. It is the same input gradient that P5.8 used for saliency maps, except that saliency took the absolute value of a class score, and FGSM keeps the sign of a loss.
+- **Why the sign.** To first order, $L(\mathbf{x}+\boldsymbol{\delta})\approx L(\mathbf{x})+\mathbf{g}\cdot\boldsymbol{\delta}$. With each $|\delta_i|\le\varepsilon$, the biggest value of $\mathbf{g}\cdot\boldsymbol{\delta}$ is $\varepsilon\lVert\mathbf{g}\rVert_1$, reached at $\boldsymbol{\delta}=\varepsilon\,\mathrm{sign}(\mathbf{g})$. This is the same $\varepsilon\lVert\mathbf{w}\rVert_1$ as above.
+- **Clip.** The result must stay a valid picture, so values are clipped into $0$ to $1$. A pixel that is already $0$ and whose gradient asks it to go lower cannot move. In the first test digit above 16 of the 64 pixels were already at the limit in the direction the attack wanted, so FGSM changed 48.
+- **Only the sign is used.** The gradient of a loss is tiny when the network is very sure and right (the softmax is saturated), so its size says little, but its direction still points uphill. For the first test digit the straight-line estimate $L+\varepsilon\lVert\mathbf{g}\rVert_1$ at $\varepsilon=0.1$ is $0.03$, and the real loss after the step is $3.2$. The linear picture finds the direction; it does not predict how far the loss goes.
+
+The loss here is the cross-entropy of the **true** label (P1.E3), so the attack is **untargeted**: it just wants to leave the true class. A **targeted** attack wants a chosen class $t$, and steps downhill on the loss of that class instead: $\mathbf{x}'=\mathrm{clip}(\mathbf{x}-\varepsilon\,\mathrm{sign}(\nabla_{\mathbf{x}}L(\boldsymbol{\theta},\mathbf{x},t)))$. On the digit network one such step towards the class 3 made 16.9% of the 242 correctly classified non-3 test digits read as 3 at $\varepsilon=0.1$, and 57.9% at $\varepsilon=0.2$. (Stepping **downhill** on the loss of the **true** class, the wrong sign, never flipped anything: 0% at both budgets.)
+
+## Try it: the epsilon slider
+
+Pick a digit, move $\varepsilon$ and watch the prediction. Then switch to random signs. The third picture is the first plus the second, clipped; the middle picture shows the change that was applied, with orange for a gradient-derived change. Everything is computed in your browser, by backpropagation to the pixels, on the 2,410 numbers of the P4.10 network.
+
+<Figure caption="The 64-32-10 digit network of P4.10 attacked in the browser. Choose a test digit (all are classified correctly at ε = 0) and a budget ε on the scale 0 to 1. Worst-case signs are the signs of the loss gradient with respect to the pixels (FGSM, orange); random signs are one fixed random pattern of the same size. Shown: the three pictures, the ten probabilities before and after, the score margin, and the smallest ε at which the prediction changes.">
+<AdversarialEpsilonFlip client:visible />
+</Figure>
+
+Things to try:
+
+- Start at $\varepsilon=0$ and raise it slowly for several digits. The smallest $\varepsilon$ that changes the prediction differs a lot between digits: for the test digits shown by the buttons it ranges from $0.025$ to $0.22$.
+- Press “Set ε to the flip” and compare the second and third pictures. Most of the change lies where the digit has ink or sits next to it.
+- Switch to random signs and slide $\varepsilon$ to $0.5$. Compare with the worst-case direction at the same size.
+- Watch the score margin. It is the true digit's score minus the best other score. The prediction changes exactly when it goes below 0.
+
+### How often does it work?
+
+The widget shows single digits. Here is the whole test set. Setup: the 264 test digits that the network classifies correctly, pixels in $0$ to $1$, every perturbed picture clipped; “random” is the average over 20 random sign patterns per digit.
+
+| Budget $\varepsilon$ | Prediction changed by FGSM | By random signs |
+|---|---|---|
+| 0.05 | 15.2% | 1.2% |
+| 0.10 | 45.1% | 2.4% |
+| 0.15 | 75.4% | 4.1% |
+| 0.20 | 94.7% | 7.0% |
+| 0.30 | 100% | 17.2% |
+
+The smallest FGSM budget on a grid of $0.005$ that changes the prediction has a median of $0.11$ (middle half of the digits: $0.07$ to $0.15$), and every one of the 264 digits flips by $\varepsilon=0.6$. Among the digits whose prediction changed at $\varepsilon=0.1$ (119 of them), the network gave the wrong class on average 82% probability. So the network is not just wrong, it is **confidently** wrong. Goodfellow et al. report the same kind of result for other models: for example, a shallow softmax classifier on MNIST at $\varepsilon=0.25$ had an error rate of 99.9% on FGSM examples, at an average confidence of 79.3%.
+
+These numbers belong to **this network, these test digits and these budgets**. A different network, data set or $\varepsilon$ gives different numbers. What carries over is the shape: aimed changes are far more effective than random changes of the same size.
+
+## Stronger attacks and other settings
+
+**Iterative attacks.** FGSM takes one big step and the loss surface is not a straight line, so a single step can overshoot or miss. Kurakin et al. (2016) repeated small steps (the “basic iterative method”). **Projected gradient descent (PGD)**, used by Madry et al. (ICLR 2018), does the same and adds two things: it starts from a random point inside the budget, and after every step it **projects** back into the budget (here: clip each pixel to within $\varepsilon$ of the original, and into $0$ to $1$):
+
+$$\mathbf{x}^{t+1}=\Pi\big(\mathbf{x}^{t}+\alpha\,\mathrm{sign}(\nabla_{\mathbf{x}}L(\boldsymbol{\theta},\mathbf{x}^{t},y))\big),\qquad \Pi=\text{projection into the }\varepsilon\text{-ball and }[0,1].$$
+
+Madry et al. describe it as a strong first-order attack: it uses only gradient information. On the digit network, 10 steps with $\alpha=2.5\varepsilon/10$ changed the prediction for 15.2%, 50.4%, 82.2% and 98.9% of the digits at $\varepsilon=0.05$, $0.10$, $0.15$ and $0.20$, against FGSM's 15.2%, 45.1%, 75.4% and 94.7%. It is stronger, not dramatically so on this small network, and it costs 10 gradients instead of one.
+
+**White-box and black-box.** A **white-box** attacker knows the model and its weights and can compute $\nabla_{\mathbf{x}}L$ directly, as above. A **black-box** attacker can only send inputs and read outputs. Black-box attacks work because of **transfer**: examples made on one model often fool another. Szegedy et al. and Goodfellow et al. reported this across models trained on different data, and Papernot et al. (2017) turned it into an attack on a remotely hosted classifier: they trained a local substitute model on labels returned by the target, made adversarial examples on the substitute, and sent them to the target. Transfer is partial, not guaranteed: see the CIFAR-10 measurement below for numbers from this lesson.
+
+## Defences
+
+**Adversarial training.** If an attacker will move each training image to the worst point inside its ball, train on that point. Madry et al. write the goal as a min-max problem:
+
+$$\min_{\boldsymbol{\theta}}\ \mathbb{E}_{(\mathbf{x},y)}\Big[\max_{\lVert\boldsymbol{\delta}\rVert_\infty\le\varepsilon}L(\boldsymbol{\theta},\mathbf{x}+\boldsymbol{\delta},y)\Big]$$
+
+The inner maximum is found with PGD, then the weights take an ordinary gradient step on those worst-case images. Costs:
+
+- **Computation.** Each training step needs the attack first. With a $k$-step PGD that is $k$ extra forward-and-backward passes per batch before the training step, so about $k+1$ times the work of normal training (before any savings).
+- **Clean accuracy and capacity.** Madry et al. trained a ResNet made 10 times wider on CIFAR-10 with $\varepsilon=8$ (pixels from 0 to 255), using 7-step PGD. It reached 87.3% on clean test images and 45.8% on test images attacked by 20-step PGD (white-box, $\varepsilon=8$). The same wide network trained normally reaches 95.2% on clean images (the paper's figure). They found that robust training needs more capacity than normal training, and called the robustness achieved “still far from satisfactory”.
+- **The ball is fixed.** The model is trained against one kind of attack and one $\varepsilon$. Robustness to other norms or larger budgets is not promised.
+
+Goodfellow et al. had already trained on FGSM examples: a maxout network on MNIST at $\varepsilon=0.25$ went from an 89.4% to a 17.9% error rate on FGSM examples. Madry et al. later reported that training on FGSM examples alone overfits to that single-step attack (they call it label leaking) and does not give robustness against stronger attacks at large $\varepsilon$.
+
+**Gradient masking.** A tempting shortcut is a defence that makes the gradient useless, so that gradient attacks fail: a step that is not differentiable, random choices at test time, or a very deep chain of operations. The defence then looks strong against the attacks that were tried and is not. Athalye, Carlini and Wagner (ICML 2018) named this **obfuscated gradients**, in three kinds: **shattered** gradients (missing or wrong), **stochastic** gradients (random at test time) and **vanishing or exploding** gradients. Of 9 non-certified white-box defences accepted at ICLR 2018, they found that **7 relied on obfuscated gradients**, and their new attacks circumvented 6 of them completely and 1 partially. The adversarial training of Madry et al. was not one of the seven.
+
+Their warning signs of masked gradients, in the paper, include: single-step attacks doing better than iterative ones, black-box attacks doing better than white-box ones, and attacks that cannot reach 100% success even when the budget is unlimited. The lesson: **a defence is only as good as the strongest attack it has faced**, and “our attack failed” is not evidence of robustness. Test with attacks designed for your defence (adaptive attacks), at several budgets.
+
+**Certified defences.** Another line of work proves that no change within a given budget can change the answer for a given input. Randomized smoothing (Cohen, Rosenfeld and Kolter, ICML 2019) gives such a guarantee for $L_2$ changes of a smoothed classifier. It is named here and not taught: the guarantee is narrower and the accuracy cost is real.
+
+## Robustness is more than defending against an attacker
+
+Most failures in practice come from **ordinary** changes, not from a person with a gradient. Hendrycks and Dietterich (ICLR 2019) built **ImageNet-C**: 15 types of algorithmically generated corruption (noise, blur, weather and digital effects), each at 5 severity levels, applied to ImageNet validation images. They report negligible changes in **relative** corruption robustness (how much worse a classifier is on corrupted images than on clean ones) from AlexNet classifiers to ResNet classifiers. Robustness to an attacker and robustness to such corruptions are different properties, and fixing one does not fix the other.
+
+The same worry appears when the world changes between training and use: a new camera, a new hospital, a different season. A pretrained model also inherits the gaps and biases of its training data (P5.10), so evaluate it on pictures like your own and split the results by the groups that matter. Monitoring for such changes after deployment is P12.5.
+
+**The physical world.** Changes need not be made pixel by pixel. Kurakin et al. (2016) printed adversarial pictures, photographed them with a phone camera and found that a large fraction were still classified wrongly by an ImageNet Inception model. Eykholt et al. (CVPR 2018) put black and white stickers and printed posters on a real stop sign and reported high targeted-misclassification rates against the road-sign classifiers they had built, in stationary tests and in video frames taken from a moving car; the rates depended on the kind of perturbation. These are results for specific classifiers in specific set-ups, and not a statement about every deployed vehicle.
+
+**Responsibility.** Adversarial examples matter most where a wrong answer costs something: driving, medical imaging, security checks. The right use of this knowledge is to **test your own models** before someone else does, and to say in a report what the model was tested against. Everything in this lesson is aimed at small models trained here, and the notebook below attacks a network that you train yourself. Do not run attacks against systems you do not own or have permission to test.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Think of the loss as a landscape over the 64 pixel values. A correct, confident picture sits in a flat valley far from the wrong classes. Walking in a random direction is like walking across the valley floor: nothing changes. The gradient points straight up the nearest slope. With 64 (or 3,072) directions to choose from, a small step in each, all aimed uphill, adds up to a big climb. Random steps cancel each other out.
+
+The network was never asked to be right on these odd pictures, because they almost never occur in natural data. It is trained on pictures people took or drew, and an aimed pattern is not one of them.
+
+</Tab>
+<Tab name="Math">
+
+**FGSM from the first-order change.** For a small change $\boldsymbol{\delta}$,
+$$L(\mathbf{x}+\boldsymbol{\delta})\approx L(\mathbf{x})+\mathbf{g}^\top\boldsymbol{\delta},\qquad \mathbf{g}=\nabla_{\mathbf{x}}L.$$
+Over $\lVert\boldsymbol{\delta}\rVert_\infty\le\varepsilon$: $\mathbf{g}^\top\boldsymbol{\delta}=\sum_i g_i\delta_i\le\sum_i|g_i|\varepsilon=\varepsilon\lVert\mathbf{g}\rVert_1$, with equality at $\delta_i=\varepsilon\,\mathrm{sign}(g_i)$. For an $L_2$ budget the best direction is the gradient itself, scaled to length $\varepsilon$, with first-order gain $\varepsilon\lVert\mathbf{g}\rVert_2$.
+
+**Linear score.** For $z=\mathbf{w}^\top\mathbf{x}+b$: $\Delta z=\mathbf{w}^\top\boldsymbol{\delta}\le\varepsilon\lVert\mathbf{w}\rVert_1$. If $|w_i|=m$ for all $n$ inputs, $\lVert\mathbf{w}\rVert_1=mn$. For random signs $s_i=\pm1$, $\Delta z=\varepsilon\sum w_is_i$ has mean 0 and standard deviation $\varepsilon\lVert\mathbf{w}\rVert_2=\varepsilon m\sqrt n$.
+
+**Adversarial training (Madry et al.).**
+$$\min_{\boldsymbol{\theta}}\ \mathbb{E}\Big[\max_{\lVert\boldsymbol{\delta}\rVert_\infty\le\varepsilon}L(\boldsymbol{\theta},\mathbf{x}+\boldsymbol{\delta},y)\Big],\qquad \mathbf{x}^{t+1}=\Pi\big(\mathbf{x}^t+\alpha\,\mathrm{sign}(\nabla_{\mathbf{x}}L)\big).$$
+
+</Tab>
+<Tab name="Code">
+
+On a batch of images in PyTorch (shape $(N,C,H,W)$, floats in $0$ to $1$), the input gradient is one call:
+
+```python
+def input_grad(model, x, y):
+    x = x.clone().requires_grad_(True)       # ask for the gradient of the pixels
+    loss = F.cross_entropy(model(x), y)
+    return torch.autograd.grad(loss, x)[0]   # same shape as x
+
+def fgsm(model, x, y, eps):
+    return (x + eps * input_grad(model, x, y).sign()).clamp(0, 1).detach()
+
+def pgd(model, x, y, eps, steps=10):
+    alpha = 2.5 * eps / steps
+    z = (x + torch.empty_like(x).uniform_(-eps, eps)).clamp(0, 1)
+    for _ in range(steps):
+        z = z + alpha * input_grad(model, z, y).sign()
+        z = torch.min(torch.max(z, x - eps), x + eps).clamp(0, 1)
+    return z.detach()
+```
+
+Set the model to `eval()` first, so BatchNorm uses its stored statistics (P4.19) and the attack does not change them. The notebook below runs these on the CIFAR-10 CNN of P5.7.
+
+```text
+eps (of 255)   random signs   FGSM
+      1            0.8819   0.4640
+      2            0.8798   0.2062
+      4            0.8626   0.0605
+      8            0.7672   0.0289
+PGD 1 step:   0.0209
+PGD 10 steps: 0.0000
+PGD 20 steps: 0.0000
+```
+
+These are test accuracies (clean: 0.8822) of the P5.7 CNN trained normally, in the notebook run described below.
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The cells below share one namespace, like cells in a notebook. The first trains the P4.10 network again (the same seeds and the same plain SGD, so the weights are the ones in the widget) and computes the gradient with respect to the pixels, checked against a finite difference. The second attacks the first test digit and then the whole test set; its table is the one above. The third is PGD.
+
+<AdversarialDigitsRunner client:visible title="Step 1: train the network, get the input gradient" code={`import numpy as np
+lines = open("digits-8x8.txt").read().split()
+y = np.array([int(l[0]) for l in lines])
+X = np.array([[int(c, 17) for c in l[1:]] for l in lines]) / 16.0   # (1797, 64), floats 0 to 1
+
+idx = np.random.default_rng(0).permutation(len(y))
+tr, te = idx[:1257], idx[1527:]                  # 1,257 training and 270 test digits
+
+def softmax(Z):
+    E = np.exp(Z - Z.max(axis=-1, keepdims=True))
+    return E / E.sum(axis=-1, keepdims=True)
+
+def forward(x, p):                               # logits; x is (64,) or (N, 64)
+    W1, b1, W2, b2 = p
+    return np.maximum(x @ W1.T + b1, 0) @ W2.T + b2
+
+# the network of P4.10: 64-32-10, ReLU, plain mini-batch SGD, 30 epochs
+rng = np.random.default_rng(0)
+p = [rng.normal(0, np.sqrt(2 / 64), (32, 64)), np.zeros(32),
+     rng.normal(0, np.sqrt(2 / 32), (10, 32)), np.zeros(10)]
+rng2 = np.random.default_rng(1)
+for epoch in range(30):
+    order = rng2.permutation(len(tr))
+    for s in range(0, len(tr), 32):
+        b = tr[order[s:s + 32]]
+        W1, b1, W2, b2 = p
+        z1 = X[b] @ W1.T + b1
+        h = np.maximum(z1, 0)
+        g2 = softmax(h @ W2.T + b2)
+        g2[np.arange(len(b)), y[b]] -= 1
+        g2 /= len(b)
+        g1 = (z1 > 0) * (g2 @ W2)
+        p = [W1 - 0.5 * g1.T @ X[b], b1 - 0.5 * g1.sum(0), W2 - 0.5 * g2.T @ h, b2 - 0.5 * g2.sum(0)]
+p = [np.round(a, 4) for a in p]                  # 4 decimals, like the widget above
+
+pred = forward(X[te], p).argmax(axis=1)
+print("test accuracy:", (pred == y[te]).sum(), "of", len(te))
+
+def input_grad(x, label, p):
+    """dLoss/dx for one image: backpropagation, all the way to the pixels."""
+    W1, b1, W2, b2 = p
+    z1 = W1 @ x + b1
+    g2 = softmax(W2 @ np.maximum(z1, 0) + b2)
+    g2[label] -= 1                               # dLoss/dlogits
+    return W1.T @ ((z1 > 0) * (W2.T @ g2))       # dLoss/dx, shape (64,)
+
+def loss(x, label, p):
+    return -np.log(softmax(forward(x, p))[label])
+
+x, label = X[te[0]], y[te[0]]
+g = input_grad(x, label, p)
+e = np.zeros(64); e[27] = 1e-5
+fd = (loss(x + e, label, p) - loss(x - e, label, p)) / 2e-5
+print("pixel 27: backprop %.5f  finite difference %.5f" % (g[27], fd))`} expected={`test accuracy: 264 of 270
+pixel 27: backprop 0.00769  finite difference 0.00769`} />
+
+The two numbers agree: backpropagation passes through the whole network down to the pixels. The next cell turns that gradient into FGSM.
+
+<AdversarialDigitsRunner client:visible title="Step 2: FGSM and random signs" code={`def fgsm(x, label, eps):
+    return np.clip(x + eps * np.sign(input_grad(x, label, p)), 0, 1)
+
+def top(x):
+    pr = softmax(forward(x, p)); k = pr.argmax()
+    return "%d (%.1f%%)" % (k, 100 * pr[k])
+
+x, label = X[te[0]], y[te[0]]                    # the first "2" of the test set
+print("true digit:", label)
+print("clean:      ", top(x))
+for eps in (0.05, 0.10, 0.20):
+    xa = fgsm(x, label, eps)
+    print("FGSM %.2f:   " % eps, top(xa), " pixels changed:", int((xa != x).sum()))
+
+# all test digits the network gets right: how often does the prediction change?
+ok = [i for i in te if forward(X[i], p).argmax() == y[i]]
+noise = np.random.default_rng(123)
+print("eps   FGSM   random signs")
+for eps in (0.05, 0.10, 0.15, 0.20, 0.30):
+    flip = np.mean([forward(fgsm(X[i], y[i], eps), p).argmax() != y[i] for i in ok])
+    signs = noise.choice([-1.0, 1.0], (len(ok), 20, 64))      # 20 random sign patterns per digit
+    rand = np.clip(X[ok][:, None, :] + eps * signs, 0, 1)
+    rflip = (forward(rand, p).argmax(axis=-1) != y[ok][:, None]).mean()
+    print("%.2f  %5.1f%%  %5.1f%%" % (eps, 100 * flip, 100 * rflip))`} expected={`true digit: 2
+clean:       2 (99.7%)
+FGSM 0.05:    2 (81.0%)  pixels changed: 48
+FGSM 0.10:    3 (95.9%)  pixels changed: 48
+FGSM 0.20:    3 (100.0%)  pixels changed: 48
+eps   FGSM   random signs
+0.05   15.2%    1.2%
+0.10   45.1%    2.4%
+0.15   75.4%    4.1%
+0.20   94.7%    7.0%
+0.30  100.0%   17.2%`} />
+
+The first lines are the hook of this lesson: 99.7% for the true digit 2 before, and a confident 3 after $\varepsilon=0.10$. The columns of the table are the table above. The cell clips to $0$ to $1$, which is why 48 pixels and not 64 changed.
+
+<AdversarialDigitsRunner client:visible title="Step 3: PGD" code={`def pgd(x, label, eps, steps=10, rng=None):
+    """Repeat small FGSM steps; after each step project back into the eps-ball and the range 0 to 1."""
+    alpha = 2.5 * eps / steps
+    z = np.clip(x + rng.uniform(-eps, eps, 64), 0, 1)        # random start inside the ball
+    for _ in range(steps):
+        z = z + alpha * np.sign(input_grad(z, label, p))
+        z = np.clip(np.clip(z, x - eps, x + eps), 0, 1)
+    return z
+
+start = np.random.default_rng(7)
+print("eps   FGSM   PGD (10 steps)")
+for eps in (0.05, 0.10, 0.15, 0.20):
+    f = np.mean([forward(fgsm(X[i], y[i], eps), p).argmax() != y[i] for i in ok])
+    q = np.mean([forward(pgd(X[i], y[i], eps, rng=start), p).argmax() != y[i] for i in ok])
+    print("%.2f  %5.1f%%  %5.1f%%" % (eps, 100 * f, 100 * q))`} expected={`eps   FGSM   PGD (10 steps)
+0.05   15.2%   15.2%
+0.10   45.1%   50.4%
+0.15   75.4%   82.2%
+0.20   94.7%   98.9%`} />
+
+PGD is FGSM repeated with a projection. **Challenge.** In Step 2, change `+ eps * np.sign(...)` in `fgsm` to a minus sign and rerun the table. What fraction changes, and why? (The loss then goes **down**, away from the wrong classes: 0% of the predictions change at $\varepsilon=0.1$ and at $0.2$.)
+
+## Colab notebook
+
+The notebook [P5.17-adversarial-examples-fgsm-pgd.ipynb](https://colab.research.google.com/github/dpaul06/Learnable/blob/main/notebooks/P5.17-adversarial-examples-fgsm-pgd.ipynb) ([source on GitHub](https://github.com/dpaul06/Learnable/blob/main/notebooks/P5.17-adversarial-examples-fgsm-pgd.ipynb)) trains the small CNN of P5.7 on CIFAR-10 (about 170 MB of data, about 13 minutes on the laptop GPU of this lesson, PyTorch 2.9.1; use a GPU runtime), and then runs random signs, FGSM and PGD on the 10,000 test images, and a transfer test between two networks with different seeds. No paid service is needed. The numbers below are from one run with seed 0 (and seed 1 for the second network) and will differ a little on your machine.
+
+Results of that run, on the 10,000 test images, with the budget in grey levels of 255 (pixels in $0$ to $1$ in the code): the clean accuracy is 88.2%. Random signs of $8/255$ lower it to 76.7%. FGSM at $1/255$, one grey level, already lowers it to 46.4%, and at $2$, $4$ and $8$ to 20.6%, 6.0% and 2.9%. PGD at $8/255$ gives 2.1% after one step and 0.0% after 10 or 20 steps. This network was **not** trained against attacks. For comparison, Madry et al. report 45.8% under 20-step PGD at $\varepsilon=8$ for a larger network trained against PGD (different network and training, so not a like-for-like comparison).
+
+**Transfer.** A second copy of the network, trained with seed 1 (clean accuracy 88.2%), was attacked with white-box FGSM and 10-step PGD at $8/255$, and the resulting images were given to the first network. The first network's accuracy was 20.5% under FGSM images and 3.2% under PGD images made on the second network, against 2.9% and 0.0% for attacks made on itself. So transfer was strong here but weaker than a direct attack. This is one pair of networks of the same design and data, not a general rate.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that an attacker needs the model's weights, so a model whose weights are kept secret is safe. A black-box attacker can train a substitute model and rely on transfer (Szegedy et al. 2014; Papernot et al. 2017), and examples made on one network often, though not always, fool another. Secrecy of the weights is not a defence; it only removes the easiest attack.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A photograph is stored as 8-bit integers from 0 to 255. An attack is allowed an $L_\\infty$ budget of 8 on this scale. What does that allow?',
+    options: ['Each pixel may change by up to 8 grey levels, which is $8/255\\approx0.031$ on the 0 to 1 scale, because $L_\\infty$ limits the largest change', 'The sum of all pixel changes may reach 8 grey levels, about $0.031$ in total on the 0 to 1 scale, because $L_\\infty$ limits the total size of the change over the whole picture', 'At most 8 pixels may change, each by any amount, because $L_\\infty$ counts how many different pixels the attack is allowed to touch', 'Each pixel may change by up to 8 percent of its own value, because $L_\\infty$ measures the change relative to each pixel in the picture'],
+    answer: 0,
+    explain: 'The $L_\\infty$ norm is the largest absolute entry, so the budget limits every pixel separately, by the same amount. Dividing by 255 puts it on the 0 to 1 scale. Limiting the total is a different norm ($L_1$), counting pixels is $L_0$, and a relative change is not what any of these norms measures.'
+  },
+  {
+    q: 'In FGSM, with respect to what is the gradient of the loss taken?',
+    options: ['The input pixels, because the attack keeps the weights fixed and asks how the loss changes when the picture changes', 'The weights of the first layer, because those are the numbers that touch the picture directly and carry its change forward', 'The softmax probabilities, because the attack wants to push the output of the network towards another class', 'The learning rate, because the attack needs to know how big a step to take at each of the iterations'],
+    answer: 0,
+    explain: 'FGSM changes the picture, not the network, so the gradient is with respect to the pixels. Backpropagation computes it by continuing past the first layer. The weights are held fixed; the probabilities are an intermediate value, not the variable of the gradient; and the learning rate is not something the loss depends on.'
+  },
+  {
+    q: 'A linear model has 3,072 inputs, each with a weight of size about 0.1. Random changes of $\\pm0.03$ rarely move its score much, yet the sign of the weights moves it a lot. Why?',
+    options: ['Aimed changes add up to $\\varepsilon\\lVert\\mathbf{w}\\rVert_1$, which grows with $n$, while random signs cancel and grow only with $\\sqrt n$', 'Random changes are clipped away by the range 0 to 1, because most of the pixels of a picture sit right at the edge of that range and so cannot move', 'The weights are always larger on the pixels that random noise misses, because noise tends to land on the unimportant inputs of the model instead', 'Aimed changes are larger than the budget, because the sign of a weight is 1 or $-1$ and so doubles the size of each step that is taken in total'],
+    answer: 0,
+    explain: 'With every input pushed the helpful way each contributes its full $|w_i|\\varepsilon$, so the total is proportional to $n$; random signs cancel to a typical size proportional to $\\sqrt n$. Clipping affects some pixels but cannot explain the gap, noise has no preference for unimportant inputs, and a sign never makes a change larger than $\\varepsilon$.'
+  },
+  {
+    q: 'A new defence stops every gradient attack that its authors tried, but an attack that uses a substitute model, with no gradient from the defended model, gets through. What is the most likely conclusion?',
+    options: ['The defence may be hiding its gradient (gradient masking), so its robustness is not shown, because a gradient-free attack succeeded where gradient attacks failed', 'The defence is robust, because every gradient attack failed and the substitute model is only a weaker, less accurate copy of the defended model that it attacks', 'The substitute model must be broken, because a correct attack can only ever use the gradient of the model that is being defended against that attack', 'The defence is robust against white-box attackers and weak only against black-box ones, because the two kinds of attacker are separate groups of defenders in practice'],
+    answer: 0,
+    explain: 'Athalye et al. list black-box attacks beating white-box ones among the signs of obfuscated gradients: the gradient had been made useless, but the model was not made robust. The other readings take the failed attacks as proof, call the successful attack wrong, or treat white-box and black-box as separate groups of defenders, when they describe what the attacker knows.'
+  },
+]} />
+
+## Exercises
+
+1. FGSM by hand. A linear model has $\mathbf{w}=(1,-2,2)$, $b=-0.5$, input $\mathbf{x}=(0.5,0.2,0.4)$, true class 1 (a high score means class 1). What is the score $z$, and what is it after the FGSM step with $\varepsilon=0.1$ (no clipping needed)? <Answer>$z=0.5-0.4+0.8-0.5=0.4$. The step lowers the score the most: $\mathbf{x}'=\mathbf{x}-0.1\,\mathrm{sign}(\mathbf{w})=(0.4,\,0.3,\,0.3)$ and $z'=0.4-0.6+0.6-0.5=-0.1$. The change is $-0.5=-\varepsilon\lVert\mathbf{w}\rVert_1=-0.1\cdot5$, and the score is now negative, so the class has flipped.</Answer>
+2. Dimension. All 784 weights of a model have size $0.1$ and $\varepsilon=0.03$. What is the largest score change an aimed change can cause, and the typical size of the change from random signs? <Answer>Aimed: $0.03\cdot0.1\cdot784=2.352$. Random: $0.03\cdot0.1\cdot\sqrt{784}=0.084$, so aimed is $\sqrt{784}=28$ times as large.</Answer>
+3. Pixel scales. (a) What is $\varepsilon=8/255$ on the scale 0 to 1? (b) A digit picture has ink levels 0 to 16, divided by 16. How many ink levels is $\varepsilon=0.1$, and how many of 255 grey levels would it be on an 8-bit picture? <Answer>(a) $8/255=0.0314$. (b) $0.1\cdot16=1.6$ ink levels, and $0.1\cdot255=25.5$ of 255. The same number $0.1$ is a much bigger change in photographic terms than the budget $8/255$ used for photographs.</Answer>
+4. Cost. Adversarial training uses a 10-step PGD attack for every batch. About how many forward-and-backward passes does one batch need, compared with normal training? <Answer>10 passes to build the attack plus 1 for the weight update, so about 11 times as many (before any savings, such as skipping the weight gradients in the attack steps).</Answer>
+5. Evaluation. A paper reports that its defended model resists every attack, including PGD, at $\varepsilon=0.03$. Name two checks you would run before believing it. <Answer>Examples: attack with a method designed for this defence (an adaptive attack) instead of the standard one; raise $\varepsilon$ and check that accuracy falls towards 0 (if it does not, the attack is failing and not the model resisting); compare a gradient-free or transfer attack with the gradient attacks (a better black-box result is a sign of masked gradients).</Answer>
