@@ -1,23 +1,11 @@
-<script lang="ts">
-  // Editable Python cell for P4.10. Like CodeRunner, nothing downloads until "Run" (Python and NumPy, about 9 MB, plus a 118 KB data file).
-  // Unlike CodeRunner, all cells of this lesson share one namespace, like cells in a notebook: later cells use the functions
-  // defined by earlier ones. The data file is copied into Pyodide's file system as digits-8x8.txt first.
-  // Each cell can show its output in advance (computed on the machine used for the lesson).
+<script module lang="ts">
+  // Module level, so every cell on the page shares ONE namespace and one data download.
+  // (In the instance script each cell got its own namespace, and a later cell could not see what an earlier one defined.)
   import { getPyodide } from '../../lib/pyodide';
-
-  let { code, title = 'Try it: Python', expected = '' }: { code: string; title?: string; expected?: string } = $props();
 
   const BASE: string = (import.meta as any).env?.BASE_URL ?? '/';
   const DATA_URL = `${BASE.replace(/\/?$/, '/')}data/digits-8x8.txt`;
 
-  const initial = code.replace(/^\n+|\s+$/g, '');
-  let source = $state(initial);
-  let output = $state('');
-  let status = $state<'idle' | 'loading' | 'running' | 'done' | 'error'>('idle');
-  let everLoaded = $state(false);
-  const rows = $derived(Math.min(30, Math.max(4, source.split('\n').length + 1)));
-
-  // One namespace for every cell on the page.
   let shared: Promise<any> | null = null;
   let dataPromise: Promise<string> | null = null;
   function loadData() {
@@ -36,6 +24,23 @@
     })().catch((e) => { shared = null; throw e; });
     return shared;
   }
+
+</script>
+
+<script lang="ts">
+  // Editable Python cell for P4.10. Like CodeRunner, nothing downloads until "Run" (Python and NumPy, about 9 MB, plus a 118 KB data file).
+  // Unlike CodeRunner, all cells of this lesson share one namespace, like cells in a notebook: later cells use the functions
+  // defined by earlier ones. The data file is copied into Pyodide's file system as digits-8x8.txt first.
+  // Each cell can show its output in advance (computed on the machine used for the lesson).
+
+  let { code, title = 'Try it: Python', expected = '' }: { code: string; title?: string; expected?: string } = $props();
+
+  const initial = code.replace(/^\n+|\s+$/g, '');
+  let source = $state(initial);
+  let output = $state('');
+  let status = $state<'idle' | 'loading' | 'running' | 'done' | 'error'>('idle');
+  let everLoaded = $state(false);
+  const rows = $derived(Math.min(30, Math.max(4, source.split('\n').length + 1)));
 
   async function run() {
     output = '';

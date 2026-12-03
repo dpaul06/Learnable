@@ -181,3 +181,18 @@ test('P4.10: the data file is served, 1,797 lines of a digit and 64 pixel charac
   expect(lines.length).toBe(1797);
   expect(lines.every((l) => /^[0-9][0-9a-g]{64}$/.test(l))).toBe(true);
 });
+
+test('P4.10: the cells share one namespace, so Step 2 sees what Step 1 defined', async ({ page }) => {
+  // Regression: the namespace used to live in each cell's instance script, so a later cell raised NameError.
+  test.setTimeout(180_000);
+  await page.goto(URL);
+  const cells = page.getByTestId('mlp-runner');
+  await ready(cells.nth(0));
+  await cells.nth(0).getByRole('button', { name: /Run/ }).click();
+  await expect(cells.nth(0).locator('.runner-out')).toContainText('images: (1797, 64)', { timeout: 120_000 });
+  await ready(cells.nth(1));
+  await cells.nth(1).getByRole('button', { name: /Run/ }).click();
+  const out1 = cells.nth(1).locator('.runner-out');
+  await expect(out1).toContainText('W1 (32, 64) W2 (10, 32)', { timeout: 60_000 });
+  await expect(out1).not.toContainText('NameError');
+});
