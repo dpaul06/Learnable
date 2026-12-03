@@ -116,11 +116,7 @@
   {:else}
     <p class="widget-hint bad" data-testid="tc-error">With these settings the output would have size {size}. Lower the padding p, or raise the kernel k, the stride s or the input size.</p>
   {/if}
-  <ul class="legend">
-    <li><span class="sw blksw"></span> block written by the picked input cell</li>
-    <li><span class="sw cutsw"></span> cut off by padding</li>
-    {#if oEff > 0}<li><span class="sw extrasw"></span> beyond the last block (output padding; nothing is written there)</li>{/if}
-  </ul>
+  <p class="widget-hint">Dashed block: written by the picked input. Grey: cut off by padding.{oEff > 0 ? ' Dotted: beyond the last block.' : ''}</p>
 </div>
 
 <style>

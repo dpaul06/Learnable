@@ -197,13 +197,9 @@
     </p>
   {/if}
   {#if stage === 8}
-    <ul class="legend">
-      <li><span class="sw tpsw"></span> found (true positive)</li>
-      <li><span class="sw fpsw"></span> wrongly marked (false positive)</li>
-      <li><span class="sw fnsw">✕</span> missed (false negative, red outline)</li>
-    </ul>
+    <p class="widget-hint">Blue: found. Pink: wrongly marked. Red outline with a cross: missed.</p>
   {/if}
-  <p class="widget-hint">Idealised picture: a skip hands the decoder the exact share of object pixels in each cell at its resolution, and up-sampling is bilinear. A trained network is not this perfect, but the information it can use is limited in the same way. The mask was drawn by code.</p>
+  <p class="widget-hint">Idealised: a skip hands over the exact share of object pixels per cell; up-sampling is bilinear.</p>
 </div>
 
 <style>
