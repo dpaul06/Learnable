@@ -59,7 +59,7 @@
 
   <div class="eps">
     <label for="aef-eps"><span>Budget ε (pixel scale 0 to 1)</span><output for="aef-eps" data-testid="aef-eps-out">{eps.toFixed(2)}</output></label>
-    <input id="aef-eps" type="range" min="0" max="0.5" step="0.01" bind:value={eps} aria-valuetext={`${eps.toFixed(2)}, about ${(eps * 16).toFixed(1)} of 16 ink levels`} data-testid="aef-eps" />
+    <input id="aef-eps" type="range" min="0" max="0.6" step="0.01" bind:value={eps} aria-valuetext={`${eps.toFixed(2)}, about ${(eps * 16).toFixed(1)} of 16 ink levels`} data-testid="aef-eps" />
     <div class="eps-note">ε = {eps.toFixed(2)} moves each pixel by at most {(eps * 16).toFixed(1)} of the 16 ink levels ({(eps * 255).toFixed(0)} of 255 if the picture were 8-bit).</div>
   </div>
 
@@ -77,7 +77,7 @@
       <svg viewBox={`0 0 ${8 * cell} ${8 * cell}`} class="grid" role="img" aria-label={`Change applied to each pixel: ${changed} of 64 pixels changed`} data-testid="aef-delta">
         {#each idx as r (r)}{#each idx as c (c)}
           {@const d = delta[r * 8 + c]}
-          <rect x={c * cell} y={r * cell} width={cell} height={cell} class="px dpx"
+          <rect x={c * cell} y={r * cell} width={cell} height={cell} class="px dpx" class:rnd={mode === 'random'}
             style={`--a:${Math.abs(d) < 1e-9 ? 0 : 0.2 + 0.8 * (Math.abs(d) / maxD)}`} class:neg={d < 0} />
           {#if Math.abs(d) > 1e-9}<text x={c * cell + cell / 2} y={r * cell + cell / 2 + 4} class="sg">{d > 0 ? '+' : '−'}</text>{/if}
         {/each}{/each}
@@ -103,7 +103,7 @@
   <p class="readout2" data-testid="aef-flip">
     {#if eps === 0}ε = 0 is the original picture.{/if}
     {#if flipAt !== null}With these signs the prediction first changes at <b>ε = {flipAt.toFixed(3).replace(/0$/, '')}</b> (checked on a grid of 0.005).{:else}With these signs the prediction does not change for any ε up to 0.6.{/if}
-    {#if flipAt !== null}<button type="button" class="btn btn-small" data-testid="aef-jump" onclick={() => (eps = Math.min(0.5, flipAt))}>Set ε to the flip</button>{/if}
+    {#if flipAt !== null}<button type="button" class="btn btn-small" data-testid="aef-jump" onclick={() => (eps = Math.min(0.6, flipAt))}>Set ε to the flip</button>{/if}
   </p>
   <p class="readout2" data-testid="aef-margin">
     Score margin (the true digit's score minus the best other digit's score, before the softmax): {fmt2(m0)} before, {fmt2(m1)} after. A margin below 0 means the prediction is wrong.
@@ -124,8 +124,8 @@
   <ul class="legend">
     <li><span class="sw s0"></span> before (outline)</li>
     <li><span class="sw s1"></span> after (solid)</li>
-    <li><span class="sw so">+</span> pixel made darker (ink added)</li>
-    <li><span class="sw sp">−</span> pixel made lighter</li>
+    <li><span class="sw so" class:gr={mode === 'random'}>+</span> pixel made darker (ink added)</li>
+    <li><span class="sw sp" class:gr={mode === 'random'}>−</span> pixel made lighter</li>
     <li>◀ predicted class after</li>
   </ul>
   <p class="widget-hint">The network is the 64-32-10 network of P4.10. Perturbed pixels are clipped to 0 to 1, so a pixel already at the limit cannot move and the third picture can change by less than ε.</p>
@@ -148,6 +148,8 @@
   .op { align-self: center; font-size: 1.2rem; color: var(--text-muted); padding-bottom: 1.5rem; }
   .px { fill: color-mix(in srgb, var(--text) calc(var(--a) * 100%), var(--bg-elev)); }
   .dpx { fill: color-mix(in srgb, var(--c-grad) calc(var(--a) * 100%), var(--bg-elev)); }
+  .dpx.rnd { fill: color-mix(in srgb, var(--text-muted) calc(var(--a) * 100%), var(--bg-elev)); }
+  .dpx.rnd.neg { fill: color-mix(in srgb, var(--text-muted) calc(var(--a) * 45%), var(--bg-elev)); }
   .dpx.neg { fill: color-mix(in srgb, var(--c-grad) calc(var(--a) * 45%), var(--bg-elev)); }
   .sg { font-size: 11px; font-weight: 800; text-anchor: middle; fill: var(--text); paint-order: stroke; stroke: var(--bg); stroke-width: 2.5px; stroke-linejoin: round; pointer-events: none; }
   .readout { margin: 0.3rem 0; font-size: 0.95rem; }
@@ -170,5 +172,7 @@
   .s0 { border: 1.5px solid var(--c-value); }
   .s1 { background: var(--c-value); }
   .so { background: var(--c-grad); }
+  .so.gr { background: var(--text-muted); }
+  .sp.gr { background: color-mix(in srgb, var(--text-muted) 45%, var(--bg-elev)); }
   .sp { background: color-mix(in srgb, var(--c-grad) 45%, var(--bg-elev)); }
 </style>
