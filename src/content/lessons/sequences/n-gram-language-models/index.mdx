@@ -1,0 +1,427 @@
+---
+id: P6.2
+title: N-gram language models
+description: The simplest model of language, built by counting. The language-model task and the chain rule, the Markov assumption, bigram and trigram counts with begin and end tokens, why a zero count breaks perplexity, add-one and add-k smoothing, interpolation and backoff, perplexity on held-out text, sampling, and why counting runs out of data. A widget generates text from the model and shows the next-token bars; a second one measures perplexity.
+minutes: 40
+difficulty: 2
+prerequisites: [P6.1, P1.D5, P1.E5]
+whyItMatters:
+  summary: "A language model gives a probability to the next token, and an n-gram model gets it by counting. Every later sequence model keeps this task and this score, and replaces the table of counts with something that can share what it learns."
+  uses:
+    - text: "A recurrent network predicts the same next-token probabilities, but from a hidden state instead of a table of counts."
+      lesson: P6.5
+    - text: "A character-level model samples one symbol at a time, the generation loop of this lesson with a network inside."
+      lesson: P6.10
+    - text: "Large language models do next-token prediction at scale, and held-out perplexity, the score used here, is still a standard way to follow their training."
+      lesson: P10.A1
+objectives:
+  - Estimate bigram and trigram probabilities by counting, with `<bos>` and `<eos>`, score a sentence with sums of logs, and generate text by sampling
+  - Compute perplexity on held-out text, and say why a zero count makes it infinite
+  - Apply add-$k$ smoothing and interpolation, and say what add-one does to frequent words when the vocabulary is large and why more context needs more data
+summary:
+  - "A **language model** gives the next token a probability given the tokens before it, and the chain rule turns these into the probability of a sentence. Code adds logs, because a product of many small numbers underflows."
+  - "An **n-gram** model looks only at the previous $n-1$ tokens (the **Markov assumption**) and estimates $p(w\\mid h)=c(h,w)/c(h)$ by counting, with `<bos>` to start and `<eos>` to stop. After “the”, the lesson's 8 sentences give dog $4/11$, cat and mat $3/11$, rug $1/11$."
+  - "**Perplexity** is $\\exp$ of the average negative log probability per token; a uniform model has the vocabulary size. It is measured on held-out text: the trigram counts on Alice give $3.5$ on their training text and an infinite value on held-out text."
+  - "A **zero count** makes perplexity infinite ($22.7\\%$ of held-out Alice word pairs were never seen). Add-$k$ smoothing, $(c+k)/(c(h)+kV)$, fixes it, but $k=1$ gives $41.3\\%$ of the probability after “the” to unseen words, so $k$ is chosen on held-out text. Interpolation mixes orders and gets $64.1$ against $80.1$ for the best add-$k$ bigram."
+  - "Possible n-grams grow like $V^n$, so most are seen once or never. Counts share nothing between “cat” and “dog” and look back at most $n-1$ tokens, which neural models (P6.3, P6.5) change."
+reviewed: 2026-12-04
+---
+import NgramGenerate from '../../../../widgets/sequences/NgramGenerate.svelte';
+import NgramPerplexity from '../../../../widgets/sequences/NgramPerplexity.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+After “the cat”, which word comes next? In the eight sentences of the previous lesson, “the cat” is followed by *sat*, *saw* and *and*, once each. If you had to bet, you would count. That is the whole idea of this lesson: a model that predicts the next word by counting what followed the same words before.
+
+It is the simplest model of language, and it sets the task and the score that every later model in this part uses. We build it, find where it fails, and repair it twice (smoothing and mixing).
+
+## The task: predict the next token
+
+A **language model** gives a probability to the next token, given the tokens before it:
+
+$$
+p(w_t\mid w_1,\dots,w_{t-1}).
+$$
+
+Write $w_{\lt t}$ for all the tokens before position $t$ (the **history**). P1.D5 showed that these next-token probabilities give the probability of a whole sentence, by the chain rule:
+
+$$
+p(w_1,\dots,w_T)=\prod_{t=1}^{T}p(w_t\mid w_{\lt t}).
+$$
+
+P1.D5 used invented numbers for “the cat sat” (0.05, 0.01 and 0.1). Here we will get such numbers from counts. The chain rule is exact: it makes no assumption, and every language model, from the one below to the largest neural network, is a way to estimate its factors.
+
+A model with these probabilities can **score** text (is “the cat sat on the mat.” more likely than “mat the on sat cat the.”?) and **generate** text (sample a first token, then the next given the first, and so on). Generating is the signature widget of this lesson. The tokens are those of P6.1: lowercased words and punctuation marks, split by the same rule.
+
+## Too much history: the Markov assumption
+
+Counting needs the same history to occur more than once. A history of five words, such as “the cat sat on the”, may occur once in a whole book, and a history of 20 words almost never repeats. A history that does not repeat gives a count of zero or one, which says nothing.
+
+So we cut the history down. The **Markov assumption** says that the next token depends only on the last few tokens:
+
+$$
+\begin{aligned}
+p(w_t\mid w_{\lt t})&\approx\\
+&p(w_t\mid w_{t-n+1},\dots,w_{t-1}).
+\end{aligned}
+$$
+
+A run of $n$ tokens is an **n-gram**, and a model that looks back $n-1$ tokens is an **n-gram model**:
+
+- **Unigram** ($n=1$): no history. Each token is drawn independently, with its overall frequency.
+- **Bigram** ($n=2$): one token of history. $p(w_t\mid w_{t-1})$.
+- **Trigram** ($n=3$): two tokens of history. $p(w_t\mid w_{t-2},w_{t-1})$.
+
+This is an approximation, and a visible one: in “the keys to the old cabinet are on the table”, the verb *are* agrees with *keys*, five tokens back, and a trigram model cannot see it. The short window is the price of a model we can estimate.
+
+## Counting is the whole model
+
+Take the eight sentences of P6.1. Before counting, add the two markers that P6.1 introduced. Put one `<bos>` (beginning of sequence) before each sentence and one `<eos>` (end of sequence) after it:
+
+- `<bos> the cat sat on the mat . <eos>`
+
+Without `<bos>`, the first word would have no context. Without `<eos>`, the model could never say that a sentence is over, so it could not stop when generating. (The full stop is an ordinary token; `<eos>` is the stop signal.) There are $62$ tokens to predict: the 54 word tokens and 8 copies of `<eos>`. The model can predict $V=14$ different tokens, the 13 kinds of word plus `<eos>`; `<bos>` is only ever context.
+
+**The estimate.** For a bigram model, let $c(a,b)$ be the number of times $b$ follows $a$, and $c(a)$ the number of times $a$ is followed by anything. Then
+
+$$
+p(b\mid a)=\frac{c(a,b)}{c(a)}.
+$$
+
+This is the **maximum likelihood estimate** (P1.D10): of all bigram models, it makes the training text most probable. It is just a relative frequency, which is what P1.D1 meant by counting word pairs. These are the counts after some words (each “$n$ of $m$” means $n$ times out of $m$ occurrences):
+
+- after `<bos>` (8 times): the 5, a 3;
+- after *the* (11 times): dog 4, cat 3, mat 3, rug 1;
+- after *cat* (5 times): sat 2, and 1, saw 1, “.” 1;
+- after *sat* (4 times): on 4;
+- after *on* (4 times): the 3, a 1;
+- after “.” (8 times): `<eos>` 8.
+
+So $p(\text{cat}\mid\text{the})=3/11=0.273$ and $p(\text{sat}\mid\text{on})=0$.
+
+**Scoring a sentence.** Multiply the factors along the sentence. For “the cat sat on the mat.” with the bigram model:
+
+$$
+\begin{aligned}
+&\frac58\cdot\frac3{11}\cdot\frac25\cdot\frac44\cdot\frac34\cdot\frac3{11}\cdot\frac44\cdot\frac88\\
+&=\frac{270}{19{,}360}=0.0139.
+\end{aligned}
+$$
+
+The factors are $p(\text{the}\mid\texttt{<bos>})$, $p(\text{cat}\mid\text{the})$, $p(\text{sat}\mid\text{cat})$, $p(\text{on}\mid\text{sat})$, $p(\text{the}\mid\text{on})$, $p(\text{mat}\mid\text{the})$, $p(\text{.}\mid\text{mat})$ and $p(\texttt{<eos>}\mid\text{.})$. A unigram model gives the same sentence only $1.1\times10^{-8}$, and a trigram model $0.0625$ (it counts what followed the last *two* tokens).
+
+**Use logs.** A 200-token text in which every token has probability $0.01$ has probability $10^{-400}$, smaller than the smallest number a 64-bit float can hold: the computer stores $0.0$. So code adds logarithms instead, $\log p(w_1,\dots,w_T)=\sum_t\log p(w_t\mid w_{\lt t})$, here $-921.03$. The same sum is in the loss of every neural language model.
+
+## See it: generate text from counts
+
+To generate, sample a token from the probabilities, append it, look at the new last tokens, and repeat until `<eos>`. The widget below does exactly this. Choose a corpus and an order. **Generate** draws a whole sample from the seed. The bars show the probabilities the model reads from its counts for the next token; each bar is a button that adds that token, and **Sample next token** draws one at random.
+
+<Figure caption="An n-gram model built by counting. Under each bar: c(context, token) over c(context). Smoothing k adds k to every count (see below). Alice is an opt-in download of about 82 KB (the first 80% of the book, as in P6.1). In Lite Mode nothing is animated.">
+  <NgramGenerate client:visible />
+</Figure>
+
+Things to try, in the 8-sentence corpus:
+
+1. Press **Bigram** and **Reset**. After `<bos>` the bars are *the* $0.625$ and *a* $0.375$, the counts $5/8$ and $3/8$. Press the bar for *the*: the next bars are *dog* $0.364$, *cat* $0.273$, *mat* $0.273$ and *rug* $0.091$.
+2. Press **Trigram**, **Reset**, then the bars *the* and *cat*. The context “the cat” occurs $3$ times, and *and*, *sat* and *saw* have $0.333$ each. A longer context gives fewer, sharper choices.
+3. Set the seed to 1 and press **Generate** for each order. Each sample ends with `<eos>`, which the quotes here leave out. The bigram model with seed 2 writes “a dog sat on a cat .”: not a corpus sentence, but each pair of neighbours is. The trigram model with seed 1 writes “a dog saw a cat .”, a sentence from the corpus, and with seed 6 “the cat saw the dog ran .”: every three neighbouring words occur in the corpus, but the sentence is not grammatical. The unigram model with seed 1 gives “cat the dog rug rug”, the right frequencies and no order.
+4. Choose **Alice (82 KB download)** and compare the orders: unigram text is word salad, bigram text drifts, trigram text reads best.
+
+Two facts about such a model follow from its construction. **A sample can only contain n-grams from the training text**: each token is picked from the words that followed the context in training, so each bigram of a bigram sample and each trigram of a trigram sample occurred there. And the higher the order, the closer the samples are to copying the text. Over seeds 1 to 1,000, the trigram model writes an exact copy of one of the 8 training sentences in 359 samples; the bigram model does so in 33.
+
+The samples can be made more or less adventurous by reshaping the probabilities before sampling. That is called temperature, and P6.10 and P10.A5 explain it.
+
+## Perplexity: scoring a model on text it has not seen
+
+How good is a language model? Give it a text and see how much probability it gave to what happened. **Perplexity** turns that into one number. P1.E5 defined it: the exponential of the average negative log probability per token (the average cross-entropy loss of P1.E3, in nats):
+
+$$
+\mathrm{PPL}=\exp\!\Big(-\frac1T\sum_{t=1}^{T}\log p(w_t\mid h_t)\Big),
+$$
+
+where $h_t$ is the history the model uses at position $t$. It is the geometric mean of $1/p$: the model is as unsure as a fair choice among $\mathrm{PPL}$ tokens at each step. P1.E5 had the probabilities $0.5$, $0.25$ and $0.125$ with perplexity $4$.
+
+For “the cat sat on the mat.” the eight probabilities of the sum above have $\log$ total $-4.2725$, so the average is $0.534$ per token and $\mathrm{PPL}=\mathrm{e}^{0.534}=1.706$. The count is $T=8$: the seven tokens and `<eos>`, but not `<bos>`, which is given. The unigram model has $9.84$ on the same sentence and the trigram model $1.41$: more context, fewer effective choices.
+
+Two reference points: **a uniform model**, which gives each of the $V$ tokens probability $1/V$, has $\mathrm{PPL}=\exp(\log V)=V$ ($14$ here, $1{,}283$ for *Alice* below), and a perplexity above $V$ is worse than a uniform guess. **A perfect prediction** has $\mathrm{PPL}=1$.
+
+**Measure it on held-out text.** That sentence is part of the training text, and a count-based model is good at its own training text: it simply memorises it. On all 8 training sentences the perplexities are $11.2$ (unigram), $2.05$ (bigram) and $1.53$ (trigram), and more context always lowers the number. This tells us how well the counts fit the text they were counted from, and nothing about new sentences. So a model is evaluated on **held-out** text: text that was not used for counting. The same rule applies to all models in this course.
+
+For a real test, we use the book *Alice’s Adventures in Wonderland* with the split of P6.1: counts from the first 80% of the tokens (28,308), held-out text the last 20% (7,078). Words seen fewer than twice in the training part become `<unk>`, so $V=1{,}283$ (1,282 words and `<unk>`). The text is one stream, with the full stop as the sentence marker. Each token is predicted from the tokens before it; the first two of each text are not scored, so that all orders score the same tokens.
+
+On this held-out text the unigram model has perplexity $163.7$, much better than the uniform $1{,}283$. A bigram model should do better, if it survives a problem.
+
+<GoDeeper title="Why perplexities are only comparable in the right setting">
+
+Perplexity is an average per token, so it depends on what a token is and on the vocabulary. A model with a bigger vocabulary has more possible tokens, which raises the uniform baseline, and a model that treats rare words as `<unk>` gets an easy token to predict in their place. In the perplexity widget later in this lesson, the unigram model has a lower perplexity on the held-out text ($163.7$) than on the training text ($215.8$). That is not because it generalises well: the held-out text has more `<unk>` ($9.1\%$ of its tokens, against $3.6\%$ of the training text), and `<unk>` is a frequent, easy token. Compare models only on the same text, the same tokenizer and the same vocabulary. P1.E5 gives the general rule.
+
+</GoDeeper>
+
+## Zero counts
+
+Take a new sentence, “the cat ran to the mat.”. Each word is known. Everything it says is plausible. But *cat* is followed in the corpus by *sat*, *saw*, *and* and “.”, never by *ran*. So $c(\text{cat},\text{ran})=0$, and $p(\text{ran}\mid\text{cat})=0/5=0$. The sentence has probability $0$ and $\log 0=-\infty$, so the perplexity is **infinite**. A trigram model also gives probability zero to “a cat saw a dog.”: its word pairs were all seen, but the triple “cat saw a” was not.
+
+The sentence is not impossible; the corpus is just too small to contain every reasonable pair. This is not a quirk of the toy corpus. In *Alice*, **22.7%** of the word pairs in the held-out text never occur in the training text (1,608 of 7,076), and **57.5%** of the word triples (4,072 of 7,076). A bigram model without smoothing has an infinite perplexity on that text, and so does a trigram model. Both models have a finite perplexity on the training text: $18.7$ for the bigram model and $3.5$ for the trigram model.
+
+The cure is to take a little probability from what was seen and give it to what was not.
+
+## Smoothing: add-one and add-k
+
+**Add-$k$ smoothing** pretends that every possible next token was seen $k$ extra times after every context. For a bigram model,
+
+$$
+p(b\mid a)=\frac{c(a,b)+k}{c(a)+kV}.
+$$
+
+The denominator grows by $kV$, because $V$ tokens each received $k$ pseudo-counts, so the probabilities still add up to 1. With $k=1$ this is **add-one** (Laplace) smoothing. It is the posterior mean of a uniform Dirichlet prior (P1.D11), and the same step that adds one to a spam filter’s word counts (P3.B2). In P1.D11’s numbers, a word never seen in a context seen $10$ times, with $V=5$ words, gets $\frac{0+1}{10+5}=0.067$ and no longer $0$.
+
+On the toy corpus, add-one makes “the cat ran to the mat.” finite, with perplexity $5.88$ ($3.44$ with $k=0.1$). But “the dog saw the mat.”, which was fine, goes from $2.12$ to $5.02$ with $k=1$ and $2.55$ with $k=0.1$, because the probability given to unseen events is taken from seen ones. **The price of smoothing is a worse estimate for what was seen.**
+
+**Add-one is a poor choice when $V$ is large.** After the word “the”, the 8-sentence corpus has $11$ occurrences and $4$ different next words, so with $k=1$ the $10$ unseen words share $10/25=40\%$ of the probability. In *Alice*, “the” occurs $1{,}204$ times and is followed by 256 different tokens; add-one with $V=1{,}283$ adds $1{,}283$ pseudo-counts and gives the $1{,}027$ unseen tokens together **41.3%** of the probability. Four in ten of the words that follow “the” would be words never seen after it. A smaller $k$ moves less: $7.7\%$ for $k=0.1$ and $0.8\%$ for $k=0.01$. The right $k$ depends on the data, so it is chosen like a setting: try several and keep the one with the lowest perplexity on held-out text.
+
+## Mixing orders: interpolation and backoff
+
+Add-$k$ treats every unseen word alike: after “the”, a word like “queen” gets the same pseudo-count as a word that never follows “the” in English. There is better information to hand. If the bigram (the, X) has not been seen, a lower-order model still knows how common X is overall. **Interpolation** mixes the orders with weights that add up to 1:
+
+$$
+p(b\mid a)=\lambda\,\frac{c(a,b)}{c(a)}+(1-\lambda)\,\frac{c(b)}{N},
+$$
+
+where $c(b)/N$ is the unigram probability. The mixture is never zero for a word seen at all, and the weight $\lambda$ says how far to trust the longer context. A trigram model mixes three levels the same way (the widget uses one $\lambda$ at every level). Real systems tune several weights on held-out text, and let them depend on how many counts a context has.
+
+**Backoff** is the other classic idea: use the highest order that has counts for the context, and drop to a shorter context only when it has none. (Katz backoff also takes some probability away from the counted words, so that the total stays 1.) The generator above does the simple version when smoothing is off.
+
+<GoDeeper title="Kneser–Ney, the classic strong smoothing method">
+
+Mixing with the plain unigram probability has a flaw. A word such as “Francisco” is frequent, but almost always follows “San”. Its unigram count is high, yet it is a poor guess after any other word. **Kneser–Ney smoothing** (Kneser and Ney, 1995) fixes this by using, for the lower-order term, not how often a word occurs but how many *different* words it follows. In the 1999 comparison of smoothing methods by Chen and Goodman, versions of Kneser–Ney gave the lowest perplexities of the methods tested, and it remained the standard strong n-gram method. It still only rearranges counts: it does not give the model any knowledge of similar words.
+
+</GoDeeper>
+
+## See it: perplexity, smoothing and interpolation
+
+The widget below measures the models on *Alice* with the split above. Choose an order, a smoothing method and its setting, and read the perplexity on the training text and on the held-out text. It loads the same $82$ KB of *Alice* counts as the generator.
+
+<Figure caption="Perplexity of n-gram models of Alice on the training text and on the held-out text (log scale). The uniform guess has perplexity 1,283, the vocabulary size. A hatched bar and the word infinite mean that a held-out token has probability zero. In Lite Mode nothing is animated.">
+  <NgramPerplexity client:visible />
+</Figure>
+
+Things to try:
+
+1. **Bigram**, **None**: training $18.7$, held-out infinite, with $22.7\%$ of held-out pairs unseen. **Trigram**: $3.5$ on the training text, infinite on the held-out text, $57.5\%$ of held-out triples unseen.
+2. **Bigram**, **Add-k**, $k=1$: $191.9$, worse than the unigram model ($163.7$). Lower $k$ and the held-out perplexity falls to $80.1$ at $k=0.03$, then rises to $111.1$ at $k=0.001$: with too little smoothing, an unseen pair gets a tiny probability and costs a lot. The training bar rises all the time, since smoothing takes probability from what was seen.
+3. **Trigram**, **Add-k**: the best held-out value is $220.1$ at $k=0.01$, worse than the best bigram, because add-$k$ repairs the many zero counts blindly.
+4. **Interpolate**: bigram with weight $0.7$ gives $64.1$, better than every add-$k$ setting. Trigram with weight $0.4$ gives $58.4$, the best number here: longer context helps once it is mixed with shorter ones. Weight $0.9$ trusts the counts too much ($73.2$ for the bigram, $116.7$ for the trigram).
+
+One caveat: we picked $k$ and $\lambda$ by looking at the held-out numbers, which makes them a little optimistic. A careful project splits the held-out text in two, tuning on one half and reporting on the other.
+
+## Why counting runs out
+
+Count the n-grams of the *Alice* training text, by order $n$: how many are different, what share occurs exactly once, how many are possible, and what share of the held-out n-grams is missing:
+
+- **Bigrams:** 10,631 different, $65.6\%$ seen once, $1{,}283^2=1{,}646{,}089$ possible, $22.7\%$ of the held-out pairs unseen.
+- **Trigrams:** 20,004 different, $84.0\%$ seen once, $2.1\times10^{9}$ possible, $57.5\%$ of the held-out triples unseen.
+- **4-grams:** 24,845 different, $92.9\%$ seen once, $2.7\times10^{12}$ possible, $81.4\%$ of the held-out 4-grams unseen.
+
+The text has 28,308 tokens, so it holds at most 28,308 different n-grams of any order, while the number of *possible* n-grams grows like $V^n$. As $n$ grows, almost every n-gram is seen once, and a count of one is a single observation. P6.1 showed the same long tail for words (Zipf’s law); for n-grams it is much worse. More text helps, but the table of counts grows faster than the corpus.
+
+Three limits make neural language models attractive:
+
+- **No sharing.** The counts do not know that “cat” and “dog” are similar. Seeing “the cat sat” says nothing about “the dog sat”. Word vectors (P6.3) give similar words similar numbers, so what is learned about one carries to the other.
+- **A fixed, short window.** The model looks back at most $n-1$ tokens. A recurrent network (P6.5) carries a hidden state that can in principle hold more.
+- **A table that grows with $V^n$.** A neural network has a fixed number of weights, and it gives every token a positive probability through a softmax (P3.A8), so there are no zeros to smooth.
+
+These models keep the task (predict the next token) and the score (perplexity), and large language models (P10.A1) do the same at scale. N-gram models remain a fast baseline that needs no training beyond counting.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A bigram model is a **stack of index cards**, one per word. On the card for “the” you keep tally marks for every word that came next: four for “dog”, three for “cat”, and so on. To write text, pick a card, choose a mark at random, write its word, and move to that word’s card.
+
+Add-$k$ smoothing **hands every card $k$ extra marks for every word in the dictionary**: generous to words never seen, and a little taken from words seen. Interpolation **keeps a second, shorter set of cards** that ignore the previous word, and asks it when the first set has nothing useful. The analogy breaks in one place: a real reader looks at the whole sentence so far, and the cards only look at the last card.
+
+</Tab>
+<Tab name="Math">
+
+**Chain rule and Markov assumption.** $p(w_1,\dots,w_T)=\prod_t p(w_t\mid w_{\lt t})$ is exact. An order-$n$ model replaces $w_{\lt t}$ by its last $n-1$ tokens, which are padded with `<bos>` at the start.
+
+**Maximum likelihood.** For a bigram model with counts $c(a,b)$, the log-likelihood of the training text is $\sum_{a,b}c(a,b)\log p(b\mid a)$. For each $a$ the probabilities $p(\cdot\mid a)$ add to 1, and the largest value is reached at $p(b\mid a)=c(a,b)/c(a)$ (P1.D10). A zero count gives $p=0$, and a test token with $p=0$ makes the log-likelihood $-\infty$.
+
+**Add-$k$.** $p(b\mid a)=\dfrac{c(a,b)+k}{c(a)+kV}$. It is a weighted average of the maximum likelihood estimate and the uniform distribution $1/V$:
+
+$$
+\begin{aligned}
+p(b\mid a)={}&\frac{c(a)}{c(a)+kV}\cdot\frac{c(a,b)}{c(a)}\\
+&+\frac{kV}{c(a)+kV}\cdot\frac1V.
+\end{aligned}
+$$
+
+So the weight on the uniform distribution is $\frac{kV}{c(a)+kV}$. This is the number we saw: the unseen words of a context with $d$ seen next words have total probability $\frac{(V-d)k}{c(a)+kV}$, $41.3\%$ for “the” in *Alice* with $k=1$.
+
+**Perplexity.** With $\ell=-\frac1T\sum_t\log p(w_t\mid h_t)$ the average negative log probability (the cross-entropy, P1.E3), $\mathrm{PPL}=\mathrm{e}^{\ell}$. A uniform model has $\ell=\log V$, so $\mathrm{PPL}=V$. If $\mathrm{PPL}$ is reported with $\log_2$ and bits, $2^{\text{bits}}$ gives the same number.
+
+**Interpolation.** $p_n(w\mid h)=\lambda\,\hat p_n(w\mid h)+(1-\lambda)\,p_{n-1}(w\mid h')$, where $\hat p_n$ is the maximum likelihood estimate, $h'$ is $h$ without its first token, and $p_1$ is the unigram probability. If the context of $\hat p_n$ never occurs, $p_n=p_{n-1}$. Weights $\lambda\in[0,1]$ keep a valid distribution.
+
+**Size.** An order-$n$ model has up to $V^n$ entries: with $V=50{,}000$, $2.5\times10^9$ for bigrams (the count of bigram pairs in P6.1) and $1.25\times10^{14}$ for trigrams.
+
+</Tab>
+<Tab name="Code">
+
+The bigram model of this lesson for the *Alice* text, in plain Python. The book is Project Gutenberg ebook 11, a public-domain text, with the licence text removed and the underscores deleted (`alice.txt` holds the chapters only). The code prints the held-out perplexities of the lesson, so it needs the file and runs outside the browser. Counting uses `Counter`; scoring sums logs.
+
+```python
+import re, math
+from collections import Counter
+
+text = open("alice.txt", encoding="utf-8").read()
+toks = re.findall(r"\w+|[^\w\s]", text.lower())
+cut = int(0.8 * len(toks))
+train, test = toks[:cut], toks[cut:]
+seen = Counter(train)
+fix = lambda ts: [t if seen[t] >= 2 else "<unk>" for t in ts]
+train, test = fix(train), fix(test)
+
+uni = Counter(train)
+bi = Counter(zip(train, train[1:]))
+ctx = Counter(train[:-1])        # c(a)
+V, N = len(uni), len(train)
+
+def ppl(prob):                   # prob(a, b) = p(b | a)
+    pairs = list(zip(test[1:-1], test[2:]))
+    s = 0.0
+    for a, b in pairs:
+        p = prob(a, b)
+        if p == 0:
+            return float("inf")
+        s += math.log(p)
+    return math.exp(-s / len(pairs))
+
+mle = lambda a, b: bi[(a, b)] / ctx[a] if ctx[a] else uni[b] / N
+addk = lambda k: lambda a, b: (bi[(a, b)] + k) / (ctx[a] + k * V)
+mix = lambda w: lambda a, b: (
+    w * mle(a, b) + (1 - w) * uni[b] / N if ctx[a] else uni[b] / N)
+
+print("V", V)
+print("unigram", round(ppl(lambda a, b: uni[b] / N), 1))
+print("bigram, counts", ppl(mle))
+print("bigram, add-1", round(ppl(addk(1)), 1))
+print("bigram, add-0.03", round(ppl(addk(0.03)), 1))
+print("bigram, mixed 0.7", round(ppl(mix(0.7)), 1))
+```
+
+Output from a local run with Python 3:
+
+```text
+V 1283
+unigram 163.7
+bigram, counts inf
+bigram, add-1 191.9
+bigram, add-0.03 80.1
+bigram, mixed 0.7 64.1
+```
+
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The cell builds the bigram model of the 8 sentences, scores three new sentences with $k=0$, $k=1$ and $k=0.1$, and shows the underflow. It needs only the standard library.
+
+<CodeRunner client:visible title="A bigram model and its perplexity" code={`
+import re, math
+from collections import Counter
+
+corpus = [
+    "the cat sat on the mat.", "the dog sat on the rug.",
+    "the cat saw the dog.", "a dog saw a cat.",
+    "the cat and the dog ran.", "a cat sat on a mat.",
+    "the dog ran to the mat.", "a dog sat on the mat.",
+]
+
+def tokenize(s):
+    return re.findall(r"\\w+|[^\\w\\s]", s.lower())
+
+sents = [["<bos>"] + tokenize(s) + ["<eos>"] for s in corpus]
+big, ctx = Counter(), Counter()
+for s in sents:
+    for a, b in zip(s, s[1:]):
+        big[(a, b)] += 1          # c(a, b)
+        ctx[a] += 1               # c(a)
+V = 14                            # 13 words and <eos>
+
+def p(b, a, k=0.0):
+    return (big[(a, b)] + k) / (ctx[a] + k * V)
+
+def perplexity(text, k=0.0):
+    s = ["<bos>"] + tokenize(text) + ["<eos>"]
+    total = 0.0
+    for a, b in zip(s, s[1:]):
+        q = p(b, a, k)
+        if q == 0:
+            return float("inf")
+        total += math.log(q)      # add logs, do not multiply
+    return math.exp(-total / (len(s) - 1))
+
+print("p(cat | the) =", round(p("cat", "the"), 4))
+for text in ["the cat sat on the mat.",
+             "the dog saw the mat.",
+             "the cat ran to the mat."]:
+    print(text)
+    for k in (0, 1, 0.1):
+        print("  k =", k, "->", round(perplexity(text, k), 3))
+
+print(0.01 ** 200, 200 * math.log(0.01))
+`} />
+
+Running the cell prints $p(\text{cat}\mid\text{the})=0.2727$. The perplexities for $k=0$, $1$ and $0.1$ are $1.706$, $4.355$ and $2.053$ for “the cat sat on the mat.”; $2.122$, $5.023$ and $2.554$ for “the dog saw the mat.”; and `inf`, $5.884$ and $3.437$ for “the cat ran to the mat.”. The last line prints `0.0` (the product underflows) and $-921.03$ (the sum of logs does not). Try $k=0.01$.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to read a zero probability as “this sentence is wrong”. “the cat ran to the mat.” is fine English; the corpus just never shows *cat* followed by *ran*. A count of zero says only that the pair was not in a small training text. Without smoothing, the model is certain that an unseen pair is impossible, and that certainty is the mistake.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'In the training text, the word “the” is followed by “cat” 4 times and by “dog” 6 times, and by nothing else. A bigram model is estimated by counting. What is $p(\\text{cat}\\mid\\text{the})$?',
+    options: ['$0.4$, because that is the count of “the cat” divided by the count of “the”', '$0.5$, because there are two words that can follow “the” and each is as likely', '$0.67$, because it is the count of “the cat” divided by the count of “the dog”', '$0.6$, because that is the count of “the dog” divided by the count of “the”'],
+    answer: 0,
+    explain: 'The estimate is $c(\\text{the},\\text{cat})/c(\\text{the})=4/10$. Sharing the probability equally ignores the counts. A ratio of two counts is not a probability of one word after “the”, and $0.6$ belongs to “dog”.',
+  },
+  {
+    q: 'A held-out sentence made of known words gets an infinite perplexity from an unsmoothed bigram model. What is the most likely cause?',
+    options: ['One of its word pairs never occurs in the training text, so a probability is zero and its log infinite', 'The sentence is longer than the sentences of the training text, so the product of probabilities overflows', 'The sentence has a very common word in it, so the probability of the word after it is too high to use', 'The model was counted for too long on the training text, so its estimates became too sharp for new text'],
+    answer: 0,
+    explain: 'A single zero probability makes the log-probability sum infinite, however fine the rest of the sentence is. Long sentences underflow, they do not overflow, and logs avoid that. A common word has a large probability, which lowers perplexity. Counting has no training time to overdo.',
+  },
+  {
+    q: 'A bigram model is smoothed with add-one over a vocabulary of $1{,}283$ tokens, and the word “the” was seen $1{,}204$ times. What happens to the probabilities of the words that follow it?',
+    options: ['Unseen words together get about 41% of the probability, because $1{,}283$ pseudo-counts are added up', 'Unseen words together get about 1% of the probability, because one pseudo-count is a very small amount', 'Every word seen after “the” keeps its probability, because the pseudo-counts only fill in the empty entries', 'The most common word after “the” gains probability, because the denominator grows by $1{,}283$ for it'],
+    answer: 0,
+    explain: 'Each of the $1{,}283$ tokens gets one pseudo-count, so the denominator is $1{,}204+1{,}283$, and the $1{,}027$ unseen tokens take $1{,}027/2{,}487=41\\%$. One pseudo-count is small only for a context seen far more than $V$ times. Seen words lose probability, because the total stays $1$. A larger denominator lowers the share of every seen word.',
+  },
+  {
+    q: 'A trigram model has a perplexity of $3.5$ on the text it was counted from and an infinite perplexity on new text. What does the first number say about the model?',
+    options: ['It says how well the counts fit their own text, and little about how the model does on new text', 'It says the model will predict new text with about 3.5 equally likely choices at each step', 'It says the model is nearly perfect, because a perplexity above $1$ is already close to the best value', 'It says the trigram model is better than any bigram model, because lower perplexity always wins'],
+    answer: 0,
+    explain: 'A count-based model memorises its training text, so a low number there is expected and the new text is what tests it. The 3.5 describes the training text, not new text. A perfect model has perplexity 1 and 3.5 is not that. Comparing models on their training text favours the models that memorise most.',
+  },
+  {
+    q: 'You generate text from a trigram model that has no smoothing, using counts from a book. Which statement about every three neighbouring words of the generated text is correct?',
+    options: ['Each occurred in the training text, because each word followed its context in that text', 'Some of them are new, because sampling picks any word of the vocabulary with a small chance', 'Each of them is common in the text, because the model always picks the most frequent word', 'Most of them are new, because the model joins words that come from different parts of the book'],
+    answer: 0,
+    explain: 'Without smoothing, a word has a positive probability only if it followed that context in training, so each generated trigram was seen. Words that never followed the context have probability zero. Sampling picks in proportion to the counts, not only the most frequent word. New sentences arise from joining seen pieces, not from new triples.',
+  },
+]} />
+
+## Exercises
+
+1. A bigram model has the counts $c(\text{the},\text{cat})=3$, $c(\text{cat},\text{sat})=2$ and $c(\text{sat},\text{on})=2$, with $c(\text{the})=6$, $c(\text{cat})=4$ and $c(\text{sat})=2$. Give the probability of “cat sat on” after “the”, as $p(\text{cat}\mid\text{the})\,p(\text{sat}\mid\text{cat})\,p(\text{on}\mid\text{sat})$. <Answer>$\frac36\cdot\frac24\cdot\frac22=\frac14=0.25$.</Answer>
+2. A model gives four tokens the probabilities $0.5$, $0.2$, $0.1$ and $0.25$. What is the perplexity? <Answer>The product is $0.5\cdot0.2\cdot0.1\cdot0.25=0.0025$, so the geometric mean of $1/p$ is $0.0025^{-1/4}=4.47$. Equivalently, the average negative log is $\frac14(0.693+1.609+2.303+1.386)=1.498$, and $\mathrm{e}^{1.498}=4.47$.</Answer>
+3. A context was seen $10$ times and the vocabulary has $V=5$ tokens. What does add-one give a token never seen after it, and what does add-$k$ with $k=0.5$ give? <Answer>Add-one: $\frac{0+1}{10+5}=0.067$ (the number of P1.D11). With $k=0.5$: $\frac{0.5}{10+2.5}=0.04$. The smaller $k$ gives the unseen token less.</Answer>
+4. A word has unigram probability $0.01$. With interpolation weight $\lambda=0.7$, what is its probability after a context in which its bigram estimate is $0.2$, after a context that was seen but never followed by this word, and after a context that was never seen at all? <Answer>$0.7\cdot0.2+0.3\cdot0.01=0.143$; then $0.7\cdot0+0.3\cdot0.01=0.003$, which is not $0$; and $0.01$, because a context without counts falls back to the lower order.</Answer>
+
+**Next:** P6.3 learns a vector for each word from the words around it, so that “cat” and “dog” can share what the model has learned. P6.5 replaces the table of counts with a recurrent network that carries a hidden state, and P6.10 samples text from such a model. P10.A5 describes how the sampling step, only touched on here, is controlled in large language models.
