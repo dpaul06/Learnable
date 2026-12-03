@@ -10,6 +10,9 @@
   let negatives = $state(true);
   let tau = $state<'0.1' | '0.5' | '1'>('0.5');
   let playing = $state(false);
+  let announce = $state('');
+  // the live region is updated only by button actions, not by every slider step or Play tick
+  const say = () => { announce = label; };
   let lite = $state(false);
   let timer: ReturnType<typeof setInterval> | undefined;
 
@@ -84,7 +87,7 @@
 </script>
 
 <div class="widget ss" data-testid="ss-root" data-key={key} data-idx={idx} data-step={step} data-loss={loss.toFixed(4)}
-  data-stored={snap.storedLoss.toFixed(4)} data-pos={st.pos.toFixed(4)} data-neg={st.neg.toFixed(4)} role="group" aria-label={label}>
+  data-stored={snap.storedLoss.toFixed(4)} data-pos={st.pos.toFixed(4)} data-neg={st.neg.toFixed(4)} role="group" aria-label="Self-supervised embedding demo">
   <div class="views" aria-label="The four images and two augmented views of each" role="group">
     {#each [0, 1, 2, 3] as i (i)}
       <div class="card">
@@ -105,14 +108,14 @@
   </div>
 
   <div class="widget-row ctl" role="group" aria-label="Loss">
-    <button type="button" class="btn btn-small" class:active={negatives} aria-pressed={negatives} data-testid="ss-neg-on" onclick={() => (negatives = true)}>With negatives</button>
-    <button type="button" class="btn btn-small" class:active={!negatives} aria-pressed={!negatives} data-testid="ss-neg-off" onclick={() => (negatives = false)}>No negatives (positives only)</button>
+    <button type="button" class="btn btn-small" class:active={negatives} aria-pressed={negatives} data-testid="ss-neg-on" onclick={() => { negatives = true; say(); }}>With negatives</button>
+    <button type="button" class="btn btn-small" class:active={!negatives} aria-pressed={!negatives} data-testid="ss-neg-off" onclick={() => { negatives = false; say(); }}>No negatives (positives only)</button>
   </div>
   <div class="widget-row ctl" role="group" aria-label="Temperature">
     <span class="clab">Temperature &tau;</span>
     {#each [['0.1', '0.1'], ['0.5', '0.5'], ['1', '1']] as [v, t] (v)}
       <button type="button" class="btn btn-small" class:active={tau === v} aria-pressed={tau === v} disabled={!negatives} data-testid={`ss-tau-${v}`}
-        onclick={() => (tau = v as '0.1' | '0.5' | '1')}>{t}</button>
+        onclick={() => { tau = v as '0.1' | '0.5' | '1'; say(); }}>{t}</button>
     {/each}
   </div>
 
@@ -142,15 +145,16 @@
 
   <Slider label="Training step" value={idx} oninput={(v) => { stop(); idx = v; }} min={0} max={SNAPSHOTS - 1} step={1} digits={0} format={(v) => String(v * STEP_EVERY)} />
   <div class="widget-row ctl">
-    <button type="button" class="btn btn-small" data-testid="ss-back" onclick={() => { stop(); idx = Math.max(0, idx - 1); }}>&minus; 1 snapshot</button>
-    <button type="button" class="btn btn-small" data-testid="ss-fwd" onclick={() => { stop(); idx = Math.min(SNAPSHOTS - 1, idx + 1); }}>+ 1 snapshot</button>
+    <button type="button" class="btn btn-small" data-testid="ss-back" onclick={() => { stop(); idx = Math.max(0, idx - 1); say(); }}>&minus; 1 snapshot</button>
+    <button type="button" class="btn btn-small" data-testid="ss-fwd" onclick={() => { stop(); idx = Math.min(SNAPSHOTS - 1, idx + 1); say(); }}>+ 1 snapshot</button>
     {#if !lite}
       <button type="button" class="btn btn-small" data-testid="ss-play" onclick={() => (playing ? stop() : play())}>{playing ? 'Pause' : 'Play'}</button>
     {/if}
-    <button type="button" class="btn btn-small" data-testid="ss-reset" onclick={() => { stop(); idx = 0; }}>Back to step 0</button>
+    <button type="button" class="btn btn-small" data-testid="ss-reset" onclick={() => { stop(); idx = 0; say(); }}>Back to step 0</button>
   </div>
 
-  <div class="stats" role="status" aria-live={playing ? 'off' : 'polite'} data-testid="ss-readout">
+  <p class="sr" aria-live="polite" data-testid="ss-live">{announce}</p>
+  <div class="stats" data-testid="ss-readout">
     <div class="stat">
       <span class="sl">{negatives ? `NT-Xent loss (τ = ${tauNum})` : 'Positives-only loss (minus the mean positive cosine)'}</span>
       <b data-testid="ss-loss">{loss.toFixed(3)}</b>
@@ -179,6 +183,7 @@
   .thumbs { display: flex; justify-content: center; gap: 3px; margin: 2px 0; }
   .thumb { border-radius: 4px; max-width: 100%; height: auto; flex: 0 1 40px; }
   .vlab { font-size: 0.7rem; color: var(--text-muted); overflow-wrap: anywhere; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .ctl { margin: 0.3rem 0; align-items: center; }
   .ctl .active { border-color: var(--accent); background: var(--accent-soft); }
   .clab { font-size: 0.85rem; font-weight: 600; margin-right: 0.2rem; }

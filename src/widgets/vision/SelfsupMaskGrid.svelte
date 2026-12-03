@@ -32,7 +32,7 @@
   const label = $derived(`Image of 196 patches with ${masked} masked (${ratio}%) and ${visible} visible.`);
 </script>
 
-<div class="widget mg" data-testid="mg-root" data-ratio={ratio} data-masked={masked} data-visible={visible} role="group" aria-label={label}>
+<div class="widget mg" data-testid="mg-root" data-ratio={ratio} data-masked={masked} data-visible={visible} role="group" aria-label="Masking demo">
   <label class="sl" for="mg-ratio"><span>Masking ratio</span><output for="mg-ratio" data-testid="mg-ratio-out">{ratio}%</output></label>
   <input id="mg-ratio" type="range" min="5" max="95" step="1" bind:value={ratio} aria-valuetext={`${ratio} percent`} data-testid="mg-slider" />
   <div class="widget-row">
@@ -52,7 +52,7 @@
       {/if}
     {/each}
   </svg>
-  <div class="stats" role="status" data-testid="mg-readout">
+  <div class="stats" data-testid="mg-readout">
     <div class="stat"><span class="sl2">Masked patches</span><b data-testid="mg-masked">{masked} of {TOTAL}</b></div>
     <div class="stat"><span class="sl2">Visible patches the encoder reads</span><b data-testid="mg-visible">{visible}</b></div>
     <div class="stat"><span class="sl2">Encoder input length vs the full image</span><b data-testid="mg-share">{((visible / TOTAL) * 100).toFixed(0)}%</b></div>
