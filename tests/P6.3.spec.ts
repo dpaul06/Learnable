@@ -145,7 +145,7 @@ test('P6.3: the Python cell runs and prints the numbers of the lesson', async ({
   test.setTimeout(120000);
   await page.goto(URL);
   const cell = page.locator('.runner').first();
-  await cell.scrollIntoViewIfNeeded();
+  await ready(cell); // the island must be hydrated, or the click does nothing
   const run = cell.locator('.btn-primary').first();
   await run.click();
   await expect(cell).toContainText('168 pairs, V = 13', { timeout: 100000 });
