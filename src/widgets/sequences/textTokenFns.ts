@@ -24,7 +24,7 @@ export const MAX_ROWS = 12; // most token rows drawn
 
 export type Mode = 'words' | 'chars';
 
-// Rule: a token is a run of letters, digits or underscore, or one other single non-space character.
+// Rule: a token is a run of letters, digits or the underscore, or one other single non-space character.
 const WORD_RE = /[\p{L}\p{N}_]+|[^\p{L}\p{N}_\s]/gu;
 
 export function normalise(text: string, lower: boolean): string {

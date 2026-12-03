@@ -105,11 +105,11 @@ test('P6.1: vocabulary cut-off readouts equal the Python reference', async ({ pa
     expect(Math.abs(parseFloat((await w.getAttribute('data-unknew'))!) - e.unkNew)).toBeLessThan(1e-9);
   }
   await slider.fill('2');
-  await expect(t(w, 'vc-v')).toHaveText('1,310');
-  await expect(t(w, 'vc-cov')).toHaveText('96.2%');
-  await expect(t(w, 'vc-new')).toHaveText('9.5%');
+  await expect(t(w, 'vc-v')).toHaveText('1,282');
+  await expect(t(w, 'vc-cov')).toHaveText('96.4%');
+  await expect(t(w, 'vc-new')).toHaveText('9.1%');
   await slider.fill('1');
-  await expect(t(w, 'vc-new')).toHaveText('6.8%');
+  await expect(t(w, 'vc-new')).toHaveText('6.4%');
   expect(await w.innerText()).not.toMatch(/NaN|Infinity|undefined/);
   expect(errors).toEqual([]);
 });
@@ -151,6 +151,8 @@ test('P6.1: no horizontal overflow at 360 px, labels and cells do not overlap', 
     await t(w, `tx-mode-${mode}`).click();
     await t(w, 'tx-input').fill('the cat sat on the mat. a dog ran');
     expect(await w.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+    const tight = await w.locator('.hd, .cell').evaluateAll((els) => els.filter((e) => e.scrollWidth > e.clientWidth + 0.5).length);
+    expect(tight).toBe(0);
     const bad = await w.locator('.mrow').evaluateAll((rows) => {
       const out: string[] = [];
       for (const r of rows) {

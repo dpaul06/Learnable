@@ -48,7 +48,7 @@
   <div class="widget-row">
     <button type="button" class="btn btn-small" class:active={guide} aria-pressed={guide} data-testid="vc-guide" onclick={() => (guide = !guide)}>Zipf guide: count = {ZIPF_C} / rank</button>
   </div>
-  <p class="widget-hint">Solid line: word counts, most frequent first. Shaded: words kept. Dotted bar: the cut-off.</p>
+  <p class="widget-hint">Solid line: word counts, most frequent first. Shaded: words kept. Solid vertical bar: the cut-off rank; dotted line: the cut-off count.</p>
   <ul class="read" data-testid="vc-read">
     <li>Words kept: <b data-testid="vc-v">{num(c.V)}</b> of {num(TYPES)}. With <code>&lt;pad&gt;</code> and <code>&lt;unk&gt;</code>, one-hot rows have <b>{num(c.V + 2)}</b> numbers.</li>
     <li>Training text ({num(N_TRAIN)} tokens) that stays words: <b data-testid="vc-cov">{pct(c.covered)}</b>; the other <b>{pct(c.unkTrain)}</b> becomes <code>&lt;unk&gt;</code>.</li>

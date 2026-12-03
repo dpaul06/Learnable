@@ -29,7 +29,10 @@
   const b = $derived(bag(enc.ids, V));
   const nUnk = $derived(enc.unk.filter(Boolean).length);
   const usedIds = $derived(new Set(enc.ids));
-  const label = (t: string) => (t.length > 6 ? t.slice(0, 5) + '…' : t);
+  const label = (t: string) => {
+    const c = Array.from(t);
+    return c.length > 6 ? c.slice(0, 5).join('') + '…' : t;
+  };
 </script>
 
 <div class="widget tx" data-testid="tx-root" data-mode={mode} data-v={V} data-lower={lower} data-boseos={bosEos}
@@ -50,7 +53,7 @@
     <button type="button" class="btn btn-small" class:active={bosEos} aria-pressed={bosEos} data-testid="tx-bos" onclick={() => (bosEos = !bosEos)}>Add &lt;bos&gt; &lt;eos&gt;</button>
   </div>
 
-  <div class="cap">Vocabulary, {V} entries: <b>id token</b>{mode === 'words' ? ' (count in the corpus)' : ''}. Entries used by your sentence are underlined.</div>
+  <div class="cap">Vocabulary, {V} entries: <b>id token</b> (count in the corpus). Entries used by your sentence are underlined.</div>
   <ul class="vocab" data-testid="tx-vocab">
     {#each vocab.tokens as t, i (i)}
       <li class:used={usedIds.has(i)}><b>{i}</b> <span class="tk">{show(t)}</span>{#if i >= 4}<span class="n">({vocab.counts[i]})</span>{/if}</li>
@@ -104,13 +107,13 @@
   .ci { font-size: 0.72rem; color: var(--text-muted); font-variant-numeric: tabular-nums; }
   .empty { font-size: 0.85rem; color: var(--text-muted); align-self: center; }
   .mat { display: flex; flex-direction: column; gap: 1px; }
-  .mrow { display: grid; grid-template-columns: 3.7rem repeat(var(--v), minmax(0, 1fr)); gap: 1px; align-items: center; }
+  .mrow { display: grid; grid-template-columns: 2.9rem repeat(var(--v), minmax(0, 1fr)); gap: 1px; align-items: center; }
   .lab { display: flex; justify-content: space-between; gap: 3px; font-size: 0.74rem; padding-right: 3px; min-width: 0; overflow: hidden; }
   .lab.unk .ln { color: var(--c-bad); }
   .ln { font-family: var(--font-mono); white-space: pre; overflow: hidden; }
   .li { color: var(--text-muted); font-variant-numeric: tabular-nums; }
-  .hd { font-size: 0.5rem; text-align: center; color: var(--text-muted); font-variant-numeric: tabular-nums; }
-  .cell { font-size: 0.6rem; text-align: center; line-height: 1.5; color: var(--text-muted); border: 1px solid var(--c-grid); border-radius: 2px; font-variant-numeric: tabular-nums; }
+  .hd { font-size: 0.65rem; letter-spacing: -0.07em; text-align: center; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+  .cell { font-size: 0.65rem; text-align: center; line-height: 1.5; color: var(--text-muted); border: 1px solid var(--c-grid); border-radius: 2px; font-variant-numeric: tabular-nums; }
   .cell.one { background: var(--c-value); border-color: var(--text); color: var(--bg-elev); font-weight: 800; }
   .sum { margin-top: 3px; padding-top: 3px; border-top: 1.5px solid var(--text-muted); }
   .sum .cell.pos { background: var(--accent-soft); color: var(--text); font-weight: 800; border-color: var(--c-value); }
