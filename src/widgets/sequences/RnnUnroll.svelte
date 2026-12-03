@@ -110,7 +110,7 @@
         {#each [0, ...tokens.map((_, i) => i + 1)] as j (j)}
           <th scope="col" class:cur={j === tc}>
             <button type="button" class="rcol" class:cur={j === tc} aria-pressed={j === tc} aria-label={j === 0 ? 'Time step 0, before any token' : `Time step ${j}, token ${tokens[j - 1]}`} data-testid="rn-col" data-j={j} onclick={() => { stop(); t = j; }}>
-              <span class="tn">{j}</span><span class="tk">{j === 0 ? 'start' : tokens[j - 1]}</span>
+              <span class="tn">{j}</span><span class="tk">{j === 0 ? 'init' : tokens[j - 1]}</span>
             </button>
           </th>
         {/each}
