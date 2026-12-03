@@ -252,7 +252,7 @@ This is the heart of the site. Lessons P4.7–P4.9 (backprop, then building an a
 | P6.1 | Text as data | Characters, words, vocabularies, one-hot | 🎛️ Type a sentence, see one-hot vectors |
 | P6.2 | N-gram language models | Counting, smoothing, perplexity | 🎛️ Generate text from a bigram model |
 | P6.3 | Word embeddings: word2vec | Skip-gram, CBOW, negative sampling | 🎞️ Words drifting into clusters during training |
-| P6.4 | Exploring embedding space | Analogies (king − man + woman), GloVe, bias in embeddings | 🎛️ 2D/3D embedding explorer |
+| P6.4 | Exploring embedding space | Analogies (king − man + woman), GloVe, bias in embeddings | 🎛️ 2D embedding explorer |
 | P6.5 | Recurrent Neural Networks | Hidden state, unrolling through time | 🎞️ RNN cell unrolling across a sentence |
 | P6.6 | Backprop through time | Vanishing gradients in sequences | 🎛️ Gradient strength vs. distance back in time |
 | P6.7 | LSTM | Cell state, forget/input/output gates | 🎛️ Step through gates with live values |
