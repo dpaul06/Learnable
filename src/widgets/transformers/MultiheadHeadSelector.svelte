@@ -93,7 +93,7 @@
     </table>
   </div>
 
-  <p class="mh-fact" data-testid="mh-fact"><b>Head {head + 1}: {HEAD_FACTS[head].name}.</b> Measured over 2,000 windows of text the model was not trained on, it {HEAD_FACTS[head].note}.</p>
+  <p class="mh-fact" data-testid="mh-fact"><b>Head {head + 1}: {HEAD_FACTS[head].name}.</b> Measured on 2,000 held-out windows (the last tenth of the book) without masks, it {HEAD_FACTS[head].note}.</p>
 
   <div class="mh-minis" role="group" aria-label="All four heads at a glance">
     {#each headsIdx as h (h)}
