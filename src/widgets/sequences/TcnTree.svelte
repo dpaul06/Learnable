@@ -29,6 +29,7 @@
   const xs = (s: number) => LEFT + s * CS;
   const ys = (l: number) => TOP + (layers - l) * rs;
   const tr = $derived(info.tree);
+  const future = $derived(tr.sets.reduce((a, l) => a + l.filter((s) => s > t).length, 0));
   const sets = $derived(tr.sets.map((a) => new Set(a)));
 
   // all edges, faint; tree edges, strong
@@ -89,7 +90,7 @@
   });
 </script>
 
-<div class="widget tl" data-testid="tl-root" data-k={k} data-layers={layers} data-mode={mode} data-t={t} data-rf={rf} data-reads={info.inside} data-holes={info.holes} data-flat={flat} data-future="0" data-dil={dil.join(',')} data-lite={lite}>
+<div class="widget tl" data-testid="tl-root" data-k={k} data-layers={layers} data-mode={mode} data-t={t} data-rf={rf} data-reads={info.inside} data-holes={info.holes} data-flat={flat} data-future={future} data-dil={dil.join(',')} data-lite={lite}>
   <div class="widget-row" role="group" aria-label="Kernel size">
     <span class="tl-lab">Kernel size</span>
     {#each [2, 3] as kk (kk)}
@@ -144,7 +145,7 @@
   <ul class="readouts" aria-live="polite">
     <li><span>Field 1+(k−1)({sumText})</span><b data-testid="tl-rf">{rfFormula(k, dil)}</b></li>
     <li><span>Inputs read at t = {t}</span><b data-testid="tl-reads">{info.inside}{info.inside < rf ? ` of ${rf}` : ''}</b></li>
-    <li><span>Future inputs read</span><b data-testid="tl-future">0</b></li>
+    <li><span>Future inputs read</span><b data-testid="tl-future">{future}</b></li>
     <li><span>Same layers, no dilation</span><b data-testid="tl-flat">{flat}</b></li>
   </ul>
   <p class="status" data-testid="tl-note" aria-live="polite">
