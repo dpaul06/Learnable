@@ -1,0 +1,417 @@
+---
+id: P6.8
+title: GRU
+description: The gated recurrent unit of Cho et al. (2014). One state instead of two, and two gates instead of three. The update gate z keeps the old state or replaces it, the reset gate r decides how much of the old state the candidate may read. The equations with shapes and their mapping to PyTorch nn.GRU (including where PyTorch and the original paper differ), one step by hand, why the path through z gives the gradient a factor near 1, the parameter count against the plain cell and the LSTM, side-by-side diagrams of the three cells, the echo task again with honest counts, and what research says about choosing between LSTM and GRU.
+minutes: 35
+difficulty: 3
+prerequisites: [P6.5, P6.6, P6.7]
+whyItMatters:
+  summary: "A gated cell keeps a memory alive across many steps, but the LSTM does it with four weight blocks and two state vectors. The GRU keeps the same idea with three blocks and one state vector, so it is the lighter of the two common gated cells, and it was introduced together with the RNN Encoder-Decoder for translation."
+  uses:
+    - text: "Bidirectional and stacked recurrent networks repeat one cell many times, so a cell with 3 blocks instead of 4 makes the whole network lighter."
+      lesson: P6.9
+    - text: "A character-level language model can use a GRU as its recurrent cell, with only one state to carry from step to step."
+      lesson: P6.10
+    - text: "The encoder-decoder for translation, in which Cho et al. introduced the GRU, squeezes a sentence into one state, and attention later repaired the bottleneck."
+      lesson: P6.11
+objectives:
+  - "Write the GRU update, compute one step by hand with its shapes, and map the weights to PyTorch `nn.GRU`, including where PyTorch and the original paper differ"
+  - "Say which of $\\mathbf{z}$ or $1-\\mathbf{z}$ keeps the old state, why the update gate gives the gradient a factor $\\mathbf{z}_t$ per step (a design reason, not a guarantee), and count the parameters ($3d_h(d+d_h+2)$)"
+  - "Compare the GRU with the LSTM: what is removed, what the echo task showed, and what the research says about choosing"
+summary:
+  - "The **GRU** has one state $\\mathbf{h}_t$ and two gates. The **update gate** $\\mathbf{z}_t$ blends the old state and a new candidate: $\\mathbf{h}_t=(1-\\mathbf{z}_t)\\odot\\mathbf{n}_t+\\mathbf{z}_t\\odot\\mathbf{h}_{t-1}$. A $\\mathbf{z}$ near 1 keeps the old state. This is the convention of PyTorch and of Cho et al. (2014); some other sources swap $\\mathbf{z}$ and $1-\\mathbf{z}$."
+  - "The **reset gate** $\\mathbf{r}_t$ decides how much of the old state the candidate may read. PyTorch applies it after the recurrent matrix product, the original paper before it. PyTorch stacks the blocks in the order $r,z,n$."
+  - "**Gradient path.** With the gates held fixed, $\\partial\\mathbf{h}_t/\\partial\\mathbf{h}_{t-1}$ contains $\\mathrm{diag}(\\mathbf{z}_t)$ plus terms through the candidate and the gates. Across $k$ steps the first factor is a product of $k$ values of $\\mathbf{z}$: $0.99^{20}=0.82$. It is a design reason, not a guarantee."
+  - "**Cost.** `nn.GRU(100, 128)` has $3\\cdot128\\cdot(100+128+2)=88{,}320$ parameters: three times the $29{,}440$ of `nn.RNN(100, 128)` and three quarters of the $117{,}760$ of `nn.LSTM(100, 128)`. There is no separate memory and no output gate, so the whole state is visible to whatever reads $\\mathbf{h}_t$."
+  - "**Echo task.** With the P6.6 recipe the GRU solved 20 fillers in 4 of 10 runs after 1,500 steps, against 0 for both the plain cell and the LSTM; at 6,000 steps it solved 9 of 10 at 20 fillers and 7 of 10 at 30 (LSTM 10 and 2, plain cell 3 and 0). One small task does not show that the GRU is better in general: Chung et al. (2014) found the GRU comparable to the LSTM, and Jozefowicz et al. (2015) found that a forget bias of 1 closed the gap between them."
+reviewed: 2026-12-04
+---
+import GruGates from '../../../../widgets/sequences/GruGates.svelte';
+import GruCellDiagrams from '../../../../widgets/sequences/GruCellDiagrams.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+P6.7 made a plain recurrent cell remember by giving it a second vector and three gates, and the price was four weight blocks instead of one. Do we need all of it? **Cho et al. (2014)** proposed a smaller cell in the paper that introduced the RNN Encoder-Decoder for translation (P6.11): one state, two gates. It is called the **gated recurrent unit**, or **GRU**. This lesson builds it from the LSTM by removing parts, steps through it, and asks what is lost.
+
+## Two simplifications
+
+Start from the LSTM's memory update, $\mathbf{c}_t=\mathbf{f}_t\odot\mathbf{c}_{t-1}+\mathbf{i}_t\odot\mathbf{g}_t$. Two observations lead to the GRU.
+
+1. **Tie the forget and the input gate together.** The LSTM chooses separately how much to keep and how much to write. Suppose instead that it keeps a fraction $\mathbf{z}$ of the old state and writes the fraction $1-\mathbf{z}$ of the new one. The two add up to 1, like a dial between “keep what I had” and “replace it”, so one gate does the job of two. This weighted average is an **interpolation**.
+2. **Drop the second vector.** There is no separate memory and no output gate: the state $\mathbf{h}_t$ is both the memory and what is shown to the next layer.
+
+One more gate stays: the **reset gate** $\mathbf{r}_t$ controls how much of the old state is used when computing the new candidate. Two gates and one candidate $\mathbf{n}_t$ make three weight blocks, against four in the LSTM.
+
+The analogy of P6.7 changes a little. The LSTM reader has a notebook (the memory) and a notepad (what is shown). The GRU reader has **one page**. At each word she decides how much of the page to keep ($z$) and rewrites the rest with a new note, written after glancing at the old page ($r$ decides how closely). Where it breaks: the page cannot be kept private. Whatever is on it is what the next layer sees.
+
+## The cell: the full update
+
+All vectors have size $d_h$. The state $\mathbf{h}_t$ starts at $\mathbf{0}$. The equations, in the notation of PyTorch's documentation of `torch.nn.GRU`:
+
+$$
+\begin{aligned}
+\mathbf{r}_t&=\sigma\big(\mathbf{W}_{xr}\mathbf{x}_t+\mathbf{b}_{xr}\\
+&\qquad+\mathbf{W}_{hr}\mathbf{h}_{t-1}+\mathbf{b}_{hr}\big),\\
+\mathbf{z}_t&=\sigma\big(\mathbf{W}_{xz}\mathbf{x}_t+\mathbf{b}_{xz}\\
+&\qquad+\mathbf{W}_{hz}\mathbf{h}_{t-1}+\mathbf{b}_{hz}\big),\\
+\mathbf{n}_t&=\tanh\big(\mathbf{W}_{xn}\mathbf{x}_t+\mathbf{b}_{xn}\\
+&\qquad+\mathbf{r}_t\odot(\mathbf{W}_{hn}\mathbf{h}_{t-1}+\mathbf{b}_{hn})\big),\\
+\mathbf{h}_t&=(1-\mathbf{z}_t)\odot\mathbf{n}_t+\mathbf{z}_t\odot\mathbf{h}_{t-1}.
+\end{aligned}
+$$
+
+Read it from the bottom. The new state blends the candidate $\mathbf{n}_t$ and the old state, with weights $1-\mathbf{z}_t$ and $\mathbf{z}_t$, entry by entry. Where $z$ is near 1 the old value is kept. Where it is near 0 the value is replaced by the candidate. The candidate is the plain cell of P6.5, except that the recurrent term is scaled by the reset gate: where $r$ is near 0 the candidate ignores the old state and depends on the input alone. The gates are sigmoids as in P6.7, the candidate is a $\tanh$, and the shapes are those of the LSTM: $\mathbf{x}_t$ is $(d,)$, every gate, the candidate and the state are $(d_h,)$, each $\mathbf{W}_{x\cdot}$ is $(d_h,d)$, each $\mathbf{W}_{h\cdot}$ is $(d_h,d_h)$ and each bias is $(d_h,)$.
+
+**Two conventions to check whenever you read about GRUs.** Papers and libraries do not all write the cell the same way.
+
+- **Which side keeps the old state.** In PyTorch, and in Cho et al. (2014), $\mathbf{z}$ multiplies the old state: $\mathbf{z}\approx1$ means keep. Some other papers and libraries swap the roles, writing $\mathbf{z}\odot\mathbf{n}+(1-\mathbf{z})\odot\mathbf{h}_{t-1}$. The two are the same family of cells with $\mathbf{z}$ renamed $1-\mathbf{z}$, but a reader who mixes them up gets “keep” and “replace” backwards. Always read the interpolation line.
+- **Where the reset gate acts.** Cho et al. apply it **before** the matrix: the candidate has $\mathbf{W}_{hn}(\mathbf{r}_t\odot\mathbf{h}_{t-1})$. PyTorch applies it **after** the matrix product: $\mathbf{r}_t\odot(\mathbf{W}_{hn}\mathbf{h}_{t-1}+\mathbf{b}_{hn})$. The PyTorch documentation says that this differs from the original paper on purpose, for efficiency: all three products $\mathbf{W}_h\mathbf{h}_{t-1}$ can be computed as one matrix product and the gate applied to the result. With $d_h=1$ and $\mathbf{b}_{hn}=0$ the two agree, and otherwise they are different functions of the same weights (a numeric example is in the Go-deeper box below).
+
+## The three cells side by side
+
+<Figure caption="Schematic diagrams of the plain cell (P6.5), the LSTM (P6.7) and the GRU. Counts are for 100 inputs and 128 units, with PyTorch’s two bias vectors. The blue line carries the state from step to step: the plain cell has none (the state goes through a tanh box every time), the LSTM has a memory line with a forget gate and an input gate, and the GRU has a state line with one gate that does both. The GRU has no separate memory and no output gate.">
+  <GruCellDiagrams client:visible />
+</Figure>
+
+The GRU keeps from the LSTM a line along the top that is changed by multiplying and adding under the control of gates. That line is where the gradient can travel without passing through a weight matrix and a $\tanh$ slope at each step.
+
+## Mapping to PyTorch
+
+`torch.nn.GRU` stacks its three blocks in the order **reset, update, new**, so $r,z,n$. This differs from the LSTM's $i,f,g,o$.
+
+- `weight_ih_l0` is $[\mathbf{W}_{xr};\mathbf{W}_{xz};\mathbf{W}_{xn}]$ of shape $(3d_h,d)$.
+- `weight_hh_l0` is $[\mathbf{W}_{hr};\mathbf{W}_{hz};\mathbf{W}_{hn}]$ of shape $(3d_h,d_h)$.
+- `bias_ih_l0` and `bias_hh_l0` are two vectors of shape $(3d_h,)$. For the gates $r$ and $z$ only their sum matters. For the candidate, $\mathbf{b}_{hn}$ sits inside the reset gate and is scaled by $\mathbf{r}_t$, so the two cannot be merged.
+
+Rows $0$ to $d_h-1$ belong to the reset gate, the next $d_h$ to the update gate and the last $d_h$ to the candidate. The input product $\mathbf{W}_x\mathbf{x}_t+\mathbf{b}_x$ and the recurrent product $\mathbf{W}_h\mathbf{h}_{t-1}+\mathbf{b}_h$ are computed separately and each is cut into three pieces. The reset gate multiplies the third piece of the second.
+
+## One step by hand
+
+Take $d=1$ and $d_h=1$, so every weight is one number. The weights, chosen so that the arithmetic is short (the biases $\mathbf{b}_{xr}$, $\mathbf{b}_{xz}$, $\mathbf{b}_{xn}$ and $\mathbf{b}_{hr}$ are all $0$):
+
+| Block | $W_x$ | $W_h$ | $b_{h}$ |
+|---|---|---|---|
+| reset $r$ | 1 | 1 | 0 |
+| update $z$ | 1 | 0.5 | 1 |
+| candidate $n$ | 2 | 1 | 0.5 |
+
+The inputs are $x_1=1$, $x_2=0$ and $x_3=-1$, and $h_0=0$.
+
+**Step 1.** The reset score is $1\cdot1+1\cdot0=1$ and the update score is $1\cdot1+0.5\cdot0+1=2$, so $r_1=\sigma(1)=0.7311$ and $z_1=\sigma(2)=0.8808$. The recurrent part of the candidate is $q_1=W_{hn}h_0+b_{hn}=0.5$, so $n_1=\tanh(2\cdot1+0.7311\cdot0.5)=\tanh(2.3655)=0.9825$. The state is $h_1=(1-0.8808)\cdot0.9825+0.8808\cdot0=0.1171$. Because $h_0=0$ the old state has nothing to keep, and the update gate only scales the candidate down.
+
+**Step 2.** The input is $0$, so only the state speaks. $r_2=\sigma(0.1171)=0.5292$ and $z_2=\sigma(0.5\cdot0.1171+1)=\sigma(1.0586)=0.7424$. The recurrent part is $q_2=0.1171+0.5=0.6171$ and the candidate is $n_2=\tanh(0.5292\cdot0.6171)=\tanh(0.3266)=0.3155$. The new state is $h_2=0.2576\cdot0.3155+0.7424\cdot0.1171=0.0813+0.0869=0.1682$: about three quarters of the old state is kept and a quarter is replaced.
+
+**Step 3.** With $x_3=-1$: $r_3=0.3033$, $z_3=0.5210$, $q_3=0.6682$ and $n_3=\tanh(-2+0.3033\cdot0.6682)=\tanh(-1.7973)=-0.9465$. The candidate is strongly negative and the update gate is now near one half, so $h_3=0.4790\cdot(-0.9465)+0.5210\cdot0.1682=-0.4534+0.0876=-0.3657$.
+
+There is only one state: $h_t$ is what a readout would see at every step. The Try it cell and the Code tab recompute these numbers, and the Code tab shows that `nn.GRU` with these weights gives the same three values.
+
+## Watch a cell remember
+
+To see what the gates are *for*, the widget uses a hand-set GRU unit on the echo task of P6.5 and P6.7: a first token $A$ or $B$, some filler tokens, then `?`, and the unit must still know the first token at `?`. The input is three numbers, as in P6.7: the sign of the first token ($+1$ for $A$, $-1$ for $B$), a marker $1$ for “a value to store”, and a marker $1$ for `?`. The weights are set by hand so that both gates read only the current token:
+
+- **Update gate:** $z=\sigma(5-10\cdot\text{marker})$: nearly 0 ($0.007$) on the value token, so the state is **replaced** by the candidate, and $0.993$ on every other token, so the state is **kept**.
+- **Reset gate:** $r=\sigma(0)=0.5$ for every token.
+- **Candidate:** $n=\tanh(3\cdot\text{sign}+r\cdot h_{t-1})$: on the value token it is $\tanh(\pm3)\approx\pm1$, and on later tokens it is a smaller echo of the old state.
+
+<Figure caption="One hand-set GRU unit on the echo task. Each row is a step. Step through the sequence, choose the first token and the number of fillers, and hold z or r at a fixed value instead of their own. In Lite Mode the whole table is shown at once.">
+  <GruGates client:visible />
+</Figure>
+
+Things to try:
+
+1. With the defaults (first token $A$, 5 fillers, own gates), press **Step** once. The update gate is $0.01$, so the old state counts for almost nothing, and the candidate is $1.00$: $h_1=0.99$. Unlike the LSTM's output gate in P6.7, nothing hides the value: **the state is visible in the $h$ column from the first step.**
+2. Step through the five fillers. The update gate is $0.99$, so the state is kept; $h$ slips from $0.98$ to $0.97$. At the `?` the readout is $y=4h=3.87$ and says that the first token was $A$. Press **Starts with B** for the pink version.
+3. Hold $z$ at $0.9$. The state falls to $0.71$ at the `?` and $y=2.85$ still reads $A$. At $0.5$ it falls to $0.17$ and $y=0.67$: no answer. At $0$ the state is replaced at every step and ends at $0.01$. At $1$ it stays at $0.99$.
+4. Hold $z$ at $0.5$ and vary the reset gate. Its own value ($0.5$) leaves $0.17$ at the `?`. Held at $0$, the candidate ignores the old state and the state falls to $0.02$. Held at $1$ it sees the whole old state and the state stays at $0.59$. So **the reset gate matters when the update gate lets the candidate in**: with $z$ at its own $0.99$ the three settings give $0.95$, $0.97$ and $0.98$, nearly the same.
+5. Pick 10 fillers, hold $z$ at $0.9$ and $r$ at $0$: the state is $0.31$ and $y=1.24$, only just an answer. This is the $0.31$ of the LSTM's memory in P6.7 for a forget gate of $0.9$ ($0.9^{11}$ times $0.99$).
+6. Reach the last row and read the orange column. With own gates a change of $h_1$ reaches the last state at $0.976$. With $z$ held at $0.5$ and $r$ at $0$ it is $0.016$, six values of $0.5$ multiplied. With $r$ at its own $0.5$ it is $0.152$: more, because of the second path through the candidate (next section).
+
+## Why the update gate helps the gradient
+
+Differentiate the new state with respect to the old one. If the gates are treated as fixed numbers, $\mathbf{h}_{t-1}$ enters in two places: directly through $\mathbf{z}_t\odot\mathbf{h}_{t-1}$, and through the candidate, which reads it through the reset gate. The direct term is
+
+$$
+\frac{\partial\mathbf{h}_t}{\partial\mathbf{h}_{t-1}}\;\ni\;\mathrm{diag}(\mathbf{z}_t).
+$$
+
+This is the same idea as the LSTM's $\mathrm{diag}(\mathbf{f}_t)$ of P6.7 and as the skip connection of P4.20: the gradient gets a path that is scaled entry by entry by a number the network can place near 1, with no weight matrix and no $\tanh$ slope. Across $k$ steps this term is the product of $k$ values of $\mathbf{z}$:
+
+- $z=0.99$ at every step leaves $0.99^{20}=0.82$ after 20 steps, as for the LSTM's forget gate.
+- $z=0.9$ leaves $0.12$, and $z=0.5$ leaves $9.5\times10^{-7}$, about what the plain cell lost at its default start in P6.6.
+
+**Two cautions, as for the LSTM.** First, **the full Jacobian has more terms**: the candidate path, scaled by $1-\mathbf{z}_t$, and the paths through $\mathbf{r}_t$ and $\mathbf{z}_t$, which are computed from $\mathbf{h}_{t-1}$ (the Math tab gives them). These are plain-cell terms, a recurrent matrix times slopes. The diagonal term is the part that the design makes easy to keep near 1: a reason that the GRU can train on longer gaps, not a guarantee. Second, **only $\mathbf{z}\approx1$ gives it**, and the network has to learn that.
+
+**One difference from the LSTM.** The LSTM's forget and input gates are separate, so it can keep the old memory and also write a new note. In the GRU they are tied: keeping more of the old state means writing less of the candidate. This is why a held $z=1$ would write nothing at all, and why the widget lets the first step use its own value.
+
+**Starting value.** PyTorch starts every weight and bias uniformly in $\pm1/\sqrt{d_h}$, so the update gate starts near $\sigma(0)=0.5$, a short memory, like the LSTM's forget gate. A positive starting bias for the update gate can be set by hand as in P6.7 (the Code tab shows how), but this lesson did not test it.
+
+## The cost: three blocks
+
+Each block has $d_h(d+d_h)$ weights and a bias or two, so the GRU has three times as many parameters as a plain cell and three quarters as many as an LSTM:
+
+$$
+3\,d_h\,(d+d_h+2).
+$$
+
+- The worked example ($d=1$, $d_h=1$): $3\cdot1\cdot4=12$ numbers, against $16$ for `nn.LSTM(1, 1)` and $4$ for `nn.RNN(1, 1)`.
+- `nn.GRU(100, 128)` has $3\cdot128\cdot(100+128+2)=88{,}320$ parameters, against $29{,}440$ for `nn.RNN(100, 128)` and $117{,}760$ for `nn.LSTM(100, 128)`. As in P6.5, none depends on the sequence length.
+- Three products need about three quarters of the multiply-adds of the LSTM's four. The saving in time on real hardware depends on the implementation and was not measured here.
+
+## What nn.GRU returns
+
+`nn.GRU` takes the same input layout as `nn.RNN` and `nn.LSTM`: $(T,N,d)$ by default and $(N,T,d)$ with `batch_first=True`. It returns `output, h_n`, **two** things, as `nn.RNN` does.
+
+- `output` holds $\mathbf{h}_t$ at every step: shape $(T,N,d_h)$, or $(N,T,d_h)$ with `batch_first=True`.
+- `h_n` is $\mathbf{h}$ at the last position of the input, shape $(\text{layers},N,d_h)$. The initial state `h_0` is one tensor of zeros by default, so carrying it across chunks and detaching it (P6.6) is as for the plain cell, with no pair.
+- With padding, as in P6.5, read `output` at the last real index, not `h_n`.
+
+The state stays in $(-1,1)$: it is an average of two numbers in $(-1,1)$, the candidate and the previous state (which starts at 0).
+
+## The echo task again
+
+P6.6 and P6.7 counted successes on the echo task: the final-token perplexity must fall below $1.1$ (a network with no memory cannot beat $2.00$). Here is the **same recipe** with `nn.GRU`: embedding of size 8, 16 hidden units, Adam with learning rate $0.01$, gradient clipping at 1, 1,500 steps of 64 sequences, 10 seeds per number of fillers, PyTorch's default start. The plain-cell and LSTM rows are those of P6.6 and P6.7.
+
+| Fillers | `nn.RNN` | LSTM | GRU |
+|---|---|---|---|
+| 1 | 10/10 | 10/10 | 10/10 |
+| 3 | 10/10 | 10/10 | 10/10 |
+| 5 | 9/10 | 9/10 | 10/10 |
+| 10 | 8/10 | 8/10 | 8/10 |
+| 15 | 6/10 | 8/10 | 9/10 |
+| 20 | 0/10 | 0/10 | 4/10 |
+| 30 | 0/10 | 0/10 | 1/10 |
+
+Under this recipe the GRU did **better than both other cells at 20 fillers** (4 of 10 against 0 of 10), and its row is never lower than theirs. The differences at 5 to 15 fillers are one or two runs out of 10, too small to tell the cells apart. The six GRU runs at 20 fillers that did not pass lie between $1.11$ and $2.02$, four of them below $1.25$, close to the threshold. With **6,000 steps** and everything else the same:
+
+| Fillers (6,000 steps) | `nn.RNN` | LSTM | GRU |
+|---|---|---|---|
+| 20 | 3/10 | 10/10 | 9/10 |
+| 30 | 0/10 | 2/10 | 7/10 |
+
+With the longer budget the LSTM is as good as the GRU at 20 fillers (10 of 10 against 9 of 10), and the GRU is ahead at 30 (7 of 10 against 2 of 10). Both beat the plain cell. No experiment here tested the cause, and one task with a small network and 10 seeds is not a ranking: the LSTM with a forget bias of 1 gave 3 of 10 at 30 fillers (P6.7), and the studies below found no clear winner.
+
+<GoDeeper title="Gradient to the state at the starting weights">
+
+The same measurement as in P6.6 and P6.7: the length of the gradient of the loss at the `?` step with respect to the state $k$ steps back, averaged over seeds 0 to 4 and 512 sequences, at the **starting** weights, for 20 fillers (the state after the first token is 21 steps back).
+
+- **GRU, $\mathbf{h}$:** $0.50$ at the `?` step, then $0.28$, $0.155$, $0.0365$ at 5 steps back, $4.8\times10^{-3}$ at 10 steps and $9.4\times10^{-5}$ at 21 steps.
+- **At 21 steps back, with respect to $\mathbf{h}$:** $3.0\times10^{-7}$ for the plain cell (P6.6), $1.3\times10^{-5}$ for the LSTM with the default start (P6.7) and $9.4\times10^{-5}$ for the GRU.
+
+So at the start the gradient 21 steps back is about 300 times that of the plain cell and about 7 times that of the LSTM with the same starting rule. It still falls by roughly half per step at first, as an update gate near $0.5$ predicts. These values are for the starting weights only, and the number of successes in the table depends on much more than this one size. No experiment here tested the cause.
+
+</GoDeeper>
+
+## LSTM or GRU?
+
+Two studies compared the cells directly.
+
+- **Chung, Gulcehre, Cho and Bengio (2014)**, *Empirical Evaluation of Gated Recurrent Neural Networks on Sequence Modeling*, compared the LSTM, the GRU and a plain $\tanh$ cell on polyphonic music modelling and speech signal modelling. Both gated cells did better than the plain cell, and the GRU was **comparable** to the LSTM.
+- **Jozefowicz, Zaremba and Sutskever (2015)**, *An Empirical Exploration of Recurrent Network Architectures*, searched over ten thousand variants of recurrent cells. They report an architecture that beat both the LSTM and the GRU on some tasks but not all, and that **a bias of 1 on the LSTM's forget gate closes the gap** between the LSTM and the GRU.
+
+Neither cell is clearly better across tasks. The differences are mostly practical: the GRU has one state tensor and three quarters of the parameters, and the LSTM can keep memory out of its output with the output gate. The cells are cheap to swap in code (`nn.GRU` for `nn.LSTM`, one return value less), so **try both on your own data and keep the one that validates better**. If parameters or time are tight, the GRU is the lighter start. Treat claims of the kind “GRUs are better for small data” with care: this lesson found no experiment that shows such a rule across tasks.
+
+## Limits that remain
+
+- **Gates reduce the problem, they do not remove it.** An update gate below 1 still shrinks a memory (a gate of $0.99$ halves it in about 69 steps), the table shows training failing at long gaps, and exploding gradients are still possible, so clipping (P6.6) is still used.
+- **The state has a fixed size.** A sentence cannot be stored word for word in $d_h$ numbers. P6.11 shows what this does to translation, and P6.12 repairs it with attention.
+- **No private memory.** Since $\mathbf{h}_t$ is both memory and output, a GRU cannot keep a value without showing it.
+- **Steps are still one after the other.** $\mathbf{h}_t$ needs $\mathbf{h}_{t-1}$, so a long sequence cannot be read in parallel (P7.1).
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Think of a room whose air is part kept and part replaced at each step. The update gate is the dial: at $0.99$ the room keeps almost all of its air, and at $0$ it is refilled from outside at once. The fresh air (the candidate) is prepared after looking at the room's old air, and the reset gate says how closely to look.
+
+Where it breaks: the real cell has many rooms side by side with their own dials, set by what the network has just read.
+
+</Tab>
+<Tab name="Math">
+
+The GRU in PyTorch, with $\mathbf{u}_t=\mathbf{W}_x\mathbf{x}_t+\mathbf{b}_x$ and $\mathbf{v}_t=\mathbf{W}_h\mathbf{h}_{t-1}+\mathbf{b}_h$, each cut into $[\,\cdot^r;\,\cdot^z;\,\cdot^n\,]$:
+
+$$
+\begin{aligned}
+\mathbf{r}_t&=\sigma(\mathbf{u}^r+\mathbf{v}^r),\\
+\mathbf{z}_t&=\sigma(\mathbf{u}^z+\mathbf{v}^z),\\
+\mathbf{n}_t&=\tanh(\mathbf{u}^n+\mathbf{r}_t\odot\mathbf{v}^n),\\
+\mathbf{h}_t&=(1-\mathbf{z}_t)\odot\mathbf{n}_t+\mathbf{z}_t\odot\mathbf{h}_{t-1}.
+\end{aligned}
+$$
+
+**Parameters:** $3d_h(d+d_h+2)$ in PyTorch.
+
+**Original form.** Cho et al. (2014) use no biases and apply the reset gate before the matrix: $\tilde{\mathbf{h}}_t=\phi(\mathbf{W}\mathbf{x}_t+\mathbf{U}(\mathbf{r}_t\odot\mathbf{h}_{t-1}))$, with $\mathbf{h}_t=\mathbf{z}_t\odot\mathbf{h}_{t-1}+(1-\mathbf{z}_t)\odot\tilde{\mathbf{h}}_t$.
+
+**The full Jacobian.** Write $\mathbf{s}=(1-\mathbf{z}_t)\odot(1-\mathbf{n}_t^2)$, $\mathbf{q}=(\mathbf{h}_{t-1}-\mathbf{n}_t)\odot\mathbf{z}_t\odot(1-\mathbf{z}_t)$ and $\mathbf{a}=\mathbf{v}^n\odot\mathbf{r}_t\odot(1-\mathbf{r}_t)$. Then
+
+$$
+\begin{aligned}
+\frac{\partial\mathbf{h}_t}{\partial\mathbf{h}_{t-1}}&=\mathrm{diag}(\mathbf{z}_t)\\
+&\quad+\mathrm{diag}(\mathbf{s})\,\mathbf{R}\\
+&\quad+\mathrm{diag}(\mathbf{q})\,\mathbf{W}_{hz},
+\end{aligned}
+$$
+
+where the matrix $\mathbf{R}=\mathrm{diag}(\mathbf{r}_t)\mathbf{W}_{hn}+\mathrm{diag}(\mathbf{a})\mathbf{W}_{hr}$ collects the paths through the candidate and the reset gate.
+
+A check in 64-bit arithmetic on random weights ($d=3$, $d_h=4$) agrees with automatic differentiation to $8\times10^{-17}$, and the first term alone differs from the true Jacobian by up to $0.13$ there. For the widget's unit the two gates read only the current token ($\mathbf{W}_{hr}=\mathbf{W}_{hz}=0$), so the Jacobian is exactly $z+(1-z)(1-n^2)\,W_{hn}\,r$ and the orange column is exact for it.
+
+**Memory length.** A constant update gate $z$ with a candidate of $0$ leaves $z^k$ of a value after $k$ steps: $69$ steps to halve it at $z=0.99$ and $6.6$ at $z=0.9$.
+
+</Tab>
+<Tab name="Code">
+
+The cell of the worked example in PyTorch, with the weights copied in, in the stacked order $r,z,n$. Layout: $(T,N,d)$, so one sequence is $(3,1,1)$.
+
+```python
+import torch, torch.nn as nn
+gru = nn.GRU(input_size=1, hidden_size=1)
+with torch.no_grad():
+    gru.weight_ih_l0.copy_(torch.tensor([[1.], [1.], [2.]]))
+    gru.weight_hh_l0.copy_(torch.tensor([[1.], [.5], [1.]]))
+    gru.bias_ih_l0.zero_()
+    gru.bias_hh_l0.copy_(torch.tensor([0., 1., .5]))
+x = torch.tensor([1., 0., -1.])[:, None, None]
+out, h_n = gru(x)
+print(out.flatten(), h_n.flatten())
+print(out.shape, h_n.shape)
+```
+
+Running it prints:
+
+```text
+tensor([ 0.1171,  0.1682, -0.3657], grad_fn=<ViewBackward0>) tensor([-0.3657], grad_fn=<ViewBackward0>)
+torch.Size([3, 1, 1]) torch.Size([1, 1, 1])
+```
+
+These are the hand-computed values: `output` holds $h_1,h_2,h_3$ and `h_n` is $h_3=-0.3657$. Note that there is one state tensor, not a pair. With `batch_first=True` the input and `output` become $(N,T,\cdot)$ and `h_n` keeps its layout $(\text{layers},N,d_h)$.
+
+Parameter shapes and counts for the three cells, and a bias of 1 for the update gate (the update block is rows $d_h$ to $2d_h-1$; the second bias is set to zero so that the total is 1). This is the analogue of the LSTM's forget-gate trick of P6.7, and it was not tested in this lesson:
+
+```python
+H = 128
+gru = nn.GRU(100, H)
+print([tuple(p.shape) for p in gru.parameters()])
+for cell in (nn.RNN, nn.GRU, nn.LSTM):
+    print(cell.__name__, sum(p.numel() for p in cell(100, H).parameters()))
+with torch.no_grad():
+    gru.bias_ih_l0[H:2*H].fill_(1.0)
+    gru.bias_hh_l0[H:2*H].zero_()
+```
+
+```text
+[(384, 100), (384, 128), (384,), (384,)]
+RNN 29440
+GRU 88320
+LSTM 117760
+```
+
+A model for the echo task is the model of P6.5 with the cell exchanged: `nn.Embedding(6, 8)`, `nn.GRU(8, 16, batch_first=True)` and `nn.Linear(16, 6)`. The training loop is the one in P6.6 with `out, _ = gru(emb(x))`.
+
+</Tab>
+</Depth>
+
+<GoDeeper title="Where PyTorch and the original paper differ">
+
+Take $d_h=2$, a recurrent matrix $\mathbf{W}_{hn}=\begin{pmatrix}1&2\\-1&1\end{pmatrix}$, zero biases, the old state $\mathbf{h}=(1,-1)$ and the reset gate $\mathbf{r}=(0.9,0.1)$. PyTorch computes $\mathbf{r}\odot(\mathbf{W}_{hn}\mathbf{h})$. The matrix product is $(-1,-2)$, so the result is $(-0.9,-0.2)$. Cho et al. compute $\mathbf{W}_{hn}(\mathbf{r}\odot\mathbf{h})$: first $\mathbf{r}\odot\mathbf{h}=(0.9,-0.1)$, and then the matrix product is $(0.7,-1.0)$. The two are different numbers, because in the paper's form the reset gate chooses which *inputs* of the matrix to use, and in PyTorch's form which *outputs* to keep.
+
+Both are valid cells and they can be trained to similar results. What matters in practice is that the weights of a model trained in one form do not give the same function in the other, so copying weights from a paper's code into `nn.GRU` is not safe without checking.
+
+</GoDeeper>
+
+<GoDeeper title="Other gated cells and variants">
+
+- **A coupled LSTM.** An LSTM with the input gate replaced by $1-\mathbf{f}_t$ (the “coupled input and forget gate”) and no output gate looks like the GRU's interpolation. The GRU differs in that its candidate reads the old state through a reset gate and in the layout of its parameters. The two are not equal.
+- **Minimal gated units.** Some variants drop the reset gate or tie the gates further. They are not in PyTorch, and this lesson does not cover them.
+- **Stacking and bidirectional** versions of `nn.GRU` are P6.9.
+
+</GoDeeper>
+
+## Try it in Python
+
+This cell is the update of the worked example in plain NumPy. Layout: one sequence $(T,d)$ with $d=1$, stacked weights of shape $(3d_h,\cdot)$ in the order $r,z,n$, the recurrent product kept apart from the input product so that the reset gate can multiply it. It prints the gates and states of the three steps, the parameter counts of the three cell types for $d=100$ and $d_h=128$, and how much of a state is left after 6 steps at an update gate of $0.9$ and of $0.5$ with a candidate of $0$.
+
+<CodeRunner client:visible title="A GRU cell by hand with NumPy" code={`
+import numpy as np
+sig = lambda z: 1 / (1 + np.exp(-z))
+# rows of the stacked matrices: r, z, n
+Wx = np.array([[1.], [1.], [2.]])   # (3 d_h, d)
+Wh = np.array([[1.], [.5], [1.]])   # (3 d_h, d_h)
+bx = np.array([0., 0., 0.])         # (3 d_h,)
+bh = np.array([0., 1., .5])         # (3 d_h,)
+X = np.array([[1.], [0.], [-1.]])   # (T, d)
+
+def step(x, h):
+    u = Wx @ x + bx
+    v = Wh @ h + bh
+    r = sig(u[0] + v[0])
+    z = sig(u[1] + v[1])
+    n = np.tanh(u[2] + r * v[2])
+    return (1 - z) * n + z * h, (r, z, n)
+
+h = np.zeros(1)
+for t, x in enumerate(X, 1):
+    h, gt = step(x, h)
+    print("step", t, "r,z,n", np.round(gt, 3))
+    print("   h", round(h[0], 4))
+
+d, dh = 100, 128
+print(dh * (d + dh + 2), 3 * dh * (d + dh + 2), 4 * dh * (d + dh + 2))
+for z in (0.9, 0.5):
+    v = 1.0
+    for _ in range(6):
+        v = z * v
+    print(z, round(v, 4))
+`} />
+
+Running it prints the gates and states of the hand example, the counts $29{,}440$, $88{,}320$ and $117{,}760$, and $0.5314$ and $0.0156$. Try setting `bh[1]` from $1$ to $5$ and watch $h_3$ change.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to read “the GRU is a simplified LSTM” as “so it must remember less well”, or the opposite, “simpler, so better”. The evidence supports neither. Chung et al. (2014) found the GRU comparable to the LSTM on their tasks, and Jozefowicz et al. (2015) found that a forget bias of 1 closed the gap. In this lesson's echo runs the GRU solved more runs than the LSTM at some gaps (for example 7 of 10 against 2 of 10 at 30 fillers after 6,000 steps) and fewer at another (9 of 10 against 10 of 10 at 20 fillers), but that is one small task with 10 seeds per row and no test of why. Try both and compare on the task at hand.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'In PyTorch’s `nn.GRU`, one entry of the update gate $\\mathbf{z}_t$ is close to $1$. What does this mean for the same entry of the state?',
+    options: ['The old value is kept almost unchanged, because $\\mathbf{z}_t$ multiplies $\\mathbf{h}_{t-1}$', 'The candidate replaces the old value almost fully, because $\\mathbf{z}_t$ multiplies the candidate', 'The old value is set to zero, because a gate near $1$ switches the entry off', 'The candidate ignores the old state, because a gate near $1$ resets what the candidate reads'],
+    answer: 0,
+    explain: 'The update is $\\mathbf{h}_t=(1-\\mathbf{z}_t)\\odot\\mathbf{n}_t+\\mathbf{z}_t\\odot\\mathbf{h}_{t-1}$, so $\\mathbf{z}_t$ near $1$ keeps the old value and lets almost none of the candidate in. The reverse reading belongs to sources that swap $\\mathbf{z}$ and $1-\\mathbf{z}$, not to PyTorch. A gate near $1$ does not zero anything: it multiplies the old value by a number near $1$. The reset gate, not the update gate, controls what the candidate reads from the old state.',
+  },
+  {
+    q: 'How many parameters does `nn.GRU(10, 20)` have in PyTorch, which keeps two bias vectors?',
+    options: ['$1{,}920$, because three blocks of 20 rows have 10 and 20 weights and two biases', '$2{,}560$, because the GRU has the four blocks of the LSTM and two bias vectors', '$1{,}860$, because each row needs only one bias and three blocks of 20 rows are used', '$640$, because the gates only rescale the state and add no weights of their own'],
+    answer: 0,
+    explain: 'The count is $3d_h(d+d_h+2)=3\\cdot20\\cdot32=1{,}920$. The value $2{,}560$ is the count of `nn.LSTM(10, 20)`, which has four blocks, while the GRU has three. The value $1{,}860$ would be right for one bias vector, but PyTorch has two. The value $640$ is the count of the plain `nn.RNN(10, 20)`: both gates and the candidate have their own weights.',
+  },
+  {
+    q: 'In the widget, the state $h$ shows the stored first token from step 1, while the LSTM’s $h$ in P6.7 stayed near $0$ until the `?`. What explains the difference?',
+    options: ['The GRU has no output gate, so the state that holds the memory is also the state read', 'The GRU stores the value in the candidate, not in the state, so the readout sees it at once', 'The GRU’s reset gate is open at the first step, so the value is copied to the output early', 'The GRU has more units than the LSTM, so some of them are large enough to be shown'],
+    answer: 0,
+    explain: 'The LSTM keeps the memory in $\\mathbf{c}_t$ and shows only $\\mathbf{o}_t\\odot\\tanh(\\mathbf{c}_t)$, so a closed output gate hides it. The GRU has one state that is both memory and output, so a stored value is visible at once. The candidate is only a proposal and is not what is read. The reset gate has the value $0.5$ at every step and acts on the candidate only. The widget has one unit in each case, so the number of units is not the reason.',
+  },
+  {
+    q: 'With the gates held fixed, which term of $\\partial\\mathbf{h}_t/\\partial\\mathbf{h}_{t-1}$ comes directly from $\\mathbf{z}_t\\odot\\mathbf{h}_{t-1}$?',
+    options: ['$\\mathrm{diag}(\\mathbf{z}_t)$, because $\\mathbf{h}_{t-1}$ is scaled entry by entry there', '$\\mathrm{diag}(1-\\mathbf{z}_t)$, because the candidate carries the old state and is scaled by it', '$\\mathbf{W}_{hn}^\\top$, because the old state enters through the candidate’s recurrent matrix', '$\\mathrm{diag}(\\mathbf{r}_t)$ alone, because only the reset gate touches the old state'],
+    answer: 0,
+    explain: 'The derivative of $\\mathbf{z}_t\\odot\\mathbf{h}_{t-1}$ with respect to $\\mathbf{h}_{t-1}$ is $\\mathrm{diag}(\\mathbf{z}_t)$ when $\\mathbf{z}_t$ is fixed, so the gradient is scaled by the update gate, with no weight matrix. The factor $1-\\mathbf{z}_t$ scales the candidate path, which goes through a recurrent matrix and a $\\tanh$ slope. The matrix $\\mathbf{W}_{hn}$ belongs to that candidate path too, with $\\mathbf{r}_t$. The update gate also touches the old state, so the reset gate is not the only gate involved.',
+  },
+  {
+    q: 'In this lesson’s echo runs (1,500 steps, 10 seeds) the GRU solved 4 of 10 runs at 20 fillers and the LSTM 0 of 10. What does this support?',
+    options: ['On this task the GRU did better at that gap, but one task proves little for others', 'The GRU is the stronger design in general, because it did better here with fewer parameters', 'The LSTM’s extra gate stops it from learning, because the cell with fewer gates solved more', 'The result is only noise from the seeds, because 10 runs per row cannot show anything'],
+    answer: 0,
+    explain: 'The counts differ at 20 fillers, so on this task and this recipe the GRU solved more runs. The experiment tested one task, one recipe and 10 seeds, and nothing about why, so it cannot say that the GRU is better in general. Chung et al. (2014) found the two cells comparable and Jozefowicz et al. (2015) found that a forget bias of 1 closed the gap. No experiment here tested the extra gate as a cause. With 10 runs per row, a difference of 4 against 0 is a hint about this task and not a general result.',
+  }
+]} />
+
+## Exercises
+
+1. One unit has $z=0.8$, a candidate $n=0.5$ and the old state $h_{t-1}=-0.5$. Compute $h_t$. <Answer>$h_t=(1-0.8)\cdot0.5+0.8\cdot(-0.5)=0.1-0.4=-0.3$. The update gate of $0.8$ keeps most of the old state, so the result is closer to $-0.5$ than to $0.5$.</Answer>
+2. How many parameters do `nn.GRU(50, 64)`, `nn.LSTM(50, 64)` and `nn.RNN(50, 64)` have, and what is the ratio of the GRU to the LSTM? <Answer>The GRU has $3\cdot64\cdot(50+64+2)=22{,}272$, the LSTM $4\cdot64\cdot116=29{,}696$ and the plain cell $64\cdot116=7{,}424$. The ratio of the GRU to the LSTM is exactly $3/4$, for any sequence length.</Answer>
+3. A unit has an update gate of $0.9$ at every step and a candidate of $0$. How much of a state of $1$ is left after 20 steps, and what update gate would leave half after 20 steps? <Answer>$0.9^{20}=0.12$, so about 12 percent. For half, $z^{20}=0.5$ gives $z=0.5^{1/20}=0.966$.</Answer>
+
+**Next:** P6.9 reads a sequence in both directions and stacks recurrent layers, with the LSTM or the GRU as the cell.
