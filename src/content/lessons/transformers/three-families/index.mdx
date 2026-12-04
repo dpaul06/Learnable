@@ -1,0 +1,448 @@
+---
+id: P7.10
+title: Three families
+description: The blocks of the Transformer can be used in three ways. Encoder-only models such as BERT read every word in both directions and are trained to fill in hidden words. Decoder-only models such as GPT read only to the left and are trained to predict the next token. Encoder-decoder models such as T5 read a source and write a target. The lesson compares their attention masks, their training objectives on one invented sentence, the number of positions that give a loss, what each family is used for, and the sizes and data reported in the original papers.
+minutes: 40
+difficulty: 2
+prerequisites: [P7.8, P7.9]
+whyItMatters:
+  summary: "Almost every large text model is built from the same blocks, and what differs is which words each position may read and what the model is trained to predict; knowing the three layouts tells you what a model can and cannot do."
+  uses:
+    - text: "A GPT-style model is the decoder family alone: a causal mask and next-token prediction, which P7.11 builds from scratch."
+      lesson: P7.11
+    - text: "Large language models write text one token at a time with the decoder layout, and their pretraining loss is the next-token loss of this page."
+      lesson: P10.B2
+    - text: "Hiding part of the input and predicting it, the idea of BERT, was carried over to images by masked autoencoders."
+      lesson: P5.16
+objectives:
+  - "Draw the attention mask of an encoder-only, a decoder-only and an encoder-decoder model for 6 positions, and say what each position may read"
+  - "Apply BERT's masking rule, write the next-token loss of GPT and build a T5 span-corruption example, all on one sentence"
+  - "Count the positions that give a loss under each objective, and say which family fits which job"
+summary:
+  - "The three families use the **same blocks** (P7.7, P7.9) and differ in the attention mask, the wiring and the training objective. **Encoder-only:** every position reads every position. **Decoder-only:** causal mask, no cross-attention. **Encoder-decoder:** a full encoder, a causal decoder and cross-attention."
+  - "**BERT** (Devlin et al., 2019): about 15% of the positions are chosen; each becomes `[MASK]` (80%), a random token (10%) or stays (10%), and only the chosen positions give a loss. `[MASK]` is a change to the input, not an attention mask."
+  - "**GPT** (Radford et al., 2018) predicts the next token at every position, $L=-\\sum_t\\log p(x_t\\mid x_{<t})$. **T5** (Raffel et al., 2020) turns every task into text in and text out, and is pretrained by writing the spans cut out of its input."
+  - "On a 10-word sentence the loss counts 2 positions for BERT's masking, 10 for GPT, and 6 target positions (3 of them words) for the T5 example."
+  - "Choose by the job: understanding fits an encoder, writing fits a decoder, and text to text fits an encoder-decoder. The layouts describe the mask and the wiring, not which model is better."
+reviewed: 2026-12-04
+---
+import FamilyComparison from '../../../../widgets/transformers/FamilyComparison.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+P7.9 ended with the 2017 Transformer in two halves, an encoder that reads and a decoder that writes. Later models often keep only one half, or keep both and change what they are trained on. Three layouts became standard names: **encoder-only** (BERT), **decoder-only** (GPT) and **encoder-decoder** (T5). Each is the pieces you already know, cut or joined in a different way, with a different question to answer in training.
+
+<KeyIdea>
+The three families differ in only two things: **who may read whom** (the attention mask) and **what the model is trained to predict** (the objective). The blocks themselves are the same.
+</KeyIdea>
+
+## The three layouts
+
+Rows are tokens, as in P7.3 and P7.9: a sequence of $T$ tokens is a table of shape $(T,d_{\text{model}})$.
+
+1. **Encoder-only.** Only encoder blocks (P7.7). Every position reads every position, to the left and to the right. The output is one vector per input token. BERT is the best-known example.
+2. **Decoder-only.** Only decoder-style blocks, **without** the cross-attention sublayer, because there is no encoder to read. The self-attention is causal (P7.8): position $t$ reads itself and the positions before it. The output at each position is a probability for the next token. GPT is the best-known example.
+3. **Encoder-decoder.** Both stacks and cross-attention, the model of P7.9. T5 and BART are examples.
+
+The BERT paper states the difference between its model and GPT in one sentence: BERT “uses bidirectional self-attention, while the GPT Transformer uses constrained self-attention where every token can only attend to context to its left” (Devlin et al., 2019, Section 3).
+
+A fourth pattern from the T5 paper sits in between: the **prefix LM**, one stack that is bidirectional over a prefix and causal afterwards. It is only named here.
+
+## The comparison chart
+
+The widget shows, for each family, the blocks, the attention masks, the training objective on one invented sentence (“the old cat sat on the warm mat all day”) and the typical uses. Real models use subword tokens (P6.1, P10.A2); words stand in for them here.
+
+<Figure caption="The families side by side. Choose a family, then choose a position (1 to 4). In each mask picture a solid cell means the row's query may read that column's key, and a hatched cell means the read is blocked; the outlined row is the chosen position. Below, the objective is shown on the same 10-word sentence: bold framed tokens give a loss term, dashed faint tokens do not. The masks and the token rows are worked out by hand for this lesson; nothing is computed by a trained model.">
+<FamilyComparison client:visible />
+</Figure>
+
+Things to try. (1) Take position 2: the encoder reads all 6 positions, the decoder reads 2. (2) In **Encoder-decoder** the last picture is rectangular, 4 target rows by 6 source columns, with nothing hatched. (3) For each family, count the bold framed tokens: that is the number of positions that give a loss.
+
+## Encoder-only: BERT
+
+BERT (Devlin et al., 2019) stands for Bidirectional Encoder Representations from Transformers; its paper calls the model “a multi-layer bidirectional Transformer encoder”. The two sizes are BERT-Base ($L=12$ blocks, hidden size $H=768$, $A=12$ heads, 110 million parameters) and BERT-Large (24, 1024, 16, 340 million). Each input position is the sum of a token, a segment and a learned position embedding (P7.6).
+
+**Why not “predict the next word”?** With full attention, position $t$ could read the word at $t+1$, so the answer would be in the input. The paper says that bidirectional conditioning “would allow each word to indirectly see itself”. So BERT hides some words and predicts them from both sides.
+
+### The masked-word task (masked language modelling)
+
+The recipe is in Section 3.1 and Appendix A.1 of the paper:
+
+1. Choose about 15% of the token positions at random.
+2. For each chosen position, change the input: with probability 80% replace the token by the special token `[MASK]`, with 10% replace it by a **random** token, with 10% leave it **unchanged**.
+3. Run the encoder on the changed sequence. At each chosen position, take the output vector, apply a softmax over the vocabulary, and use cross-entropy (P1.E3) against the **original** token.
+4. **The loss counts only the chosen positions.** The paper says it “only predicts the masked words rather than reconstructing the entire input”.
+
+On the 10-word sentence, 15% is 1.5 positions, so this toy chooses 2. With the seed used in the code cell below, positions 2 and 9 are chosen. Position 2 (*old*) becomes `[MASK]`, and position 9 (*all*) is replaced by a random word, here *old*:
+
+| Chosen position | Input there | Target |
+|---|---|---|
+| 2 | `[MASK]` | old |
+| 9 | old (random) | all |
+
+The other 8 positions keep their words and give no loss. The changed sentence reads “the `[MASK]` cat sat on the warm mat old day”. The encoder reads all of it. Its output at position 2 must say *old*, using the words on both sides. Its output at position 9 must say *all*, although the input there says *old*.
+
+**Why 10% random and 10% unchanged.** The `[MASK]` token never appears when the model is used later, which the paper calls “a mismatch between pre-training and fine-tuning”. With some chosen tokens left alone or replaced by random words, the model cannot rely on `[MASK]` to know where it is tested, so it must keep a useful vector for every position. The ablation in Appendix C.2 found fine-tuning “surprisingly robust” to the settings tried (details below).
+
+**The word “mask” has two meanings.** `[MASK]` is a **token in the input**: attention reads it like any other token. An **attention mask** is a table of allowed reads that changes no input (P7.8). BERT uses both, the first for the task and a padding mask for the pad tokens of a batch. It has no causal mask.
+
+### Next-sentence prediction, `[CLS]` and `[SEP]`
+
+BERT was also trained on a second task, **next sentence prediction** (NSP). Two text segments $A$ and $B$ are packed into one sequence. With probability 50%, $B$ is the segment that really follows $A$ (labelled `IsNext`); otherwise it is a random segment from the corpus (`NotNext`). The sequence is
+
+`[CLS]  A  [SEP]  B  [SEP]`
+
+`[CLS]` is a special token at the start of every sequence, and `[SEP]` separates the segments. The segment embedding says which side each token is on. The output vector at `[CLS]` feeds a small classifier: **this vector is the one for NSP, and for sentence-level classification later**. The paper's footnote warns that without fine-tuning it “is not a meaningful sentence representation”, because it was trained for NSP only.
+
+The BERT paper reports a benefit from NSP on question answering and language inference. A later study, RoBERTa (Liu et al., 2019), found that removing the NSP loss “matches or slightly improves downstream task performance”, and noted that the original implementation may have dropped only the loss term and kept the two-segment input.
+
+### What an encoder gives and what it is used for
+
+Every output row depends on the whole input sentence, so the same word gets **a different vector in a different sentence**: *bank* in “river bank” and in “bank loan” are different rows. This fixes the static word vectors of P6.3 and P6.4, as promised in P7.2, and has the goal of a bidirectional RNN (P6.9), reached with attention in one parallel pass.
+
+Typical uses put a small layer on the **one vector per token** and train it with labels (fine-tuning, as in P5.10):
+
+- **Classifying a whole text:** a classifier on the `[CLS]` vector (sentiment, topic).
+- **Labelling each token:** a classifier on every row (names of people and places, parts of speech).
+- **Vectors for search:** a vector per sentence, usually trained further for the purpose (P10.E4).
+
+It is **not** made for writing free text: it was trained to fill in hidden words from both sides and has no left-to-right probability to sample from. The labels come from the text itself, so the training is **self-supervised** (P0.3), and MAE hides patches of images in the same way (P5.16).
+
+<GoDeeper title="The picked-word task of P7.5">
+The small attention model of P7.5 was trained on the “picked-word task”: in windows of 16 tokens, 15% were picked, most replaced by `[MASK]`, some by a random word and some left as they were. That is the rule above, at a tiny scale. Its tokens all see all tokens (no causal mask), which makes it an encoder-style model.
+</GoDeeper>
+
+<GoDeeper title="What the masking ablation found">
+Appendix C.2 and Table 8 of the BERT paper compare other settings of the 80/10/10 rule on one language-inference task (MNLI) and on named-entity recognition. The dev scores for MNLI, fine-tuning, were 84.2 for 80/10/10, 84.3 for always `[MASK]`, and 83.6 for always a random word. The paper calls fine-tuning “surprisingly robust to different masking strategies”, and says that using only `[MASK]` was problematic for the feature-based approach to named-entity recognition. The numbers are for those tasks and that model; they do not show that the rule matters much or little elsewhere.
+</GoDeeper>
+
+## Decoder-only: GPT
+
+GPT (Radford et al., 2018) is “a 12-layer decoder-only transformer with masked self-attention heads (768 dimensional states and 12 attention heads)”. The mask is the causal mask of P7.8: position $t$ reads positions $1$ to $t$, so the picture is lower-triangular.
+
+The objective is **next-token prediction**, also called causal language modelling. This is the language model of P6.2 and the conditional language model of P6.11, now with a transformer. For a text $x_1,\dots,x_T$, with a start token before $x_1$,
+
+$$
+L=-\sum_{t=1}^{T}\log p\left(x_t\mid x_{<t}\right).
+$$
+
+Here $x_{<t}$ means the tokens before $t$, and $p(x_t\mid x_{<t})$ is the probability the model gives to the true token at position $t$. It is the cross-entropy of P1.E3 at every position, and its average over tokens gives the perplexity of P1.E5.
+
+**Training reads the whole text in one pass.** The inputs are the text shifted right by one (start token, then $x_1$ to $x_{T-1}$) and the targets are the text itself. With the causal mask, row $t$ cannot see the token it must predict. This is the teacher forcing of P6.11 and the one-pass training of P7.9, now with no encoder:
+
+- Input: `<s>` the old cat sat on the warm mat all
+- Target: the old cat sat on the warm mat all day
+
+Row 1 sees only `<s>` and must say *the*; row 10 sees `<s>` and the first 9 words and must say *day*. All 10 positions give a loss term. **Generation** feeds the model's own choices back, one token at a time (P6.10, P10.A5).
+
+The layout was scaled up: GPT-2 (Radford et al., 2019) goes up to 48 layers with $d_{\text{model}}=1600$, and GPT-3 (Brown et al., 2020) is “an autoregressive language model with 175 billion parameters”, with the architecture of GPT-2 except for alternating dense and locally banded sparse attention. The GPT-3 paper also describes **in-context learning**: examples of a task are written in the prompt and the model continues the text without any change of weights (P10.E1). LLaMA (Touvron et al., 2023) also uses causal attention (P10.A1, P10.C1).
+
+**A task with no encoder.** There is no separate input stream: the input is the **earlier part of the text**. The T5 paper shows that a language model can translate when fed “translate English to German: That is good. target:” and left to continue. Adapting such a model by fine-tuning or instructions is in Part 10 (P10.D1).
+
+It is used for writing and continuing text, and for any job that can be phrased as text to continue.
+
+## Encoder-decoder: T5 and BART
+
+This is the layout of P7.9: the encoder reads the source in full, the decoder writes the target with a causal mask, and cross-attention connects them (P7.9). The 2017 model was trained on translation pairs. Two later families keep the layout and change the **training text**.
+
+**T5** (Raffel et al., 2020; JMLR 2020) treats every task as **text in, text out**. A task prefix in the input says what to do: “translate English to German: That is good.” gives “Das ist gut.”, and “summarize:” followed by an article gives a summary. One model and one loss serve all tasks. Its baseline has 12 blocks in each stack ($d_{\text{model}}=768$, 12 heads).
+
+T5's pretraining objective is **span corruption**, described in Section 3.1.4 and 3.3.4 of the paper:
+
+1. Choose about 15% of the tokens to drop out. Consecutive chosen tokens form a **span**; the baseline uses a mean span length of 3.
+2. In the encoder input, replace each span by one **sentinel** token, a special token with an ID unique within the example (`<X>`, `<Y>`, …).
+3. The target is the dropped spans, each after the sentinel that replaced it, followed by one more sentinel to mark the end.
+4. The loss counts every target position (this is ordinary decoder training, as in P7.9).
+
+For the 10-word sentence, the toy cannot reach 15% on 1.5 tokens, so it cuts two spans, *old cat* and *mat*, three words in all:
+
+| Part | Text |
+|---|---|
+| Encoder input | the `<X>` sat on the warm `<Y>` all day |
+| Decoder input | `<s>` `<X>` old cat `<Y>` mat |
+| Target | `<X>` old cat `<Y>` mat `<Z>` |
+
+The encoder reads 9 tokens (7 words and 2 sentinels). The decoder writes 6 positions, 3 of them words, and **all 6 give a loss**. The paper's own arithmetic for a 500-token input at 15% and mean span length 3: 75 corrupted tokens in 25 spans, because $500\cdot0.15=75$ and $75/25=3$.
+
+**BART** (Lewis et al., 2020; ACL 2020) is also encoder-decoder. It corrupts text, for example by shuffling sentence order and replacing spans with a single mask token, and trains the decoder to rebuild the original. Its paper describes it as generalising BERT (the bidirectional encoder) and GPT (the left-to-right decoder).
+
+The family fits tasks with a clear input text and a clear output text, such as translation and summarisation (P7.9, P6.11).
+
+<GoDeeper title="T5's comparison of layouts, and what it does and does not show">
+Section 3.2 of the T5 paper compares an encoder-decoder, a decoder-only language model and a prefix LM, each trained with a denoising objective and with a language-modelling objective, under one experimental setup. It reports that “for all tasks, the encoder-decoder architecture with the denoising objective performed best”, at the same computational cost as a decoder-only model with half the parameters, and that sharing parameters between the encoder and decoder performed nearly as well. This is a result for that setup, those tasks and those sizes. It is not a ranking for models trained at other scales or on other data.
+</GoDeeper>
+
+## Counting the training signal
+
+For a 10-word sentence, with the examples above:
+
+| Objective | Positions that give a loss | Out of |
+|---|---|---|
+| BERT masked words | 2 | 10 input positions |
+| GPT next token | 10 | 10 positions |
+| T5 span corruption | 6 (3 are words) | 6 target positions |
+
+A GPT-style model gets a loss term at every position of every text it reads. A BERT-style model reads the **whole** sentence on both sides, but only the chosen positions, about 15%, give a loss; the BERT paper says this “suggests that more pre-training steps may be required”. It reports that the masked model “does converge slightly slower” than a left-to-right one, but “begins to outperform the LTR model almost immediately” in accuracy on the task tested (Appendix C.1). So fewer loss terms per sentence do not by themselves mean a worse model: the objective also decides what the model learns. The table shows only how much of each sentence is used as the answer.
+
+## Three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+**A reader with a pencil, a writer, and a translator.** An encoder is a student who reads a whole page with some words rubbed out and is asked to write in the missing words: they may look at the words on both sides. A decoder is a writer who has a hand over everything to the right of the cursor and must guess the next word, again and again. An encoder-decoder is a translator: first read the whole source page, then write the target line by line while looking back at the source.
+
+Where it breaks: the student cannot write a new page, and a writer given a prompt has no source in hand: the prompt is only earlier text.
+
+</Tab>
+<Tab name="Math">
+
+**Masked words.** Let $\mathbf{x}=(x_1,\dots,x_T)$ be the original tokens and $\tilde{\mathbf{x}}$ the changed input. Let $S$ be the set of chosen positions. The encoder maps $\tilde{\mathbf{x}}$ to a table of vectors with the full $(T,T)$ attention, and
+
+$$
+L_{\text{MLM}}=-\sum_{i\in S}\log p\left(x_i\mid\tilde{\mathbf{x}}\right).
+$$
+
+Only the positions in $S$ appear. $\tilde{\mathbf{x}}$ has `[MASK]` at 80% of $S$, a random token at 10% and the original at 10%.
+
+**Next token.**
+
+$$
+L_{\text{LM}}=-\sum_{t=1}^{T}\log p\left(x_t\mid x_{<t}\right)
+$$
+
+with a causal mask: row $t$ of the $(T,T)$ weights is zero beyond column $t$, added as $-\infty$ before the softmax (P7.8).
+
+**Source to target.** For a source $\mathbf{x}$ and target $\mathbf{y}$,
+
+$$
+\begin{aligned}
+L_{\text{seq2seq}}&=-\sum_{t=1}^{T_{\text{tgt}}}\\
+&\qquad\log p\left(y_t\mid y_{<t},\mathbf{x}\right).
+\end{aligned}
+$$
+
+For span corruption, $\mathbf{x}$ is the input with sentinels and $\mathbf{y}$ is the list of spans with sentinels.
+
+**Masks, for $T=6$.** Full: all $T^2=36$ reads. Causal: $T(T+1)/2=21$. Prefix of 3: $21+3=24$ (the three reads of the prefix that the causal mask forbids). Cross-attention with $T_{\text{tgt}}=4$ and $T_{\text{src}}=6$: $4\cdot6=24$.
+
+**Parameters.** An encoder block has $4d^2+2d\,d_{\text{ff}}$ numbers plus biases and norms (P7.7), a decoder block with cross-attention $8d^2+2d\,d_{\text{ff}}$ (P7.9). A decoder-only block has no cross-attention, so it has the encoder block's count.
+
+</Tab>
+<Tab name="Code">
+
+The same stack of layers is encoder-only or decoder-only depending on the mask. PyTorch 2.9.1, run on the machine used for this lesson, shapes $(N,T,d_{\text{model}})$ with `batch_first=True`. `TransformerEncoderLayer` has no cross-attention, so with a causal mask it is a decoder-only block:
+
+```python
+import torch
+import torch.nn as nn
+
+torch.manual_seed(0)
+d, T = 16, 6
+layer = nn.TransformerEncoderLayer(d_model=d, nhead=4, dim_feedforward=32,
+                                   dropout=0.0, batch_first=True)
+stack = nn.TransformerEncoder(layer, num_layers=2)
+stack.eval()
+
+x = torch.randn(1, T, d)
+causal = nn.Transformer.generate_square_subsequent_mask(T)  # 0 / -inf
+
+x2 = x.clone()
+x2[0, 4] = torch.randn(d)           # change token 5 only
+with torch.no_grad():
+    a, b = stack(x), stack(x2)                        # no mask: encoder-only
+    print("full:   rows changed ->", [i + 1 for i in range(T)
+          if not torch.allclose(a[0, i], b[0, i], atol=1e-6)])
+    a, b = stack(x, mask=causal), stack(x2, mask=causal)   # decoder-only
+    print("causal: rows changed ->", [i + 1 for i in range(T)
+          if not torch.allclose(a[0, i], b[0, i], atol=1e-6)])
+
+n = lambda m: sum(p.numel() for p in m.parameters())
+dec_layer = nn.TransformerDecoderLayer(d_model=d, nhead=4, dim_feedforward=32,
+                                       dropout=0.0, batch_first=True)
+print("encoder layer params:", n(layer))
+print("decoder layer params (with cross-attention):", n(dec_layer))
+```
+
+```text
+full:   rows changed -> [1, 2, 3, 4, 5, 6]
+causal: rows changed -> [5, 6]
+encoder layer params: 2224
+decoder layer params (with cross-attention): 3344
+```
+
+Changing token 5 changes every output row without a mask, and only rows 5 and 6 with the causal mask: the rows before it cannot read it. The decoder layer of PyTorch has the extra cross-attention, which is why it has more parameters (3,344 against 2,224 here); a decoder-only model uses the first kind of layer.
+
+</Tab>
+</Depth>
+
+## Sizes and data in the original papers
+
+All numbers below are as reported in the papers cited.
+
+| Model | Blocks | $d_{\text{model}}$ | Size |
+|---|---|---|---|
+| BERT-Base | 12 | 768 | 110M |
+| BERT-Large | 24 | 1024 | 340M |
+| GPT-2, smallest | 12 | 768 | 117M |
+| GPT-2, largest | 48 | 1600 | 1542M |
+| T5-Base | 12 + 12 | 768 | about 220M |
+| T5-Large | 24 + 24 | 1024 | about 770M |
+| T5-11B | 24 + 24 | 1024 | about 11B |
+
+- **BERT** was pretrained on BooksCorpus (800M words) and English Wikipedia (2,500M words), with a 30,000-token WordPiece vocabulary. BERT-Base was chosen to be the same size as the OpenAI GPT.
+- **GPT** (2018) was pretrained on BooksCorpus. The GPT-2 paper says its smallest model “is equivalent to the original GPT” and lists 117M for it.
+- **GPT-2** was pretrained on WebText: slightly over 8 million documents, 40 GB of text, from web pages linked from Reddit, with Wikipedia removed.
+- **T5** was pretrained on C4, the “Colossal Clean Crawled Corpus”, about 750 GB of filtered web text in English. Its baseline has two stacks of BERT-Base size, which is why it has about twice BERT-Base's parameters.
+
+**A note on counts.** Counting the layers of GPT-2 with the formulas of P7.7 gives about 124M, 355M, 774M and 1.56B parameters, a little different from the 117M, 345M, 762M and 1542M of the paper's table; this lesson does not explain the gap. The T5 sizes count both stacks.
+
+## Which family for which job
+
+- **Understanding a given text** (classify, tag, compare, retrieve): an **encoder**. It reads both sides and gives a vector per token.
+- **Writing text**, or any job where the answer is a continuation: a **decoder**.
+- **One text in, another out**, with a source that should be read in full: an **encoder-decoder**, or a decoder-only model given the source as its prompt.
+
+These are the *natural* fits, not rules: a decoder-only model can classify by writing a label as text, and an encoder can be trained further for search. The names describe the mask and the wiring, not which family is better; that depends on the task, size, data and training, and this lesson does not rank them. Two ways to adapt a pretrained model are named here: **fine-tuning** continues training on labelled examples (P5.10, P10.D1) and **prompting** keeps the weights and changes the input text (P10.E1).
+
+## Try it in Python
+
+Three NumPy cells, each standing alone, on the sentence of the widget.
+
+The first builds the masks for $T=6$ and prints them (`x` allowed, `.` blocked), with the prefix LM.
+
+<CodeRunner client:visible title="The mask of each family, T = 6" code={`
+import numpy as np
+
+T = 6
+full = np.ones((T, T), dtype=int)
+causal = np.tril(np.ones((T, T), dtype=int))
+# prefix LM: the first 3 tokens see each other, the rest are causal
+prefix = causal.copy()
+prefix[:3, :3] = 1
+
+def show(name, m):
+    print(name)
+    for row in m:
+        print(" ".join("x" if v else "." for v in row))
+
+show("encoder (full)", full)
+show("decoder (causal)", causal)
+show("prefix LM (prefix = 3)", prefix)
+
+for name, m in [("full", full), ("causal", causal), ("prefix", prefix)]:
+    print(name, "reads allowed:", m.sum(), "of", T * T)
+`} />
+
+The second applies BERT's rule with a fixed seed to the 10-word sentence and counts the positions that give a loss.
+
+<CodeRunner client:visible title="BERT masking: 15%, then 80 / 10 / 10" code={`
+import numpy as np
+
+words = "the old cat sat on the warm mat all day".split()
+vocab = sorted(set(words)) + ["dog", "ran", "red"]
+T = len(words)
+rng = np.random.default_rng(14)
+
+def bert_mask(words, rng, rate=0.15):
+    n_pick = max(1, round(rate * len(words)))
+    picked = sorted(int(i) for i in rng.choice(len(words), n_pick, replace=False))
+    inp, kind = list(words), {}
+    for i in picked:
+        r = rng.random()
+        if r < 0.8:
+            inp[i], kind[i] = "[MASK]", "mask"
+        elif r < 0.9:
+            inp[i], kind[i] = str(rng.choice(vocab)), "random"
+        else:
+            kind[i] = "same"
+    return inp, picked, kind
+
+inp, picked, kind = bert_mask(words, rng)
+print("original:", " ".join(words))
+print("input:   ", " ".join(inp))
+print("picked positions:", [i + 1 for i in picked])
+print("loss on", len(picked), "of", T, "tokens")
+for i in picked:
+    print(f"  position {i+1}: {kind[i]}, target '{words[i]}'")
+`} />
+
+The third builds the GPT inputs and targets and the T5 example.
+
+<CodeRunner client:visible title="GPT inputs and targets, T5 spans" code={`
+import numpy as np
+
+words = "the old cat sat on the warm mat all day".split()
+T = len(words)
+
+# GPT: input = start token + all but the last word; target = every word
+gpt_in = ["<s>"] + words[:-1]
+gpt_out = words
+print("GPT inputs ", gpt_in)
+print("GPT targets", gpt_out)
+print("loss on", len(gpt_out), "of", T, "tokens")
+
+# T5 span corruption: corrupt words 2-3 ("old cat") and 8 ("mat")
+spans = [(1, 3), (7, 8)]               # [start, end) in 0-based indices
+sentinels = ["<X>", "<Y>", "<Z>"]
+enc_in, target, pos = [], [], 0
+for k, (a, b) in enumerate(spans):
+    enc_in += words[pos:a] + [sentinels[k]]
+    target += [sentinels[k]] + words[a:b]
+    pos = b
+enc_in += words[pos:]
+target += [sentinels[len(spans)]]
+print("T5 encoder input:", " ".join(enc_in))
+print("T5 target:       ", " ".join(target))
+n_corrupt = sum(b - a for a, b in spans)
+print("corrupted", n_corrupt, "of", T, "words in", len(spans), "spans")
+print("target length", len(target), "(loss on all of it)")
+`} />
+
+Challenge: in the second cell change the seed and the rate to 0.5, and see how many positions give a loss. In the third, add a span and check the lengths.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that **BERT is a GPT that reads both ways, so it can write text just as well**. A decoder-only model is trained to give the probability of the next token from the tokens before it, and writing is repeating that step. BERT is trained to fill in hidden words from both sides. That gives it a good vector for every position, but not a left-to-right probability to sample from.
+</Misconception>
+
+<Misconception>
+It is tempting to think that **the three families are three different architectures**. They are the same blocks (P7.7, P7.9) with a different mask and a different wiring: remove the decoder and the cross-attention for BERT, remove the encoder and the cross-attention for GPT, keep both for T5. The training objective differs as well, and it is half of what makes a family.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A BERT-style model masks a sentence with the 15% rule. At one chosen position the input token was replaced by a random word. Which positions of this sentence count in the loss?',
+    options: ['The chosen positions, including the one that now shows a random word', 'Only the chosen positions that show the `[MASK]` token', 'Only the chosen positions where the input is still the original token', 'Every position, with the chosen ones weighted more'],
+    answer: 0,
+    explain: 'The loss counts every chosen position, whatever was done to its input: `[MASK]`, a random word or no change. The model is asked for the original token at all of them. Counting only the `[MASK]` positions would drop 20% of the chosen ones and the random-word case that teaches the model not to trust the input. Counting only unchanged positions would make the task trivial. Positions that were not chosen give no loss term at all in this objective.',
+  },
+  {
+    q: 'You have a stack of encoder layers with full self-attention. What is the smallest change that makes it a model trained to predict the next token at every position?',
+    options: ['Add a causal mask to the self-attention and shift the targets by one', 'Add a cross-attention sublayer to every layer, so that it can read the input again', 'Replace the `[CLS]` token by a `[MASK]` token and keep the full attention', 'Make every layer wider, so that it has room to hold the next token'],
+    answer: 0,
+    explain: 'With a causal mask, the output at position $t$ no longer depends on later tokens, so using the next token as the target is not a copy. Shifting the targets by one pairs each row with the token after it. A cross-attention sublayer needs a second sequence to read and is what the encoder-decoder adds. Changing the special token does not change who reads whom. Width changes capacity, not the visibility of the answer.',
+  },
+  {
+    q: 'A 20-token text is used once for BERT-style masking (15% of the tokens chosen) and once for GPT-style training with a start token. How many positions give a loss term in each?',
+    options: ['3 for BERT and 20 for GPT, because only chosen positions count in BERT', '17 for BERT and 20 for GPT, because BERT predicts the positions it did not choose', '3 for BERT and 3 for GPT, because the same text gives the same signal', '20 for BERT and 3 for GPT, because BERT reads every position of the text'],
+    answer: 0,
+    explain: 'In BERT 15% of 20 is 3 chosen positions, and only those give a loss. In GPT every position has a next token to predict (the first from the start token), so there are 20. The value 17 is the number of unchosen positions, which give nothing. The two objectives are different, so the counts differ. Reading every position in BERT is about the input, not about the loss.',
+  },
+  {
+    q: 'T5 is given the text “translate English to German: That is good.” How does it produce the German sentence?',
+    options: ['The encoder reads the whole text and the decoder writes the German token by token', 'A classifier on the first token picks one sentence from a fixed list of German ones', 'The encoder alone fills in `[MASK]` tokens placed after the English sentence', 'The prefix chooses a separate model that was trained only for translation'],
+    answer: 0,
+    explain: 'T5 treats every task as text in and text out. The prefix is part of the input text, the encoder reads it, and the decoder writes the answer token by token, attending to the encoder output. A fixed list of answers would not work for open text. A BERT-style encoder alone has no way to write several new tokens. T5 uses one model for all tasks, and the prefix is the only thing that tells it which task is wanted.',
+  }
+]} />
+
+## Exercises
+
+1. A 20-token sentence is masked BERT-style. How many tokens are chosen? Of 1,000 chosen tokens, about how many show `[MASK]`, a random word, or stay unchanged? What fraction of all tokens gets a random word? <Answer>$15\%$ of 20 is 3 tokens. Of 1,000 chosen: about 800 show `[MASK]`, 100 a random word and 100 are unchanged. A random word replaces $10\%$ of $15\%$, that is $1.5\%$ of all tokens, as the paper says.</Answer>
+2. T5 corrupts a 500-token input at rate $15\%$ with mean span length 3. How many tokens are dropped, how many spans, how long is the encoder input and how long is the target, counting the final sentinel? <Answer>$75$ tokens in $25$ spans. The encoder input has $500-75+25=450$ tokens, the target $75+25+1=101$.</Answer>
+3. A GPT-style model gives the true tokens of a 4-token text the probabilities $0.5$, $0.25$, $0.5$ and $0.1$. Compute the loss $L=-\sum_t\log p(x_t\mid x_{<t})$, the average per token, and the perplexity. <Answer>The product is $0.5\cdot0.25\cdot0.5\cdot0.1=0.00625$, so $L=-\ln0.00625\approx5.075$. The average is $5.075/4\approx1.269$ and the perplexity is $e^{1.269}\approx3.56$.</Answer>
+4. For each job, name the family you would try first and say why: (a) tagging every word of a sentence with its part of speech; (b) turning a long article into three sentences; (c) continuing a user's message. <Answer>(a) Encoder-only: every word needs the words on both sides and the output is one label per position. (b) Encoder-decoder, because the source should be read in full and a new text written; a decoder-only model that is given the article as its prompt is also possible. (c) Decoder-only: the answer is a continuation of the text so far.</Answer>
+
+**Next:** P7.11 builds a small GPT: the causal mask and next-token loss of this page, in a notebook, with no encoder. P7.12 returns to the cost of the $(T,T)$ attention table, P7.14 changes how positions are encoded, and Part 10 covers large language models, decoding and the fine-tuning of base models.
