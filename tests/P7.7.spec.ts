@@ -135,8 +135,7 @@ test('P7.7: Play steps to the end, and Lite Mode shows every step at once', asyn
   await expect(w2).toHaveAttribute('data-step', '6');
 });
 
-test('P7.7: widget fits 360 px, shows no NaN, dark mode, update time', async ({ page }, testInfo) => {
-  test.skip(testInfo.project.name !== 'phone', 'The 360 px layout is checked in the phone project.');
+test('P7.7: widget fits 360 px, shows no NaN, dark mode, update time', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 800 });
   const w = await open(page);
   const box = await w.boundingBox();
