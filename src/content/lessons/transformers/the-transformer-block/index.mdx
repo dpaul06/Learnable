@@ -1,0 +1,470 @@
+---
+id: P7.7
+title: The transformer block
+description: A transformer is a stack of identical blocks. Each block has two parts, multi-head attention, where tokens exchange information, and a feed-forward network that works on each token alone. Both parts are wrapped in a residual connection and a layer normalisation. The lesson computes one block by hand with invented numbers, in the order of the 2017 paper (post-LN) and in the order of GPT-2 (pre-LN), follows one token vector through every step, counts the parameters of a block, and says what the paper that compared the two orders reports.
+minutes: 40
+difficulty: 2
+prerequisites: [P7.5, P7.6, P4.19, P4.20]
+whyItMatters:
+  summary: "A transformer is a stack of blocks, and everything it computes happens inside them: attention moves information between tokens, a feed-forward network works on each token, and residual connections and normalisation keep the stack trainable."
+  uses:
+    - text: "The original encoder-decoder Transformer stacks six of these blocks on each side; the decoder block adds two pieces."
+      lesson: P7.9
+    - text: "A small GPT built from scratch is a stack of blocks of this kind, with a mask in the attention."
+      lesson: P7.11
+    - text: "A Vision Transformer applies the same block to patches of an image."
+      lesson: P5.15
+    - text: "Interpretability studies read a transformer as a running vector per token that each block reads and adds to."
+      lesson: P10.A4
+    - text: "Recent decoder models keep the recipe but swap the normalisation and the feed-forward part."
+      lesson: P10.C1
+objectives:
+  - "Write one transformer block as a recipe, with the shape of the table after every step, and say which step lets tokens exchange information and which steps work on each token alone"
+  - "Compute a block by hand for three tokens, $d_{\\text{model}}=4$ and $d_{\\text{ff}}=8$, in both orders: post-LN, as in the 2017 paper, and pre-LN, as in GPT-2"
+  - "Count the parameters of a block for $d_{\\text{model}}=512$ and $d_{\\text{ff}}=2048$ and say where most of them are"
+  - "Say what changes between post-LN and pre-LN, why a pre-LN stack ends with one more LayerNorm, and what the paper that compared them reports"
+summary:
+  - "A **block** maps a table of shape $(T,d_{\\text{model}})$ to a table of the same shape, so blocks stack. It has two sublayers: multi-head attention, the only place where tokens exchange information, and a **feed-forward network** applied to each token alone, with the same weights at every position."
+  - "Each sublayer is wrapped with a **residual connection** and a **LayerNorm**. The 2017 paper computes $\\mathrm{LayerNorm}(\\mathbf{x}+\\mathrm{Sublayer}(\\mathbf{x}))$, called **post-LN**. GPT-2 computes $\\mathbf{x}+\\mathrm{Sublayer}(\\mathrm{LayerNorm}(\\mathbf{x}))$, called **pre-LN**, and adds one more LayerNorm after the last block."
+  - "In the original sizes ($d_{\\text{model}}=512$, $d_{\\text{ff}}=2048=4\\,d_{\\text{model}}$) a block has $3{,}152{,}384$ parameters with biases. The feed-forward network holds two thirds of the weight matrices, twice as many as the attention."
+  - "The derivative of $\\mathbf{x}+F(\\mathbf{x})$ with respect to $\\mathbf{x}$ is $\\mathbf{I}+\\partial F/\\partial\\mathbf{x}$, so the skip path gives the gradient a direct way down. In post-LN a LayerNorm sits on the skip path of every block; in pre-LN it does not."
+  - "Xiong et al. (2020) report, with theory at initialisation and experiments on translation and BERT pre-training, that pre-LN Transformers can be trained without the learning-rate warm-up and reach results comparable with post-LN baselines. BERT and the 2017 model are post-LN; GPT-2 and the Vision Transformer are pre-LN."
+reviewed: 2026-12-04
+---
+import BlockFlowStepper from '../../../../widgets/transformers/BlockFlowStepper.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+Attention (P7.3 to P7.5) lets every token read the others. A transformer stacks the same arrangement over and over: six times in the 2017 paper, twelve in the smallest GPT-2. Each repeat is a **block**. A table of $T$ vectors goes into a block and a table of $T$ vectors of the same size comes out, so the next block can take it. You know the main part of a block already: multi-head attention. This lesson adds the rest. A small **feed-forward network** works on each token alone. Two helpers from Part 4, a **residual connection** (P4.20) and a **layer normalisation** (P4.19), wrap both parts. The one open question is the order, and it matters: the 2017 paper normalises after each addition, and GPT-2 normalises before each part.
+
+<KeyIdea>
+A block is two sublayers, **attention** (tokens exchange information) and a **feed-forward network** (each token alone). Each is wrapped the same way: add its output to its input, and normalise. Shapes never change, $(T,d_{\text{model}})$ in and out, so blocks stack.
+</KeyIdea>
+
+## The recipe
+
+Rows are tokens, as in P7.3 and P7.5. For a sequence of $T$ tokens, the table $\mathbf{X}$ has shape $(T,d_{\text{model}})$, and row $t$ is the vector of token $t$. At the first block it is the word vector plus the position vector (P7.6). A block does four things:
+
+1. **Attention sublayer.** Multi-head self-attention (P7.5). Input $(T,d_{\text{model}})$, output $(T,d_{\text{model}})$. Row $t$ of the output is built from all the rows of the input.
+2. **Feed-forward sublayer.** The same small network on every row separately. The hidden layer has shape $(T,d_{\text{ff}})$ and the output $(T,d_{\text{model}})$. Row $t$ of the output uses only row $t$ of the input.
+3. **Wrapper for each sublayer.** A residual connection and a LayerNorm.
+4. **Output.** A table of shape $(T,d_{\text{model}})$.
+
+Each step is an operation of the map in P1.B15: a matrix product $\mathbf{X}\mathbf{W}$, a bias added to every row, a softmax of each row inside the attention, a sum of two tables of the same shape, and a mean and variance taken along each row.
+
+Think of a meeting followed by desk work. In the attention sublayer everyone hears the others and takes notes. In the feed-forward sublayer each person works alone at their own desk, and all desks follow the same rule book (the same weights). A block is one meeting and one round of desk work. The picture breaks in two places. The “meeting” is a weighted average whose weights the model computes, and not a conversation. And the desks do not stay private for long: the next block starts with another meeting.
+
+## The feed-forward network
+
+The second sublayer of the 2017 paper (Section 3.3) is a network of two linear layers with a ReLU between them:
+
+$$
+\begin{aligned}
+\mathrm{FFN}(\mathbf{x})&=\max(0,\ \mathbf{x}\mathbf{W}_1+\mathbf{b}_1)\,\mathbf{W}_2\\&\quad+\mathbf{b}_2 .
+\end{aligned}
+$$
+
+It is the multi-layer perceptron of P4.3 with one hidden layer, applied to each token. The input and output have $d_{\text{model}}=512$ numbers and the hidden layer has $d_{\text{ff}}=2048$, four times as many. So $\mathbf{W}_1$ has shape $(d_{\text{model}},d_{\text{ff}})$ and $\mathbf{W}_2$ has shape $(d_{\text{ff}},d_{\text{model}})$. For the whole table, $\mathbf{X}\mathbf{W}_1$ has shape $(T,d_{\text{ff}})$, and the bias $\mathbf{b}_1$ is added to every row (broadcasting, P1.B14).
+
+- **Same weights at every position.** All $T$ tokens use the same $\mathbf{W}_1$, $\mathbf{W}_2$, $\mathbf{b}_1$ and $\mathbf{b}_2$. The paper adds that the layers use different parameters from block to block, and that the network can also be described as two convolutions with kernel size 1.
+- **No mixing.** Row $t$ of the output depends on row $t$ of the input and on nothing else. Shuffle the rows and the output rows shuffle in the same way. Attention without positions has the same property (P7.2), so a whole block cannot tell the order of its tokens. Position enters once, at the bottom of the stack (P7.6). The first Python cell checks this.
+- **The activation is a choice.** The paper uses ReLU. BERT uses GELU instead (Devlin et al., 2019), and so does the MLP of the Vision Transformer (P5.15). LLaMA (Touvron et al., 2023) uses a gated version called SwiGLU, with a hidden layer of $\tfrac23\cdot4d_{\text{model}}$. GELU is in P4.4 and SwiGLU in P10.C1.
+- **Width matters a little.** Table 3 of the paper, rows (C), changes $d_{\text{ff}}$ with everything else fixed (English-to-German translation, development set, one run per row): $1024$ gives $25.4$ BLEU with 53 million parameters, the base $2048$ gives $25.8$ with 65 million, and $4096$ gives $26.2$ with 90 million.
+
+## The two wrappers
+
+**Residual connection** (P4.20). The output of a sublayer is added to its input, $\mathbf{x}+F(\mathbf{x})$. Both must have the same shape, which is why every sublayer and the embedding layers of the paper produce $d_{\text{model}}=512$ numbers (Section 3.1). Differentiating gives $\partial(\mathbf{x}+F(\mathbf{x}))/\partial\mathbf{x}=\mathbf{I}+\partial F/\partial\mathbf{x}$, an identity matrix plus the derivative of the sublayer, which is the path P4.20 follows through a deep stack.
+
+**Layer normalisation** (P4.19). Each token's vector is standardised on its own: subtract the mean of its $d_{\text{model}}$ numbers, divide by $\sqrt{\sigma^2+\epsilon}$, then multiply by a learned $\boldsymbol{\gamma}$ and add a learned $\boldsymbol{\beta}$ (each with $d_{\text{model}}$ entries). Row $t$ is not affected by the other rows or by the other sequences in the batch. That is why transformers use LayerNorm and not BatchNorm.
+
+**Dropout** (P4.17). The paper applies dropout to the output of each sublayer before it is added to the sublayer's input and normalised, and to the sum of the embeddings and the positional encodings, with rate $0.1$ in the base model (Section 5.4). Dropout is switched off when the model is used.
+
+## Two orders
+
+Write $\mathrm{LN}$ for LayerNorm. The 2017 paper (Section 3.1) says that the output of each sublayer is $\mathrm{LayerNorm}(x+\mathrm{Sublayer}(x))$. For one block that is
+
+$$
+\begin{aligned}
+\mathbf{Y}&=\mathrm{LN}\bigl(\mathbf{X}+\mathrm{Attn}(\mathbf{X})\bigr),\\
+\mathbf{Z}&=\mathrm{LN}\bigl(\mathbf{Y}+\mathrm{FFN}(\mathbf{Y})\bigr).
+\end{aligned}
+$$
+
+This is **post-LN**: the normalisation comes after the addition, so it sits on the skip path. GPT-2 (Radford et al., 2019, Section 2.3) moved “layer normalization … to the input of each sub-block” and added “an additional layer normalization … after the final self-attention block”. For one block that is
+
+$$
+\begin{aligned}
+\mathbf{R}&=\mathbf{X}+\mathrm{Attn}\bigl(\mathrm{LN}(\mathbf{X})\bigr),\\
+\mathbf{Z}&=\mathbf{R}+\mathrm{FFN}\bigl(\mathrm{LN}(\mathbf{R})\bigr).
+\end{aligned}
+$$
+
+This is **pre-LN**: the normalisation is on the branch, so the skip path carries $\mathbf{X}$ past the sublayer untouched. Nothing normalises $\mathbf{R}$ or $\mathbf{Z}$, so a stack of pre-LN blocks ends with one **final LayerNorm** before the output. The names are conventions, not standards, and there are other placements, but these two are the ones to know. The Vision Transformer of P5.15 is pre-LN, and BERT follows the post-LN layout of the 2017 paper (as Xiong et al. describe it).
+
+## By hand: one block, both orders
+
+Three tokens, four numbers each ($T=3$, $d_{\text{model}}=4$), and a hidden layer of $d_{\text{ff}}=8$. **The numbers are invented for this lesson and nothing is trained.** $\mathbf{X}$ and the attention layer are the ones of P7.5, so the attention output $\mathbf{H}$ is the matrix at the end of that lesson. LayerNorm uses $\boldsymbol{\gamma}=\mathbf{1}$, $\boldsymbol{\beta}=\mathbf{0}$ and $\epsilon=10^{-5}$. The feed-forward biases are $\mathbf{0}$ to keep the page short. The weights are $\mathbf{W}_1=\tfrac12\,[\,\mathbf{A}\ \ \mathbf{B}\,]$, of shape $(4,8)$ and written as two halves of four columns, and $\mathbf{W}_2$ of shape $(8,4)$:
+
+$$
+\mathbf{A}=\begin{pmatrix}1&0&-1&1\\0&1&1&-1\\1&-1&0&0\\-1&0&1&0\end{pmatrix},
+$$
+
+$$
+\mathbf{B}=\begin{pmatrix}0&1&-1&0\\0&0&1&-1\\1&-1&0&1\\-1&1&0&0\end{pmatrix},
+$$
+
+$$
+\mathbf{W}_2=\tfrac12\begin{pmatrix}1&0&0&1\\0&1&0&-1\\0&0&1&0\\1&0&-1&0\\0&1&0&0\\0&0&1&1\\-1&0&0&0\\0&-1&1&0\end{pmatrix}.
+$$
+
+**Post-LN.** Step 1 is the attention, $\mathbf{H}=\mathrm{Attn}(\mathbf{X})$ (from P7.5), and step 2 the residual addition $\mathbf{S}=\mathbf{X}+\mathbf{H}$ (two decimals):
+
+$$
+\begin{aligned}
+\mathbf{H}&\approx\begin{pmatrix}1.23&1.77&-0.68&1.68\\1.81&1.19&-0.18&1.18\\1.27&1.73&-0.72&1.72\end{pmatrix},\\
+\mathbf{S}&\approx\begin{pmatrix}2.23&1.77&0.32&1.68\\1.81&2.19&-0.18&2.18\\2.27&2.73&-0.72&1.72\end{pmatrix}.
+\end{aligned}
+$$
+
+Step 3 is $\mathbf{Y}=\mathrm{LN}(\mathbf{S})$, each row alone. Row 1 of $\mathbf{S}$ is $(2.23,1.77,0.32,1.68)$. Its mean is $1.5$, so the deviations are $(0.73,\,0.27,\,-1.18,\,0.18)$. The variance is the mean of their squares, $0.506$, and $\sqrt{0.506+10^{-5}}=0.711$. Dividing gives $(1.03,\,0.38,\,-1.65,\,0.25)$. The three rows have variances $0.51$, $0.96$ and $1.77$, so each row is divided by a different number:
+
+$$
+\mathbf{Y}\approx\begin{pmatrix}1.03&0.38&-1.65&0.25\\0.32&0.70&-1.71&0.69\\0.58&0.92&-1.67&0.16\end{pmatrix}.
+$$
+
+Step 4 is the feed-forward network on each row, $\mathbf{F}=\mathrm{FFN}(\mathbf{Y})$. For row 1, the first four of the $8$ numbers of $\mathbf{y}\mathbf{W}_1$ are $(-0.44,\,1.02,\,-0.20,\,0.33)$ and the last four are $(-0.95,\,1.47,\,-0.33,\,-1.02)$. The ReLU keeps $3$ of the $8$ numbers, $1.02$, $0.33$ and $1.47$ (hidden units 2, 4 and 6), and sets the other five to $0$. Then $\mathbf{W}_2$ turns the hidden layer into $(0.16,\,0.51,\,0.57,\,0.23)$. For all rows:
+
+$$
+\mathbf{F}\approx\begin{pmatrix}0.16&0.51&0.57&0.23\\-0.10&0.60&0.95&0.08\\-0.09&0.65&0.73&-0.05\end{pmatrix}.
+$$
+
+Step 5 is the second addition, $\mathbf{S}_2=\mathbf{Y}+\mathbf{F}$, and step 6 the second LayerNorm. The result $\mathbf{Z}$ is the output of the block:
+
+$$
+{\small\begin{aligned}
+\mathbf{S}_2&\approx\begin{pmatrix}1.19&0.88&-1.08&0.47\\0.22&1.31&-0.76&0.77\\0.49&1.57&-0.94&0.12\end{pmatrix},\\
+\mathbf{Z}&\approx\begin{pmatrix}0.94&0.59&-1.66&0.12\\-0.21&1.21&-1.50&0.50\\0.20&1.40&-1.39&-0.22\end{pmatrix}.
+\end{aligned}}
+$$
+
+The shape is $(3,4)$, the same as $\mathbf{X}$. Each row of $\mathbf{Z}$ has mean $0$ and variance $1$, so its length is $\sqrt{4}=2$.
+
+**Pre-LN, with the same matrices.** The attention now reads the normalised rows $\mathbf{N}=\mathrm{LN}(\mathbf{X})$, so its output $\mathbf{H}'$ is different, and the addition uses the raw $\mathbf{X}$:
+
+$$
+{\footnotesize\begin{aligned}
+\mathbf{N}&\approx\begin{pmatrix}1&-1&1&-1\\-1&1&-1&1\\1&1&-1&-1\end{pmatrix},\\
+\mathbf{H}'&\approx\begin{pmatrix}-0.61&0.61&0.61&-0.61\\1.00&-1.00&-1.00&1.00\\1.00&-1.00&-1.00&1.00\end{pmatrix},\\
+\mathbf{R}&\approx\begin{pmatrix}0.39&0.61&1.61&-0.61\\1.00&0.00&-1.00&2.00\\2.00&0.00&-1.00&1.00\end{pmatrix}.
+\end{aligned}}
+$$
+
+The feed-forward network reads $\mathbf{N}_2=\mathrm{LN}(\mathbf{R})$, and its output $\mathbf{F}'$ is added to $\mathbf{R}$ itself:
+
+$$
+{\footnotesize\begin{aligned}
+\mathbf{N}_2&\approx\begin{pmatrix}-0.14&0.14&1.41&-1.41\\0.45&-0.45&-1.34&1.34\\1.34&-0.45&-1.34&0.45\end{pmatrix},\\
+\mathbf{F}'&\approx\begin{pmatrix}0.60&0.39&0.32&0.67\\0.22&0.22&0.67&0.56\\0.45&0.22&0.34&0.56\end{pmatrix},\\
+\mathbf{Z}'&\approx\begin{pmatrix}0.99&0.99&1.93&0.06\\1.22&0.23&-0.33&2.56\\2.45&0.23&-0.66&1.56\end{pmatrix}.
+\end{aligned}}
+$$
+
+**What differs.** The two blocks give different outputs from the same input and the same weights. The post-LN rows have length exactly $2$. The pre-LN rows are not normalised: their lengths are $2.38$, $2.86$ and $2.98$, up from $1.41$ at the input, because each sublayer adds something to the vector. That is why a pre-LN stack ends with a LayerNorm. For row 1 it gives $(0.00,\,0.00,\,1.41,\,-1.41)$, and the first Python cell prints it. Nothing here says which order is better; the numbers are invented, and the section on what is reported comes later.
+
+## Follow one token through the block
+
+<Figure caption="One token vector flowing through the toy block of this page (invented numbers, nothing trained). Choose post-LN or pre-LN and token 1, 2 or 3, then press Next or Play. Each step adds a card with the vector after that step: four bars with their numbers (above the line positive, below the line negative and hatched), its mean and variance, and its shape (one row of a 3 by 4 table). The feed-forward card also shows the 8 hidden numbers after the ReLU. Pre-LN has one more step, the final LayerNorm of the stack.">
+<BlockFlowStepper client:visible />
+</Figure>
+
+Try it. With post-LN and token 1, press Next to step 4 and compare it with step 3: the vector $(2.23,1.77,0.32,1.68)$ becomes one with mean $0$ and variance $1$. At step 5 some hidden numbers are exactly $0$ after the ReLU. Now press Pre-LN: the first step normalises a copy of the input for the attention, but the add step uses the raw input. At the last step the pre-LN vector is normalised only by the extra final LayerNorm. Change the token and see that the ReLU keeps a different number of hidden numbers.
+
+## Why each piece is there
+
+- **Attention** is the only sublayer in which tokens affect each other. Everything else works on rows one by one. For fixed attention weights, its output is a linear function of the inputs; the nonlinearity comes from the softmax that computes the weights.
+- **The feed-forward network** gives every token a nonlinear transformation of its own vector, with a wide hidden layer ($d_{\text{ff}}=4\,d_{\text{model}}$ in the paper). It has the largest share of a block's weights, counted below.
+- **The residual connection** makes the gradient's path simple. Through $\mathbf{x}+F(\mathbf{x})$ the Jacobian is $\mathbf{I}+\partial F/\partial\mathbf{x}$. In pre-LN, with $\mathbf{x}_{\ell+1}=\mathbf{x}_\ell+F_\ell(\mathrm{LN}(\mathbf{x}_\ell))$ for each sublayer $\ell$, the input of the stack and every sublayer's output are added into one running vector, so the lowest layer is connected to the top by the identity as well as through the sublayers. In post-LN a LayerNorm lies on the skip path of every block, and the Jacobian of that block is the Jacobian of the LayerNorm times $\mathbf{I}+\partial F/\partial\mathbf{x}$.
+- **LayerNorm** controls the scale of a token's vector. Before $\boldsymbol{\gamma}$ and $\boldsymbol{\beta}$, its $d_{\text{model}}$ numbers have mean $0$ and variance $1$ whatever the sublayer produced.
+
+The vector of a token that is carried from the bottom of the stack to the top, with each block reading it and adding to it, is called the **residual stream**. All the shapes stay $(T,d_{\text{model}})$ on it, which is what lets blocks stack. P7.6 added the position vectors once, at its bottom, and the stream carries them upward. P10.A4 uses this picture to study what each layer writes.
+
+## What is reported about pre-LN and post-LN
+
+The 2017 recipe trained with a learning rate that rises for the first 4,000 steps before decaying (Section 5.3; warm-up is the subject of P4.14). Xiong et al. (2020), “On Layer Normalization in the Transformer Architecture”, ask whether the warm-up and the place of the LayerNorm are linked. They report:
+
+- **Theory.** With mean-field theory at initialisation, they argue that for the post-LN Transformer the expected gradients of the parameters near the output layer are large, so a large learning rate on them makes training unstable, and warm-up helps to avoid this. For pre-LN they find the gradients well behaved at initialisation.
+- **Experiments.** On IWSLT14 German-to-English and WMT14 English-to-German translation and on BERT pre-training, pre-LN Transformers without the warm-up stage reached results comparable with the post-LN baselines, with less training time and hyper-parameter tuning.
+
+Two cautions. These are results under the paper's settings, and “comparable” is the paper's word, not “better”. And they concern how easily a model trains, not which order gives the best model in every setting. Real models differ: BERT and the 2017 model are post-LN, GPT-2 and the Vision Transformer are pre-LN, and the LLaMA paper normalises the input of each transformer sub-layer, with RMSNorm, and gives training stability as the reason.
+
+## Encoder block, decoder block
+
+The block of this lesson is the **encoder block** of the 2017 paper: self-attention, then feed-forward, each wrapped. The paper's decoder block has two more things. Its self-attention is masked, so a position cannot attend to later positions (P7.8). It also has a third sublayer between the two, cross-attention over the output of the encoder, with the same residual and LayerNorm (P7.9). Models built from only encoder-style or only decoder-style blocks are the subject of P7.10 and P7.11.
+
+## Counting the parameters
+
+For $d_{\text{model}}=512$ and $d_{\text{ff}}=2048$, the original sizes:
+
+- **Attention:** $4\cdot512^2=1{,}048{,}576$ in $\mathbf{W}_Q$, $\mathbf{W}_K$, $\mathbf{W}_V$ and $\mathbf{W}_O$ (P7.5), plus $4\cdot512=2{,}048$ if each has a bias.
+- **Feed-forward:** $2\cdot512\cdot2048=2{,}097{,}152$ in $\mathbf{W}_1$ and $\mathbf{W}_2$, plus $2048+512=2{,}560$ for the two biases.
+- **LayerNorm:** two of them, each with $\boldsymbol{\gamma}$ and $\boldsymbol{\beta}$ of $512$ numbers: $2\cdot2\cdot512=2{,}048$.
+
+With all biases, a block has $1{,}050{,}624+2{,}099{,}712+2{,}048=3{,}152{,}384$ parameters, and without the biases of the linear layers $3{,}147{,}776$. The feed-forward weights are twice the attention weights, $\tfrac23$ of the weight matrices, since $d_{\text{ff}}=4\,d_{\text{model}}$ makes them $8d_{\text{model}}^2$ against $4d_{\text{model}}^2$. Six blocks hold $6\cdot3{,}152{,}384=18{,}914{,}304$ parameters; the base model of the paper has 65 million in all (Table 3), because it also has a decoder and the embeddings. With the sizes of ViT-Base (P5.15), $d_{\text{model}}=768$, $d_{\text{ff}}=3072$, the 12 blocks hold $85{,}054{,}464$ parameters, most of the 86 million reported for that model.
+
+The cost per token follows the same count. Each matrix weight multiplies once per token, so the matrix parts cost about $12\,d_{\text{model}}^2=3{,}145{,}728$ multiply-adds per token, and the attention scores and weighted sums add $2\,T\,d_{\text{model}}$. The two are equal at $T=6\,d_{\text{model}}$ ($3{,}072$ tokens here), the crossover of P5.15. P7.12 takes up the longer sequences.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+**A highway with exits.** Each token's vector is a car on a highway that runs through the whole stack. Each sublayer is an exit road: the car's information goes down it, gets processed, and comes back to the highway as an extra to *add*. The car is never replaced, only added to. In pre-LN the highway itself is left alone and only the exit road has a checkpoint (the LayerNorm) at its start. In post-LN the checkpoint is on the highway after each merge.
+
+**Where it breaks.** Real cars do not carry numbers that sum. Here the added numbers share the same coordinates as the old ones, so a later layer cannot tell which sublayer wrote what, and the “highway” is only a way to describe the arithmetic.
+
+</Tab>
+<Tab name="Math">
+
+**One block, with a batch.** Input $\mathbf{X}\in\mathbb{R}^{N\times T\times d_{\text{model}}}$ (PyTorch `batch_first=True`). Post-LN:
+
+$$
+\begin{aligned}
+\mathbf{Y}&=\mathrm{LN}_1\bigl(\mathbf{X}+\mathrm{MHA}(\mathbf{X})\bigr),\\
+\mathbf{Z}&=\mathrm{LN}_2\bigl(\mathbf{Y}+\mathrm{FFN}(\mathbf{Y})\bigr).
+\end{aligned}
+$$
+
+Pre-LN: $\mathbf{R}=\mathbf{X}+\mathrm{MHA}(\mathrm{LN}_1(\mathbf{X}))$, $\mathbf{Z}=\mathbf{R}+\mathrm{FFN}(\mathrm{LN}_2(\mathbf{R}))$. The two LayerNorms have their own $\boldsymbol{\gamma}$ and $\boldsymbol{\beta}$.
+
+**LayerNorm of a row.** $\mu=\frac1d\sum_j v_j$, $\sigma^2=\frac1d\sum_j(v_j-\mu)^2$, $\mathrm{LN}(\mathbf{v})=\boldsymbol{\gamma}\odot(\mathbf{v}-\mu)/\sqrt{\sigma^2+\epsilon}+\boldsymbol{\beta}$. The variance divides by $d$, not $d-1$, as in P4.19 and PyTorch. With $\boldsymbol{\gamma}=\mathbf{1}$ and $\boldsymbol{\beta}=\mathbf{0}$ the squared length is $d\,\sigma^2/(\sigma^2+\epsilon)\approx d$.
+
+**Equivariance.** For a permutation matrix $\mathbf{\Pi}$, $\mathrm{FFN}(\mathbf{\Pi}\mathbf{Y})=\mathbf{\Pi}\,\mathrm{FFN}(\mathbf{Y})$, and likewise for $\mathrm{LN}$ and the residual additions, and for self-attention (P7.2). So a block without positions satisfies $\mathrm{Block}(\mathbf{\Pi}\mathbf{X})=\mathbf{\Pi}\,\mathrm{Block}(\mathbf{X})$.
+
+**Parameters.** Weights: $4d^2+2d\,d_{\text{ff}}$. Biases: $4d+d_{\text{ff}}+d$. LayerNorm: $4d$. For $d_{\text{ff}}=4d$: $12d^2+13d$ with all biases (at $d=512$: $3{,}145{,}728+6{,}656=3{,}152{,}384$).
+
+</Tab>
+<Tab name="Code">
+
+A block in PyTorch 2.9.1, run on the machine used for this lesson. `nn.TransformerEncoderLayer` is the encoder block of the paper; the flag `norm_first` chooses the order. Layout: batch first, $(N,T,d_{\text{model}})$. The code rebuilds the recipe from the layer's own parts and compares.
+
+```python
+import torch
+import torch.nn as nn
+
+torch.manual_seed(0)
+N, T, d_model = 2, 10, 512          # batch first
+x = torch.randn(N, T, d_model)
+
+for norm_first in (False, True):
+    block = nn.TransformerEncoderLayer(
+        d_model=512, nhead=8, dim_feedforward=2048,
+        dropout=0.1, batch_first=True, norm_first=norm_first)
+    n_params = sum(p.numel() for p in block.parameters())
+    name = "pre-LN" if norm_first else "post-LN"
+    print(name, f"{n_params:,} parameters")
+
+    block.eval()                    # dropout off
+    attn = lambda z: block.self_attn(z, z, z, need_weights=False)[0]
+    ffn = lambda z: block.linear2(torch.relu(block.linear1(z)))
+    with torch.no_grad():
+        if norm_first:              # pre-LN
+            r = x + attn(block.norm1(x))
+            by_hand = r + ffn(block.norm2(r))
+        else:                       # post-LN
+            y = block.norm1(x + attn(x))
+            by_hand = block.norm2(y + ffn(y))
+        print("  shape", tuple(block(x).shape))
+        print("  same as the recipe:",
+              torch.allclose(block(x), by_hand, atol=1e-5))
+
+for pname, p in block.named_parameters():
+    if "weight" in pname and p.dim() == 2:
+        print(f"{pname:25s}", tuple(p.shape))
+```
+
+```text
+post-LN 3,152,384 parameters
+  shape (2, 10, 512)
+  same as the recipe: True
+pre-LN 3,152,384 parameters
+  shape (2, 10, 512)
+  same as the recipe: True
+self_attn.in_proj_weight  (1536, 512)
+self_attn.out_proj.weight (512, 512)
+linear1.weight            (2048, 512)
+linear2.weight            (512, 2048)
+```
+
+The count equals the hand count with all biases, $3{,}152{,}384$, and the order does not change it. PyTorch keeps $\mathbf{W}_Q$, $\mathbf{W}_K$ and $\mathbf{W}_V$ in one matrix `in_proj_weight` of shape $(3\cdot512,512)$, stored with outputs as rows, so it is applied as $\mathbf{x}\mathbf{W}^\top$. The module also has a bias for each linear layer, which the weights-only count of P7.5 left out.
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The first cell is the toy block of this page in NumPy, post-LN and pre-LN, with the checks of the lesson. The second counts parameters.
+
+<CodeRunner client:visible title="One block, post-LN and pre-LN, and the checks" code={`
+import numpy as np
+np.set_printoptions(precision=3, suppress=True)
+show = lambda M: print(np.round(M, 3) + 0.0)     # + 0.0 turns -0.0 into 0.0
+
+X  = np.array([[1., 0., 1., 0.], [0., 1., 0., 1.], [1., 1., 0., 0.]])   # (T, d_model) = (3, 4)
+W_Q = np.array([[-1, 1, 1, -1], [1, 1, 1, 0], [1, 1, 0, -1], [1, 1, 1, -1]], float)
+W_K = np.array([[1, 0, 1, 0], [1, 1, -1, -1], [-1, 0, 1, 1], [-1, 1, -1, 1]], float)
+W_V = np.array([[1, 0, 1, 0], [0, 1, 0, 0], [1, 0, 0, 0], [0, 1, 0, 1]], float)
+W_O = np.array([[1, 0, 1, 0], [0, 1, 0, 1], [1, 0, -1, 0], [0, 1, 0, -1]], float)
+M1 = np.array([[2, 0, -2, 2, 0, 2, -2, 0], [0, 2, 2, -2, 0, 0, 2, -2],
+               [2, -2, 0, 0, 2, -2, 0, 2], [-2, 0, 2, 0, -2, 2, 0, 0]])
+M2 = np.array([[1, 0, 0, 1], [0, 1, 0, -1], [0, 0, 1, 0], [1, 0, -1, 0],
+               [0, 1, 0, 0], [0, 0, 1, 1], [-1, 0, 0, 0], [0, -1, 1, 0]])
+W1, W2 = M1 / 4, M2 / 2          # (4, 8) and (8, 4); biases are 0
+EPS = 1e-5
+
+def softmax_rows(U):
+    E = np.exp(U - U.max(axis=1, keepdims=True))
+    return E / E.sum(axis=1, keepdims=True)
+
+def attention(X, h=2, d_k=2):    # the two-head layer of P7.5
+    Z = []
+    for i in range(h):
+        s = slice(i * d_k, (i + 1) * d_k)
+        Q, K, V = X @ W_Q[:, s], X @ W_K[:, s], X @ W_V[:, s]
+        Z.append(softmax_rows(Q @ K.T / np.sqrt(d_k)) @ V)
+    return np.concatenate(Z, axis=1) @ W_O
+
+def layer_norm(X):               # each row alone; gamma = 1, beta = 0
+    mu = X.mean(axis=1, keepdims=True)
+    var = X.var(axis=1, keepdims=True)
+    return (X - mu) / np.sqrt(var + EPS)
+
+def ffn(X):                      # max(0, x W1 + b1) W2 + b2
+    return np.maximum(0, X @ W1) @ W2
+
+def post_ln_block(X):
+    Y = layer_norm(X + attention(X))
+    return layer_norm(Y + ffn(Y))
+
+def pre_ln_block(X):
+    R = X + attention(layer_norm(X))
+    return R + ffn(layer_norm(R))
+
+post, pre = post_ln_block(X), pre_ln_block(X)
+print("post-LN output (3, 4):"); show(post)
+print("pre-LN output (3, 4):");  show(pre)
+print("row means  :", post.mean(axis=1).round(3) + 0.0)
+print("row vars   :", post.var(axis=1).round(3))
+print("pre, then the final LN, row 1:")
+print(layer_norm(pre)[0].round(3) + 0.0)
+
+# post-LN rows have length sqrt(4) = 2; pre-LN rows keep growing
+print("lengths of x   :", np.linalg.norm(X, axis=1).round(2))
+print("lengths, post :", np.linalg.norm(post, axis=1).round(2))
+print("lengths, pre  :", np.linalg.norm(pre, axis=1).round(2))
+
+# the FFN works on each row alone, so shuffling rows shuffles the output
+perm = [2, 0, 1]
+print("FFN per row:", np.allclose(ffn(X[perm]), ffn(X)[perm]))
+print("block, no positions:",
+      np.allclose(post_ln_block(X[perm]), post[perm]))
+P = np.array([[0, 1, 0, 1.], [.8, .5, .01, 1.], [.9, -.4, .02, 1.]])   # three made-up position vectors
+print("block, with positions:",
+      np.allclose(post_ln_block(X[perm] + P), post_ln_block(X + P)[perm]))
+`} />
+
+The block outputs are the matrices computed by hand above. The row means print as $0$ and the variances as $1$. The line for the final LayerNorm prints $(0,0,1.414,-1.414)$ for row 1. The lengths show $2$ for post-LN and $2.38$, $2.86$, $2.98$ for pre-LN. The feed-forward network and the whole block without positions give `True` when the rows are shuffled, and with made-up position vectors added the same test gives `False`: shuffling the tokens while leaving the positions in place changes the result, which is what lets a model use order (P7.6).
+
+<CodeRunner client:visible title="Count the parameters of a block" code={`
+def block_params(d_model, d_ff, biases=True):
+    attn = 4 * d_model * d_model + (4 * d_model if biases else 0)
+    ffn  = 2 * d_model * d_ff + ((d_ff + d_model) if biases else 0)
+    norm = 2 * 2 * d_model            # two LayerNorms, gamma and beta each
+    return attn, ffn, norm
+
+for biases in (False, True):
+    a, f, n = block_params(512, 2048, biases)
+    print("biases:", biases)
+    print("  attention", f"{a:,}")
+    print("  FFN      ", f"{f:,}")
+    print("  LayerNorm", f"{n:,}")
+    print("  block    ", f"{a + f + n:,}")
+
+a, f, n = block_params(512, 2048, False)
+print("FFN share of the weight matrices:", round(f / (a + f), 3))
+print("FFN / attention:", f // a)
+print("6 blocks, with biases:", f"{6 * sum(block_params(512, 2048)):,}")
+
+d = 768                                    # ViT-Base sizes of P5.15
+print("768, d_ff 3072, one block:", f"{sum(block_params(d, 4 * d)):,}")
+print("12 blocks:", f"{12 * sum(block_params(d, 4 * d)):,}")
+`} />
+
+The block has $3{,}147{,}776$ parameters without the biases of the linear layers and $3{,}152{,}384$ with them, the number PyTorch reports. The feed-forward weights are $0.667$ of the weight matrices, twice the attention weights. Six blocks have $18{,}914{,}304$ parameters, and twelve blocks of the ViT-Base sizes $85{,}054{,}464$.
+
+<GoDeeper title="Unrolling a pre-LN stack, and a block that starts near the identity">
+
+Write one sublayer of a pre-LN stack as $\mathbf{x}_{\ell+1}=\mathbf{x}_\ell+F_\ell(\mathrm{LN}(\mathbf{x}_\ell))$, with the attention and feed-forward sublayers counted separately, $\ell=0,\dots,S-1$. Repeating it gives $\mathbf{x}_S=\mathbf{x}_0+\sum_{\ell=0}^{S-1}F_\ell(\mathrm{LN}(\mathbf{x}_\ell))$: the input of the stack plus one term per sublayer. This is the exact identity path of the pre-activation ResNet in P4.20. The derivative of $\mathbf{x}_S$ with respect to $\mathbf{x}_0$ contains an identity term plus terms through the sublayers. A post-LN stack cannot be unrolled this way, because a LayerNorm lies between every two additions.
+
+If each sublayer writes a small vector, the block is close to the identity, so a deep stack begins as a mild rewriting of its input. GPT-2 does this by design: its paper scales the weights of the residual layers at initialisation by $1/\sqrt{N}$, where $N$ is the number of residual layers, to account for the accumulation on the residual path. The stream of a pre-LN stack is never normalised inside, so its length can grow with depth, as the toy block shows (from $1.41$ to $2.38$ in one block for token 1). The LayerNorm at the start of every sublayer hides that growth from the sublayer, and the final LayerNorm hides it from the output.
+
+</GoDeeper>
+
+<GoDeeper title="What the theorem of Xiong et al. says">
+
+Their Theorem 1 concerns the gradient of the loss with respect to the weight matrix of the last feed-forward layer at initialisation, with weights drawn from Gaussian distributions and under assumptions on the size of the hidden states. For a post-LN Transformer with $L$ layers, the gradient norm is bounded by a quantity of order $d\sqrt{\ln d}$, which does not depend on $L$. For a pre-LN Transformer it is bounded by a quantity of order $d\sqrt{(\ln d)/L}$, which becomes smaller as the number of layers grows. The authors read this as: in post-LN the gradients near the output are large at the start, which is why the first steps need a small learning rate (the warm-up), while in pre-LN they are small and well behaved, which is why the warm-up can be dropped. It is a statement about initialisation, under assumptions, and it does not describe the whole of training.
+
+</GoDeeper>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that **LayerNorm in a transformer normalises across the tokens of the sentence**, the way BatchNorm normalises across the examples of a batch. It standardises the $d_{\text{model}}$ numbers of each token's vector separately. In the toy block the three rows are divided by different numbers in the first LayerNorm ($0.71$, $0.98$ and $1.33$, the square roots of their variances plus $\epsilon$). The other tokens, the other sequences and the padding do not enter.
+</Misconception>
+
+<Misconception>
+It is tempting to think that **pre-LN and post-LN are the same block with the norm drawn in a different place**. They are different functions: with the same weights, the toy block gives $(0.94,0.59,-1.66,0.12)$ for token 1 in post-LN and $(0.99,0.99,1.93,0.06)$ in pre-LN. A model trained in one order cannot be switched to the other without retraining. They also behave differently in training, as the paper of Xiong et al. studies.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'In one transformer block, which step lets the vector of token 3 depend on the vector of token 1?',
+    options: ['The attention sublayer, because its weights are computed from pairs of tokens', 'The feed-forward network, because the same weights are shared by all positions', 'The LayerNorm, because its mean is taken over the whole table of tokens', 'The residual connection, because it adds the earlier rows to the later rows'],
+    answer: 0,
+    explain: 'Only the attention sublayer combines rows: row 3 of its output is a weighted average over the value vectors of all tokens. The feed-forward network uses the same weights at every position, but each row goes through them alone. A LayerNorm takes the mean over the numbers of one row, not over the tokens, and a residual connection adds a row to its own sublayer output, not to other rows.',
+  },
+  {
+    q: 'A block has $d_{\\text{model}}=256$ and $d_{\\text{ff}}=1024$. What is the shape of the hidden layer of the feed-forward network for $T=10$ tokens (one sequence)?',
+    options: ['$(10,1024)$, because each token gets $d_{\\text{ff}}$ hidden numbers', '$(10,256)$, because the hidden layer keeps the width of the model', '$(1024,1024)$, because the hidden layer has one unit for every pair of units', '$(10,10)$, because the hidden layer holds a score for each pair of tokens'],
+    answer: 0,
+    explain: 'The matrix $\\mathbf{W}_1$ has shape $(256,1024)$, so the table of 10 tokens becomes $(10,1024)$ and $\\mathbf{W}_2$ brings it back to $(10,256)$. The width of the model is the width of the input and output, not of the hidden layer. A $(10,10)$ matrix belongs to attention scores, and no layer here has a unit for each pair of units.',
+  },
+  {
+    q: 'Which expression is pre-LN for one sublayer?',
+    options: ['$\\mathbf{x}+\\mathrm{Sublayer}(\\mathrm{LN}(\\mathbf{x}))$, so the skip path keeps $\\mathbf{x}$', '$\\mathrm{LN}(\\mathbf{x}+\\mathrm{Sublayer}(\\mathbf{x}))$, so the skip path is normalised in every block', '$\\mathrm{Sublayer}(\\mathrm{LN}(\\mathbf{x}))$, so there is no residual connection at all', '$\\mathrm{LN}(\\mathbf{x})+\\mathrm{Sublayer}(\\mathbf{x})$, so only the skip path is normalised'],
+    answer: 0,
+    explain: 'In pre-LN the LayerNorm sits at the input of the sublayer and the raw input is added back. Normalising the sum of input and output is post-LN of the 2017 paper. An expression with no addition drops the residual connection, which neither order does. Normalising only the skip and leaving the sublayer input raw is not the layout of either paper.',
+  },
+  {
+    q: 'A stack of pre-LN blocks has no LayerNorm after the last block\'s second addition. What does GPT-2 do about it?',
+    options: ['It adds one more LayerNorm after the last block, because the stream was not normalised', 'It removes the first LayerNorm of every block, because the stream is already normalised', 'It scales the stream by $1/\\sqrt{N}$, because the number of blocks is $N$', 'It uses post-LN in the last block, because the output must lie between $-1$ and $1$'],
+    answer: 0,
+    explain: 'The GPT-2 paper adds a layer normalisation after the final self-attention block, so the output of the stack is normalised. Pre-LN keeps its LayerNorms at the sublayer inputs. The factor $1/\\sqrt{N}$ is a scaling of the residual-layer weights at initialisation, not of the stream. LayerNorm output is not restricted to the range $-1$ to $1$.',
+  },
+  {
+    q: 'What is the derivative of $\\mathbf{x}+F(\\mathbf{x})$ with respect to $\\mathbf{x}$, and why does it help a deep stack?',
+    options: ['$\\mathbf{I}+\\partial F/\\partial\\mathbf{x}$, so the gradient has an identity term', '$\\partial F/\\partial\\mathbf{x}$, so the added $\\mathbf{x}$ drops out of the gradient', '$\\mathbf{I}$, so the gradient never depends on the weights of $F$', '$2\\,\\partial F/\\partial\\mathbf{x}$, so the gradient is doubled in every block'],
+    answer: 0,
+    explain: 'The derivative of $\\mathbf{x}$ is the identity and that of $F(\\mathbf{x})$ is $\\partial F/\\partial\\mathbf{x}$, so the sum has both. The identity term lets the gradient pass without going through $F$. Dropping $\\mathbf{x}$ would remove the skip path, the weights of $F$ still receive gradient through the second term, and nothing doubles the derivative.',
+  }
+]} />
+
+## Exercises
+
+1. Apply LayerNorm (ignore $\epsilon$, $\boldsymbol{\gamma}=\mathbf{1}$, $\boldsymbol{\beta}=\mathbf{0}$) to the row $(3,1,-1,5)$. <Answer>The mean is $2$ and the deviations are $(1,-1,-3,3)$. The variance is $(1+1+9+9)/4=5$, so the output is $(1,-1,-3,3)/\sqrt5=(0.447,-0.447,-1.342,1.342)$, with mean $0$ and variance $1$.</Answer>
+2. Count the parameters of a block with $d_{\text{model}}=256$, $d_{\text{ff}}=1024$, with all biases. <Answer>Attention $4\cdot256^2+4\cdot256=263{,}168$. Feed-forward $2\cdot256\cdot1024+1024+256=525{,}568$. Two LayerNorms $4\cdot256=1{,}024$. Total $789{,}760$.</Answer>
+3. A batch of $N=2$ sequences of $T=10$ tokens goes through a block with $d_{\text{model}}=512$ and $d_{\text{ff}}=2048$. Give the shape after attention, after the first LayerNorm, in the hidden layer of the feed-forward network, and at the output. <Answer>After attention $(2,10,512)$, after the first LayerNorm $(2,10,512)$, in the hidden layer $(2,10,2048)$, at the output $(2,10,512)$. Only the hidden layer is wider.</Answer>
+4. Suppose both sublayers of a block output zero vectors. What does the block output in post-LN and in pre-LN? <Answer>Pre-LN outputs $\mathbf{x}$ unchanged: $\mathbf{x}+0$ twice. Post-LN outputs $\mathrm{LN}(\mathrm{LN}(\mathbf{x}))$, which is $\mathrm{LN}(\mathbf{x})$ up to $\epsilon$, since a vector with mean $0$ and variance $1$ is unchanged: the block is not the identity, it normalises.</Answer>
+5. In the toy block, why does every row of the post-LN output have length exactly $2$? <Answer>The last step is a LayerNorm with $\boldsymbol{\gamma}=\mathbf{1}$ and $\boldsymbol{\beta}=\mathbf{0}$, so each row has mean $0$ and variance $1$ (up to $\epsilon$). The sum of squares of its $4$ numbers is $4\cdot1=4$, so its length is $\sqrt4=2$.</Answer>
+
+**Next:** P7.8 adds masks, the padding mask and the causal mask that the decoder block needs. P7.9 assembles blocks into the full encoder-decoder model of the 2017 paper, P7.11 builds a small GPT out of them, and P10.A4 and P10.C1 return to the residual stream and to the modern versions of the norm and the feed-forward part.
