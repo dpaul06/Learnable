@@ -44,6 +44,8 @@ test('P7.10: the masks and the objective counts of the lesson', () => {
     expect([o.lossCount, o.of]).toEqual(want[f]);
     const last = o.rows[o.rows.length - 1];
     expect(last.chips.filter((c) => c.loss).length).toBe(o.lossCount);
+    // only the last row carries loss frames
+    o.rows.slice(0, -1).forEach((r) => expect(r.chips.some((c) => c.loss)).toBe(false));
   }
   // GPT target is the sentence, the input is shifted right by one with a start token
   const g = objectiveFor('decoder');
@@ -68,6 +70,8 @@ test('P7.10: widget families, positions and objective, by mouse and keyboard', a
   await expect(w.locator('[data-allowed="false"]')).toHaveCount(0);
   await expect(t(w, 'fc-status')).toContainText('position 3 reads 6 of 6');
   await expect(t(w, 'fc-loss')).toHaveAttribute('data-loss', '2');
+  await expect(w.locator('.fc-chip[data-loss="true"]')).toHaveCount(2);
+  await expect(w.locator('.fc-chip.changed')).toHaveCount(2);
   // decoder-only: 15 hatched cells, position 3 reads 3 of 6, all 10 positions give a loss
   await t(w, 'fc-fam-decoder').click();
   await expect(t(w, 'fc-fam-decoder')).toHaveAttribute('aria-pressed', 'true');

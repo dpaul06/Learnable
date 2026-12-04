@@ -130,14 +130,14 @@
   </p>
 
   <h4 class="fc-h">What it is trained on (one invented sentence)</h4>
-  <p class="fc-note">Sentence: “the old cat sat on the warm mat all day”. Words stand in for the tokens of a real tokeniser. A framed, bold token gives a loss term; a dashed, faint token does not.</p>
+  <p class="fc-note">Sentence: “the old cat sat on the warm mat all day” (words stand in for tokens). Framed bold token in the last row: gives a loss term. Dashed faint: no loss. Dotted in an input row: changed, no loss itself.</p>
   <div class="fc-obj" data-testid="fc-obj">
     {#each obj.rows as r, k (k)}
       <div class="fc-orow">
         <span class="fc-olab">{r.label}</span>
         <span class="fc-chips">
           {#each r.chips as c, j (j)}
-            <span class="fc-chip" class:loss={c.loss} data-loss={c.loss ? 'true' : 'false'}>{c.text}</span>
+            <span class="fc-chip" class:loss={c.loss} class:changed={c.changed} data-loss={c.loss ? 'true' : 'false'}>{c.text}</span>
           {/each}
         </span>
       </div>
@@ -190,6 +190,7 @@
   .fc-olab { display: block; font-size: 0.78rem; font-weight: 600; color: var(--text-muted); }
   .fc-chips { display: flex; flex-wrap: wrap; gap: 0.2rem; margin-top: 0.15rem; }
   .fc-chip { padding: 0.1rem 0.35rem; font: 0.76rem var(--font-mono); border: 1px dashed var(--border-strong); border-radius: 4px; color: var(--text-muted); }
+  .fc-chip.changed { border: 2px dotted var(--text); color: var(--text); }
   .fc-chip.loss { border: 2px solid var(--c-value); color: var(--text); font-weight: 700; background: color-mix(in srgb, var(--c-value) 14%, var(--bg-elev)); }
   .fc-facts { display: grid; grid-template-columns: 1fr; gap: 0; margin: 0.7rem 0 0; font-size: 0.84rem; }
   .fc-facts dt { margin-top: 0.35rem; font-weight: 600; font-size: 0.78rem; color: var(--text-muted); }

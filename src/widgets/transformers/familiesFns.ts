@@ -47,7 +47,7 @@ export function readCount(pic: MaskPic, q: number): number | null {
   return pic.allowed[q].filter(Boolean).length;
 }
 
-export type Chip = { text: string; loss: boolean };
+export type Chip = { text: string; loss: boolean; changed?: boolean };
 export interface ObjRow {
   label: string;
   chips: Chip[];
@@ -59,7 +59,8 @@ export interface Objective {
   note: string;
 }
 
-const chips = (xs: string[], lossAt: number[] = []): Chip[] => xs.map((text, i) => ({ text, loss: lossAt.includes(i) }));
+const chips = (xs: string[], lossAt: number[] = [], changedAt: number[] = []): Chip[] =>
+  xs.map((text, i) => ({ text, loss: lossAt.includes(i), changed: changedAt.includes(i) }));
 
 export function objectiveFor(f: Family): Objective {
   switch (f) {
@@ -69,7 +70,7 @@ export function objectiveFor(f: Family): Objective {
       const tgt = ['', 'old', '', '', '', '', '', '', 'all', ''];
       return {
         rows: [
-          { label: 'Input', chips: chips(inp, [1, 8]) },
+          { label: 'Input', chips: chips(inp, [], [1, 8]) },
           { label: 'Target', chips: tgt.map((t, i) => ({ text: t === '' ? '·' : t, loss: i === 1 || i === 8 })) },
         ],
         lossCount: 2,
@@ -92,7 +93,7 @@ export function objectiveFor(f: Family): Objective {
     case 'encdec':
       return {
         rows: [
-          { label: 'Encoder input', chips: chips(['the', '<X>', 'sat', 'on', 'the', 'warm', '<Y>', 'all', 'day']) },
+          { label: 'Encoder input', chips: chips(['the', '<X>', 'sat', 'on', 'the', 'warm', '<Y>', 'all', 'day'], [], [1, 6]) },
           { label: 'Decoder input', chips: chips(['<s>', '<X>', 'old', 'cat', '<Y>', 'mat']) },
           { label: 'Target', chips: chips(['<X>', 'old', 'cat', '<Y>', 'mat', '<Z>'], [0, 1, 2, 3, 4, 5]) },
         ],
