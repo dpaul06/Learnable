@@ -1,6 +1,6 @@
 <script lang="ts">
   // P6.10 signature widget: generate names from the trained character-level GRU, in the browser, with a temperature.
-  // The random numbers come from a seeded generator (mulberry32), so a seed and a temperature always give the same names.
+  // The random numbers come from a seeded generator (mulberry32), so a seed and a temperature give the same names (in the same browser).
   import { mulberry32 } from '../probability/dice';
   import Slider from '../kit/Slider.svelte';
   import {
@@ -149,7 +149,7 @@
     </div>
     {#if typedLp !== null}<p class="read" data-testid="cl-typed">The model gives the whole name “{clean}” the probability 1 in <b>{oneIn(typedLp)}</b> (at T = 1).</p>{/if}
   {/if}
-  <p class="widget-hint">The same seed and temperature always give the same names. Names have at most {MAX_LEN} letters. Bars show the probabilities after dividing the scores by T; at T = 0 all of it is on one letter. Blue bars are values computed by the model.</p>
+  <p class="widget-hint">In the same browser, the same seed and temperature give the same names. Names have at most {MAX_LEN} letters. Bars show the probabilities after dividing the scores by T; at T = 0 all of it is on one letter. Blue bars are values computed by the model.</p>
 </div>
 
 <style>
