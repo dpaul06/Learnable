@@ -1,0 +1,564 @@
+---
+id: P7.9
+title: Encoder, decoder and cross-attention
+description: The original Transformer of 2017 is an encoder that reads the source and a decoder that writes the target, joined by cross-attention. The lesson computes cross-attention by hand, with a rectangular weight table, and then walks through the whole model of Vaswani et al. as in its Figure 1. It covers the shifted-right target, the three sublayers of the decoder, the shared embedding and output matrix, training on all positions at once, generation one token at a time, the sizes and results reported in the paper, and a parameter count that gets near the 65 million of the base model.
+minutes: 45
+difficulty: 2
+prerequisites: [P7.5, P7.7, P7.8, P6.12]
+whyItMatters:
+  summary: "Translation, summarisation and speech recognition turn one sequence into another. The 2017 Transformer does it with an encoder that reads the whole source and a decoder that writes the target, and cross-attention is the one new piece that connects them."
+  uses:
+    - text: "BERT-style models keep only the encoder half, GPT-style models only the decoder half without cross-attention, and T5 keeps both; seeing the whole model first makes the three families easy to tell apart."
+      lesson: P7.10
+    - text: "DETR, a detector, gives a Transformer decoder a fixed set of learned object queries that read the image features with cross-attention."
+      lesson: P5.12
+    - text: "Writing text one token at a time, by greedy search, beam search or sampling, is the generation loop of the decoder on this page."
+      lesson: P10.A5
+objectives:
+  - "Compute cross-attention by hand for a source of 3 tokens and a target of 2, and say why its weight table is rectangular with each row adding up to 1"
+  - "Draw the 2017 encoder-decoder from memory: the stacks, the three sublayers of a decoder block, what feeds what, and the shape of the table at every step"
+  - "Explain how one pass trains every target position, and how generation differs: the encoder runs once and the decoder once for each token written, and count the parameters of the base model term by term"
+summary:
+  - "The encoder turns the source into a table $\\mathbf{M}$ of shape $(T_{\\text{src}},d_{\\text{model}})$, the **memory**. The decoder writes the target and reads $\\mathbf{M}$ in every one of its blocks. The 2017 model has $N=6$ blocks per stack and $d_{\\text{model}}=512$."
+  - "**Cross-attention** is attention with the queries from the decoder and the keys and values from the memory. Its weights have shape $(T_{\\text{tgt}},T_{\\text{src}})$ for one head, each row adds up to 1, and only the source padding mask applies."
+  - "A decoder block has three sublayers: masked self-attention (P7.8), cross-attention and the feed-forward network, each with add and LayerNorm. The decoder input is the target shifted right by one position."
+  - "**Training** feeds the whole target at once and relies on the causal mask, so one pass gives a loss for every position. **Generation** runs the encoder once and the decoder once per token written."
+  - "Paper, base model: 512, 8 heads, 2048, $N=6$, 65 million parameters, 27.3 BLEU on WMT 2014 English-to-German; big model: 1024, 16, 4096, 213 million, 28.4. Counting the layers and one shared 37,000-token table gives $63{,}082{,}496$ for the base model, close to the reported figure but not equal."
+reviewed: 2026-12-04
+---
+import EncoderDecoderWalkthrough from '../../../../widgets/transformers/EncoderDecoderWalkthrough.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+P6.11 built a translator from two recurrent networks, and P6.12 let its decoder look back at every encoder state. P7.3 to P7.8 then built attention, the block and the masks. This lesson puts the pieces together into the model that started it all, the Transformer of Vaswani et al. (2017). It has an **encoder** that reads the whole source sentence, a **decoder** that writes the target one token after another, and one new connection between them, **cross-attention**. You already know every other part.
+
+<KeyIdea>
+The decoder is an encoder block with two changes: its self-attention is masked, and a third sublayer, **cross-attention**, reads the encoder's output. Cross-attention is ordinary attention with the queries from the decoder and the keys and values from the encoder.
+</KeyIdea>
+
+A walkthrough of the whole architecture follows below as a widget: it goes through the model step by step, with a short caption for each step.
+
+## The big picture
+
+Two stacks of blocks, drawn on the left and right of Figure 1 of the paper (Section 3):
+
+1. The **encoder** takes the source tokens, embeds them, adds positions (P7.6) and passes them through $N=6$ identical blocks (P7.7). Its output is a table with one vector per source token, the **memory** $\mathbf{M}$ of shape $(T_{\text{src}},d_{\text{model}})$. The encoder runs once for a given source.
+2. The **decoder** takes the target tokens written so far, **shifted right** by one position, embeds them, adds positions and passes them through $N=6$ identical decoder blocks. In each block, one sublayer reads $\mathbf{M}$. A linear layer and a softmax at the top give a probability for every token of the vocabulary at every target position.
+
+Rows are tokens, as in P7.3 and P7.7. The paper's own wording for what links the two (Section 3.1) is that the decoder inserts “a third sub-layer, which performs multi-head attention over the output of the encoder stack”. Every decoder block reads the output of the **last** encoder block, the same $\mathbf{M}$ each time.
+
+## Cross-attention
+
+P7.3 computed self-attention: queries, keys and values all made from the same table $\mathbf{X}$. **Cross-attention** changes only where they come from. Let $\mathbf{Y}$ be the table of decoder vectors, shape $(T_{\text{tgt}},d_{\text{model}})$, and $\mathbf{M}$ the memory, shape $(T_{\text{src}},d_{\text{model}})$:
+
+$$
+\begin{aligned}
+\mathbf{Q}&=\mathbf{Y}\mathbf{W}_Q,\\
+\mathbf{K}&=\mathbf{M}\mathbf{W}_K,\\
+\mathbf{V}&=\mathbf{M}\mathbf{W}_V .
+\end{aligned}
+$$
+
+The shapes are $(T_{\text{tgt}},d_k)$ for $\mathbf{Q}$ and $(T_{\text{src}},d_k)$ for $\mathbf{K}$ and $\mathbf{V}$. Then the same three steps as in P7.3:
+
+$$
+\mathbf{Z}=\mathrm{softmax}\!\left(\frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{d_k}}+\mathbf{B}\right)\mathbf{V}.
+$$
+
+The matrix $\mathbf{B}$ is the mask of P7.8 and is added before the softmax. The score table $\mathbf{Q}\mathbf{K}^\top$ has shape $(T_{\text{tgt}},T_{\text{src}})$: **rows are target positions, columns are source tokens**. It is **rectangular**, unless the two lengths happen to match. Each row is one softmax, so each row of the weights adds up to 1, and the output $\mathbf{Z}$ has shape $(T_{\text{tgt}},d_k)$: one vector per target position, a weighted average of the source value vectors. It is the context vector of P6.12, with learned matrices $\mathbf{W}_Q$, $\mathbf{W}_K$, $\mathbf{W}_V$ and a scaled dot product as the score. The paper says (Section 3.2.3) that this “mimics the typical encoder-decoder attention mechanisms in sequence-to-sequence models”.
+
+Three points:
+
+- **The mask is a source mask.** The columns are source tokens, so the padding mask of the **source** applies, with shape $(N,1,1,T_{\text{src}})$ against weights of shape $(N,h,T_{\text{tgt}},T_{\text{src}})$ (P7.8). There is no causal mask: the whole source is given, and a target position may read all of it.
+- **It is multi-head.** The $h=8$ heads, the output matrix $\mathbf{W}_O$ and $d_k=d_{\text{model}}/h=64$ are those of P7.5. The count is the same as for self-attention, $4\,d_{\text{model}}^2$ numbers in the four matrices, since $\mathbf{W}_K$ and $\mathbf{W}_V$ act on $d_{\text{model}}$ numbers whichever table they act on.
+- **Own matrices, shared memory.** In common implementations such as PyTorch's, every decoder block has its own cross-attention matrices, and all read the same $\mathbf{M}$.
+
+## Cross-attention by hand
+
+A source of $T_{\text{src}}=3$ tokens and two target positions, $T_{\text{tgt}}=2$, with $d_{\text{model}}=d_k=2$. **The numbers are invented and nothing is trained.** For convenience the memory is the table $\mathbf{X}$ of P7.3, as if the encoder had produced those vectors for the source “the river bank”, and the three matrices are those of P7.3 too:
+
+$$
+\mathbf{M}=\begin{pmatrix}0.5&0.5\\2&0\\1&1\end{pmatrix},
+$$
+
+$$
+\mathbf{Y}=\begin{pmatrix}1&-1\\0&1\end{pmatrix}.
+$$
+
+$\mathbf{W}_Q=\begin{pmatrix}1&0\\0&2\end{pmatrix}$, $\mathbf{W}_K=\begin{pmatrix}0&2\\1&1\end{pmatrix}$ and $\mathbf{W}_V=\mathbf{I}$. The queries come from the **decoder** table, $\mathbf{Q}=\mathbf{Y}\mathbf{W}_Q$ with rows $(1,-2)$ and $(0,2)$. Keys and values come from the **memory**: $\mathbf{K}$ has rows $(0.5,1.5)$, $(0,4)$, $(1,3)$, and $\mathbf{V}=\mathbf{M}$. The dot products $\mathbf{Q}\mathbf{K}^\top$ and the scaled scores $\mathbf{U}=\mathbf{Q}\mathbf{K}^\top/\sqrt2$ are
+
+$$
+\mathbf{Q}\mathbf{K}^\top=\begin{pmatrix}-2.5&-8&-5\\3&8&6\end{pmatrix},
+$$
+
+$$
+\mathbf{U}\approx\begin{pmatrix}-1.77&-5.66&-3.54\\2.12&5.66&4.24\end{pmatrix}.
+$$
+
+A softmax of each row gives the weights, and the weights times $\mathbf{V}$ give the output:
+
+$$
+\mathbf{A}\approx\begin{pmatrix}0.840&0.017&0.143\\0.023&0.786&0.191\end{pmatrix},
+$$
+
+$$
+\mathbf{Z}\approx\begin{pmatrix}0.597&0.563\\1.775&0.203\end{pmatrix}.
+$$
+
+Read it row by row. The table is $2\times3$, not square. Each row adds up to 1 (check: $0.840+0.017+0.143=1$). The first target position puts $0.84$ of its weight on the first source token, and the second puts $0.79$ on the second: **each target position reads its own mixture of the source**. The first output row is $0.840\,(0.5,0.5)+0.017\,(2,0)+0.143\,(1,1)=(0.597,0.563)$. If the queries were the three rows of $\mathbf{M}$ itself, the table would be the square $3\times3$ of P7.3: self-attention is the special case in which the two sequences are the same.
+
+**Padding in the source.** Say the source was padded to 4 tokens, and the pad vector is zero (a property of this toy, as in P7.8). A zero key gives the score $0$, which is large next to $-1.77$, so without a mask the first row becomes $(0.142,0.003,0.024,0.831)$: **$0.83$ of the weight lands on the pad**, and the output shrinks to $(0.101,0.095)$. With the source padding mask, the pad column is blocked for every query, the weights are $(0.840,0.017,0.143,0)$, and the output is exactly the $(0.597,0.563)$ above. The first Python cell below reproduces this.
+
+## The encoder stack
+
+The encoder is the block of P7.7, six times, with one change to the mask: its self-attention uses only the **padding** mask (P7.8). Every real source token may read every real source token, to its left and to its right, so each memory vector is made with the whole source in view. In the 2017 model, for a source of $T_{\text{src}}$ tokens:
+
+1. The token ids become vectors with the embedding table (P4.21). The paper (Section 3.4) multiplies the embedding weights by $\sqrt{d_{\text{model}}}$.
+2. Position vectors (sinusoids in the paper, P7.6) are added. Dropout with rate $0.1$ is applied to the sum (Section 5.4).
+3. Six blocks, each $\mathrm{LN}(\mathbf{x}+\mathrm{Sublayer}(\mathbf{x}))$ twice (post-LN, P7.7). The shape stays $(T_{\text{src}},d_{\text{model}})$.
+4. The output of the sixth block is $\mathbf{M}$.
+
+The encoder never sees the target. Its output depends on the source alone, which is why it can run once and be reused.
+
+## The decoder stack
+
+The decoder (Section 3.1) is also $N=6$ identical blocks, but each has **three** sublayers:
+
+1. **Masked self-attention** over the target positions so far. The mask is causal and combined with a padding mask (P7.8), so position $i$ reads positions up to and including $i$.
+2. **Cross-attention** over the memory, as above. The queries are the vectors that the masked self-attention left behind.
+3. **Feed-forward network**, applied to each position alone (P7.7).
+
+Each sublayer is wrapped as $\mathrm{LN}(\mathbf{x}+\mathrm{Sublayer}(\mathbf{x}))$, with the same dropout. The order matters: first the decoder gathers what it has written, then it asks the source about it, then it processes each position alone.
+
+**Shifted right.** The decoder input is the target moved one place to the right, with a start token `<bos>` in front. With target tokens $w_1,w_2$ and an end token `<eos>`, the input is `<bos>`, $w_1$, $w_2$ and the wanted outputs are $w_1$, $w_2$, `<eos>`. The paper says that the masking, “combined with fact that the output embeddings are offset by one position, ensures that the predictions for position $i$ can depend only on the known outputs at positions less than $i$”. This is the teacher-forcing pair of P6.11 and P7.8.
+
+**Output layer.** The top of the decoder has shape $(T_{\text{tgt}},d_{\text{model}})$. A linear layer maps each row to one score for each token of the vocabulary, giving $(T_{\text{tgt}},\text{vocabulary size})$, and a softmax makes each row a probability distribution over the next token. The paper (Section 3.4) uses **one weight matrix for three jobs**: the source embedding, the target embedding and this output layer. That is possible because English and German share one subword vocabulary of about 37,000 tokens (Section 5.1, byte-pair encoding, P10.A2). With the table $\mathbf{E}$ of shape (vocabulary size, $d_{\text{model}}$), whose rows are token vectors, the scores are $\mathbf{Y}_{\text{top}}\mathbf{E}^\top$. Sharing saves two tables of $37{,}000\cdot512=18{,}944{,}000$ numbers each, $37{,}888{,}000$ in all, compared with three separate ones.
+
+## Shapes through the whole model
+
+For $T_{\text{src}}$ source tokens and $T_{\text{tgt}}$ target input tokens (one sentence; with a batch, put $N$ in front):
+
+- source side: ids $(T_{\text{src}})$, embedded and memory $(T_{\text{src}},d_{\text{model}})$, weights $(h,T_{\text{src}},T_{\text{src}})$;
+- target side: ids $(T_{\text{tgt}})$, embedded $(T_{\text{tgt}},d_{\text{model}})$, masked weights $(h,T_{\text{tgt}},T_{\text{tgt}})$, square and lower triangular;
+- cross-attention weights $(h,T_{\text{tgt}},T_{\text{src}})$, rectangular, and scores for the vocabulary $(T_{\text{tgt}},\text{vocabulary size})$.
+
+## Step through the model
+
+<Figure caption="The 2017 encoder-decoder, step by step, for a source of 4 tokens and a target of 3 (shapes and rules only; nothing is computed from a trained model). Choose Training or Generation, then press Next or Play, or pick a step by number. The encoder is on top and the decoder below it on a phone, side by side on a wide screen. The blue box is the part that the step is about, and in the cross-attention step a dashed box marks the memory it reads. Steps with an attention table draw its shape: filled cells may be read, hatched cells are blocked. In Generation, a round is one pass of the decoder, and the encoder counter stays at 1.">
+<EncoderDecoderWalkthrough client:visible />
+</Figure>
+
+Try it. In Training, go to step 8: the masked self-attention table is a square with a hatched triangle. Press Next: the cross-attention table has 3 rows and 4 columns, **no hatched cells**, and the shape line shows keys and values of 4 rows next to queries of 3. Step 11 gives one row of scores for each of the 3 positions. Now press Generation and choose Round 1: the same steps run with a single target row, and the counter shows that only the decoder pass repeats. In Round 3 the table is back to $3\times3$ and $3\times4$, the shape of training.
+
+## Training: all positions in one pass
+
+Training uses **teacher forcing** (P6.11): the decoder is given the true target, shifted right, and asked to predict the next token at every position. Because of the causal mask (P7.8), the row for position $i$ cannot see the token it must predict, so **all** $T_{\text{tgt}}$ predictions can be made in one forward pass, and each one is a fair test. The loss is the cross-entropy (P1.E3) of each row against its wanted token, averaged over the real positions of the batch, written in probability terms as
+
+$$
+-\sum_{t=1}^{T_{\text{tgt}}}\log p\bigl(y_t\mid y_{<t},\ \mathbf{x}\bigr),
+$$
+
+the conditional language model of P6.11, with $\mathbf{x}$ the source and $y_{<t}$ the target tokens before $t$. A recurrent decoder would need one step after another (P6.5). Here there is one pass for the encoder and one for the decoder. The paper's recipe (Sections 5.1 to 5.4), for the base model:
+
+- **Data.** WMT 2014 English-German, about 4.5 million sentence pairs, in batches of about 25,000 source and 25,000 target tokens.
+- **Optimiser.** Adam with $\beta_1=0.9$, $\beta_2=0.98$, $\epsilon=10^{-9}$ and a learning rate that rises linearly for 4,000 warm-up steps and then falls with the inverse square root of the step number (P4.14, P7.7).
+- **Regularisation.** Dropout with rate $0.1$ on each sublayer output and on the embeddings plus positions (P4.17, P7.7), and **label smoothing** with value $0.1$ (P4.17). The paper notes that label smoothing “hurts perplexity, as the model learns to be more unsure, but improves accuracy and BLEU score”.
+- **Hardware.** One machine with 8 NVIDIA P100 GPUs. A base-model step took about 0.4 seconds, and the base model trained for 100,000 steps, which the paper gives as 12 hours. A big-model step took 1.0 seconds, and the big model trained for 300,000 steps, 3.5 days.
+
+## Generation: one token at a time
+
+At test time there is no target. The model **generates**, using its own earlier outputs (P6.11):
+
+1. Run the encoder once on the source: $\mathbf{M}$ is ready.
+2. Give the decoder `<bos>`. Take the last row of its output, a distribution over the vocabulary, and choose a token.
+3. Append the token to the decoder input and run the decoder again, reading the **same** $\mathbf{M}$. Stop at `<eos>`.
+
+So the encoder runs **once** and the decoder once for each token written. Choosing from the last row can be greedy or a beam search; P6.11 taught both on a toy, and P10.A5 covers the choices used with large language models. The paper (Section 6.1) used beam search with a beam size of 4 and a length penalty of $\alpha=0.6$, chosen on the development set, and a maximum output length of the input length plus 50, stopping earlier when possible.
+
+Two things to notice. First, the pass in round $r$ recomputes every position of the $r$ tokens so far, and by the causal mask the rows for earlier positions equal what they were before: one pass in training and $r$ passes in generation give the same numbers for the same tokens. The second Python cell checks this. Second, much of that work repeats. Inside the decoder, the keys and values of cross-attention, $\mathbf{M}\mathbf{W}_K$ and $\mathbf{M}\mathbf{W}_V$ in each block, depend on the weights and the memory only, not on the target tokens, so they can be computed once for a source and kept. The same can be done for the keys and values of earlier target positions in the masked self-attention. Doing this is the **KV cache** (P10.C2).
+
+## The sizes and the results
+
+The paper reports two sizes (Table 3 for the sizes, Table 2 for the scores):
+
+- **Base:** $N=6$, $d_{\text{model}}=512$, $d_{\text{ff}}=2048$, $h=8$, $d_k=d_v=64$, dropout $0.1$, 65 million parameters. WMT 2014 English-to-German: **27.3 BLEU** on the test set (newstest2014). English-to-French: 38.1.
+- **Big:** $N=6$, $d_{\text{model}}=1024$, $d_{\text{ff}}=4096$, $h=16$, dropout $0.3$ for English-to-German, 213 million parameters. English-to-German **28.4 BLEU**, English-to-French **41.8**.
+
+BLEU (P6.11) compares the output with reference translations. In Table 2, even the base model scores above every English-to-German entry, and its estimated training cost, $3.3\cdot10^{18}$ floating-point operations, is below the cost listed for each of those entries that has one. The big model scores higher still, at a cost of $2.3\cdot10^{19}$. The English-to-French number needs a caution: the abstract and Table 2 of the arXiv version used for this lesson say 41.8, while the text of Section 6.1 of the same version says 41.0, and other versions of the paper may state a different value. The lesson uses the table. The English-to-French model used a 32,000 word-piece vocabulary, not the 37,000 byte-pair tokens of English-to-German.
+
+## Counting the parameters
+
+Use the counts of P7.7. An encoder block has $3{,}152{,}384$ numbers with biases. A decoder block has **one more attention**, $4\cdot512^2+4\cdot512=1{,}050{,}624$, and one more LayerNorm ($1{,}024$), so $3{,}152{,}384+1{,}050{,}624+1{,}024=4{,}204{,}032$. With the embedding table:
+
+- Encoder, 6 blocks: $18{,}914{,}304$.
+- Decoder, 6 blocks: $25{,}224{,}192$.
+- One shared table, $37{,}000\times512$: $18{,}944{,}000$.
+- Total: $63{,}082{,}496$.
+
+The paper reports 65 million. The count here is 1.9 million, about 3%, **below** it. The paper does not say how its numbers were counted, so this lesson cannot explain the gap. It lies outside the layers: the paper's other rows (Table 3, with $N=2$, 4 and 8 and with other values of $d_{\text{ff}}$) move by the amounts that the layer counts give. With the same formulas the big model has $214{,}245{,}376$, slightly **above** the reported 213 million. So the count is right to within a few percent, and the exact values of the paper are not reproduced. The third Python cell prints each term.
+
+PyTorch's `nn.Transformer` is a reference implementation of this model. It takes **already embedded** inputs, so it has no embedding table and no output layer, and it adds a LayerNorm at the top of the encoder and of the decoder. Its default layers use the post-LN order of the paper, so these two norms ($2\cdot1{,}024$ numbers) are an addition to the paper's layout. With the 6 + 6 layers and the base sizes it has $44{,}140{,}544$ parameters, which is $63{,}082{,}496-18{,}944{,}000+2{,}048$. The Code tab shows it.
+
+## Three families
+
+Later models often keep one half. Encoder blocks alone, reading in both directions, are the family of BERT. Decoder blocks alone, with causal self-attention and no cross-attention, are the family of GPT. Keeping both is the family of T5 and of this lesson. P7.10 compares them and P7.11 builds a small GPT.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+**A reader and a writer.** An editor reads a long source (the encoder), writes margin notes on every line (the memory), and then someone else writes the translation line by line with the notes beside them (the decoder). Before each word, the writer first rereads their own draft (masked self-attention), then looks through the notes for the part that matters (cross-attention), and then settles the word (feed-forward).
+
+Where it breaks: the notes are vectors, not words, and they are written by a stack of six blocks that mix the source with itself. The writer's look at the notes is a soft weighted average, learned from data, and not a lookup. And during training the writer gets the true draft handed over, which a human translator never does.
+
+</Tab>
+<Tab name="Math">
+
+**Cross-attention, one head.** With $\mathbf{Y}\in\mathbb{R}^{T_{\text{tgt}}\times d_{\text{model}}}$ and $\mathbf{M}\in\mathbb{R}^{T_{\text{src}}\times d_{\text{model}}}$,
+
+$$
+\begin{aligned}
+\mathbf{Z}&=\mathrm{softmax}\!\left(\frac{\mathbf{Y}\mathbf{W}_Q\,(\mathbf{M}\mathbf{W}_K)^\top}{\sqrt{d_k}}\right.\\
+&\qquad\left.+\ \mathbf{B}\right)\mathbf{M}\mathbf{W}_V ,
+\end{aligned}
+$$
+
+where $\mathbf{B}\in\{0,-\infty\}^{T_{\text{tgt}}\times T_{\text{src}}}$ has a whole column of $-\infty$ for each source token that must not be read (the padding mask). Row $i$ of $\mathbf{Z}$ is $\sum_j A_{ij}\,\mathbf{m}_j\mathbf{W}_V$, a weighted average of the source value vectors. With $\mathbf{M}=\mathbf{Y}=\mathbf{X}$ this is the self-attention of P7.3.
+
+**Batches and heads.** Weights $(N,h,T_{\text{tgt}},T_{\text{src}})$, mask $(N,1,1,T_{\text{src}})$, per-head queries $(N,h,T_{\text{tgt}},d_k)$ and keys and values $(N,h,T_{\text{src}},d_k)$. The score table has $T_{\text{tgt}}T_{\text{src}}$ entries per head, so the cost grows with the **product** of the two lengths, where self-attention has the square of one.
+
+**Decoder block.** With $\mathrm{LN}$ for layer normalisation and $\mathbf{M}$ the memory,
+
+$$
+\begin{aligned}
+\mathbf{Y}_1&=\mathrm{LN}\bigl(\mathbf{Y}+\mathrm{SelfAttn}(\mathbf{Y})\bigr),\\
+\mathbf{Y}_2&=\mathrm{LN}\bigl(\mathbf{Y}_1+\mathrm{Cross}(\mathbf{Y}_1,\mathbf{M})\bigr),\\
+\mathbf{Y}_3&=\mathrm{LN}\bigl(\mathbf{Y}_2+\mathrm{FFN}(\mathbf{Y}_2)\bigr).
+\end{aligned}
+$$
+
+**Probability model.** $p(\mathbf{y}\mid\mathbf{x})=\prod_{t}p(y_t\mid y_{<t},\mathbf{x})$, with each factor a row of the softmax of $\mathbf{Y}_{\text{top}}\mathbf{E}^\top$. Training minimises the sum of the negative logs of the factors for the true target (with label smoothing in the paper). Generation searches for a sequence with a high product (P6.11).
+
+**Parameters.** Encoder block $=4d^2+2d\,d_{\text{ff}}$ plus biases and norms, decoder block $=8d^2+2d\,d_{\text{ff}}$ plus biases and norms. For $d_{\text{ff}}=4d$ that is $12d^2$ and $16d^2$ for the matrices.
+
+</Tab>
+<Tab name="Code">
+
+The model of this page in PyTorch 2.9.1, run on the machine used for this lesson. `nn.Transformer` is the reference implementation; here with the base sizes, `batch_first=True` (shapes $(N,T,d_{\text{model}})$) and dropout 0 so that comparisons are exact. It takes embedded inputs, so random vectors stand in for them. In the masks, **True means ignore** for the padding masks of `nn.Transformer` (the convention of P7.8). `memory_key_padding_mask` is the source padding mask of cross-attention.
+
+```python
+import torch
+import torch.nn as nn
+
+torch.manual_seed(0)
+model = nn.Transformer(d_model=512, nhead=8, num_encoder_layers=6,
+                       num_decoder_layers=6, dim_feedforward=2048,
+                       dropout=0.0, batch_first=True)
+count = lambda m: sum(p.numel() for p in m.parameters())
+print("whole model      ", f"{count(model):,}")
+print("encoder (6 + LN) ", f"{count(model.encoder):,}")
+print("decoder (6 + LN) ", f"{count(model.decoder):,}")
+print("one encoder layer", f"{count(model.encoder.layers[0]):,}")
+print("one decoder layer", f"{count(model.decoder.layers[0]):,}")
+print("+ shared 37,000 x 512 embedding:",
+      f"{count(model) + 37000 * 512:,}")
+
+N, T_src, T_tgt, d = 2, 5, 4, 512
+src = torch.randn(N, T_src, d)        # embedded source, rows = tokens
+tgt = torch.randn(N, T_tgt, d)        # embedded target, shifted right
+pad = torch.zeros(N, T_src, dtype=torch.bool)
+pad[1, 3:] = True                     # sample 2 has 3 real tokens
+causal = model.generate_square_subsequent_mask(T_tgt)
+
+def run(src, tgt, use_memory_mask=True):
+    return model(src, tgt, tgt_mask=causal, src_key_padding_mask=pad,
+                 memory_key_padding_mask=pad if use_memory_mask else None)
+
+out = run(src, tgt)
+print("output", tuple(out.shape))
+memory = model.encoder(src, src_key_padding_mask=pad)
+print("memory", tuple(memory.shape))
+
+# cross-attention weights of decoder block 1: (N, h, T_tgt, T_src)
+cross = model.decoder.layers[0].multihead_attn
+_, w = cross(tgt, memory, memory, key_padding_mask=pad,
+             need_weights=True, average_attn_weights=False)
+print("cross weights", tuple(w.shape))
+print("sample 2, head 1, row 1:", [round(v, 3) for v in w[1, 0, 0].tolist()])
+print("row sums all 1:", torch.allclose(w.sum(-1), torch.ones(N, 8, T_tgt)))
+
+# 1. what sits in the pad slots must not matter
+src2 = src.clone(); src2[1, 3:] = torch.randn(2, d)
+print("pad contents change output (masks on): ",
+      not torch.allclose(run(src2, tgt)[1], out[1], atol=1e-5))
+print("pad contents change output (no memory mask):",
+      not torch.allclose(run(src2, tgt, False)[1],
+                         run(src, tgt, False)[1], atol=1e-5))
+# 2. changing the last target token changes only the last output row
+tgt2 = tgt.clone(); tgt2[:, 3] = torch.randn(N, d)
+o2 = run(src, tgt2)
+print("rows 1-3 unchanged:", torch.allclose(o2[:, :3], out[:, :3], atol=1e-5),
+      " row 4 changed:", not torch.allclose(o2[:, 3], out[:, 3], atol=1e-5))
+# 3. one position at a time equals one pass
+ok = True
+for r in range(1, T_tgt + 1):
+    part = model(src, tgt[:, :r], tgt_mask=causal[:r, :r],
+                 src_key_padding_mask=pad, memory_key_padding_mask=pad)
+    ok &= torch.allclose(part[:, r - 1], out[:, r - 1], atol=1e-5)
+print("prefix runs equal the one pass:", bool(ok))
+```
+
+```text
+whole model       44,140,544
+encoder (6 + LN)  18,915,328
+decoder (6 + LN)  25,225,216
+one encoder layer 3,152,384
+one decoder layer 4,204,032
++ shared 37,000 x 512 embedding: 63,084,544
+output (2, 4, 512)
+memory (2, 5, 512)
+cross weights (2, 8, 4, 5)
+sample 2, head 1, row 1: [0.5, 0.249, 0.251, 0.0, 0.0]
+row sums all 1: True
+pad contents change output (masks on):  False
+pad contents change output (no memory mask): True
+rows 1-3 unchanged: True  row 4 changed: True
+prefix runs equal the one pass: True
+```
+
+The layer counts equal the hand counts of this page. The whole model has $44{,}140{,}544$ numbers, which is the two stacks plus two final LayerNorms; adding a shared $37{,}000\times512$ table gives $63{,}084{,}544$, which is $2{,}048$ above the hand count because of those two norms. The weights of cross-attention have the rectangular shape $(N,h,T_{\text{tgt}},T_{\text{src}})$, the pad columns of sample 2 are $0$, and every row adds up to 1. Without the memory mask the pad contents change the output, and with it they do not (the encoder's own padding mask is on in both runs).
+
+</Tab>
+</Depth>
+
+<GoDeeper title="Why the encoder's memory is shared by all decoder blocks, and what else could be done">
+
+In the paper's Figure 1 and in Section 3.1, the decoder attends to “the output of the encoder stack”, the last block only. Other layouts exist, for example letting each decoder block read the encoder block at its own depth, but this lesson does not claim what any other model does. One consequence of the shared memory is cheap: the encoder's cost does not grow with the number of decoder blocks or with the number of tokens written.
+
+</GoDeeper>
+
+<GoDeeper title="Why the numbers of Table 3 are consistent with the count, up to a constant">
+
+Rows (C) and the rows for $N$ in Table 3 change one thing each. A change of $d_{\text{ff}}$ by $1024$ changes the count by $12\cdot2\cdot512\cdot1024=12{,}582{,}912$ (twelve blocks, two matrices each), and the paper's rows move by 12 and 25 million. Each pair of one encoder and one decoder block adds $3{,}152{,}384+4{,}204{,}032=7{,}356{,}416$. The rows with $N=2$, 4 and 8 have 4 pairs fewer, 2 fewer and 2 more than the base, which is about $-29$, $-15$ and $+15$ million, and the paper lists 36, 50 and 80 against 65. So the formulas for the layers match, and the unexplained 1.9 million is outside them. Possible reasons, such as a vocabulary of a different size, are guesses and are not claimed.
+
+</GoDeeper>
+
+## Try it in Python
+
+Three cells in NumPy. The first is the hand example, with the padded source. The second is a tiny whole model, one encoder block and one decoder block, with **invented random weights** and one head, printing the shape at every step. The third counts parameters term by term.
+
+<CodeRunner client:visible title="Cross-attention by hand: rectangular weights, the source padding mask" code={`
+import numpy as np
+np.set_printoptions(precision=3, suppress=True)
+show = lambda M: print(np.round(M, 3) + 0.0)
+
+def softmax(U):
+    E = np.exp(U - U.max(axis=-1, keepdims=True))
+    return E / E.sum(axis=-1, keepdims=True)
+
+# encoder output M for the source "the river bank": T_src = 3
+M = np.array([[0.5, 0.5], [2.0, 0.0], [1.0, 1.0]])
+# decoder vectors for the two target positions so far: T_tgt = 2
+Y = np.array([[1.0, -1.0], [0.0, 1.0]])
+WQ = np.array([[1.0, 0.0], [0.0, 2.0]])
+WK = np.array([[0.0, 2.0], [1.0, 1.0]])
+WV = np.eye(2)
+d_k = 2
+
+Q = Y @ WQ          # from the decoder: (T_tgt, d_k)
+K = M @ WK          # from the encoder: (T_src, d_k)
+V = M @ WV          # from the encoder: (T_src, d_k)
+print("Q", Q.shape, " K", K.shape, " V", V.shape)
+
+U = Q @ K.T / np.sqrt(d_k)
+print("scores", U.shape)
+show(U)
+A = softmax(U)
+print("weights", A.shape, "(rectangular)")
+show(A)
+print("row sums", A.sum(axis=1))
+Z = A @ V
+print("output", Z.shape)
+show(Z)
+
+# source padded to 4 tokens; the pad vector is 0 in this toy
+M4 = np.vstack([M, [0.0, 0.0]])
+real = np.array([True, True, True, False])
+Q4, K4, V4 = Y @ WQ, M4 @ WK, M4 @ WV
+U4 = Q4 @ K4.T / np.sqrt(d_k)
+print("--- source padded to 4")
+A_no = softmax(U4)
+print("no mask, weights:", A_no.shape)
+show(A_no)
+print("no mask, output")
+show(A_no @ V4)
+mask = np.where(real, 0.0, -np.inf)       # (T_src,), added to every row
+A_m = softmax(U4 + mask)
+print("padding mask, weights")
+show(A_m)
+print("same as 3 real tokens:", np.allclose(A_m[:, :3], A),
+      np.allclose(A_m @ V4, Z))
+`} />
+
+The weights are the $2\times3$ table of the lesson with row sums 1. With the padded source and no mask, the first row puts $0.831$ on the pad and the output is $(0.101,0.095)$. With the mask, the weights and output are those of the three real tokens again.
+
+<CodeRunner client:visible title="A tiny encoder-decoder: shapes at every step, parallel versus one at a time" code={`
+import numpy as np
+np.set_printoptions(precision=3, suppress=True)
+rng = np.random.default_rng(7)          # invented weights, nothing trained
+d, d_ff, V = 4, 8, 6
+w = lambda *s: rng.standard_normal(s) * 0.5
+E = w(V, d)                              # ONE table, used by both sides
+enc = dict(Q=w(d, d), K=w(d, d), V=w(d, d), O=w(d, d), W1=w(d, d_ff), W2=w(d_ff, d))
+dec = dict(Q=w(d, d), K=w(d, d), V=w(d, d), O=w(d, d),            # masked self-attention
+           cQ=w(d, d), cK=w(d, d), cV=w(d, d), cO=w(d, d),        # cross-attention
+           W1=w(d, d_ff), W2=w(d_ff, d))
+
+def softmax(U):
+    E_ = np.exp(U - U.max(axis=-1, keepdims=True))
+    return E_ / E_.sum(axis=-1, keepdims=True)
+
+def layer_norm(X):
+    return (X - X.mean(-1, keepdims=True)) / np.sqrt(X.var(-1, keepdims=True) + 1e-5)
+
+def positions(T):
+    pos = np.arange(T)[:, None]; i = np.arange(0, d, 2)[None, :]
+    PE = np.zeros((T, d))
+    PE[:, 0::2] = np.sin(pos / 10000 ** (i / d)); PE[:, 1::2] = np.cos(pos / 10000 ** (i / d))
+    return PE
+
+def attend(Xq, Xkv, p, pre, mask=None):
+    Q, K, Vv = Xq @ p[pre + "Q"], Xkv @ p[pre + "K"], Xkv @ p[pre + "V"]
+    U = Q @ K.T / np.sqrt(d)                      # one head here: d_k = d
+    if mask is not None:
+        U = U + mask
+    A = softmax(U)
+    return (A @ Vv) @ p[pre + "O"], A
+
+def ffn(X, p):
+    return np.maximum(0, X @ p["W1"]) @ p["W2"]
+
+def embed(ids):
+    return E[ids] * np.sqrt(d) + positions(len(ids))
+
+def say(name, X):
+    print(f"{name:14s}", tuple(X.shape))
+
+def encode(src, verbose=False):
+    X = embed(src);                               verbose and say("embed+pos", X)
+    H, A = attend(X, X, enc, "");                 verbose and say("self-attn W", A)
+    Y1 = layer_norm(X + H);                       verbose and say("add&norm", Y1)
+    F = ffn(Y1, enc);                             verbose and say("FFN out", F)
+    return layer_norm(Y1 + F)                     # the memory M
+
+def decode(tgt, M, verbose=False):
+    X = embed(tgt);                               verbose and say("embed+pos", X)
+    causal = np.triu(np.full((len(tgt), len(tgt)), -np.inf), k=1)
+    H, A = attend(X, X, dec, "", causal);         verbose and say("masked W", A)
+    Y1 = layer_norm(X + H)
+    C, B = attend(Y1, M, dec, "c");               verbose and say("cross W", B)
+    Y2 = layer_norm(Y1 + C)
+    Y3 = layer_norm(Y2 + ffn(Y2, dec));           verbose and say("decoder out", Y3)
+    return Y3 @ E.T, A, B                         # logits: (T_tgt, V)
+
+src = np.array([2, 4, 1])                         # T_src = 3
+tgt = np.array([0, 3])                            # <bos>=0, then one word: T_tgt = 2
+print("SOURCE", src)
+M = encode(src, verbose=True)
+say("memory M", M)
+print("TARGET (shifted right)", tgt)
+logits, A, B = decode(tgt, M, verbose=True)
+say("logits", logits)
+P = softmax(logits)
+print("prob row sums", P.sum(axis=1))
+print("masked weights"); print(np.round(A, 3) + 0.0)
+print("cross weights, rows sum", B.sum(axis=1)); print(np.round(B, 3) + 0.0)
+
+# one pass over all target positions = one position at a time
+step1 = decode(tgt[:1], M)[0]
+print("row 1 alone == row 1 of pass:", np.allclose(step1[0], logits[0]))
+tgt2 = np.array([0, 5])                           # change the 2nd target token
+print("row 1 after changing token 2:", np.allclose(decode(tgt2, M)[0][0], logits[0]))
+print("row 2 after changing token 2:", np.allclose(decode(tgt2, M)[0][1], logits[1]))
+# the encoder ran once; M is reused by every decoder step
+print("memory unchanged by the target:", np.allclose(M, encode(src)))
+`} />
+
+The shapes are $(3,4)$ for the source side, $(3,3)$ for the encoder weights, $(2,2)$ for the masked weights (first row $(1,0)$: the first position reads only itself), $(2,3)$ for the cross-attention weights with each row adding up to 1, and $(2,6)$ for the scores over a vocabulary of 6. Running the first decoder row alone gives the same numbers as in the two-row pass. Changing the second target token leaves the first row as it was and changes the second.
+
+<CodeRunner client:visible title="Count the parameters of the base and the big model" code={`
+def block_params(d, d_ff, cross):
+    attn = 4 * d * d + 4 * d              # W_Q, W_K, W_V, W_O and biases
+    ffn = 2 * d * d_ff + d_ff + d
+    norm = 2 * d                          # gamma and beta
+    if cross:                             # decoder block: 2 attentions, 3 norms
+        return 2 * attn + ffn + 3 * norm
+    return attn + ffn + 2 * norm          # encoder block
+
+def model_params(d, d_ff, n, vocab, tables=1):
+    enc = n * block_params(d, d_ff, False)
+    dec = n * block_params(d, d_ff, True)
+    return enc, dec, tables * vocab * d
+
+for name, d, d_ff in [("base", 512, 2048), ("big", 1024, 4096)]:
+    enc, dec, emb = model_params(d, d_ff, 6, 37000)
+    print(name)
+    print("  encoder, 6 blocks", f"{enc:,}")
+    print("  decoder, 6 blocks", f"{dec:,}")
+    print("  shared embedding ", f"{emb:,}")
+    print("  total            ", f"{enc + dec + emb:,}")
+
+print("paper, Table 3: base 65M, big 213M")
+enc, dec, emb = model_params(512, 2048, 6, 37000, tables=3)
+print("3 separate tables", f"{enc + dec + emb:,}")
+`} />
+
+The base model counts to $63{,}082{,}496$ and the big model to $214{,}245{,}376$, against the 65 and 213 million of the paper. Three separate tables would add two more of $18{,}944{,}000$, giving $100{,}970{,}496$, so sharing is a large part of the saving.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that **cross-attention is a different mechanism with its own formula**. It is the attention of P7.3 with one change: the queries are made from the decoder's table and the keys and values from the encoder's. That is why its weight table is $(T_{\text{tgt}},T_{\text{src}})$ and not square, and why it has the same number of parameters as self-attention. Put the same table in both places and you have self-attention.
+</Misconception>
+
+<Misconception>
+It is tempting to think that because the decoder reads the source at every step, **the encoder must run again for every token written**. The memory $\mathbf{M}$ depends on the source alone, and the target tokens do not enter the encoder. The encoder runs once per source and the decoder once per token written (or, with a cache, only the new row of it). In the widget the encoder counter stays at 1.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A source sentence has 7 tokens and the decoder input has 5. What is the shape of the cross-attention weights of one head, for one sentence?',
+    options: ['$(5,7)$, with a row for each target position and a column for each source token', '$(7,5)$, with a row for each source token and a column for each target position, one softmax per column', '$(5,5)$, because attention weights are always square', '$(7,7)$, because the keys and values come from the 7 source tokens'],
+    answer: 0,
+    explain: 'The queries come from the 5 decoder positions and the keys from the 7 source tokens, so the score table has 5 rows and 7 columns, and each row is one softmax. The transposed shape would make each column the distribution. Square tables belong to self-attention. Using only the source length forgets that there is one query per target position.',
+  },
+  {
+    q: 'In the 2017 model, where do the keys and values of cross-attention in decoder block 3 come from?',
+    options: ['The output of the last encoder block, which every decoder block reads', 'The output of encoder block 3, because each decoder block reads the encoder block at its own depth', 'The output of the masked self-attention in decoder block 3, as for the queries', 'The source embeddings with positions added'],
+    answer: 0,
+    explain: 'Section 3.1 of the paper has the decoder attend over the output of the encoder stack, so all six decoder blocks read the output of the sixth encoder block. Reading the block at the same depth is a different layout. The masked self-attention output supplies the queries. The source embeddings are the input of the encoder, not its output.',
+  },
+  {
+    q: 'The decoder input so far, the start token included, has 6 tokens, and the model is choosing the next one. Without a cache, how many rows does the decoder process in this round, and which row is used?',
+    options: ['6 rows, one for each token so far, and only the last row of the output is used', '1 row, because only the newest token is given to the decoder', '6 rows, and all 6 rows of the output are averaged to choose the next token, as in training', '7 rows, because the input also holds an empty slot for the token that is being chosen'],
+    answer: 0,
+    explain: 'Without a cache the decoder is run on all the tokens so far. The causal mask gives each row the same values as in training, and only the last row is a distribution for the next token. Giving only the newest token is what a cache makes possible, not what a plain pass does. The earlier rows predict tokens that were already chosen. The next token does not exist yet, so it has no slot in the input.',
+  },
+  {
+    q: 'Why can one forward pass of the decoder give a loss for every target position during training?',
+    options: ['The causal mask and the shift keep each row from seeing the token it has to predict', 'The encoder memory already contains the target sentence, so every row can be checked against it', 'Cross-attention is causal, so each target position only reads the source tokens before it', 'The softmax over the vocabulary is shared by all rows, so one loss covers them all'],
+    answer: 0,
+    explain: 'With the target shifted right and a causal mask in the self-attention, the row for position $i$ depends only on tokens before $i$, so predicting token $i$ is not a copy. The memory is made from the source alone. Cross-attention has no causal mask, since the source is given in full. The softmax is applied to each row separately, and each row has its own term in the loss.',
+  }
+]} />
+
+## Exercises
+
+1. For $N=4$, $h=8$, $d_{\text{model}}=512$, $T_{\text{src}}=12$ and $T_{\text{tgt}}=9$, give the shapes of the per-head queries, keys, values, the weights, and the output of cross-attention after $\mathbf{W}_O$. <Answer>Queries $(4,8,9,64)$, keys and values $(4,8,12,64)$, weights $(4,8,9,12)$, output $(4,9,512)$. The padding mask is $(4,1,1,12)$.</Answer>
+2. How many numbers does cross-attention have in one decoder block of the base model, with biases and without, and in all six blocks with biases? <Answer>With biases $4\cdot512^2+4\cdot512=1{,}050{,}624$, without $1{,}048{,}576$. Six blocks with biases: $6\cdot1{,}050{,}624=6{,}303{,}744$.</Answer>
+3. A model writes 20 tokens and then `<eos>`, so the target has 21 tokens, without a cache. In training the decoder processes 21 rows. How many rows does it process in generation, and how many encoder passes are there? <Answer>Round $r$ processes $r$ rows, so $1+2+\dots+21=231$ rows over 21 decoder passes, against 21 rows in one pass in training. The encoder runs once.</Answer>
+4. Compare the parameters of three separate $37{,}000\times512$ tables (source, target, output) with the one shared table. <Answer>Three tables hold $3\cdot18{,}944{,}000=56{,}832{,}000$ and one holds $18{,}944{,}000$, so sharing saves $37{,}888{,}000$ numbers.</Answer>
+
+**Next:** P7.10 compares the three families, encoder-only, decoder-only and encoder-decoder, with the objectives each is trained on. P7.11 builds a small GPT with the causal mask and no encoder, P7.12 returns to the cost of the attention tables, and P10.A5 and P10.C2 cover decoding strategies and the KV cache.
