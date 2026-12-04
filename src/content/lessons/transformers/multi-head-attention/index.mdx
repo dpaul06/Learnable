@@ -1,0 +1,469 @@
+---
+id: P7.5
+title: Multi-head attention
+description: Several attention computations side by side, each with its own three matrices, whose outputs are joined and mixed by one output matrix. Every shape is named, a two-head example is worked by hand, and the same layer is written as one big matrix product plus a reshape. The lesson counts the parameters and multiply-adds (the same as one wide head), shows what the original paper reports for different numbers of heads, and lets you look at the four heads of a small model trained for this lesson on real sentences, with honest notes on what trained heads do and do not show.
+minutes: 40
+difficulty: 2
+prerequisites: [P7.3, P7.4]
+whyItMatters:
+  summary: "The attention layers of most transformers run several heads side by side, so that one token can read different tokens in different ways at the same time."
+  uses:
+    - text: "The block of a transformer wraps this layer with a feed-forward part, residual connections and normalisation."
+      lesson: P7.7
+    - text: "Cross-attention in the original encoder-decoder model is multi-head too, with queries from one sequence and keys and values from another."
+      lesson: P7.9
+    - text: "Large language models often let several query heads share one set of keys and values, to save memory when generating text."
+      lesson: P10.C3
+    - text: "Studies of what a model does look at its heads one at a time, as the head selector here does."
+      lesson: P10.G4
+objectives:
+  - "Compute multi-head attention by hand for two heads, three tokens and four numbers per token: the matrices of each head, the weights and output of each head, the joined matrix and the final product with the output matrix, with every shape"
+  - "Show that $h$ heads of width $d_{\\text{model}}/h$ have the same number of parameters and the same projection cost as one head of full width, and count the parameters and multiply-adds for given sizes"
+  - "Write multi-head attention as one big matrix product followed by a reshape to $(N,h,T,d_k)$ and back, and say why each head still reads the whole token vector"
+  - "Say what the weights of the heads of a small trained model look like, and what published studies do and do not show about trained heads"
+summary:
+  - "One softmax row is one weighted average, so one head can blend the other tokens in only one way per token. **Multi-head attention** runs $h$ heads side by side. Head $i$ has its own matrices $\\mathbf{W}_Q^{(i)}$, $\\mathbf{W}_K^{(i)}$ (shape $(d_{\\text{model}},d_k)$) and $\\mathbf{W}_V^{(i)}$ (shape $(d_{\\text{model}},d_v)$), its own weights $\\mathbf{A}^{(i)}$ of shape $(T,T)$ and its own output $\\mathbf{Z}^{(i)}$ of shape $(T,d_v)$."
+  - "The $h$ outputs are joined side by side, shape $(T,h\\,d_v)$, and multiplied by one more learned matrix $\\mathbf{W}_O$ of shape $(h\\,d_v,d_{\\text{model}})$. In the original paper $d_k=d_v=d_{\\text{model}}/h=64$, for $d_{\\text{model}}=512$ and $h=8$."
+  - "Each head reads the **whole** token vector; what is cut into $h$ pieces is the output of the projection, not the input. All heads are computed with one matrix product per matrix, then a reshape to $(N,h,T,d_k)$; the join is the reshape back."
+  - "With $d_k=d_{\\text{model}}/h$ the three projections together have $3\\,d_{\\text{model}}^2$ parameters, as for one full-width head, and $\\mathbf{W}_O$ adds $d_{\\text{model}}^2$. The projection cost is the same too; what grows with $h$ is the number of $T\\times T$ weight matrices ($h$ of them)."
+  - "Heads are not told what to do. In a small model trained for this lesson, three of four heads read a fixed offset (the token before, after, or two before) and one spreads its weight. Published studies find readable roles for some heads and show that many heads can be removed with little loss; a pattern in the weights does not by itself show that the head matters."
+reviewed: 2026-12-04
+---
+import MultiheadHeadSelector from '../../../../widgets/transformers/MultiheadHeadSelector.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+Take “the cat sat on the mat”. At “sat”, a model may want the token before it (the subject) **and** the token after it. One softmax row is one weighted average. If one head gives both neighbours weight $0.5$ and they carry the numbers $3$ and $1$, the head returns $2$, and so it would for a left value of $1$ and a right value of $3$, or $2$ and $2$. The blend cannot say which neighbour gave what. Two heads can do better: one reads the left neighbour and returns $3$, the other reads the right neighbour and returns $1$, and both numbers survive side by side. That is the idea of **multi-head attention**.
+
+<KeyIdea>
+Run $h$ attention computations (**heads**) side by side, each with its own three learned matrices. Join their outputs and mix them with one more learned matrix, $\mathbf{W}_O$. Each head can read a different set of tokens, and the layer keeps every head's result.
+</KeyIdea>
+
+## Several heads, side by side
+
+P7.3 built one head: $\mathbf{Q}=\mathbf{X}\mathbf{W}_Q$, $\mathbf{K}=\mathbf{X}\mathbf{W}_K$, $\mathbf{V}=\mathbf{X}\mathbf{W}_V$, then $\mathbf{Z}=\mathrm{softmax}_{\text{row}}(\mathbf{Q}\mathbf{K}^\top/\sqrt{d_k})\mathbf{V}$ (P7.4 explained the division). Rows are tokens, as before. A **multi-head** layer repeats this $h$ times. Head $i$ ($i=1,\dots,h$) has its own matrices, written with a number in brackets so it is not read as a power:
+
+$$
+\begin{aligned}
+\mathbf{Q}^{(i)}&=\mathbf{X}\mathbf{W}_Q^{(i)},\\
+\mathbf{K}^{(i)}&=\mathbf{X}\mathbf{W}_K^{(i)},\\
+\mathbf{V}^{(i)}&=\mathbf{X}\mathbf{W}_V^{(i)},
+\end{aligned}
+$$
+
+$$
+\mathbf{Z}^{(i)}=\mathrm{softmax}_{\text{row}}\!\left(\frac{\mathbf{Q}^{(i)}\mathbf{K}^{(i)\top}}{\sqrt{d_k}}\right)\mathbf{V}^{(i)}.
+$$
+
+Then the layer joins the $h$ outputs side by side and multiplies by one more learned matrix:
+
+$$
+\begin{aligned}
+\mathrm{MultiHead}(\mathbf{X})={}&\big[\,\mathbf{Z}^{(1)}\ \cdots\ \mathbf{Z}^{(h)}\,\big]\\
+&\cdot\,\mathbf{W}_O .
+\end{aligned}
+$$
+
+This is the formula of Vaswani et al. (2017), Section 3.2.2, there written with $\mathrm{Concat}$. The paper’s reason, in its own words: “Multi-head attention allows the model to jointly attend to information from different representation subspaces at different positions. With a single attention head, averaging inhibits this.” The shapes:
+
+| Matrix | Shape | What it is |
+|---|---|---|
+| $\mathbf{X}$ | $(T,d_{\text{model}})$ | the tokens, one row each |
+| $\mathbf{W}_Q^{(i)}$, $\mathbf{W}_K^{(i)}$ | $(d_{\text{model}},d_k)$ | learned, one pair per head |
+| $\mathbf{W}_V^{(i)}$ | $(d_{\text{model}},d_v)$ | learned, one per head |
+| $\mathbf{A}^{(i)}$ | $(T,T)$ | the weights of head $i$; each row adds up to 1 |
+| $\mathbf{Z}^{(i)}$ | $(T,d_v)$ | the output of head $i$ |
+| joined outputs | $(T,h\,d_v)$ | the $h$ blocks side by side |
+| $\mathbf{W}_O$ | $(h\,d_v,d_{\text{model}})$ | learned, mixes all heads |
+| layer output | $(T,d_{\text{model}})$ | same shape as $\mathbf{X}$ |
+
+In the original model, $d_{\text{model}}=512$, $h=8$ and $d_k=d_v=d_{\text{model}}/h=64$ (the paper’s Section 3.2.2). So each head works with $64$ numbers per query, key and value, the joined matrix has $8\cdot64=512$ columns, and $\mathbf{W}_O$ has shape $(512,512)$. So the output has the width of the input, and layers can be stacked.
+
+**What each head reads.** $\mathbf{W}_Q^{(i)}$ has $d_{\text{model}}$ rows, so head $i$ reads **all** $d_{\text{model}}$ numbers of every token and produces $d_k$ numbers. What is divided into $h$ pieces is the *output* of the projection, not the token vector.
+
+## By hand, with two heads
+
+Three tokens with four numbers each ($T=3$, $d_{\text{model}}=4$), two heads of $d_k=d_v=2$. The matrices are made up for this lesson, small integers; nothing is trained. $\mathbf{W}_Q$, $\mathbf{W}_K$ and $\mathbf{W}_V$ are written as $(4,4)$ matrices: columns 1 and 2 are the two matrices of head 1 side by side, columns 3 and 4 those of head 2.
+
+$$
+\mathbf{X}=\begin{pmatrix}1&0&1&0\\0&1&0&1\\1&1&0&0\end{pmatrix}
+$$
+
+$$
+\begin{aligned}
+\mathbf{W}_Q&=\begin{pmatrix}-1&1&1&-1\\1&1&1&0\\1&1&0&-1\\1&1&1&-1\end{pmatrix},\\
+\mathbf{W}_K&=\begin{pmatrix}1&0&1&0\\1&1&-1&-1\\-1&0&1&1\\-1&1&-1&1\end{pmatrix},\\
+\mathbf{W}_V&=\begin{pmatrix}1&0&1&0\\0&1&0&0\\1&0&0&0\\0&1&0&1\end{pmatrix}
+\end{aligned}
+$$
+
+**Step 1, project.** Head 1 uses columns 1 and 2 of each matrix, head 2 columns 3 and 4. For token 1 and head 1 the query is $(1,0,1,0)$ times the first two columns of $\mathbf{W}_Q$: $(-1+1,\ 1+1)=(0,2)$. All rows:
+
+$$
+\begin{aligned}
+\mathbf{Q}^{(1)}&=\begin{pmatrix}0&2\\2&2\\0&2\end{pmatrix},\\
+\mathbf{K}^{(1)}&=\begin{pmatrix}0&0\\0&2\\2&1\end{pmatrix},\\
+\mathbf{V}^{(1)}&=\begin{pmatrix}2&0\\0&2\\1&1\end{pmatrix},\\
+\mathbf{Q}^{(2)}&=\begin{pmatrix}1&-2\\2&-1\\2&-1\end{pmatrix},\\
+\mathbf{K}^{(2)}&=\begin{pmatrix}2&1\\-2&0\\0&-1\end{pmatrix},\\
+\mathbf{V}^{(2)}&=\begin{pmatrix}1&0\\0&1\\1&0\end{pmatrix}.
+\end{aligned}
+$$
+
+**Step 2, scores and weights, per head** (shapes $(3,2)(2,3)\to(3,3)$, then divide by $\sqrt{d_k}=\sqrt2$ and take the softmax of each row). Head 1 gives $\mathbf{Q}^{(1)}\mathbf{K}^{(1)\top}$ with rows $(0,4,2)$, $(0,4,6)$, $(0,4,2)$. For token 1: $(0,4,2)/\sqrt2=(0,2.83,1.41)$, whose softmax is $(0.045,\,0.768,\,0.187)$. Head 2 gives rows $(0,-2,2)$, $(3,-4,1)$, $(3,-4,1)$. The weights of the two heads:
+
+$$
+\begin{aligned}
+\mathbf{A}^{(1)}&\approx\begin{pmatrix}0.045&0.768&0.187\\0.011&0.193&0.795\\0.045&0.768&0.187\end{pmatrix},\\
+\mathbf{A}^{(2)}&\approx\begin{pmatrix}0.187&0.045&0.768\\0.800&0.006&0.194\\0.800&0.006&0.194\end{pmatrix}
+\end{aligned}
+$$
+
+**The two heads read different tokens at the same time.** Token 1 puts $0.768$ of its head-1 weight on token 2 and $0.768$ of its head-2 weight on token 3. Token 2 reads token 3 in head 1 ($0.795$) and token 1 in head 2 ($0.800$). One head with one softmax row per token could not do both. The matrices are invented, so this says what the form can do and not what a trained model does.
+
+**Step 3, weighted sums** ($\mathbf{Z}^{(i)}=\mathbf{A}^{(i)}\mathbf{V}^{(i)}$, shape $(3,2)$), then **join**:
+
+$$
+\begin{aligned}
+&\big[\mathbf{Z}^{(1)}\ \mathbf{Z}^{(2)}\big]\approx\\
+&\begin{pmatrix}0.277&1.723&0.955&0.045\\0.818&1.182&0.994&0.006\\0.277&1.723&0.994&0.006\end{pmatrix}
+\end{aligned}
+$$
+
+The first two columns are head 1’s output and the last two head 2’s: shape $(3,2+2)=(3,4)$.
+
+**Step 4, mix with $\mathbf{W}_O$** (shapes $(3,4)(4,4)\to(3,4)$), with
+
+$$
+\mathbf{W}_O=\begin{pmatrix}1&0&1&0\\0&1&0&1\\1&0&-1&0\\0&1&0&-1\end{pmatrix},
+$$
+
+$$
+\begin{aligned}
+&\mathrm{MultiHead}(\mathbf{X})\approx\\
+&\begin{pmatrix}1.23&1.77&-0.68&1.68\\1.81&1.19&-0.18&1.18\\1.27&1.73&-0.72&1.72\end{pmatrix}.
+\end{aligned}
+$$
+
+Output shape $(3,4)$ (two decimals above), the shape of $\mathbf{X}$. The first cell below runs all of this. It also shows that the output equals one term per head added up (Math tab), and that one head of width $4$ with the same matrices gives token 1 a single row $(0.090,\,0.245,\,0.665)$: one blend where two heads gave two.
+
+## One big matrix product, then a reshape
+
+In code the heads are not a Python loop. The $h$ matrices of each kind are stored side by side as **one** matrix of shape $(d_{\text{model}},h\,d_k)$, exactly as the toy matrices above. Then:
+
+1. One product per kind: $\mathbf{Q}=\mathbf{X}\mathbf{W}_Q$ has shape $(T,h\,d_k)$, and the same for $\mathbf{K}$ and $\mathbf{V}$. Columns $(i-1)d_k$ to $i\,d_k-1$ belong to head $i$.
+2. **Split:** reshape $(N,T,h\,d_k)$ to $(N,T,h,d_k)$, then swap two axes to get $(N,h,T,d_k)$. The reshape cuts the columns into consecutive groups of $d_k$, which are the heads.
+3. **All heads at once:** the scores $(N,h,T,d_k)\cdot(N,h,d_k,T)\to(N,h,T,T)$, the softmax over the last axis, then the product with the values gives $(N,h,T,d_k)$. The batched product treats $N$ and $h$ as batch axes (P1.B14, P2.3); as einsum the scores are `'bhtd,bhsd->bhts'`.
+4. **Join:** swap back to $(N,T,h,d_k)$ and reshape to $(N,T,h\,d_k)$, the side-by-side join of the formula.
+5. One product with $\mathbf{W}_O$: $(N,T,h\,d_k)\to(N,T,d_{\text{model}})$.
+
+The second cell does this for the toy and checks the result against the loop of the first cell.
+
+## What it costs
+
+**Parameters** (no biases, $d_k=d_v=d_{\text{model}}/h$). One head has $3\,d_{\text{model}}d_k$ numbers in its three matrices. All $h$ heads together:
+
+$$
+\begin{aligned}
+h\cdot3\,d_{\text{model}}\,d_k&=3\,d_{\text{model}}\cdot(h\,d_k)\\
+&=3\,d_{\text{model}}^2 .
+\end{aligned}
+$$
+
+For the original sizes: one head of $64$ has $3\cdot512\cdot64=98{,}304$; eight heads have $786{,}432$, **the same** as one head of full width $d_k=512$ ($3\cdot512\cdot512$), the number P7.3 gave. $\mathbf{W}_O$ adds $512\cdot512=262{,}144$, so the layer has $1{,}048{,}576=4\cdot512^2$ numbers. The toy has $3\cdot16+16=64$. Splitting the width into heads changes how the numbers are grouped, not how many there are.
+
+**Multiply-adds.** The paper says: “Due to the reduced dimension of each head, the total computational cost is similar to that of single-head attention with full dimensionality.” In numbers, for $T$ tokens:
+
+| Step | Multiply-adds | $T=100$, $d_{\text{model}}=256$ |
+|---|---|---|
+| three projections | $3\,T\,d_{\text{model}}^2$ | $19{,}660{,}800$ |
+| scores, $h$ heads | $h\,T^2d_k=T^2d_{\text{model}}$ | $2{,}560{,}000$ |
+| weighted sums, $h$ heads | $T^2d_{\text{model}}$ | $2{,}560{,}000$ |
+| $\mathbf{W}_O$ | $T\,d_{\text{model}}^2$ | $6{,}553{,}600$ |
+
+The total is $4\,T\,d_{\text{model}}^2+2\,T^2d_{\text{model}}=31{,}334{,}400$, the same for any $h$ that divides $d_{\text{model}}$, and the number P7.1 and P7.3 counted.
+
+**What does grow with $h$** is the number of weight matrices: $h$ of them, each $T\times T$, so $h\,T^2$ numbers (for $T=100$ and $h=8$: $80{,}000$ instead of $10{,}000$). Memory at long $T$ is P7.12.
+
+**Does the number of heads matter?** The paper tried it with the computation held constant (Table 3, rows A; English-to-German translation, development set): one head with $d_k=512$ gave BLEU $24.9$, 4 heads $25.5$, the base model with 8 heads $25.8$, 16 heads $25.8$ and 32 heads $25.4$. This is one task and one model size, so it says that the number matters somewhat and that the best value is not at either end, not that $8$ is best everywhere.
+
+## Look at the heads of a small trained model
+
+The widget shows the real attention weights of a small model trained for this lesson. Nothing in it is hand-made.
+
+- **The model:** one attention layer with 4 heads ($d_{\text{model}}=64$, $d_k=16$), the output matrix $\mathbf{W}_O$, a residual connection and a small feed-forward part (P7.7), 228,127 parameters in all. Each word also gets a learned position vector added to it (P7.6).
+- **The task and text:** guess words that were hidden. In each window of 16 tokens, 15 % of the tokens are picked: most are replaced by `[MASK]`, some by a random word and some left as they are (the “picked-word task”). It was trained on *Alice’s Adventures in Wonderland* (Project Gutenberg, public domain), about $33{,}700$ words and punctuation marks, vocabulary $1{,}503$, for 6,000 steps: about 16 seconds on the laptop GPU used here. It is a weak model: on the picked words of text it had not seen, its perplexity is about 66 (P1.E5); it scores $1{,}503$ entries, the $1{,}500$ words plus 3 special tokens.
+- **The sentences** are written for the lesson, not taken from the book. The model reads them without hidden tokens, and all tokens see all tokens (no attention mask; masks are P7.8).
+- **Which of five runs is shown.** The notebook trains the model five times. Seed 3 is shown because its four heads are four different kinds; others have two heads of the same kind.
+
+<Figure caption="The four heads of a small trained model on four sentences. Pick a sentence, a head and a query token. The grid shows the weights of the chosen head (rows are query tokens, columns are key tokens, each row adds up to 1; darker blue is a larger weight). The table gives the strongest key of each head for the chosen token. The small grids show all heads and also select one. The last lines give the shapes when the heads are joined and multiplied by the output matrix. The weights come from the notebook model, seed 3.">
+<MultiheadHeadSelector client:visible />
+</Figure>
+
+Things to try. (1) Sentence 1, query **rabbit**: the table shows four different strongest keys, **hall** (about $22\,\%$) for head 1, **white** for head 2, **ran** for head 3, **the** ($57\,\%$) for head 4. (2) Select head 2, then head 3: head 2 is a line just below the diagonal (each token reads the token **before** it), head 3 a line just above (the token **after** it). (3) Head 4 reads mostly the token **two** places before, with weaker weights. (4) Head 1 has no dark cell: in these four sentences the largest weight of any row is between $0.16$ and $0.41$. 
+
+**What the notebook measures** (2,000 windows of 16 tokens from the held-out last tenth of the book, without masks):
+
+- Head 2 puts on average $0.98$ of its weight on the token before, head 3 $0.98$ on the token after, head 4 $0.70$ on the token two before. Head 1 is spread out: its rows have entropy $2.54$, where equal weights on $16$ tokens would give $2.77$.
+- **Removing one head at a time** (its output set to zero before $\mathbf{W}_O$) changes the loss on the picked words from $4.191$ (perplexity $66$) by $+0.055$ without head 1, $+0.403$ without head 2, $+0.352$ without head 3 and $+0.012$ without head 4 (perplexities $70$, $99$, $94$, $67$). Zeroing a head’s output without retraining is not the same as training without it, so these changes are for this setup and seed. Head 4 has a clear pattern, yet this model hardly misses it.
+- In all **five runs**, at least two heads put $0.92$ or more of their weight on the token just before or just after, and at least one head has no fixed offset with weight above $0.5$ (a “spread-out” head). This is one small layer on one short book: it does not show what the heads of a large model do.
+
+## What heads do in trained models
+
+Nothing in the training tells head 1 to do one thing and head 2 another. What studies of trained models report, with the conditions:
+
+- **Vaswani et al. (2017)** show attention weights of several heads of one encoder layer (their Figures 3 to 5) and describe some as following a long-range dependency, others as “apparently involved in anaphora resolution”, and say of Figure 5 that its two heads “clearly learned to perform different tasks”. These are examples chosen to illustrate, in the paper’s hedged words (“apparently”, “seems”).
+- **Clark et al. (2019)**, on BERT, an encoder-only model (P7.10): heads often attend to delimiter tokens, to specific positional offsets, or broadly over the whole sentence, and heads in the same layer often behave alike. Certain heads correspond well to syntax and coreference: they found heads that attend to the direct objects of verbs, determiners of nouns, objects of prepositions and coreferent mentions “with remarkably high accuracy”. Fixed-offset heads and a broad head, as in the small model above, are of the kinds they describe.
+- **Voita et al. (2019)**, on a translation transformer: the most important and confident heads play consistent and often linguistically interpretable roles, and pruning 38 of 48 encoder heads (with learned gates and an L0 penalty during training) cost only $0.15$ BLEU in their English-to-Russian setting.
+- **Michel et al. (2019)**, “Are Sixteen Heads Really Better than One?”: in translation transformers and BERT, a large percentage of heads can be removed at test time, from a trained model, without significantly hurting performance, and some layers can be reduced to a single head.
+
+Taken together: some heads have readable roles, many can be removed with little loss (by pruning in Voita et al., at test time in Michel et al.), and a head with a tidy pattern is not for that reason important (the small model’s head 4). A weight pattern shows where a head **reads**, not why the model’s output is what it is; P10.G4 looks at this with tools built for it.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+**A team of readers.** Each head is a reader with its own question (query), labels (keys) and notes (values), who hands in a short summary. A manager ($\mathbf{W}_O$) reads all the summaries together and writes one report per token. Readers can look at different words at the same time.
+
+**Where it breaks.** Nobody assigns the readers different jobs; two may end up doing nearly the same thing, as in some of the runs above.
+
+</Tab>
+<Tab name="Math">
+
+**Output as a sum over heads.** Cut $\mathbf{W}_O$ into $h$ blocks of $d_v$ rows, $\mathbf{W}_O^{(1)},\dots,\mathbf{W}_O^{(h)}$, each of shape $(d_v,d_{\text{model}})$. Joining and multiplying equals adding:
+
+$$
+\begin{aligned}
+\big[\mathbf{Z}^{(1)}\cdots\mathbf{Z}^{(h)}\big]\mathbf{W}_O&=\\
+\sum_{i=1}^{h}\mathbf{Z}^{(i)}\mathbf{W}_O^{(i)} .
+\end{aligned}
+$$
+
+So every head adds its own contribution, of full width $d_{\text{model}}$, to the output. The first cell checks this on the toy.
+
+**Shapes with a batch.** $\mathbf{X}$: $(N,T,d_{\text{model}})$. $\mathbf{Q},\mathbf{K},\mathbf{V}$: $(N,T,h\,d_k)$, then $(N,h,T,d_k)$. Scores and weights: $(N,h,T,T)$. Per-head outputs: $(N,h,T,d_v)$, joined $(N,T,h\,d_v)$, output $(N,T,d_{\text{model}})$.
+
+**Why the width is divided.** With $d_k=d_{\text{model}}/h$ the cost does not depend on $h$. Nothing forces $h\,d_k=d_{\text{model}}$: some models use other sizes, and then $\mathbf{W}_O$ is $(h\,d_v,d_{\text{model}})$, as in the paper’s formula. The score of one head is a dot product of only $d_k$ numbers, so $\mathbf{Q}^{(i)}\mathbf{K}^{(i)\top}$ has rank at most $d_k$ (P1.B7); the paper’s Table 3 rows B, which shrink $d_k$ alone, report lower quality for smaller $d_k$.
+
+</Tab>
+<Tab name="Code">
+
+The same layer as a PyTorch 2.9.1 module, run on the machine used for this lesson. Layout $(N,T,d_{\text{model}})$ with `batch_first`, tokens as rows. `nn.Linear(d_model, 3*d_model)` holds the three matrices side by side; `view` and `transpose` make the heads; the last `reshape` joins them. The check at the end compares it with PyTorch’s own `nn.MultiheadAttention` after copying the weights across.
+
+```python
+import math, torch, torch.nn as nn
+
+class MultiHead(nn.Module):
+    def __init__(self, d_model, h):
+        super().__init__()
+        self.h, self.dk = h, d_model // h
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.out = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(self, x):                    # (N, T, d_model)
+        N, T, _ = x.shape
+        q, k, v = self.qkv(x).chunk(3, dim=-1)
+        sp = lambda t: t.view(N, T, self.h, self.dk).transpose(1, 2)
+        q, k, v = sp(q), sp(k), sp(v)        # (N, h, T, dk)
+        A = torch.softmax(
+            q @ k.transpose(-1, -2) / math.sqrt(self.dk), dim=-1)
+        z = (A @ v).transpose(1, 2).reshape(N, T, -1)   # join heads
+        return self.out(z), A
+
+m = MultiHead(512, 8)
+y, A = m(torch.randn(2, 10, 512))
+print(tuple(y.shape))
+print(tuple(A.shape))
+print(sum(p.numel() for p in m.parameters()))
+
+ref = nn.MultiheadAttention(512, 8, bias=False, batch_first=True)
+with torch.no_grad():
+    ref.in_proj_weight.copy_(m.qkv.weight)
+    ref.out_proj.weight.copy_(m.out.weight)
+    x = torch.randn(2, 10, 512)
+    o, w = ref(x, x, x, average_attn_weights=False)
+    y2, A2 = m(x)
+print(torch.allclose(o, y2, atol=1e-5))
+print(torch.allclose(w, A2, atol=1e-5))
+print(sum(p.numel() for p in nn.MultiheadAttention(
+    512, 8, batch_first=True).parameters()))
+```
+
+```text
+(2, 10, 512)
+(2, 8, 10, 10)
+1048576
+True
+True
+1050624
+```
+
+The last number is the default layer **with** biases: $1{,}048{,}576$ plus $3\cdot512$ for the three projections and $512$ for the output. PyTorch’s `nn.MultiheadAttention` returns the weights averaged over heads unless `average_attn_weights=False` is passed. `F.scaled_dot_product_attention` accepts the $(N,h,T,d_k)$ tensors directly and gives $(N,h,T,d_k)$ back; running it on the split tensors above and joining gave the same output as the module.
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The first cell is the two-head example of this lesson as a loop over heads. The second is the one-product-and-reshape version for the same matrices, a batched einsum, and the parameter counts.
+
+<CodeRunner client:visible title="Two heads, one loop, by hand" code={`
+import numpy as np
+np.set_printoptions(precision=3, suppress=True)
+
+X  = np.array([[1., 0., 1., 0.],     # token 1
+               [0., 1., 0., 1.],     # token 2
+               [1., 1., 0., 0.]])    # token 3   (T, d_model) = (3, 4)
+W_Q = np.array([[-1, 1, 1, -1], [1, 1, 1, 0], [1, 1, 0, -1], [1, 1, 1, -1]], float)
+W_K = np.array([[1, 0, 1, 0], [1, 1, -1, -1], [-1, 0, 1, 1], [-1, 1, -1, 1]], float)
+W_V = np.array([[1, 0, 1, 0], [0, 1, 0, 0], [1, 0, 0, 0], [0, 1, 0, 1]], float)
+W_O = np.array([[1, 0, 1, 0], [0, 1, 0, 1], [1, 0, -1, 0], [0, 1, 0, -1]], float)
+h, d_k = 2, 2       # columns 0-1 belong to head 1, columns 2-3 to head 2
+
+def softmax_rows(U):
+    E = np.exp(U - U.max(axis=1, keepdims=True))
+    return E / E.sum(axis=1, keepdims=True)
+
+Z_list = []
+for i in range(h):
+    s = slice(i * d_k, (i + 1) * d_k)
+    Q, K, V = X @ W_Q[:, s], X @ W_K[:, s], X @ W_V[:, s]   # (3, 2) each
+    A = softmax_rows(Q @ K.T / np.sqrt(d_k))                  # (3, 3)
+    Z = A @ V                                                 # (3, 2)
+    Z_list.append(Z)
+    print(f"head {i+1}  A:"); print(A)
+    print(f"head {i+1}  Z:"); print(Z)
+
+C = np.concatenate(Z_list, axis=1)    # (3, 4)
+print("concat:"); print(C)
+print("output = concat @ W_O:"); print(C @ W_O)
+
+# the same output, as a sum of one term per head
+by_head = Z_list[0] @ W_O[:2] + Z_list[1] @ W_O[2:]
+print("sum over heads equals it:", np.allclose(by_head, C @ W_O))
+
+# one head of width 4 with the same matrices: one softmax row per token
+A1 = softmax_rows((X @ W_Q) @ (X @ W_K).T / np.sqrt(4))
+print("one wide head, token 1 row:", A1[0])
+`} />
+
+The weights of head 1 are $(0.045,0.768,0.187)$ in the first row and those of head 2 $(0.187,0.045,0.768)$; the joined matrix and the output are the ones computed by hand above. The line “sum over heads equals it” prints `True`, and the single wide head gives token 1 the one row $(0.090,0.245,0.665)$.
+
+<CodeRunner client:visible title="One matrix product and a reshape, a batch, the parameter count" code={`
+import numpy as np
+np.set_printoptions(precision=3, suppress=True)
+
+X  = np.array([[1., 0., 1., 0.], [0., 1., 0., 1.], [1., 1., 0., 0.]])
+W_Q = np.array([[-1, 1, 1, -1], [1, 1, 1, 0], [1, 1, 0, -1], [1, 1, 1, -1]], float)
+W_K = np.array([[1, 0, 1, 0], [1, 1, -1, -1], [-1, 0, 1, 1], [-1, 1, -1, 1]], float)
+W_V = np.array([[1, 0, 1, 0], [0, 1, 0, 0], [1, 0, 0, 0], [0, 1, 0, 1]], float)
+W_O = np.array([[1, 0, 1, 0], [0, 1, 0, 1], [1, 0, -1, 0], [0, 1, 0, -1]], float)
+T, d_model, h = 3, 4, 2
+d_k = d_model // h
+
+def softmax_last(U):
+    E = np.exp(U - U.max(axis=-1, keepdims=True))
+    return E / E.sum(axis=-1, keepdims=True)
+
+def split_heads(M):                  # (T, h*d_k) -> (h, T, d_k)
+    return M.reshape(T, h, d_k).transpose(1, 0, 2)
+
+Q, K, V = X @ W_Q, X @ W_K, X @ W_V          # (3, 4): all heads at once
+Qh, Kh, Vh = split_heads(Q), split_heads(K), split_heads(V)
+U = Qh @ Kh.transpose(0, 2, 1) / np.sqrt(d_k)   # (h, T, T)
+A = softmax_last(U)                              # softmax over the last axis
+Z = A @ Vh                                       # (h, T, d_k)
+C = Z.transpose(1, 0, 2).reshape(T, h * d_k)     # concat: (T, h*d_k)
+out = C @ W_O                                    # (T, d_model)
+
+print("Qh", Qh.shape, " scores", U.shape)
+print("Z", Z.shape, " concat", C.shape, " out", out.shape)
+print("head 1, token 2 weights:", A[0, 1])
+print("head 2, token 2 weights:", A[1, 1])
+print("output, token 2:", out[1])
+
+# the same shapes with a batch, as einsum
+Xb = np.stack([X, X[::-1]])                      # (N, T, d_model) = (2, 3, 4)
+Qb = (Xb @ W_Q).reshape(2, T, h, d_k).transpose(0, 2, 1, 3)    # (N, h, T, d_k)
+Kb = (Xb @ W_K).reshape(2, T, h, d_k).transpose(0, 2, 1, 3)
+Ub = np.einsum('bhtd,bhsd->bhts', Qb, Kb) / np.sqrt(d_k)
+print("batched scores:", Ub.shape)
+print("batch 0 equals the unbatched run:", np.allclose(Ub[0], U))
+
+# parameter counts without biases
+def attention_params(d_model, h, d_k):
+    return 3 * d_model * h * d_k + h * d_k * d_model
+
+print("toy:", attention_params(4, 2, 2))
+print("512, 8 heads of 64:", attention_params(512, 8, 64))
+print("512, 1 head of 512:", attention_params(512, 1, 512))
+print("768, 12 heads of 64:", attention_params(768, 12, 64))
+`} />
+
+The per-head matrices are $(2,3,2)$, the scores $(2,3,3)$, the joined matrix and the output $(3,4)$, and the batched scores $(2,2,3,3)$ (batch, head, query, key). The output row of token 2 is $(1.812,1.188,-0.176,1.176)$, equal to the loop. The counts are $64$ for the toy, $1{,}048{,}576$ for both $512$ settings and $2{,}359{,}296$ for $d_{\text{model}}=768$ with 12 heads of 64.
+
+<GoDeeper title="Heads that do not divide the width evenly, and heads that share">
+
+The rule $d_k=d_{\text{model}}/h$ is a choice. If $h\,d_k$ is larger or smaller than $d_{\text{model}}$, the projections have shape $(d_{\text{model}},h\,d_k)$ and $\mathbf{W}_O$ has shape $(h\,d_v,d_{\text{model}})$, so the output still has $d_{\text{model}}$ columns. A layer with $d_{\text{model}}=512$, $h=8$ and $d_k=d_v=128$ has $3\cdot512\cdot1024=1{,}572{,}864$ numbers in its projections and $524{,}288$ in $\mathbf{W}_O$, more than the layer of the paper. Another variation lets several heads **share** one set of keys and values, which saves memory when text is generated one token at a time. The names are multi-query and grouped-query attention, and P10.C3 covers them. In those layers the claim “each head has its own three matrices” no longer holds for the keys and values.
+
+</GoDeeper>
+
+<GoDeeper title="Why not just one head with more numbers?">
+
+A single head of width $d_{\text{model}}$ has the same number of parameters and, as the table shows, the same projection cost. It differs in what it can express. It has one softmax row per token, so for each token one blend of the values. With $h$ heads there are $h$ rows per token, $h$ different blends, kept in separate columns of the joined matrix. The price is that each head scores with only $d_k$ numbers, so each dot product is a coarser match, and possibly why too many heads of tiny width hurt in the paper’s Table 3 (32 heads of 16: BLEU $25.4$ against $25.8$ for 8 heads of 64); the paper reports the drop but does not explain it. Other combinations of $h$ and $d_k$ were not all tried, and a different task may prefer a different balance.
+
+</GoDeeper>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that **each head gets its own slice of the token vector**, for example head 1 the first 64 numbers and head 2 the next 64. Each head’s matrices have $d_{\text{model}}$ rows, so every head reads **all** the numbers of every token. What is split into $h$ pieces of $d_k$ numbers is the *result* of the projection (the columns of $\mathbf{Q}$, $\mathbf{K}$ and $\mathbf{V}$).
+</Misconception>
+
+<Misconception>
+It is tempting to think that **each head learns its own clean, different job** and that the layer is built from specialists. Nothing makes the heads differ. In the small model, some runs have two heads of the same kind, and in published studies many heads can be removed with little loss.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A sentence has $T=7$ tokens, and the layer has $h=8$ heads with $d_v=64$. What is the shape of the joined matrix, before it is multiplied by $\\mathbf{W}_O$?',
+    options: ['$(7,512)$, because the eight blocks of $64$ columns sit side by side', '$(8,7,64)$, because every head keeps its own block of seven rows', '$(7,64)$, because the heads are averaged into one block of values', '$(7,7)$, because each head contributes a block of weights for the tokens'],
+    answer: 0,
+    explain: 'Each head gives $\\mathbf{Z}^{(i)}$ of shape $(7,64)$, and joining puts the eight blocks side by side: $(7,8\\cdot64)=(7,512)$. The shape $(8,7,64)$ is what the heads look like before the swap and the reshape. The weights $\\mathbf{A}^{(i)}$ are $(7,7)$ but they are not what gets joined, and nothing is averaged.',
+  },
+  {
+    q: 'A layer with $d_{\\text{model}}=512$ changes from one head of $d_k=512$ to eight heads of $d_k=64$. How do the numbers in $\\mathbf{W}_Q$, $\\mathbf{W}_K$ and $\\mathbf{W}_V$ together change?',
+    options: ['They stay at $786{,}432$, because eight matrices of width $64$ hold as many numbers as one of $512$', 'They grow to $6{,}291{,}456$, because each of the eight heads keeps its own full-width set of matrices', 'They drop to $98{,}304$, because splitting the width cuts the matrices down to one eighth in size', 'They double, because each head needs one copy for its queries and another copy for its keys'],
+    answer: 0,
+    explain: 'Three matrices of $512\\cdot512$ give $786{,}432$. Eight heads have three matrices of $512\\cdot64$ each, which is $8\\cdot98{,}304=786{,}432$. The count $6{,}291{,}456$ would be right only if each head kept width $512$, and $98{,}304$ is the count of a single head of $64$.',
+  },
+  {
+    q: 'What does the matrix $\\mathbf{W}_Q^{(2)}$ of the second head do with a token vector of $512$ numbers?',
+    options: ['It reads all $512$ numbers and produces the $64$ numbers of that token’s query for head 2', 'It reads only the second block of $64$ numbers of the token and copies them as the query of head 2', 'It reads the query that head 1 made and changes it into a query for head 2 of the same token', 'It reads all $512$ numbers and produces the weights that the token gives to each of the other tokens'],
+    answer: 0,
+    explain: 'The matrix has shape $(512,64)$, so each of its $64$ output numbers is a combination of all $512$ input numbers. Nothing is cut out of the input. The weights are computed afterwards, from queries and keys, and the heads do not feed each other: they all start from the same $\\mathbf{X}$.',
+  },
+  {
+    q: 'After the heads are joined, the layer multiplies by $\\mathbf{W}_O$. What does this product make possible that the joined matrix alone does not?',
+    options: ['Each output number can depend on the results of all heads, so the heads’ readings are mixed', 'Each head can look at more tokens, because the product widens its weights to the whole sequence', 'Each row of weights is made to add up to $1$, because the product acts like a softmax', 'Each token can look at later tokens, because the product moves information along the sequence'],
+    answer: 0,
+    explain: 'In the joined matrix, each column comes from one head only. The product with $\\mathbf{W}_O$ makes each output number a weighted sum of all of them. The weights of every head were fixed before this step, and the product works on each token’s row separately, so it neither moves information between tokens nor normalises anything.',
+  },
+  {
+    q: 'In Table 3 of Vaswani et al. (2017), rows A keep the computation constant and vary the number of heads. Which statement do those rows support?',
+    options: ['One head and 32 heads both scored lower BLEU ($24.9$ and $25.4$) than 8 heads ($25.8$) on that task', 'BLEU rose with every added head, from $24.9$ at one head up to $25.8$ at 32 heads, in that table', 'The number of heads changed the BLEU score by less than $0.1$ in every row of the table on that task', 'Sixteen heads scored $26.4$ BLEU, the best of the whole table, with eight heads close behind it'],
+    answer: 0,
+    explain: 'The rows give $24.9$ (1 head), $25.5$ (4), $25.8$ (8), $25.8$ (16) and $25.4$ (32) on the English-to-German development set. The score does not rise with every added head, and the changes are as large as $0.9$. Sixteen heads tied with eight at $25.8$, and the $26.4$ in the table belongs to the “big” model, a different row.',
+  }
+]} />
+
+## Exercises
+
+1. A model has $d_{\text{model}}=768$ and $h=12$ heads with $d_k=d_v=d_{\text{model}}/h$. Give $d_k$, the shape of $\mathbf{W}_O$, and the number of parameters in the three projection matrices of all heads, in $\mathbf{W}_O$, and in the whole layer (no biases). <Answer>$d_k=768/12=64$. $\mathbf{W}_O$ has shape $(12\cdot64,768)=(768,768)$. The projections have $3\cdot768^2=1{,}769{,}472$ numbers, $\mathbf{W}_O$ has $768^2=589{,}824$, and the layer has $4\cdot768^2=2{,}359{,}296$.</Answer>
+2. A batch has $N=2$ sequences of $T=5$ tokens, $d_{\text{model}}=48$ and $h=6$ heads. Give $d_k$, the shape of $\mathbf{Q}$ after the split, the shape of the weights, how many weight entries there are in all, and the shape of the joined matrix. <Answer>$d_k=48/6=8$. $\mathbf{Q}$ after the split is $(2,6,5,8)$. The weights are $(2,6,5,5)$, which is $2\cdot6\cdot5\cdot5=300$ entries. The joined matrix is $(2,5,6\cdot8)=(2,5,48)$.</Answer>
+3. For $T=50$, $d_{\text{model}}=128$ and $h=4$ heads of $d_k=32$, count the multiply-adds of the three projections, of the scores and weighted sums of all heads together, and of $\mathbf{W}_O$. Does the total change if $h$ becomes $2$ with $d_k=64$? <Answer>Projections: $3\cdot50\cdot128^2=2{,}457{,}600$. Scores: $4\cdot50^2\cdot32=320{,}000$ and weighted sums the same, so $640{,}000$ together. $\mathbf{W}_O$: $50\cdot128^2=819{,}200$. The total is $3{,}916{,}800$. With $h=2$ and $d_k=64$ every line is the same ($2\cdot50^2\cdot64=320{,}000$), so the total does not change.</Answer>
+4. In the two-head example, which token does token 2 read most in head 1 and which in head 2, and with how much weight? Which of the two heads would a single softmax row have to give up if token 2 wanted both? <Answer>In head 1 token 2 reads token 3 ($0.795$), in head 2 token 1 ($0.800$). One softmax row sums to $1$, so putting nearly all of the weight on token 3 leaves nearly none for token 1, and the other way round. A single row could split it, for example about half each, but then the output is a blend of the two values, not both.</Answer>
+
+**Next:** P7.6 gives the layer a sense of order (position), P7.7 wraps it in the transformer block with the feed-forward part, residual connections and normalisation, P7.8 adds masks, P7.9 uses queries from one sequence and keys and values from another, and P7.12 returns to the cost of the $h$ matrices of size $T\times T$. P10.C3 covers layers where heads share keys and values, and P10.G4 returns to what heads do in trained models.
