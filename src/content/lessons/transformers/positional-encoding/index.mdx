@@ -1,0 +1,399 @@
+---
+id: P7.6
+title: Positional encoding
+description: A self-attention layer cannot tell the order of its words, so “dog bites man” and “man bites dog” look alike to it. The fix is to add a position vector to every word vector before the first layer. A table learned like word embeddings (BERT, GPT-2, the Vision Transformer) or the sine and cosine formula of the original Transformer paper, worked by hand, with the rotation that moves one position to the next, the dot product that depends only on the distance, a heatmap widget, adding against concatenating, maximum length and padding.
+minutes: 35
+difficulty: 2
+prerequisites: [P7.3, P4.21]
+whyItMatters:
+  summary: "Self-attention by itself cannot tell where a token stands in the sequence, so a transformer adds a position vector to every token vector before its first layer."
+  uses:
+    - text: "A Vision Transformer adds one learned position vector to every patch, so that the model knows where in the picture each patch came from."
+      lesson: P5.15
+    - text: "A small GPT built from scratch adds a table of position vectors to its token embeddings, so that it can learn word order."
+      lesson: P7.11
+    - text: "RoPE and ALiBi, used by some recent language models, put the position into the attention scores instead of into the input vectors."
+      lesson: P7.14
+objectives:
+  - "Show with numbers that a self-attention layer without position information gives a shuffled sentence the same vectors in a shuffled order, and that adding a position vector to each token vector breaks this"
+  - "Compute the sinusoidal encoding of Vaswani et al. (2017) by hand for a small $d_{\\text{model}}$, and give the wavelength of each pair of dimensions"
+  - "Show that moving a fixed number of positions rotates each (sine, cosine) pair by an angle that does not depend on the position, and that $\\mathbf{p}_s\\cdot\\mathbf{p}_t$ depends only on $s-t$"
+  - "Compare a learned position table with the sinusoidal formula (parameters, maximum length, what the paper found) and say why the vectors are added to the token vectors instead of joined to them"
+summary:
+  - "A self-attention layer treats its tokens as a set: shuffle them and each token keeps its new vector (P7.2). Order has to be put into the **vectors**, before the first layer, by adding a **position vector** $\\mathbf{p}_t$ to each token vector $\\mathbf{x}_t$. Both have $d_{\\text{model}}$ numbers, so the sum keeps the shape $(T,d_{\\text{model}})$."
+  - "A **learned** position table has one trainable row per position, $(T_{\\max},d_{\\text{model}})$, like the word table of P4.21. It has no row for a position beyond $T_{\\max}$. BERT, GPT-2 and the Vision Transformer use learned tables."
+  - "The **sinusoidal** encoding computes $\\mathbf{p}_t$ from a formula: pair $i$ of dimensions is $(\\sin\\omega_i t,\\ \\cos\\omega_i t)$ with $\\omega_i=1/10000^{2i/d_{\\text{model}}}$. It has no parameters and exists for every position. Fast pairs separate nearby positions and slow pairs separate far ones."
+  - "Moving $k$ positions rotates every pair by the angle $\\omega_i k$, the same rotation for every starting position, and $\\mathbf{p}_s\\cdot\\mathbf{p}_t=\\sum_i\\cos(\\omega_i(s-t))$ depends only on $s-t$. The paper hoped this would help the model use relative positions. The scores still pass through $\\mathbf{W}_Q$ and $\\mathbf{W}_K$, so it is not guaranteed."
+  - "The paper found learned embeddings gave nearly identical results and chose the sinusoids because they may help with longer sequences. A formula that gives a vector for every position does not by itself make a model work at lengths it never saw (P7.14, P10.C6 return to this)."
+reviewed: 2026-12-04
+---
+import PositionalEncodingExplorer from '../../../../widgets/transformers/PositionalEncodingExplorer.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+“Dog bites man” and “man bites dog” use the same three words and mean very different things. P7.2 showed that a self-attention layer cannot tell them apart: the score of two words uses only the two vectors, and the weighted sum runs over all words in any order, so shuffling the words only shuffles the rows of the output. A recurrent network (P6.5) reads the words one after another, so order is built in, and a convolution (P6.13) has a different weight for each place in its kernel. Attention has neither. P7.1 and P7.2 named this as the price of reading all words at once, and this lesson pays it.
+
+The fix is small. Give every position its own vector $\mathbf{p}_t$ and **add** it to the vector $\mathbf{x}_t$ of the token that stands there, before the first attention layer. Shapes follow P7.2 and P7.3: $T$ tokens are $T$ rows, so the token vectors are $(T,d_{\text{model}})$, the position vectors are also $(T,d_{\text{model}})$, and the sum has the same shape.
+
+<KeyIdea>
+Order is put into the **vectors**: the first layer receives $\mathbf{x}_t+\mathbf{p}_t$ for every token $t$, where $\mathbf{p}_t$ depends only on the position $t$ (0, 1, 2, …). There are two common ways to get $\mathbf{p}_t$: **learn** a table of them, or **compute** them from a formula of sines and cosines.
+</KeyIdea>
+
+## The problem, with numbers
+
+Take the three vectors of P7.2 (water, money): *the* $=(0.5,\,0.5)$, *river* $=(2,\,0)$, *bank* $=(1,\,1)$, and the same layer, with scores from raw dot products. In P7.2, “the river bank” gives *bank* the new vector $(1.345,\,0.5)$, and so does “bank the river” (the cell of that lesson checks it). The words give the same output wherever they stand.
+
+Now add a position vector. To keep the numbers small, use two numbers per position, $\mathbf{p}_t=(\sin t,\ \cos t)$ for $t=0,1,2$. This is the sinusoidal encoding below with $d_{\text{model}}=2$:
+
+| Position $t$ | $\mathbf{p}_t$ |
+|---|---|
+| 0 | $(0.000,\ 1.000)$ |
+| 1 | $(0.841,\ 0.540)$ |
+| 2 | $(0.909,\ -0.416)$ |
+
+The sum is added to each word, and the layer then runs on the sums. Results (computed with the code at the end of the lesson):
+
+- In “the river bank”, *bank* stands at position 2 and gets the new vector $(2.667,\ 0.563)$.
+- In “bank the river”, *bank* stands at position 0 and gets $(1.137,\ 1.740)$.
+
+The same word with the same neighbours now gets different vectors, because it stands in a different place, and the shuffled sentence is no longer the shuffled output. The numbers here are only for the check: the position vectors are as large as the word vectors, which a trained model would not need. The next sections say where real position vectors come from.
+
+## Fix 1: a table that is learned
+
+The simplest idea is to treat position like a word. P4.21 built an embedding table with one row for each id; a **position embedding** table has one row for each position $0,1,\dots,T_{\max}-1$, shape $(T_{\max},d_{\text{model}})$. To read a sequence of $T$ tokens, look up rows $0,\dots,T-1$ and add them to the token vectors. The rows start random and are trained by gradient descent together with everything else.
+
+Models that do this:
+
+- **GPT-2** has $T_{\max}=1{,}024$ positions: a table of $1{,}024\times768=786{,}432$ numbers in its smallest version (the paper raised the context size from 512 to 1,024 tokens). The first GPT (2018) also used learned position embeddings instead of the sinusoidal version.
+- **BERT** adds token, segment and position embeddings, and learns the position embeddings for sequences of up to 512 tokens.
+- A **Vision Transformer** has one row per patch and one for the class token: $197\times768=151{,}296$ numbers in ViT-B/16 (P5.15). The small model of P7.5 has $16\times64=1{,}024$ numbers, one row for each place of its 16-token window.
+
+Strengths and weak spots:
+
+- The model can find whatever positional pattern helps, and there is no formula to choose.
+- Nothing in the table says that position 5 is near position 6. At the start the rows are unrelated (the code below prints a cosine of $0.008$ between rows 0 and 1 of a fresh table), and any such structure has to come from training. P5.15 reports that trained ViT tables do learn that nearby patches get similar vectors.
+- There is **no row beyond $T_{\max}$**. Asking for position 1,024 in a table of 1,024 rows is an error (the code below prints it). A row is also trained only by the sequences long enough to reach it, so rows at the far end see less data.
+- It costs $T_{\max}\,d_{\text{model}}$ parameters. That is small against the rest of a large model, but not zero.
+
+## Fix 2: a formula of sines and cosines
+
+Vaswani et al. (2017), the paper that introduced the Transformer, computed $\mathbf{p}_t$ instead (Section 3.5). They called it a **positional encoding**. It has no parameters and gives a vector for any position. The idea is easiest to see with a clock.
+
+**A clock hand.** A point that goes round a circle once every $2\pi/\omega$ positions has the coordinates $(\sin\omega t,\ \cos\omega t)$ at position $t$. Each step turns it by the angle $\omega$. One such hand is not enough: two positions a whole number of turns apart look alike. A clock uses three hands of different speeds, and the pattern of the three tells the time without confusion. The encoding uses $d_{\text{model}}/2$ hands, one for each **pair** of dimensions, each slower than the one before.
+
+The paper's formula, with $pos$ the position and $i$ the pair (dimension $2i$ and $2i+1$), is
+
+$$
+\begin{aligned}
+PE_{(pos,2i)}&=\sin(pos/10000^{2i/d_{\text{model}}}),\\
+PE_{(pos,2i+1)}&=\cos(pos/10000^{2i/d_{\text{model}}}).
+\end{aligned}
+$$
+
+In this lesson $\mathbf{p}_t$ is the vector with entries $PE_{(t,0)},PE_{(t,1)},\dots,PE_{(t,d_{\text{model}}-1)}$. Write $\omega_i=1/10000^{2i/d_{\text{model}}}$, so that pair $i$ is $(\sin\omega_i t,\ \cos\omega_i t)$. Then pair 0 has $\omega_0=1$ and each later pair is slower.
+
+**By hand, with $d_{\text{model}}=4$.** There are two pairs: $\omega_0=1$ and $\omega_1=1/10000^{2/4}=0.01$. The rows for positions 0 to 3:
+
+| $t$ | $\sin t$ | $\cos t$ | $\sin 0.01t$ | $\cos 0.01t$ |
+|---|---|---|---|---|
+| 0 | $0.000$ | $1.000$ | $0.000$ | $1.000$ |
+| 1 | $0.841$ | $0.540$ | $0.010$ | $1.000$ |
+| 2 | $0.909$ | $-0.416$ | $0.020$ | $1.000$ |
+| 3 | $0.141$ | $-0.990$ | $0.030$ | $1.000$ |
+
+The first pair goes round fast: by position 3 it is past the top of its circle. The second barely moves over 4 positions, and would take $2\pi/0.01\approx628$ positions for a full turn. Together they tell positions apart, the fast pair at fine scale and the slow pair at coarse scale. The **binary counting** picture is similar: the lowest bit flips at every step and the highest bit rarely, so together the bits say the number. It breaks in two places: bits jump while sines change smoothly, and the wavelengths here grow by a fixed factor that is not 2.
+
+Facts that follow from the formula:
+
+- **Wavelengths.** Pair $i$ repeats every $2\pi\cdot10000^{2i/d_{\text{model}}}$ positions. They form a geometric progression: the first is $2\pi\approx6.28$, and each is $10000^{2/d_{\text{model}}}$ times the one before. The paper says the progression runs from $2\pi$ to $10000\cdot2\pi$. The last pair, $i=d_{\text{model}}/2-1$, stays a little below the upper end: for $d_{\text{model}}=512$ the factor is $1.037$ and the last wavelength is about $60{,}611$ positions, against $62{,}832$.
+- **Size.** Every entry is between $-1$ and $1$. In each pair $\sin^2+\cos^2=1$, so $\mathbf{p}_t\cdot\mathbf{p}_t=d_{\text{model}}/2$ for every $t$.
+- **Position 0** is $(0,1,0,1,\dots)$.
+- **The base 10000 is a choice.** The paper gives no reason for it. A smaller base makes all the slower pairs faster, as the widget shows with base 100.
+
+<Figure caption="The sinusoidal encoding of the paper, computed on the page. Top: a heatmap with one row for each position 0 to 63 and one column for each dimension (even columns are sines, odd columns cosines; teal positive, purple negative, the colour fades near 0). The sliders choose the position s (blue outline) and a second position s′ (pink dashed outline). Bottom: the dot product of the vector of s with the vector of every position t, divided by d/2, against the offset k = t − s, for s (thin blue line) and s′ (wide pink dashed line); a line stops where t leaves 0 to 63. The sentence under it gives the largest gap between the two curves at the offsets both have. Nothing in the widget is trained.">
+<PositionalEncodingExplorer client:visible />
+</Figure>
+
+Try it. With 32 dimensions and base 10,000, look at the heatmap: the left columns alternate quickly from row to row, and the right-hand columns barely change over 64 rows, since their wavelengths are in the thousands. Change the base to 100 and the right-hand columns now vary. Then move the two sliders to different positions and look at the lower plot: the two curves lie on top of each other where they overlap, and the sentence says the largest gap is $0.000000$. The next section explains why.
+
+## What the encoding gives: offsets as rotations
+
+The paper's reason for sines and cosines (Section 3.5) was a hope: “we hypothesized it would allow the model to easily learn to attend by relative positions, since for any fixed offset $k$, $PE_{pos+k}$ can be represented as a linear function of $PE_{pos}$”. The statement about the linear function is a fact, and it takes a few lines to show for one pair. Let $a=\omega_i\,pos$ and $\theta=\omega_i k$. The angle-addition rules of trigonometry give
+
+$$
+\begin{aligned}
+\sin(a+\theta)&=\cos\theta\,\sin a\\
+&\quad+\sin\theta\,\cos a,\\
+\cos(a+\theta)&=\cos\theta\,\cos a\\
+&\quad-\sin\theta\,\sin a.
+\end{aligned}
+$$
+
+Write $\mathbf{c}(pos)=(\sin\omega_i\,pos,\ \cos\omega_i\,pos)$ for pair $i$ of $\mathbf{p}_{pos}$, as a column. The two lines say $\mathbf{c}(pos+k)=\mathbf{R}\,\mathbf{c}(pos)$ with
+
+$$
+\mathbf{R}=\begin{pmatrix}\cos\omega_i k & \sin\omega_i k\\ -\sin\omega_i k & \cos\omega_i k\end{pmatrix}.
+$$
+
+The matrix is a **rotation** (P1.B5, P1.B10) by the angle $\omega_i k$ (it turns the point clockwise when sine is drawn across and cosine up), and it contains $k$ but not $pos$. Do this for every pair and put the $d_{\text{model}}/2$ small matrices on the diagonal of one big matrix $\mathbf{R}_k$: then $\mathbf{p}_{pos+k}=\mathbf{R}_k\,\mathbf{p}_{pos}$ for every $pos$. “Move $k$ places” is one fixed linear map. The check in the Python cells uses $d_{\text{model}}=8$, $k=3$ and two different starting positions.
+
+**The dot product.** For two positions $s$ and $t$, add up the pairs, and use $\sin a\sin b+\cos a\cos b=\cos(a-b)$ for each:
+
+$$
+\mathbf{p}_s\cdot\mathbf{p}_t=\sum_{i=0}^{d_{\text{model}}/2-1}\cos\big(\omega_i(s-t)\big).
+$$
+
+It depends on $s$ and $t$ **only through $s-t$**, and it is the same for $s-t$ and $t-s$. At $s=t$ it is $d_{\text{model}}/2$, its largest value. It drops as the distance grows, but not steadily. For $d_{\text{model}}=32$ and base 10,000 it is $16$ at distance 0 and then $15.31$, $13.73$, $11.78$, $10.06$, $10.47$ and $9.02$ at distances 1, 2, 5, 10, 20 and 31, so it rises between 10 and 20 and never falls to 0 within 64 positions: the slow pairs hardly change over that range, so each keeps adding a value close to 1.
+
+**What this does and does not say.** The paper called it a hypothesis, and so should we. The dot product above is between the **position vectors**. Attention does not score $\mathbf{p}_s\cdot\mathbf{p}_t$: it scores the projected sums $(\mathbf{x}_s+\mathbf{p}_s)\mathbf{W}_Q$ and $(\mathbf{x}_t+\mathbf{p}_t)\mathbf{W}_K$, and the learned matrices change what the position part of the score looks like. The offset structure is available to the model in the input; whether a trained model uses it is a question about training. Methods that put the offset into the scores themselves, **RoPE** and **ALiBi**, are the subject of P7.14.
+
+## Adding, not joining
+
+Why add $\mathbf{p}_t$ to $\mathbf{x}_t$, and not place the two side by side, which would make a vector of $2d_{\text{model}}$ numbers? The paper says only that the encodings “have the same dimension $d_{\text{model}}$ as the embeddings, so that the two can be summed”. Two reasons that follow:
+
+- **Shapes stay the same.** The sum is $(T,d_{\text{model}})$, so the first layer and every layer above it keep the same shapes and parameter counts as without positions. Joining would make the first matrices twice as tall, and the stream would not keep one width through the stack (P7.7).
+- **It loses less than it seems.** The first thing a layer does to its input is multiply by a matrix. Applied to the joined vector, that is $\mathbf{x}\mathbf{W}_1+\mathbf{p}\mathbf{W}_2$ with separate matrices. Applied to the sum it is $\mathbf{x}\mathbf{W}+\mathbf{p}\mathbf{W}$ with the same matrix. So adding is joining with the two matrices forced to be equal.
+
+**What the model must untangle.** After adding, word and position share the same coordinates, so the model has to tell them apart again. In many dimensions that has room to work: two vectors chosen without regard to each other are usually close to perpendicular (P1.B3), so the word part and the position part can mostly sit in different directions. Running it for random vectors against the sinusoidal $\mathbf{p}_t$ confirms the trend (the average of $|\cos|$ is about $0.64$ for 2 numbers, $0.10$ for 64 and $0.03$ for 512). Nothing forces a trained model to keep them apart, and with the tiny $d_{\text{model}}$ of the examples above they overlap strongly, which is one reason those numbers are only a check.
+
+**Scale and dropout.** The paper multiplies the embedding weights by $\sqrt{d_{\text{model}}}$ (Section 3.4) before adding the encoding, and applies dropout to the sum (Section 5.4). A learned position table is added to the token embeddings in the same way.
+
+## Edges and practice
+
+- **A maximum length.** A learned table fixes $T_{\max}$ before training. A text longer than the table is cut, split, or needs a changed table: ViT models resize theirs when the image size changes (P5.15).
+- **A formula is not a guarantee.** The sinusoidal formula can be evaluated at position 5,000. The paper chose it, besides the offset hope, because it “may allow the model to extrapolate to sequence lengths longer than the ones encountered during training”, and says only “may”. Whether the model then works well at lengths it never trained on is a separate question, and it has to be tested. P7.14 and P10.C6 take it up.
+- **Padding.** Pad tokens (P6.1) are tokens like the others and get a position vector too, but a mask stops real tokens from reading them (P7.8). With padding on the right, the real tokens still have positions $0,1,2,\dots$. With padding on the left, every real position is shifted by the number of pads, unless the code computes positions that skip the pads.
+- **One row of positions for the whole batch.** The table is $(T,d_{\text{model}})$ and is added to every sequence of a batch $(N,T,d_{\text{model}})$, so each sequence counts from 0.
+- **Added once.** The position goes in at the bottom of the stack. Later layers get it only through the vectors that flow up (P7.7 shows the residual stream that carries it).
+- **Learned or fixed?** The paper tried both. In Table 3, row (E), on English-to-German translation (development set, base model), replacing the sinusoids with learned embeddings gave a BLEU of $25.7$ against $25.8$, with perplexity $4.92$ for both. That is one task and one model size, so it says the two were close there, not that they are always close. Later models chose in different ways, and P7.14 covers methods that some recent models use instead of both.
+
+| | Learned table | Sinusoidal formula |
+|---|---|---|
+| Parameters | $T_{\max}d_{\text{model}}$ | none |
+| Position beyond the table | no row | has a value |
+| Offset structure | must be learned | built in |
+| Used by | BERT, GPT-2, ViT | the original Transformer |
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+**Name tags.** Each word wears a badge with its seat number. Without badges, the room is a heap of words. With them, the model can ask who sits next to whom. Sines and cosines are a way to make badges so that seat numbers 5 and 6 look alike, and seats 5 and 500 look different.
+
+**Where it breaks.** A badge is only a vector added to the word's vector. Nothing makes the model use it, and a learned model has to find out during training how a seat number should matter. The badge also does not stay on a separate coordinate: it is mixed into the same numbers as the word.
+
+</Tab>
+<Tab name="Math">
+
+**Shapes.** Token vectors $\mathbf{X}$: $(T,d_{\text{model}})$. Position vectors $\mathbf{P}$: $(T,d_{\text{model}})$, row $t$ is $\mathbf{p}_t$ (a slice of the $(T_{\max},d_{\text{model}})$ table, or the formula). Input to the first layer: $\mathbf{X}+\mathbf{P}$. For a batch $(N,T,d_{\text{model}})$ the same $\mathbf{P}$ is added to each sequence.
+
+**Why order matters now.** Let $f$ be a self-attention layer and $\mathbf{\Pi}$ a permutation matrix. From P7.2, $f(\mathbf{\Pi}\mathbf{X})=\mathbf{\Pi}f(\mathbf{X})$. With positions the input is $\mathbf{X}+\mathbf{P}$, and shuffling the tokens gives $\mathbf{\Pi}\mathbf{X}+\mathbf{P}$, while moving everything together would be $\mathbf{\Pi}(\mathbf{X}+\mathbf{P})=\mathbf{\Pi}\mathbf{X}+\mathbf{\Pi}\mathbf{P}$. These are equal only if $\mathbf{\Pi}\mathbf{P}=\mathbf{P}$, which for a permutation that moves a row means two positions have the same vector. With distinct position vectors, the equivariance is broken in general.
+
+**Joining against adding.** For $\mathbf{W}=\begin{pmatrix}\mathbf{W}_1\\ \mathbf{W}_2\end{pmatrix}$ of shape $(2d_{\text{model}},d_k)$, $[\mathbf{x},\mathbf{p}]\,\mathbf{W}=\mathbf{x}\mathbf{W}_1+\mathbf{p}\mathbf{W}_2$. For $\mathbf{W}_1=\mathbf{W}_2=\mathbf{W}_0$ this is $(\mathbf{x}+\mathbf{p})\mathbf{W}_0$.
+
+**Parameters.** Learned: $T_{\max}\,d_{\text{model}}$ (GPT-2 small $1{,}024\cdot768=786{,}432$; BERT's $512$ positions at $d_{\text{model}}=768$ would be $393{,}216$). Sinusoidal: $0$.
+
+</Tab>
+<Tab name="Code">
+
+The learned position table of a model, in PyTorch 2.9.1, run on the machine used for this lesson. Layout: batch first, $(N,T,d_{\text{model}})$. The table is an ordinary `nn.Embedding` (P4.21) whose ids are the positions.
+
+```python
+import torch
+import torch.nn as nn
+
+T_max, d_model = 1024, 768
+pos_table = nn.Embedding(T_max, d_model)
+print(pos_table.weight.shape)
+print(sum(p.numel() for p in pos_table.parameters()))
+
+N, T = 2, 5
+tok = torch.randn(N, T, d_model)       # token vectors
+positions = torch.arange(T)            # 0, 1, 2, 3, 4
+x = tok + pos_table(positions)         # (T, d) adds to every sequence
+print(x.shape)
+
+cos = nn.functional.cosine_similarity
+print(round(cos(pos_table.weight[0], pos_table.weight[1], dim=0).item(), 3))
+
+try:
+    pos_table(torch.tensor([1024]))
+except IndexError as e:
+    print("IndexError:", e)
+```
+
+```text
+torch.Size([1024, 768])
+786432
+torch.Size([2, 5, 768])
+0.008
+IndexError: index out of range in self
+```
+
+The rows of a fresh table are unrelated (cosine $0.008$ for rows 0 and 1), and position 1,024 has no row.
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The first cell builds the sinusoidal encoding in NumPy, with positions as rows, and checks the four facts of this lesson. The second reruns the example of P7.2 with positions.
+
+<CodeRunner client:visible title="Build the encoding and check its properties" code={`
+import numpy as np
+np.set_printoptions(precision=3, suppress=True)
+
+def encoding(T, d, base=10000.0):
+    pos = np.arange(T)[:, None]          # (T, 1)
+    i = np.arange(d // 2)[None, :]       # (1, d/2)
+    angle = pos / base ** (2 * i / d)    # (T, d/2)
+    P = np.zeros((T, d))
+    P[:, 0::2] = np.sin(angle)           # even dimensions
+    P[:, 1::2] = np.cos(angle)           # odd dimensions
+    return P
+
+print(encoding(4, 4))
+
+d = 32
+P = encoding(64, d)
+print("sin^2 + cos^2 = 1:",
+      np.allclose(P[:, 0::2]**2 + P[:, 1::2]**2, 1))
+print("p.p =", P[7] @ P[7], " d/2 =", d / 2)
+
+# rotation: move k = 3 places with one matrix R_k
+d8, k = 8, 3
+P8 = encoding(20, d8)
+omega = 1 / 10000 ** (2 * np.arange(d8 // 2) / d8)
+R = np.zeros((d8, d8))
+for j, w in enumerate(omega):
+    c, s = np.cos(w * k), np.sin(w * k)
+    R[2*j:2*j+2, 2*j:2*j+2] = [[c, s], [-s, c]]
+print("R_3 p_5 = p_8:  ", np.allclose(R @ P8[5], P8[8]))
+print("R_3 p_11 = p_14:", np.allclose(R @ P8[11], P8[14]))
+
+# the dot product depends on the offset only
+print("p5.p8, p20.p23, p40.p43:")
+print(f"{P[5] @ P[8]:.3f} {P[20] @ P[23]:.3f} {P[40] @ P[43]:.3f}")
+w32 = 1 / 10000 ** (2 * np.arange(16) / 32)
+print(f"sum of cos(w * 3): {np.cos(w32 * 3).sum():.3f}")
+`} />
+
+It prints the four rows of the table above, then `True` for the sums of squares, $\mathbf{p}\cdot\mathbf{p}=16.0$, `True` twice for the rotation (the same matrix works from position 5 and from position 11), and $12.272$ three times for the dot products of pairs that are 3 apart, equal to the sum of the cosines (the last line). Try it: change `d = 32` to `d = 8`, or add `base=100` in the call, and see the value for offset 3 change.
+
+<CodeRunner client:visible title="The shuffle of P7.2, with positions" code={`
+import numpy as np
+np.set_printoptions(precision=3, suppress=True)
+
+def encoding(T, d, base=10000.0):
+    pos = np.arange(T)[:, None]
+    i = np.arange(d // 2)[None, :]
+    angle = pos / base ** (2 * i / d)
+    P = np.zeros((T, d))
+    P[:, 0::2] = np.sin(angle)
+    P[:, 1::2] = np.cos(angle)
+    return P
+
+def self_attention(X):
+    S = X @ X.T
+    A = np.exp(S - S.max(axis=1, keepdims=True))
+    A = A / A.sum(axis=1, keepdims=True)
+    return A @ X
+
+X = np.array([[0.5, 0.5],     # the
+              [2.0, 0.0],     # river
+              [1.0, 1.0]])    # bank
+order = [2, 0, 1]             # "bank the river"
+P = encoding(3, 2)            # positions 0, 1, 2
+
+Z = self_attention(X)
+Zs = self_attention(X[order])
+print("no positions, rows follow:",
+      np.allclose(Zs, Z[order]))
+
+Zp = self_attention(X + P)
+Zq = self_attention(X[order] + P)
+print("with positions, rows follow:",
+      np.allclose(Zq, Zp[order]))
+print("bank at position 2:", Zp[2])
+print("bank at position 0:", Zq[0])
+`} />
+
+It prints `True` without positions, then `False` with them, and the two vectors of *bank*: $(2.667,\,0.563)$ at position 2 and $(1.137,\,1.74)$ at position 0, the numbers of the first section.
+
+<GoDeeper title="The four terms of an attention score">
+
+With positions added, the score of token $s$ for token $t$ (P7.3, before the division by $\sqrt{d_k}$) is $(\mathbf{x}_s+\mathbf{p}_s)\mathbf{W}_Q\mathbf{W}_K^\top(\mathbf{x}_t+\mathbf{p}_t)^\top$. Write $\mathbf{M}=\mathbf{W}_Q\mathbf{W}_K^\top$. It has four terms:
+
+$$
+\begin{aligned}
+&\mathbf{x}_s\mathbf{M}\mathbf{x}_t^\top&&\text{word with word},\\
+&\mathbf{x}_s\mathbf{M}\mathbf{p}_t^\top&&\text{word with position},\\
+&\mathbf{p}_s\mathbf{M}\mathbf{x}_t^\top&&\text{position with word},\\
+&\mathbf{p}_s\mathbf{M}\mathbf{p}_t^\top&&\text{position with position}.
+\end{aligned}
+$$
+
+Only the last one involves positions alone. It equals $\mathbf{p}_s\cdot\mathbf{p}_t$ only if $\mathbf{M}$ is the identity matrix. In general it is a bilinear function of the two positions that training sets up, and the sinusoidal encoding makes this an easy function of $s-t$ to build (as $\mathbf{R}_k$ shows), not a given one. The middle two terms let a word react to a position, for example “look at the position just before me”.
+
+</GoDeeper>
+
+<GoDeeper title="Do learned tables find the sinusoids?">
+
+P5.15 reports that in a trained ViT, patches near each other get similar position embeddings, and the row and column structure of the image appears. So a learned table can find structure of the kind the formula builds in. For language models the paper of this lesson only reports that the result was nearly the same with either (Table 3, row E). This lesson makes no claim that learned tables of language models contain sinusoids.
+
+</GoDeeper>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that because $\mathbf{p}_s\cdot\mathbf{p}_t$ depends only on $s-t$, the attention score depends only on the distance. The score is computed from $\mathbf{x}+\mathbf{p}$ after the matrices $\mathbf{W}_Q$ and $\mathbf{W}_K$, so it has terms for the words and for word with position too, and the matrices change the position-only term. The paper called the benefit a hypothesis. Putting the offset directly into the score is what RoPE and ALiBi do (P7.14).
+</Misconception>
+
+<Misconception>
+It is tempting to think that because the sinusoidal formula has a value at every position, a model trained on short texts will handle long ones. The formula can be evaluated at position 5,000, but the model has never seen what such vectors mean, and the paper says only that the sinusoids “may” allow longer sequences. Check a model on longer inputs before relying on that.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A self-attention layer with no position information reads “dog bites man” and then “man bites dog”. What does each word get?',
+    options: ['The same new vector in both sentences, because the layer uses only the vectors, not the places', 'A different new vector in each sentence, because the words that come before it are not the same', 'The same new vector, but only for the first word, because that word has no word before it in either', 'An error, because the two sentences give the same tokens to the layer in a different order'],
+    answer: 0,
+    explain: 'The score of two words uses only the two vectors and the weighted sum runs over all the words in any order, so each word gets the same new vector and only its row moves. The words before it have no meaning for the layer, and a word at the start of the sentence has no special role. The layer accepts any order of tokens, so nothing raises an error.',
+  },
+  {
+    q: 'For the sinusoidal encoding, what does the dot product of the vectors of positions $s$ and $t$ depend on?',
+    options: ['Only $s-t$, because each pair adds $\\cos(\\omega_i(s-t))$ to it', 'Both $s$ and $t$ on their own, because every position has its own vector', 'Neither, because every vector has the same length $\\sqrt{d_{\\text{model}}/2}$', 'Only $s+t$, because the sines of the two positions are added together'],
+    answer: 0,
+    explain: 'The product $\\sin a\\sin b+\\cos a\\cos b$ equals $\\cos(a-b)$, so each pair contributes a term that depends on $s-t$ only. Equal lengths do not make the dot product constant: it is largest when $s=t$ and changes with the distance. A sum $s+t$ does not appear in the formula, and the vectors do differ by position, which is why the dot product changes.',
+  },
+  {
+    q: 'A model has a learned position table with 512 rows. A text of 600 tokens is given to it. What happens at the positions 512 to 599?',
+    options: ['They have no row, so the lookup fails unless the text is cut or the table is changed', 'They reuse the last row of the table over and over, so the model still reads the whole text', 'They are computed from the first rows by a formula, so the table grows by itself as needed', 'They get zero vectors, so the model reads them as if they had no position at all'],
+    answer: 0,
+    explain: 'A learned table holds one trained row for each position up to $T_{\\max}$, and nothing in a lookup of an embedding table makes new rows. In PyTorch an id that is too large is an error. There is no rule that repeats the last row or creates new ones from the earlier ones, and no rule that fills missing rows with zeros.',
+  },
+  {
+    q: 'Why does the original Transformer add the position vector to the token vector, instead of joining the two end to end?',
+    options: ['The sum keeps $d_{\\text{model}}$ numbers, because every layer above keeps the same shapes', 'The sum can always be split into word and position again, because the two parts use separate coordinates', 'The sum adds no parameters to the model, because a joined vector needs a learned table', 'The sum makes attention depend on distance, because adding is a rotation'],
+    answer: 0,
+    explain: 'The encoding has the same width as the embedding so that the two can be summed, and all the layers of the stack keep their shapes. A sum cannot be split again by coordinates, since word and position share the same numbers. A joined vector needs no extra table, only wider matrices, and adding is not a rotation: the rotation is a property of the sinusoids.',
+  },
+  {
+    q: 'In Table 3, row (E) of the 2017 paper, learned position embeddings replace the sinusoids. What did the authors report?',
+    options: ['Nearly identical results to the base model, so on that task neither was clearly better', 'Clearly worse results, because the learned table cannot be trained as well as a formula', 'Clearly better results, because training finds a better pattern than a fixed formula', 'The same results, which proves that position does not matter for translation'],
+    answer: 0,
+    explain: 'The paper reports nearly identical results (BLEU 25.7 against 25.8) and chose the sinusoids partly because they may help with longer sequences. It does not say the learned table was worse or better. That the results are close does not show that position is unimportant, because both variants carry position information; removing it altogether was not tested in that table.',
+  }
+]} />
+
+## Exercises
+
+1. Compute $\mathbf{p}_5$ for $d_{\text{model}}=4$ (the table above stops at 3). <Answer>The two pairs have $\omega_0=1$ and $\omega_1=0.01$. $\sin5=-0.959$, $\cos5=0.284$, $\sin0.05=0.050$, $\cos0.05=0.999$. So $\mathbf{p}_5\approx(-0.959,\ 0.284,\ 0.050,\ 0.999)$.</Answer>
+2. For $d_{\text{model}}=16$, find the wavelength of pair $i=3$ and say how many times longer it is than the wavelength of pair 0. <Answer>$2\pi\cdot10000^{6/16}=2\pi\cdot31.62\approx198.7$ positions, and $10000^{6/16}=31.62$ times the wavelength $2\pi$ of pair 0.</Answer>
+3. With $d_{\text{model}}=2$ the vector is $(\sin t,\cos t)$. Compute $\mathbf{p}_3\cdot\mathbf{p}_7$ and check it against the offset formula. <Answer>The offset is $4$, so $\mathbf{p}_3\cdot\mathbf{p}_7=\cos4=-0.654$. Directly: $0.141\cdot0.657+(-0.990)\cdot0.754=0.093-0.746=-0.654$. For one pair the dot product is already the cosine of the offset.</Answer>
+4. In P7.2, exercise 2, three tokens all had the vector $(1,1)$, and the layer left each unchanged. Add the position vectors of the first section and run the layer again. Are the three new vectors still equal? <Answer>No. The inputs become $(1,2)$, $(1.841,\ 1.540)$ and $(1.909,\ 0.584)$ and the new vectors are about $(1.440,\ 1.695)$, $(1.637,\ 1.511)$ and $(1.749,\ 1.278)$. Equal tokens in different places now get different vectors, so the layer can use position at last.</Answer>
+5. A learned table has $T_{\max}=512$ rows and $d_{\text{model}}=768$. How many numbers does it hold, and how many does a sinusoidal encoding for the same sizes hold? <Answer>$512\cdot768=393{,}216$ numbers (all trained), against none for the formula, which is computed from the position.</Answer>
+
+**Next:** P7.7 puts self-attention, a feed-forward part, residual connections and normalisation together as a transformer block, and shows where the position vectors enter. P7.8 adds masks, P7.11 builds a small GPT that learns its position table, and P7.14 covers RoPE and ALiBi.
