@@ -1,0 +1,379 @@
+---
+id: P6.12
+title: Attention (Bahdanau and Luong)
+description: Instead of reading one context vector, the decoder looks back at all the encoder states at every step. Scores, softmax weights and a weighted average, worked by hand on three source words, then the two classic designs (Bahdanau et al. 2014, Luong et al. 2015), padding masks and shapes in PyTorch, an alignment heatmap from a trained model that runs in your browser, and an honest comparison with the model of P6.11 on the same task, with three seeds and a control with the same number of parameters. A Colab notebook reruns everything.
+minutes: 40
+difficulty: 3
+prerequisites: [P6.9, P6.11]
+whyItMatters:
+  summary: "Attention lets a decoder look back at every input position and decide at each step how much of each to use. It removed the fixed-size bottleneck of the encoder-decoder, and its three steps (score, softmax, weighted average) are the core of the transformer."
+  uses:
+    - text: "Self-attention in a transformer computes the same scores, softmax weights and weighted average, between the tokens of one sequence."
+      lesson: P7.2
+    - text: "The decoder of the original transformer reads the encoder's output with attention at every step: the idea of this lesson, with learned projections."
+      lesson: P7.9
+    - text: "The weights are one number for each pair of positions, so the cost grows with the product of the two lengths: the quadratic cost of attention."
+      lesson: P7.12
+objectives:
+  - "Compute attention by hand for three source words: scores, softmax weights that sum to 1, and the context vector as their weighted average"
+  - "Name the three score functions (dot, general, additive) and say how Bahdanau et al. (2014) and Luong et al. (2015) differ: which decoder state is scored, the encoder, where the context goes, global and local attention, input feeding"
+  - "Write attention in PyTorch with the shapes $(N,T_{\\text{tgt}},T_{\\text{src}})$, mask the padding before the softmax, and read an alignment heatmap"
+  - "Read a measured comparison (three seeds, a control with the same number of parameters) and say why attention weights are not always a faithful explanation"
+summary:
+  - "**Attention** keeps all encoder states. At every output step it scores each against the decoder state, applies a softmax (weights positive, sum to 1) and uses the weighted average as the context: a **soft alignment**, learned with no alignment labels."
+  - "Bahdanau et al. (2014): additive score from the **previous** decoder state, bidirectional encoder. Luong et al. (2015): dot, general or concat score from the **current** state, plus local attention and input feeding."
+  - "**Mask the padding** with $-\\infty$ before the softmax. Scores and weights are $(N,T_{\\text{tgt}},T_{\\text{src}})$, and the cost grows with $T_{\\text{src}}T_{\\text{tgt}}$."
+  - "On the toy task of P6.11, attention reached exact match $1.000$ at 1 to 8 phrases, against $0.083$ for the plain model and $0.462$ for a control with the same parameters at 7 phrases (means of three seeds). At 9 or more phrases it failed too."
+  - "The heatmap shows the adjective-noun swap, but weights are not always an explanation (Jain and Wallace, 2019)."
+reviewed: 2026-12-04
+---
+import AttnAlignmentHeatmap from '../../../../widgets/sequences/AttnAlignmentHeatmap.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+In P6.11 a network with $33{,}622$ numbers translated $93.8\%$ of the sentences of 5 phrases right and $0.8\%$ of those of 8, because everything its decoder knew about the source was one vector of 64 numbers. Give the same network the ability to look back at the encoder's state for **every** source word, train it the same way on the same data, and it translates all 500 test sentences of every length from 1 to 8 phrases exactly right (and, in two more seeds, every length from 5 to 8). This lesson shows how it works, tests whether the gain comes from attention or from the extra parameters, and looks at what the heatmap of the weights does not show.
+
+## The notebook
+
+[Open the notebook in Colab](https://colab.research.google.com/github/dpaul06/Learnable/blob/main/notebooks/P6.12-attention-bahdanau-and-luong.ipynb) ([source on GitHub](https://github.com/dpaul06/Learnable/blob/main/notebooks/P6.12-attention-bahdanau-and-luong.ipynb)). It reuses the task, data, test sentences and training recipe of P6.11, and every result on this page comes from it: **one run with seed 0**, unless three seeds are stated. Yours will differ a little. A **CPU runtime is enough**: on the laptop CPU used here (PyTorch 2.9.1, 4 threads) the main part (sections 1 to 12) took about 3 minutes, and the optional section 13 (more seeds, a control, other score functions, a Bahdanau-style model, longer sentences) about 18 more; set `RUN_EXPERIMENTS = False` to skip it. A free Colab CPU will be slower (not measured). Nothing is downloaded.
+
+## The bottleneck, and the fix in one picture
+
+The decoder of P6.11 got **one card**: the encoder's last state. The encoder computed a state after every source word and threw all but the last away. **Attention** keeps them. At every output step the decoder takes a fresh look at all of them and decides how much of each to use for the word it is about to write.
+
+**A translator with the source on the desk.** The translator keeps the whole source sentence in view and, for each word to write, glances at the part that matters. The analogy breaks in three places. The glance is not a finger on one word but a **soft** share: every source word gets a number between 0 and 1, and the numbers add up to 1. The shares are learned by gradient descent, with no one telling the model where to look. And what lies on the desk is not the source words but the encoder's states, each a summary of the words read up to that point.
+
+## Three source words, by hand
+
+The decoder is about to write *gato*, the Spanish for *cat*, for the source *red cat* with its end marker. To keep the arithmetic in the head, give each encoder state only two numbers (made up for this example): $\mathbf{h}_1=(0.5,0.5)$ for *red*, $\mathbf{h}_2=(1.5,0.5)$ for *cat*, $\mathbf{h}_3=(-0.5,0.5)$ for `<eos>`. The decoder's state is $\mathbf{s}=(1,1)$.
+
+1. **Scores.** Say how well each source state matches the decoder state. Here: the dot product, $\mathbf{s}\cdot\mathbf{h}_i$.
+2. **Weights.** A softmax turns the scores into shares: positive numbers that add up to 1.
+3. **Context vector.** The weighted average of the encoder states with those shares.
+
+| Source word | Score $\mathbf{s}\cdot\mathbf{h}_i$ | $e^{\text{score}}$ | Weight |
+|---|---|---|---|
+| red | $1$ | $2.718$ | $0.245$ |
+| cat | $2$ | $7.389$ | $0.665$ |
+| `<eos>` | $0$ | $1$ | $0.090$ |
+
+The three exponentials add to $11.107$, and each weight is its exponential divided by that sum. The context vector is
+$$
+\begin{aligned}
+\mathbf{c}&=0.245\,(0.5,0.5)+0.665\,(1.5,0.5)\\
+&\quad+0.090\,(-0.5,0.5)\\
+&=(1.075,\;0.5).
+\end{aligned}
+$$
+It is closest to the state of *cat*, the word with the best match, and it still carries a little of the others. Three things to notice:
+
+- **Equal scores give equal weights.** Scores $0$, $0$, $0$ give $1/3$ each, and the context is the plain average of the states.
+- **A large gap gives a nearly hard choice.** Scores $10$, $0$, $0$ give weights $0.9999$, $0.00005$, $0.00005$.
+- **The weights change at every step.** They depend on the decoder's state, which changes after each word: after *gato* the next glance goes elsewhere (to *red*, for *rojo*).
+
+## The recipe, with shapes
+
+At each output step $t$, with $\bar{\mathbf{h}}_s$ for the encoder state at source position $s$ and $\mathbf{h}_t$ for the decoder state:
+
+1. scores $u_{t,s}=\mathrm{score}(\mathbf{h}_t,\bar{\mathbf{h}}_s)$ for every **real** source position $s$;
+2. weights $\alpha_{t,s}=\mathrm{softmax}_s(u_{t,s})$;
+3. context $\mathbf{c}_t=\sum_s\alpha_{t,s}\,\bar{\mathbf{h}}_s$;
+4. combine the context with the decoder state to predict the word.
+
+The weights are a probability distribution over the source positions, a **soft alignment** between the output word and the source words. Bahdanau et al. (2014) describe $\mathbf{c}_t$ as the *expected* encoder state when the position is drawn with the probabilities $\alpha_{t,s}$. Because the softmax and the weighted sum are smooth, the gradient of the loss reaches the scores, and the alignment is learned together with everything else, with no alignment labels. The same smoothness gives the error a **short path**: the loss at an output step reaches a source state through its weight in one step, not through the many recurrent steps in between (P6.6).
+
+In batch-first PyTorch, with teacher forcing (P6.11) all output steps are computed together: encoder states $(N,T_{\text{src}},d_h)$ and decoder states $(N,T_{\text{tgt}},d_h)$ give the scores $(N,T_{\text{tgt}},T_{\text{src}})$ by one batched matrix product, the softmax over the last axis gives the weights of the same shape, and a second product gives the contexts $(N,T_{\text{tgt}},d_h)$.
+
+## Three ways to score
+
+The score says how well a source state matches the decoder state. Three forms are common. On the example above, for $\mathbf{s}=(1,1)$ and $\mathbf{h}_2=(1.5,0.5)$:
+
+- **Dot:** $\mathbf{s}^\top\mathbf{h}$. No parameters. It needs both vectors to have the same size and to live in a space where a large dot product means "match". Score: $2$.
+- **General:** $\mathbf{s}^\top\mathbf{W}\mathbf{h}$, a learned bilinear form ($d_h^2$ parameters). With $\mathbf{W}=\mathrm{diag}(1,2)$: $1\cdot1.5+1\cdot2\cdot0.5=2.5$.
+- **Additive** (also called concat): $\mathbf{v}^\top\tanh(\mathbf{W}_1\mathbf{s}+\mathbf{W}_2\mathbf{h})$, a feed-forward network with one hidden layer that sees both vectors. With $\mathbf{W}_1=\mathbf{W}_2=\mathbf{I}$ and $\mathbf{v}=(1,1)$: $\tanh2.5+\tanh1.5=0.987+0.905=1.892$. It is the most flexible and works when the two vectors differ in size.
+
+Dot products of long vectors grow with their length, so the **scaled** dot product divides by $\sqrt{d_h}$. Transformers use it, and P7.4 explains why.
+
+## Two designs: Bahdanau and Luong
+
+Two papers set the pattern, and later papers mix their details.
+
+**Bahdanau, Cho and Bengio (2014, published at ICLR 2015)**, *Neural Machine Translation by Jointly Learning to Align and Translate*:
+
+- The encoder is **bidirectional** (P6.9): the **annotation** of a word joins its forward and backward states, so it describes the word with both neighbours.
+- The **additive** score uses the **previous** decoder state: $e_{ij}=\mathbf{v}_a^\top\tanh(\mathbf{W}_a\mathbf{s}_{i-1}+\mathbf{U}_a\mathbf{h}_j)$.
+- The path is $\mathbf{s}_{i-1}\to\boldsymbol\alpha_i\to\mathbf{c}_i\to\mathbf{s}_i$: the context enters the **update** of the decoder state. The first state is $\mathbf{s}_0=\tanh(\mathbf{W}_s\overleftarrow{\mathbf{h}}_1)$, from the backward state at the first word.
+- They conjectured that the fixed-length vector is a bottleneck: the model without attention fell off quickly with sentence length, and theirs, trained on sentences of up to 50 words, showed no deterioration even at 50 words or more.
+
+**Luong, Pham and Manning (2015)**, *Effective Approaches to Attention-based Neural Machine Translation*:
+
+- The path is simpler: the **current** top-layer decoder state $\mathbf{h}_t$ is scored against all source states, giving $\mathbf{a}_t\to\mathbf{c}_t$, and an **attentional vector** $\tilde{\mathbf{h}}_t=\tanh(\mathbf{W}_c[\mathbf{c}_t;\mathbf{h}_t])$ goes to the output softmax.
+- Scores: **dot**, **general** and **concat** (the additive form). In their results dot worked well for global attention.
+- **Global** attention looks at all source positions. **Local** attention looks at a window of $2D+1$ positions around an aligned position $p_t$, which is cheaper for long inputs.
+- **Input feeding** concatenates the previous attentional vector with the next input.
+- On English-German translation (WMT 2014) their best attentional system scored $5.0$ BLEU points above a non-attentional system that already used a reversed source and dropout.
+
+## The model in this lesson
+
+The model is that of P6.11 with Luong-style **global attention and the dot score**, without input feeding. Everything else is unchanged: embeddings of size 16, an encoder GRU and a decoder GRU with 64 units, the decoder starting from the encoder's last state, a linear layer to 22 scores, the same $20{,}000$ training sentences and recipe (Adam, learning rate $0.003$, batches of 64, clipping at 1, 20 epochs, seed 0), the same test sentences. The new step, after the decoder GRU produces its state $\mathbf{h}_t$:
+
+1. scores: $\mathbf{h}_t\cdot\bar{\mathbf{h}}_s$ for the real source positions, $T_{\text{src}}=n+1$ of them (the words and `<eos>`);
+2. weights and context as above;
+3. $\tilde{\mathbf{h}}_t=\tanh(\mathbf{W}_c[\mathbf{c}_t;\mathbf{h}_t]+\mathbf{b}_c)$, then the output layer.
+
+The one new layer $\mathbf{W}_c$ has $64\cdot128+64=8{,}256$ numbers, so the model has $33{,}622+8{,}256=41{,}878$. The encoder is the same unidirectional GRU, so each state describes the words up to that position. With a bidirectional encoder (P6.9) each state would describe the word with both neighbours; Bahdanau et al. used one, and so does the Bahdanau-style model of the Go-deeper box below.
+
+**Padding must be masked.** In a batch the shorter sources are padded, the encoder's states there are zeros, and their dot scores are $0$, which is not "very small". Left in the softmax, they take weight. Setting their scores to $-\infty$ before the softmax gives them weight exactly $0$ ($e^{-\infty}=0$), and the others still add up to 1. For the three states above plus two padded positions, the weights without the mask are $0.207$, $0.564$, $0.076$, $0.076$, $0.076$: $0.153$ of the weight is on padding, and the context moves from $(1.075,0.5)$ to $(0.911,0.424)$. In the trained model the leak was small (about $0.001$, for a sentence of 1 phrase batched with one of 8) because the scores of the real words were large. The mask matters most where the real scores are small or alike, and it costs nothing.
+
+## The widget: the alignment heatmap
+
+The trained attention model runs in your browser (about 224 KB of weights, and a forward pass in TypeScript that matches PyTorch to about $10^{-6}$). Each **row** of the heatmap is one output word and each **column** a source word (the last is `<eos>`). A cell is the attention weight: darker blue is larger, and each row adds up to 1. A ring marks the source word that the rule of the task gives for that output word.
+
+<Figure caption="The trained attention model on a source of 1 to 8 phrases: one heatmap row per output word, one column per source word. Step with Back and Next, the Output step slider, the row buttons, or Play (not in Lite Mode). The panel shows the weighted sum behind the selected step, and the button at the bottom runs the P6.11 model on the same source. The accuracy line is the notebook's recorded run on 500 new sentences of that length.">
+  <AttnAlignmentHeatmap client:visible />
+</Figure>
+
+Things to try:
+
+1. Leave the default (3 phrases) on step 1. The output *libro* (book) puts almost all its weight on *book*, the **second** source word, and the next output *rojo* (red) on *red*, the **first**: the noun-adjective swap is two cells off the diagonal. Press **Next** through the other steps.
+2. Select a row of `y` and the last row, `<eos>`. Where is the weight? (Measurement below.)
+3. Move the first slider to 8 phrases (the heatmap scrolls sideways inside its own box), press **New source** a few times and switch on the P6.11 model: the model without attention is often wrong in the last phrases, the one with attention is not.
+4. Type 9 or 10 phrases: the model has never seen a sentence so long.
+
+## Does it help? The measurement
+
+P6.11 said that attention "is designed to reduce the loss on long sentences". Here is what was measured, on the same 500 test sentences per length. First, the notebook's main run (seed 0, greedy decoding), the model of P6.11 against the same model with attention:
+
+| Phrases (words) | Exact match | Token accuracy |
+|---|---|---|
+| 1 (2) | $1.000/1.000$ | $1.000/1.000$ |
+| 2 (5) | $1.000/1.000$ | $1.000/1.000$ |
+| 3 (8) | $0.998/1.000$ | $0.9995/1.000$ |
+| 4 (11) | $0.978/1.000$ | $0.997/1.000$ |
+| 5 (14) | $0.938/1.000$ | $0.990/1.000$ |
+| 6 (17) | $0.696/1.000$ | $0.955/1.000$ |
+| 7 (20) | $0.192/1.000$ | $0.881/1.000$ |
+| 8 (23) | $0.008/1.000$ | $0.787/1.000$ |
+
+Each cell is the plain model, then the model with attention.
+
+One run is not enough: P6.11 found that three seeds of the plain model can differ a lot at 6 and 7 phrases. Exact match, the mean of three seeds, with the **control** explained below the table:
+
+| Phrases | Plain | Control | Attention |
+|---|---|---|---|
+| 5 | $0.765$ | $0.927$ | $1.000$ |
+| 6 | $0.388$ | $0.765$ | $1.000$ |
+| 7 | $0.083$ | $0.462$ | $1.000$ |
+| 8 | $0.005$ | $0.165$ | $1.000$ |
+
+The lowest and highest of the three seeds, at 5, 6, 7 and 8 phrases: plain model $0.62$ to $0.94$, $0.17$ to $0.70$, $0.02$ to $0.19$, $0.00$ to $0.01$; control $0.89$ to $0.96$, $0.68$ to $0.82$, $0.36$ to $0.52$, $0.10$ to $0.22$; attention $1.00$ in every seed.
+
+The **control** has the extra layer $\mathbf{W}_c$ too, so it has the same $41{,}878$ parameters, but its context is always the encoder's last state: it cannot look back. It separates two explanations of the gain. The extra layer, and a context that reaches the output at every step, explain a real part: at 6 phrases the control reaches $0.765$ where the plain model reaches $0.388$. At 7 and 8 phrases most of the gain comes from the look back: the control falls to $0.462$ and $0.165$, and the attention model does not fall. In token accuracy (mean of three seeds at 5 to 8 phrases) the plain model had $0.956$, $0.884$, $0.805$, $0.728$, the control $0.987$, $0.964$, $0.917$, $0.862$ and attention $1.000$.
+
+What the table does **not** show:
+
+- **It is a toy.** The task is a copy with a local swap, which a mechanism that points at source words can solve exactly. Real translation is harder, and the gains reported there are measured in BLEU (for example the $5.0$ points of Luong et al.), not as exact copies.
+- **It is not length generalisation.** All training sentences have 1 to 8 phrases. On 9, 10 and 12 phrases (200 new sentences each), at most 1 sentence in 200 was exactly right in any of three seeds, and the plain model had none. The token accuracy of attention was higher ($0.85$ to $0.86$ at 9 phrases against $0.62$ to $0.72$) and still fell ($0.62$ to $0.64$ at 12). The seed-0 model wrote exactly 23 words every time, the length of its longest training sentence, and stopped: its first 23 words were right for $32.5\%$ of the sentences of 9 phrases, $19\%$ of 10 and $10\%$ of 12. Attention removed the bottleneck for the trained lengths. It did not teach counting beyond them.
+
+## What the heatmap shows, and what it does not
+
+For every output word of the 4,000 test sentences (500 per length), all translated correctly, the notebook checked whether the **largest weight** was on the source word that the rule gives (noun from noun, adjective from adjective, `y` from `and`, `<eos>` from `<eos>`):
+
+| Output word | Steps | Top weight on the rule's word | Mean weight there |
+|---|---|---|---|
+| noun | $18{,}000$ | $1.000$ | $0.926$ |
+| adjective | $18{,}000$ | $1.000$ | $0.915$ |
+| `y` | $14{,}000$ | $0.505$ | $0.538$ |
+| `<eos>` | $4{,}000$ | $0.125$ | $0.106$ |
+
+The content words follow the rule in every step counted. The function steps do not, and they do something else that is regular: for `y`, the largest weight is on **some** `and` in all $14{,}000$ steps (the right one in half of them), and for `<eos>` it is on the **last** `and` in all $3{,}500$ steps of sentences with at least two phrases (a source of 1 phrase has no `and`). To write `y` or to end the sentence, the decoder needs no particular source word, and it uses the `and` tokens as a place to look.
+
+That is no error: the outputs are right. It shows a limit of reading attention as an explanation. The weights say how the encoder states were **averaged**, not which source word **caused** the output: the decoder also has its own state (which knows the position and what it has written), and each encoder state summarises the words before it, so a weight on *cat* can carry information about *red*.
+
+## What attention costs
+
+There is one weight for each pair of an output position and a source position: $T_{\text{src}}T_{\text{tgt}}$ weights per sentence, $9$ at 1 phrase ($3\times3$ with the end markers), $144$ at 4 phrases and $576$ at 8. If both lengths double, the weights quadruple, while the GRUs cost in proportion to the length. P7.12 studies this cost in transformers, where every token attends to every other.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+**A weighted vote.** Each source position votes on what the decoder should know, and the decoder's state decides how much each vote counts. The context vector is the result, a mixture of the encoder's states. When one vote dominates, the decoder is "looking at one word". When none does, it is averaging.
+
+**Where the analogy of the desk breaks.** A translator who glances at a word reads the word. The decoder reads a state, which is a summary of the words up to there, and the softmax does not pick exactly one position: in exact arithmetic every weight is strictly between 0 and 1.
+
+</Tab>
+<Tab name="Math">
+
+With encoder states $\bar{\mathbf{h}}_1,\dots,\bar{\mathbf{h}}_{S}$ ($S=n+1$) and the decoder state $\mathbf{h}_t$ after reading the previous word, global attention (Luong et al., 2015) is
+
+$$
+\begin{aligned}
+u_{t,s}&=\mathrm{score}(\mathbf{h}_t,\bar{\mathbf{h}}_s),\\
+\alpha_{t,s}&=\frac{e^{u_{t,s}}}{\sum_{s'=1}^{S}e^{u_{t,s'}}},\\
+\mathbf{c}_t&=\sum_{s=1}^{S}\alpha_{t,s}\,\bar{\mathbf{h}}_s,\\
+\tilde{\mathbf{h}}_t&=\tanh(\mathbf{W}_c[\mathbf{c}_t;\mathbf{h}_t]+\mathbf{b}_c),\\
+\mathbf{p}_t&=\mathrm{softmax}(\mathbf{W}\tilde{\mathbf{h}}_t+\mathbf{b}),
+\end{aligned}
+$$
+
+and $p(y_t\mid y_{<t},\mathbf{x})$ is the entry $y_t$ of $\mathbf{p}_t$.
+
+The three scores are $\mathbf{h}_t^\top\bar{\mathbf{h}}_s$ (dot), $\mathbf{h}_t^\top\mathbf{W}_a\bar{\mathbf{h}}_s$ (general) and $\mathbf{v}_a^\top\tanh(\mathbf{W}_a[\mathbf{h}_t;\bar{\mathbf{h}}_s])$ (concat, in Luong et al.'s notation). The Bahdanau form scores the **previous** state with the annotations $\mathbf{h}_j$ and feeds the context into the update:
+
+$$
+\begin{aligned}
+e_{ij}&=\mathbf{v}_a^\top\tanh(\mathbf{W}_a\mathbf{s}_{i-1}+\mathbf{U}_a\mathbf{h}_j),\\
+\alpha_{ij}&=\mathrm{softmax}_j(e_{ij}),\\
+\mathbf{c}_i&=\sum_j\alpha_{ij}\mathbf{h}_j,\\
+\mathbf{s}_i&=f(\mathbf{s}_{i-1},y_{i-1},\mathbf{c}_i).
+\end{aligned}
+$$
+
+**The gradient path.** The loss at output step $t$ reaches the encoder state $\bar{\mathbf{h}}_s$ through the weight $\alpha_{t,s}$ in one step. Without attention it had to cross up to $T_{\text{src}}$ encoder steps (P6.6). The gradient also reaches the scores, which is how the alignment is learned.
+
+**Parameters.** $\mathbf{W}_c$ and $\mathbf{b}_c$: $d_h\cdot2d_h+d_h=8{,}256$ for $d_h=64$. The dot score adds none, the general score $d_h^2$, the additive score (with $\mathbf{W}_q$, $\mathbf{W}_k$, a bias and $\mathbf{v}$) $2d_h^2+2d_h$.
+
+**Cost.** $T_{\text{src}}T_{\text{tgt}}$ weights per sentence, each from a dot product of length $d_h$: $O(T_{\text{src}}T_{\text{tgt}}d_h)$ time.
+
+</Tab>
+<Tab name="Code">
+
+PyTorch 2.9.1, `batch_first=True`. The attention step for all output steps of a batch, with a mask (`True` at real source positions):
+
+```python
+def attend(Hd, E, mask):
+    # Hd (N,T_tgt,H) decoder states, E (N,T_src,H)
+    scores = Hd @ E.transpose(1, 2)    # (N,T_tgt,T_src)
+    scores = scores.masked_fill(
+        ~mask[:, None, :], float("-inf"))
+    w = torch.softmax(scores, dim=-1)  # rows sum to 1
+    return w @ E, w   # context (N,T_tgt,H), weights
+```
+
+With a batch of 2 sources of 5 and 3 real positions (random states, only the shapes and the mask matter):
+
+```text
+(2, 4, 64) (2, 4, 5)
+tensor([1.])
+[0.0, 0.0]
+```
+
+The first line is the shapes of the context and the weights, the second the sums of all the rows (rounded to 4 places) and the third the weights of the second source at its 2 padded positions. In the model of the notebook, the combination and the output are
+
+```python
+ht = torch.tanh(self.comb(torch.cat([context, Hd], -1)))
+logits = self.out(ht)           # (N,T_tgt,22)
+```
+
+and greedy decoding runs the decoder one step at a time, with `Hd` of length 1 and the same `E`.
+
+</Tab>
+</Depth>
+
+<GoDeeper title="Other score functions, and a Bahdanau-style model, measured">
+
+The notebook trains other forms on the same task and recipe (one run each, seed 0). 
+
+- **General score:** $45{,}974$ parameters, 94 s of training, exact match $1.000$ at 5, 6, 7 and 8 phrases.
+- **Additive score:** $50{,}198$ parameters, 176 s, $1.000$ at 5 to 8 phrases.
+- **A Bahdanau-style model:** a bidirectional encoder (two states of 64 per word, joined into annotations of size 128), an additive score of the previous decoder state, the context fed into the decoder GRU together with the previous word, a linear output layer on the state and the context, and the first state from the backward state at the first word. $93{,}334$ parameters, 220 s, $1.000$ at every length from 1 to 8 phrases.
+
+On this task, every variant reached the ceiling, so it cannot rank them. The differences that the two papers report were measured on real translation, with BLEU, and a toy that a plain dot score solves is no evidence for or against them.
+
+Two more of Luong et al.'s ideas are not trained here. **Local attention** looks only at a window of $2D+1$ source positions around an aligned position $p_t$, either $p_t=t$ (monotonic) or predicted by $p_t=S\cdot\mathrm{sigmoid}(\mathbf{v}_p^\top\tanh(\mathbf{W}_p\mathbf{h}_t))$ with $S$ the source length, weights multiplied by a Gaussian around $p_t$ (with standard deviation $D/2$, $D=10$ in their experiments). **Input feeding** concatenates $\tilde{\mathbf{h}}_{t-1}$ with the next input, so the decoder sees its earlier looks; in their English-German table it added about $1.3$ BLEU on top of global attention (location scores) in one run.
+
+</GoDeeper>
+
+<GoDeeper title="Attention is not explanation, and is not not explanation">
+
+It is tempting to use the heatmap to say why a model decided. Jain and Wallace (2019, *Attention is not Explanation*) tested this on text classification, question answering and natural language inference with BiLSTM encoders. They found that learned attention weights were often uncorrelated with gradient-based measures of how much each input mattered, and that very different weight patterns could give nearly the same prediction, and they concluded that standard attention weights should not be treated as a faithful explanation. Wiegreffe and Pinter (2019, *Attention is not not Explanation*) replied that the answer depends on what one means by "explanation", and that the test has to include all parts of the model. They proposed four alternative tests (a uniform-weights baseline, a variance calibration from random seeds, a diagnostic with frozen weights, and an adversarial training protocol) and argued that, under some conditions, attention in recurrent models can be meaningfully interpreted. Neither study was on translation or on this toy task; what this lesson measured is narrower: a correct output in which some weights do not follow the rule.
+
+</GoDeeper>
+
+## Try it in Python
+
+This cell runs attention by hand on the three states of the example, plus two padded positions of zeros, with the mask and without it.
+
+<CodeRunner client:visible title="Attention on three source words, with a mask" code={`
+import numpy as np
+
+H = np.array([[0.5, 0.5],      # state after "red"
+              [1.5, 0.5],      # state after "cat"
+              [-0.5, 0.5],     # state after "<eos>"
+              [0.0, 0.0],      # padding
+              [0.0, 0.0]])     # padding
+s = np.array([1.0, 1.0])       # decoder state
+
+def attention(s, H, real):
+    scores = H @ s                               # dot score
+    scores = np.where(real, scores, -np.inf)     # mask: padding gets weight 0
+    e = np.exp(scores - scores.max())
+    w = e / e.sum()                              # softmax
+    return scores, w, w @ H                      # context = weighted sum
+
+real = np.array([True, True, True, False, False])
+scores, w, c = attention(s, H, real)
+print("weights", np.round(w, 3))
+print("sum", w.sum().round(6))
+print("context", np.round(c, 4))
+
+# without the mask the padding takes weight
+e = np.exp(H @ s)
+w2 = e / e.sum()
+print("no mask", np.round(w2, 3))
+print("on padding %.3f" % w2[3:].sum())
+print("context", np.round(w2 @ H, 4))
+`} />
+
+Running it prints the weights $0.245$, $0.665$, $0.09$ and two zeros, the sum $1.0$ and the context $(1.0752, 0.5)$. Without the mask the weights are $0.207$, $0.564$, $0.076$, $0.076$, $0.076$ ($0.153$ of the weight is on padding), and the context moves to $(0.9111,0.4237)$.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to read the heatmap as an explanation: "the output word was produced **because** the model looked at that source word". The weights say how the encoder states were averaged for this step. They do not say which source word caused the output. The decoder also has its own state, and each encoder state already mixes in the words before it. In the toy task above, the weights for `y` and `<eos>` do not follow the rule although the outputs are right, and Jain and Wallace (2019) found on other tasks that different weights can give the same prediction. A heatmap is a useful picture of what the model averaged, and a hypothesis about why, not a proof.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'At one output step, what do the attention weights do?',
+    options: ['They are the shares in which encoder states are mixed into the context, because they add up to 1', 'They pick one source word to copy, because the softmax gives a one-hot vector over all the positions', 'They replace the decoder state at that step, because the context is written in its place', 'They are the encoder states, because each source word has its own vector of weights to learn'],
+    answer: 0,
+    explain: 'The weights are positive numbers that add up to 1, and the context vector is the weighted average of the encoder states with them as shares. A softmax gives a one-hot vector only in the limit of a huge gap between scores, so most weights are strictly between 0 and 1. The context is combined with the decoder state, not written instead of it, and the encoder states are separate from the weights.',
+  },
+  {
+    q: 'A batch has a source with 3 real positions padded to 5. Why are the scores of the 2 padded positions set to minus infinity before the softmax?',
+    options: ['So that their weight is exactly 0 and the others add up to 1, because the exponential of minus infinity is 0', 'So that their weight is exactly 0 after the softmax, because a score of 0 already gives a weight of 0 to a position', 'So that real positions get larger scores, because minus infinity is added to every one of the scores that are kept', 'So that the context keeps its length, because the weights then need not add up to 1 over the positions'],
+    answer: 0,
+    explain: 'The exponential of minus infinity is 0, so the padding takes no weight and the real positions share all of it. A score of 0 is not a weight of 0: its exponential is 1, the same as a real position with score 0, which is how weight leaked onto padding in the example ($0.153$). Nothing is added to the real scores, and the weights still add up to 1.',
+  },
+  {
+    q: 'Which decoder state is compared with the source states in the Bahdanau et al. (2014) model and in the Luong et al. (2015) model, and where does the context go?',
+    options: ['Bahdanau: the previous state, context into the state update. Luong: the current state, context into the output layer', 'Bahdanau: the current state, context into the output layer only. Luong: the previous state, context into the state update', 'Both: the encoder\u2019s last state, with the context going into the output layer and into nothing else in the decoder', 'Both: the previous state, with the context going back into the encoder at the next step'],
+    answer: 0,
+    explain: 'Bahdanau et al. score the previous decoder state and use the context to compute the new state. Luong et al. score the current state and combine the context with it into the attentional vector, which goes to the output layer. The encoder’s last state is the decoder’s starting state, not what is scored, and the context does not feed the encoder.',
+  },
+  {
+    q: 'On the toy task, three seeds each of the plain model, a control with the same number of parameters and no attention, and the attention model were trained. The control was clearly better than the plain model, and the attention model far better than both. What do the numbers support?',
+    options: ['The extra layer explains part of the gain and the look back the larger part at 7 and 8 phrases, because the control stayed below attention', 'The extra parameters explain all of the gain, because the attention model has more of them and the data and the recipe are the same for all three', 'The look back explains none of the gain, because the control with the same number of parameters also improved a lot on the plain model', 'The gain shows that attention solves any length, because every length from 5 to 8 phrases was exactly right'],
+    answer: 0,
+    explain: 'The control has the same number of parameters as the attention model and no look back, and it reached far less than the attention model at 7 and 8 phrases, so the look back is the larger source there. Its own improvement over the plain model shows that the extra layer helps, and at 6 phrases it accounts for more than half of the gain. The extra parameters cannot be the whole story because of the control, and the lengths tested were the trained ones: at 9 phrases and more the attention model failed too.',
+  },
+  {
+    q: 'In a heatmap of the toy model, the largest weight of the output word `y` is on a different `and` than the rule of the task gives, yet the whole output is right. What does this show?',
+    options: ['Weights are not a full explanation, because the decoder can also use its own state and encoder states that mix in earlier words', 'The model made an error at that step, because an output word has to come from the source word that the rule of the task gives it', 'The softmax is not working, because the weights of a row have to sit on the source word of the rule in order to add up to 1', 'The padding was not masked, because weight on a different `and` can only come from padded positions'],
+    answer: 0,
+    explain: 'To write `y` the decoder does not need a particular source word: its own state and the summaries in the encoder states are enough, so the weight can sit on another `and`. The output is right, so the model made no error. The weights of a row need not follow a rule, they only have to add up to 1. Padding is a different position and takes no weight when it is masked.',
+  }
+]} />
+
+## Exercises
+
+1. The scores of three source positions are $0$, $\ln2$ and $\ln5$. What are the weights? <Answer>The exponentials are $1$, $2$ and $5$, with sum $8$, so the weights are $1/8=0.125$, $2/8=0.25$ and $5/8=0.625$.</Answer>
+2. A batch has $N=4$ sources padded to $T_{\text{src}}=7$ positions and targets of $T_{\text{tgt}}=9$ steps, with $d_h=64$. What are the shapes of the scores, the weights and the contexts, and how many weights are there? <Answer>Scores and weights $(4,9,7)$, contexts $(4,9,64)$. There are $4\cdot9\cdot7=252$ weights, of which only those on real positions are used.</Answer>
+3. How many parameters does the layer $\mathbf{W}_c$ and $\mathbf{b}_c$ add to the 64-unit model of P6.11, how many does the model then have, and how many more would a general score add? <Answer>$\mathbf{W}_c$ is $64\times128=8{,}192$ and $\mathbf{b}_c$ has $64$: $8{,}256$ in all, so $33{,}622+8{,}256=41{,}878$. A general score adds the $64\times64=4{,}096$ numbers of $\mathbf{W}_a$.</Answer>
+4. The scores of four positions are $2$, $1$, $0$, $0$, and the last two positions are padding. Give the weights with the mask and without it. <Answer>With the mask: $e^2=7.389$ and $e^1=2.718$, sum $10.107$, so $0.731$, $0.269$, $0$, $0$. Without it the sum is $7.389+2.718+1+1=12.107$ and the weights are $0.610$, $0.224$, $0.083$, $0.083$: $0.165$ of the weight is on padding.</Answer>
+
+**Next:** P7.1 asks why to replace recurrent networks by attention alone. P7.2 and P7.3 build self-attention step by step, the same three steps between the tokens of one sequence, P7.4 explains the scaling by $\sqrt{d_k}$, P7.9 returns to the encoder-decoder with cross-attention, and P7.12 looks at the cost.
