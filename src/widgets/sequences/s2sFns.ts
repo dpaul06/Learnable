@@ -205,7 +205,7 @@ export function randomSource(m: S2sModel, k: number, rng: () => number): string[
 export const RECORDED: Record<number, [number, number]> = {
   1: [1.0, 1.0],
   2: [1.0, 1.0],
-  3: [0.998, 1.0],
+  3: [0.998, 0.9995],
   4: [0.978, 0.997],
   5: [0.938, 0.99],
   6: [0.696, 0.955],

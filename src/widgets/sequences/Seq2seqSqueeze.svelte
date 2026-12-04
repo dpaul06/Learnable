@@ -110,7 +110,10 @@
   const kNow = $derived((nWords + 1) / 3);
   const rec = $derived(RECORDED[kNow]);
   const bits = $derived(Math.round(kNow * Math.log2(80)));
-  const pc = (x: number) => (100 * x).toFixed(1) + '%';
+  const pc = (x: number) => {
+    const a = (100 * x).toFixed(1);
+    return (a === '100.0' && x < 1 ? (100 * x).toFixed(2) : a) + '%';
+  };
 
   const cellStyle = (v: number) => {
     const a = Math.round(Math.min(1, Math.abs(v)) * 90);
@@ -173,7 +176,7 @@
   {#if msg}<p class="err" role="alert" data-testid="sq-msg">{msg}</p>{/if}
 
   {#if run}
-    <div class="widget-row" role="group" aria-label="Step through the translation">
+    <div class="widget-row steprow" role="group" aria-label="Step through the translation">
       <button type="button" class="btn btn-small" data-testid="sq-reset" onclick={reset} disabled={st === 0}>Start</button>
       <button type="button" class="btn btn-small" data-testid="sq-back" onclick={back} disabled={st === 0}>Back</button>
       <button type="button" class="btn btn-small btn-primary" data-testid="sq-next" onclick={next} disabled={st >= total}>Next</button>
@@ -226,6 +229,8 @@
   .sq .btn:focus-visible, .sq input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .src { display: flex; align-items: center; gap: 0.4rem; font-size: 0.85rem; font-weight: 600; flex: 1 1 100%; min-width: 0; }
   .src input { flex: 1; min-width: 0; min-height: 36px; padding: 0 0.4rem; font: inherit; font-size: 0.9rem; font-family: var(--font-mono); border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); }
+  .steprow { flex-wrap: nowrap; gap: 0.3rem; }
+  .steprow .btn { padding-left: 0.55rem; padding-right: 0.55rem; min-width: 0; }
   .sub { margin: 0.8rem 0 0.3rem; font-size: 0.95rem; }
   .read, .note { margin: 0.45rem 0; font-size: 0.88rem; overflow-wrap: anywhere; }
   .note { color: var(--text-muted); }

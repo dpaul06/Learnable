@@ -65,6 +65,7 @@ test('P6.11: the reference rule and the numbers quoted in the lesson', () => {
   expect(RECORDED[5][0]).toBe(0.938);
   expect(RECORDED[7][0]).toBe(0.192);
   expect(RECORDED[8][1]).toBe(0.787);
+  expect(RECORDED[3][1]).toBe(0.9995); // 3998 of 4000 words
   // 22 words in each vocabulary, 33,622 parameters
   expect(model.src.length).toBe(22);
   expect(model.tgt.length).toBe(22);
