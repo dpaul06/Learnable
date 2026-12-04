@@ -69,7 +69,7 @@
       <button type="button" class="btn btn-small" aria-pressed={scaled} data-testid="sat-on" onclick={() => { scaled = true; }}>Divide by √d<sub>k</sub></button>
       <button type="button" class="btn btn-small" data-testid="sat-new" onclick={newDraw}>New random draw</button>
     </div>
-    <p class="sat-hint">Draw {seed}: one query and {T_KEYS} keys whose entries are random numbers with mean 0 and variance 1. Moving the slider only makes the same vectors longer.</p>
+    <p class="sat-hint">Draw {seed}: one query and {T_KEYS} keys whose entries are random numbers with mean 0 and variance 1. Moving the slider only adds more entries to the same vectors.</p>
   </div>
 
   <ul class="sat-rows" aria-label="Scores and weights of the six keys">
