@@ -1,0 +1,417 @@
+---
+id: P7.3
+title: Queries, keys and values step by step
+description: The attention layer as it is really built. Three learned matrices turn every token vector into a query, a key and a value; scores, softmax weights and a weighted sum follow, with real numbers small enough to follow by hand and every matrix shape named. A widget steps through the whole computation with every matrix visible and lets you edit the learned numbers. It shows how this fixes the three weak spots of the simplest form in P7.2, counts the parameters and the multiply-adds of one attention layer, and gives the same computation in NumPy and PyTorch.
+minutes: 40
+difficulty: 2
+prerequisites: [P7.2, P1.B15]
+whyItMatters:
+  summary: "This is the computation inside every attention layer of a transformer: three learned matrices turn each token vector into a query, a key and a value, and the layer mixes the values with weights that come from queries and keys."
+  uses:
+    - text: "Several of these computations run side by side, each with its own three matrices, and their outputs are joined; that is multi-head attention."
+      lesson: P7.5
+    - text: "In cross-attention the queries come from one sequence and the keys and values from another, which is how a decoder reads an encoder."
+      lesson: P7.9
+    - text: "When a language model writes text, the keys and values of the words already seen are stored and reused instead of being computed again."
+      lesson: P10.C2
+objectives:
+  - "Compute by hand, for three tokens with two numbers each, the queries, keys and values, the score matrix, the softmax weights and the output, and give the shape of every matrix"
+  - "Say which numbers of an attention layer are learned (the three matrices) and which are computed again for every input (queries, keys, values, scores, weights, outputs)"
+  - "Explain with numbers how separate queries, keys and values fix the three weak spots of P7.2: a token can look past itself, the score of a pair differs by direction, and one vector no longer has to look, be matched and give"
+  - "Count the parameters of the three matrices and the multiply-adds of each step for given $T$, $d_{\\text{model}}$ and $d_k$"
+summary:
+  - "A token vector $\\mathbf{x}$ (a row of $\\mathbf{X}$, shape $(T,d_{\\text{model}})$) is turned into three vectors by three **learned** matrices: query $\\mathbf{q}=\\mathbf{x}\\mathbf{W}_Q$, key $\\mathbf{k}=\\mathbf{x}\\mathbf{W}_K$, value $\\mathbf{v}=\\mathbf{x}\\mathbf{W}_V$. The matrices have shape $(d_{\\text{model}},d_k)$, $(d_{\\text{model}},d_k)$ and $(d_{\\text{model}},d_v)$."
+  - "Scores are $\\mathbf{U}=\\mathbf{Q}\\mathbf{K}^\\top/\\sqrt{d_k}$, shape $(T,T)$: row $i$ is the query of token $i$ against the key of every token. A softmax of each row gives the weights $\\mathbf{A}$, and the output is $\\mathbf{Z}=\\mathbf{A}\\mathbf{V}$, shape $(T,d_v)$: a weighted average of the values."
+  - "Only the three matrices are learned (by backpropagation, like any weights). Queries, keys, values, scores, weights and outputs are computed again for every input."
+  - "Because the query and the key are made by different matrices, the score of a pair differs by direction and a token need not match itself best; the value is a third vector, so what is handed over need not be what was matched on."
+  - "Three projections cost $3Td_{\\text{model}}d_k$ multiply-adds and $3d_{\\text{model}}d_k$ parameters (no biases); the scores and the weighted sum cost $T^2d_k$ and $T^2d_v$. The division by $\\sqrt{d_k}$ is part of the formula and P7.4 explains it."
+reviewed: 2026-12-04
+---
+import QkvStepThrough from '../../../../widgets/transformers/QkvStepThrough.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+In a library you do not read every book. You walk up with a **question**, the librarian compares it with the **label on the spine** of every book, and what you take home is the **content** of the books that matched. Three different things: what you ask, what a book is matched on, and what it gives. P7.2 let every token read every other token with one vector doing all three jobs, and it named three weak spots. This lesson gives each token a separate vector for each job, and then follows every number through one attention layer, with every matrix shape.
+
+<KeyIdea>
+Three **learned matrices** turn each token vector into a **query** (what it looks for), a **key** (what it is matched on) and a **value** (what it hands over). The score of a pair is the dot product of one token's query with the other's key. A softmax turns each token's scores into weights, and its new vector is the weighted average of the **values**.
+</KeyIdea>
+
+## The same three steps, with three vectors per token
+
+P7.2 scored with the raw vectors: $u_{ij}=\mathbf{x}_i\cdot\mathbf{x}_j$, then $\alpha_{ij}=\mathrm{softmax}_j(u_{ij})$, then $\mathbf{z}_i=\sum_j\alpha_{ij}\mathbf{x}_j$. The steps stay. What changes is what goes into each one. Every token vector $\mathbf{x}_i$ (a row of $\mathbf{X}$, shape $(T,d_{\text{model}})$, as in P7.2) is first turned into three vectors:
+
+$$
+\begin{aligned}
+\mathbf{q}_i&=\mathbf{x}_i\mathbf{W}_Q,\\
+\mathbf{k}_i&=\mathbf{x}_i\mathbf{W}_K,\\
+\mathbf{v}_i&=\mathbf{x}_i\mathbf{W}_V .
+\end{aligned}
+$$
+
+Then the score uses the query of the token that asks and the key of the token that is read, and the average uses the values:
+
+1. **scores** $u_{ij}=\mathbf{q}_i\cdot\mathbf{k}_j\,/\sqrt{d_k}$;
+2. **weights** $\alpha_{ij}=\mathrm{softmax}_j(u_{ij})$;
+3. **new vector** $\mathbf{z}_i=\sum_j\alpha_{ij}\mathbf{v}_j$.
+
+The division by $\sqrt{d_k}$ is part of the formula of the original transformer paper (Vaswani et al., 2017, equation 1). Why it is there, and what goes wrong without it, is P7.4. Here it is simply a step: divide every score by the square root of the length of the query vectors. For $d_k=2$ that is $\sqrt2\approx1.414$.
+
+**The library, and where it breaks.** The query is the question, the key is the label on the spine, the value is the book. Every book gets a weight from how well its label fits the question, and you leave with a blend of the books. Where the picture breaks: a real library lookup returns one book, or none. This is a **soft** lookup: every item is returned, in proportion to its weight, and no item gets weight exactly zero. Also, queries and keys are not words but vectors that training shapes, so “how well a label fits” is a dot product that the learned matrices decide, not a human judgement.
+
+**The same idea in P6.12.** There the decoder state asked and the encoder states were both matched and averaged: one vector played the key and the value, as in P7.2. Here the question comes from the same sequence, and the matched-on vector and the handed-over vector are separate.
+
+## The shapes
+
+Three matrices, all learned. In one head, with $d_k$ numbers per query and key and $d_v$ per value:
+
+| Matrix | Shape | What it is |
+|---|---|---|
+| $\mathbf{X}$ | $(T,d_{\text{model}})$ | the tokens, one row each |
+| $\mathbf{W}_Q$, $\mathbf{W}_K$ | $(d_{\text{model}},d_k)$ | learned |
+| $\mathbf{W}_V$ | $(d_{\text{model}},d_v)$ | learned |
+| $\mathbf{Q}=\mathbf{X}\mathbf{W}_Q$, $\mathbf{K}=\mathbf{X}\mathbf{W}_K$ | $(T,d_k)$ | one row per token |
+| $\mathbf{V}=\mathbf{X}\mathbf{W}_V$ | $(T,d_v)$ | one row per token |
+| $\mathbf{Q}\mathbf{K}^\top$ and $\mathbf{U}=\mathbf{Q}\mathbf{K}^\top/\sqrt{d_k}$ | $(T,T)$ | row $i$ = query of token $i$, column $j$ = key of token $j$ |
+| $\mathbf{A}=\mathrm{softmax}_{\text{row}}(\mathbf{U})$ | $(T,T)$ | each row adds up to 1 |
+| $\mathbf{Z}=\mathbf{A}\mathbf{V}$ | $(T,d_v)$ | one new vector per token |
+
+$\mathbf{Q}$ and $\mathbf{K}$ must have the same number of columns $d_k$, because they are multiplied as $(T,d_k)(d_k,T)\to(T,T)$. $\mathbf{V}$ may have a different $d_v$. Models use $d_k=d_v$ (the original paper has both equal to 64 with $d_{\text{model}}=512$ and 8 heads), and with several heads the output is put back to $d_{\text{model}}$ numbers, which is P7.5. The two notations of P1.B15 and this lesson agree: P1.B15 writes a dense layer as $\mathbf{W}\mathbf{x}$ with the weight of shape (outputs, inputs), and papers on attention write $\mathbf{X}\mathbf{W}$ with the transposed shape. The shapes above are the second kind, and rows are tokens throughout, as in P7.2 and P5.15.
+
+## By hand: “the river bank”
+
+Take the three vectors of P7.2 (water, money), one row each, in the order *the*, *river*, *bank*:
+
+$$
+\mathbf{X}=\begin{pmatrix}0.5&0.5\\2&0\\1&1\end{pmatrix}
+$$
+
+Here $T=3$ and $d_{\text{model}}=d_k=d_v=2$. **All three sizes are 2 by accident**, to keep the matrices small. The shape labels in the widget and in the table say which 2 is which. The three matrices are made up for this lesson. A trained model learns them, and nothing here is trained:
+
+$$
+\begin{aligned}
+\mathbf{W}_Q&=\begin{pmatrix}1&0\\0&2\end{pmatrix},\\
+\mathbf{W}_K&=\begin{pmatrix}0&2\\1&1\end{pmatrix},\\
+\mathbf{W}_V&=\begin{pmatrix}1&0\\0&1\end{pmatrix}.
+\end{aligned}
+$$
+
+**Step 1, project** (shapes $(3,2)(2,2)\to(3,2)$). Row by row: the query of *bank* is $(1,1)\mathbf{W}_Q$, whose first number is $1\cdot1+1\cdot0=1$ and whose second is $1\cdot0+1\cdot2=2$, so $(1,2)$. All rows:
+
+$$
+\begin{aligned}
+\mathbf{Q}&=\begin{pmatrix}0.5&1\\2&0\\1&2\end{pmatrix},\\
+\mathbf{K}&=\begin{pmatrix}0.5&1.5\\0&4\\1&3\end{pmatrix},\\
+\mathbf{V}&=\begin{pmatrix}0.5&0.5\\2&0\\1&1\end{pmatrix}.
+\end{aligned}
+$$
+
+Look at *bank*: query $(1,2)$, key $(1,3)$, value $(1,1)$. **Three different vectors for one token.** (This $\mathbf{W}_V$ is the identity, so the values equal the input; a trained $\mathbf{W}_V$ need not be, and you can change it in the widget below.)
+
+**Step 2, scores** (shapes $(3,2)(2,3)\to(3,3)$). Entry $(i,j)$ is $\mathbf{q}_i\cdot\mathbf{k}_j$. For *bank* ($i=3$): with the key of *the* $(1,2)\cdot(0.5,1.5)=3.5$, with *river* $(1,2)\cdot(0,4)=8$, with *bank* $(1,2)\cdot(1,3)=7$. The whole matrix, and the same divided by $\sqrt2$ (two decimals):
+
+$$
+\begin{aligned}
+\mathbf{Q}\mathbf{K}^\top&=\begin{pmatrix}1.75&4&3.5\\1&0&2\\3.5&8&7\end{pmatrix}\\
+\mathbf{U}&\approx\begin{pmatrix}1.24&2.83&2.47\\0.71&0&1.41\\2.47&5.66&4.95\end{pmatrix}
+\end{aligned}
+$$
+
+**Step 3, softmax of each row.** For *bank*: $e^{2.475}=11.88$, $e^{5.657}=286.25$, $e^{4.950}=141.14$, which add up to $439.27$. Dividing gives the weights $0.027$, $0.652$, $0.321$. All rows:
+
+$$
+\mathbf{A}\approx\begin{pmatrix}0.107&0.525&0.368\\0.284&0.140&0.576\\0.027&0.652&0.321\end{pmatrix}
+$$
+
+**Step 4, weighted sum of the values** (shapes $(3,3)(3,2)\to(3,2)$). The new vector of *bank* is
+
+$$
+\begin{aligned}
+&0.027\,(0.5,0.5)+0.652\,(2,0)\\
+&\quad+0.321\,(1,1)\approx(1.638,\ 0.335).
+\end{aligned}
+$$
+
+All rows: $\mathbf{Z}\approx\begin{pmatrix}1.471&0.422\\0.998&0.718\\1.638&0.335\end{pmatrix}$, shape $(3,2)$. The output has the shape of the input, so layers can be stacked. In P7.2 the new vector of *bank* was $(1.345,\,0.5)$; now it is $(1.638,\,0.335)$, further towards *river* (more water, less money), because *bank* now puts $0.652$ of its weight on *river* instead of $0.422$. The matrices decide how much of the pull each word gets.
+
+## Do it yourself
+
+The widget runs the same computation. Pick a phrase and a **query token**, step from Inputs to Mix, and in the scores step choose a key to see one dot product written out. Below the steps, the twelve numbers of the three matrices are buttons: tap one, then change it by 0.5, and every matrix recomputes. Edited numbers get a dashed border, and Reset W restores the lesson’s numbers.
+
+<Figure caption="One attention layer on three tokens with two numbers each (the vectors of P7.2). The three matrices W are made up; every other matrix is computed on the page. Choose a phrase and a query token; the row of that token is highlighted in every matrix. Step 1 shows the inputs, step 2 the projections (with the arithmetic for the chosen token), step 3 the scores before and after the division by the square root of the length of a query (choose a key to see one dot product and the score of the same pair the other way round), step 4 the softmax weights (with the weights that the raw vectors of P7.2 would give), step 5 the weighted sum of the values. Tap a number of W, then use − and + (or the + and − keys) to change it by 0.5; edited numbers have a dashed border.">
+<QkvStepThrough client:visible />
+</Figure>
+
+Things to try. (1) In “the river bank”, choose **river** as the query token and go to Softmax: its weight on itself is $0.140$, and the line below gives about $0.84$ for the raw vectors of P7.2. (2) In Scores, choose **river** as the query and **bank** as the key, then the other way round: $2$ against $8$. (3) Set the money number of $\mathbf{W}_V$ (row 2, column 2) to 0 and look at Mix: only the values change, so $\mathbf{A}$ stays the same and every output has money number 0. (4) Switch to “the bank loan” without changing any matrix: the same *bank* vector gets a new vector that leans the other way.
+
+**Where the picture is simplified.** The numbers of $\mathbf{W}$ are invented, so the weights are what these matrices give and not what any trained model does. In a trained model the columns of the three matrices have no meaning one can name, such as “water”. Real layers have many more numbers per token and several heads, and a mask can hide some tokens (P7.8).
+
+## How this fixes the three weak spots of P7.2
+
+P7.2 listed three reasons why scoring with raw vectors is not enough. Here is what each looks like in the numbers above.
+
+1. **A token need not match itself.** Raw vectors: *river* put $0.844$ of its weight on itself, because its squared length is large. Now the score of *river* with itself is $\mathbf{q}\cdot\mathbf{k}=(2,0)\cdot(0,4)=0$, and its weight on itself is $0.140$; it puts $0.576$ on *bank*. The score is no longer a vector against itself but a query against a key, and those are different vectors, so the self-match has no special size. (In a trained model a token can still choose to attend to itself. It is no longer forced.)
+2. **The score is not the same in both directions.** The score of *river* asking about *bank* is $(2,0)\cdot(1,3)=2$. The score of *bank* asking about *river* is $(1,2)\cdot(0,4)=8$. The raw score was $2$ both ways. In matrix terms, $\mathbf{Q}\mathbf{K}^\top$ is not symmetric, because $\mathbf{Q}$ and $\mathbf{K}$ are different matrices.
+3. **One vector, three jobs.** *bank* looks with $(1,2)$, is matched with $(1,3)$ and hands over $(1,1)$. The key of *river* is $(0,4)$ and its value is $(2,0)$: matched on one thing and handing over another. The matrices let training choose each job separately.
+
+None of this says that trained queries and keys do something readable. It says that the form can express an asymmetric match, which the raw form could not.
+
+## Learned, not chosen
+
+The numbers in $\mathbf{W}_Q$, $\mathbf{W}_K$ and $\mathbf{W}_V$ are **parameters**. A model starts with random ones, and training changes them to reduce the loss, by backpropagation (P4.8): the gradient reaches them through the weighted sum, the softmax and the scores. Nothing else in the layer is learned. $\mathbf{Q}$, $\mathbf{K}$, $\mathbf{V}$, the scores, $\mathbf{A}$ and $\mathbf{Z}$ are **recomputed from the input** every time, and $\mathbf{A}$ changes with every sentence.
+
+**Parameters.** The three matrices have $d_{\text{model}}d_k+d_{\text{model}}d_k+d_{\text{model}}d_v$ numbers, which is $3\,d_{\text{model}}d_k$ for $d_v=d_k$. The toy has $12$. One head with $d_{\text{model}}=512$ and $d_k=64$ has $3\cdot512\cdot64=98{,}304$. Eight such heads give $786{,}432=3\cdot512^2$, and the output matrix $\mathbf{W}_O$ of shape $(512,512)$ with $262{,}144$ numbers brings the total to $4\cdot512^2$: the four $d\times d$ matrices that P7.1 counted. The formulas of the original paper have no bias terms. Libraries often add them (PyTorch’s `nn.Linear` has `bias=True` by default), which adds $d_k$ or $d_v$ numbers per projection.
+
+**Multiply-adds.** One multiply-add is one multiplication plus one addition (as in P7.1).
+
+| Step | Multiply-adds | Toy ($T=3$, all 2) |
+|---|---|---|
+| $\mathbf{Q},\mathbf{K},\mathbf{V}$ (three projections) | $3\,T\,d_{\text{model}}\,d_k$ | $36$ |
+| $\mathbf{Q}\mathbf{K}^\top$ | $T^2d_k$ | $18$ |
+| softmax | $T^2$ exponentials | $9$ |
+| $\mathbf{A}\mathbf{V}$ | $T^2d_v$ | $18$ |
+
+For $T=100$ and one head with $d_k$, $d_v$ and $d_{\text{model}}$ all equal to $256$:
+
+- the three projections cost $19{,}660{,}800$;
+- the two $T^2$ products together cost $5{,}120{,}000$.
+
+These are the numbers of P7.1. With $\mathbf{W}_O$ ($6{,}553{,}600$ more) the layer has $31{,}334{,}400$ in all, about $31.3$ million. The projections grow with $T$, the pair steps with $T^2$, and the $(T,T)$ matrix $\mathbf{A}$ is what P7.12 is about.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+**A search engine in miniature.** Each token writes a **question** (query), puts a **label** on itself (key), and keeps a **document** ready (value). Every question is compared with every label. A strong match lets a lot of that token’s document into the answer, a weak one a little. The answer is a blend of the documents. All tokens do this at the same time.
+
+**Where it breaks.** A search engine returns a ranked list and you read the top. Here every document is mixed in, and what a document “says” is a vector of numbers that training made. Queries and keys are only as good as the training that shaped them.
+
+</Tab>
+<Tab name="Math">
+
+**One row.** $\mathbf{q}_i=\mathbf{x}_i\mathbf{W}_Q$, $\mathbf{k}_j=\mathbf{x}_j\mathbf{W}_K$, $\mathbf{v}_j=\mathbf{x}_j\mathbf{W}_V$, $u_{ij}=\mathbf{q}_i\cdot\mathbf{k}_j/\sqrt{d_k}$, $\alpha_{ij}=e^{u_{ij}}/\sum_me^{u_{im}}$, $\mathbf{z}_i=\sum_j\alpha_{ij}\mathbf{v}_j$.
+
+**All rows at once.**
+
+$$
+\mathbf{Z}=\mathrm{softmax}_{\text{row}}\!\left(\frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{d_k}}\right)\mathbf{V},
+$$
+
+with $\mathbf{Q}=\mathbf{X}\mathbf{W}_Q$, $\mathbf{K}=\mathbf{X}\mathbf{W}_K$ and $\mathbf{V}=\mathbf{X}\mathbf{W}_V$. This is equation 1 of Vaswani et al. (2017). P1.B15 and P5.15 write the same formula.
+
+**Batches.** For $N$ sequences, $\mathbf{X}$ has shape $(N,T,d_{\text{model}})$. A linear layer acts on the last axis (P4.5), so $\mathbf{Q}$, $\mathbf{K}$, $\mathbf{V}$ have shapes $(N,T,d_k)$, $(N,T,d_k)$, $(N,T,d_v)$. Scores $(N,T,T)$, output $(N,T,d_v)$. With $h$ heads there is an axis for the head too (P7.5).
+
+**Order.** Shuffling the rows of $\mathbf{X}$ shuffles the rows of $\mathbf{Z}$ the same way, as in P7.2: the three projections act on each row separately, and the argument of P7.2 goes through with $\mathbf{Q}\mathbf{K}^\top$ in place of $\mathbf{X}\mathbf{X}^\top$. Position still has to be added (P7.6).
+
+</Tab>
+<Tab name="Code">
+
+The same layer in PyTorch 2.9.1, run on the machine used for this lesson. Tokens are rows, shape $(T,d)$. A PyTorch `nn.Linear(2, 2, bias=False)` stores its weight as (out, in) and computes `x @ weight.T`, so the weight is $\mathbf{W}^\top$ of this lesson (the convention note of P1.B15). PyTorch also has one built-in function for the whole attention step, called in the last lines of the code: it does the scores, the division by $\sqrt{d_k}$, the softmax and the product with $\mathbf{V}$.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+# X has shape (T, d_model) = (3, 2)
+X = torch.tensor([[0.5, 0.5],   # the
+                  [2.0, 0.0],   # river
+                  [1.0, 1.0]])  # bank
+W_Q = torch.tensor([[1., 0.], [0., 2.]])
+W_K = torch.tensor([[0., 2.], [1., 1.]])
+W_V = torch.eye(2)
+
+q_proj = nn.Linear(2, 2, bias=False)
+k_proj = nn.Linear(2, 2, bias=False)
+v_proj = nn.Linear(2, 2, bias=False)
+with torch.no_grad():
+    q_proj.weight.copy_(W_Q.T)
+    k_proj.weight.copy_(W_K.T)
+    v_proj.weight.copy_(W_V.T)
+
+with torch.no_grad():
+    Q = q_proj(X)               # (T, d_k)
+    K = k_proj(X)               # (T, d_k)
+    V = v_proj(X)               # (T, d_v)
+    d_k = Q.shape[-1]
+    U = Q @ K.T / d_k ** 0.5    # (T, T)
+    A = torch.softmax(U, dim=-1)
+    Z = A @ V                   # (T, d_v)
+    print(A)
+    print(Z)
+    Z2 = F.scaled_dot_product_attention(
+        Q, K, V)
+    print(torch.allclose(Z, Z2))
+```
+
+```text
+tensor([[0.1069, 0.5247, 0.3684],
+        [0.2840, 0.1400, 0.5760],
+        [0.0270, 0.6516, 0.3213]])
+tensor([[1.4712, 0.4219],
+        [0.9980, 0.7180],
+        [1.6381, 0.3348]])
+True
+```
+
+For a batch `Xb` of shape $(N,T,d)$ the same three layers act on the last axis, and the built-in function returns shape $(N,T,d_v)$. Running it on the phrase and its reverse confirmed the order property: the second output is the first with its rows reversed. The three layers together hold $12$ numbers.
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The first cell runs the whole computation of this lesson in NumPy and prints every shape. The second checks that the rows of $\mathbf{Z}$ are weighted averages of the rows of $\mathbf{V}$, then reproduces the “the cat sat” example of P1.B15.
+
+<CodeRunner client:visible title="Q, K, V, scores, weights and output of “the river bank”" code={`
+import numpy as np
+np.set_printoptions(precision=3, suppress=True)
+
+X = np.array([[0.5, 0.5],    # the
+              [2.0, 0.0],    # river
+              [1.0, 1.0]])   # bank
+W_Q = np.array([[1., 0.], [0., 2.]])
+W_K = np.array([[0., 2.], [1., 1.]])
+W_V = np.array([[1., 0.], [0., 1.]])
+
+Q, K, V = X @ W_Q, X @ W_K, X @ W_V
+d_k = Q.shape[1]
+S = Q @ K.T          # QK^T
+U = S / np.sqrt(d_k)
+E = np.exp(U - U.max(axis=1, keepdims=True))
+A = E / E.sum(axis=1, keepdims=True)
+Z = A @ V
+
+for name, M in [("X", X), ("Q", Q), ("K", K), ("V", V),
+                ("QK^T", S), ("A", A), ("Z", Z)]:
+    print(name, M.shape)
+print("QK^T:"); print(S)
+print("A:"); print(A)
+print("row sums:", A.sum(axis=1))
+print("Z:"); print(Z)
+`} />
+
+The shapes are $(3,2)$ for $\mathbf{X}$, $\mathbf{Q}$, $\mathbf{K}$, $\mathbf{V}$ and $\mathbf{Z}$ and $(3,3)$ for the scores and $\mathbf{A}$. The last row of $\mathbf{A}$ is $0.027$, $0.652$, $0.321$ and the last row of $\mathbf{Z}$ is $(1.638,\,0.335)$, as computed by hand.
+
+<CodeRunner client:visible title="Rows of Z are weighted averages; the cat sat of P1.B15" code={`
+import numpy as np
+np.set_printoptions(precision=3, suppress=True)
+
+def attention(X, W_Q, W_K, W_V):
+    Q, K, V = X @ W_Q, X @ W_K, X @ W_V
+    U = Q @ K.T / np.sqrt(Q.shape[1])
+    A = np.exp(U - U.max(axis=1, keepdims=True))
+    A = A / A.sum(axis=1, keepdims=True)
+    return Q, K, V, U, A, A @ V
+
+X = np.array([[0.5, 0.5], [2, 0], [1, 1]])
+W_Q = np.array([[1., 0.], [0., 2.]])
+W_K = np.array([[0., 2.], [1., 1.]])
+W_V = np.eye(2)
+Q, K, V, U, A, Z = attention(X, W_Q, W_K, W_V)
+
+# row 2 (bank) of Z, built by hand from V and A
+by_hand = sum(A[2, j] * V[j] for j in range(3))
+print("Z[2]:    ", Z[2])
+print("by hand:", by_hand)
+print("weights positive:", bool((A > 0).all()))
+print("inside the range of V:",
+      bool((Z >= V.min(axis=0)).all() and (Z <= V.max(axis=0)).all()))
+
+# the same matrices on "the bank loan"
+Xl = np.array([[0.5, 0.5], [1, 1], [0, 2]])
+print("bank, loan phrase:", attention(Xl, W_Q, W_K, W_V)[5][1])
+print("bank, river phrase:", Z[2])
+
+# shuffle: rows of Z follow the rows of X
+order = [2, 0, 1]
+Zp = attention(X[order], W_Q, W_K, W_V)[5]
+print("equivariant:", np.allclose(Zp, Z[order]))
+
+# P1.B15: "the cat sat"
+Xc = np.array([[1., 0.], [1., 1.], [0., 1.]])
+Qc, Kc, Vc, Uc, Ac, Zc = attention(
+    Xc,
+    np.array([[1., 0.], [1., 1.]]),
+    np.array([[1., 1.], [0., 1.]]),
+    np.array([[1., 0.], [0., 2.]]))
+print("scores:"); print(Qc @ Kc.T)
+print("Z:"); print(Zc)
+`} />
+
+It prints the row of **bank** from $\mathbf{Z}$ and the same row built by hand from $\mathbf{A}$ and $\mathbf{V}$ (equal), then `True` for positive weights and for the range, then the *bank* vector from “the bank loan”, $(0.661,\,1.286)$, which leans towards money while the river phrase gave $(1.638,\,0.335)$, then `equivariant: True`, and finally the scores $[[1,1,0],[3,4,1],[2,3,1]]$ and the output rows $(0.80,1.20)$, $(0.93,1.39)$, $(0.86,1.43)$ of P1.B15 (to two decimals). “Inside the range” means every number of $\mathbf{Z}$ lies between the smallest and the largest number of the same column of $\mathbf{V}$.
+
+<GoDeeper title="Only one product of the two matrices matters for the scores">
+
+The score of a pair is
+
+$$
+\begin{aligned}
+\mathbf{q}_i\cdot\mathbf{k}_j&=\mathbf{x}_i\mathbf{W}_Q(\mathbf{x}_j\mathbf{W}_K)^\top\\
+&=\mathbf{x}_i\,(\mathbf{W}_Q\mathbf{W}_K^\top)\,\mathbf{x}_j^\top .
+\end{aligned}
+$$
+
+So the scores depend on the two matrices only through one $(d_{\text{model}},d_{\text{model}})$ matrix $\mathbf{M}=\mathbf{W}_Q\mathbf{W}_K^\top$, and $\mathbf{Q}\mathbf{K}^\top=\mathbf{X}\mathbf{M}\mathbf{X}^\top$. In the example $\mathbf{M}=\begin{pmatrix}0&1\\4&2\end{pmatrix}$, and $\mathbf{M}\ne\mathbf{M}^\top$, which is why the scores are not symmetric: $\mathbf{X}\mathbf{M}\mathbf{X}^\top$ is symmetric exactly when $\mathbf{M}$ is. The raw form of P7.2 is $\mathbf{M}=\mathbf{I}$. This is the “general” bilinear score $\mathbf{s}^\top\mathbf{W}\mathbf{h}$ of P6.12, with its $\mathbf{W}$ restricted to the product of two thin matrices. Because $\mathbf{M}$ is a product of matrices with $d_k$ columns and rows, its rank is at most $d_k$, and so is the rank of $\mathbf{Q}\mathbf{K}^\top$ (P1.B7). In the example it has rank 2, because the query of *bank* is twice the query of *the*, so the third row is twice the first. The weights $\mathbf{A}$ have rank 3: the softmax is not linear, and the bound stops there. Different pairs $(\mathbf{W}_Q,\mathbf{W}_K)$ can give the same $\mathbf{M}$, so the individual matrices are not unique.
+
+</GoDeeper>
+
+<GoDeeper title="The output stays in the hull of the values, which need not be the inputs">
+
+Each row of $\mathbf{Z}$ is a weighted average of the rows of $\mathbf{V}$ with positive weights that add to 1, so it lies in the convex hull of the rows of $\mathbf{V}$ (P7.2 shows this for $\mathbf{X}$). With $\mathbf{V}=\mathbf{X}\mathbf{W}_V$ that hull is the image of the old one under the matrix $\mathbf{W}_V$, and it can lie elsewhere. In the widget, setting the money number of $\mathbf{W}_V$ to 0 makes every output have money number 0. So P7.2’s statement that a layer cannot leave the old hull holds for the raw form, and here it holds for the hull of the values.
+
+</GoDeeper>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that a self-attention layer has **three inputs**, a sequence of queries, one of keys and one of values. In self-attention all three are made from the **same** $\mathbf{X}$; they differ only in the matrix that makes them. (In cross-attention, P7.9, the queries come from one sequence and the keys and values from another.)
+</Misconception>
+
+<Misconception>
+It is tempting to think that the attention **weights** are what the model learns. The learned numbers are the three matrices. The weights $\mathbf{A}$ are computed from the input: a different sentence gives a different $\mathbf{A}$ with the same matrices, as the two phrases in the widget show.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A sentence has $T=7$ tokens, $d_{\\text{model}}=512$ and $d_k=64$. What is the shape of $\\mathbf{Q}\\mathbf{K}^\\top$?',
+    options: ['$(7,7)$, because there is one score for each pair of seven tokens', '$(7,64)$, because it keeps one row per token and the width of the keys', '$(64,64)$, because the product combines the two key and query widths', '$(7,512)$, because the model width does not change in the layer'],
+    answer: 0,
+    explain: 'A $(7,64)$ matrix times a $(64,7)$ matrix is $(7,7)$: row $i$ is the query of token $i$ against the keys of all seven tokens. The width $64$ is summed away in the dot products. The shape $(7,64)$ is that of $\\mathbf{Q}$ or $\\mathbf{K}$ alone, and $(7,512)$ is that of $\\mathbf{X}$.',
+  },
+  {
+    q: 'Which of these numbers are learned parameters of one attention layer (without biases and without the output matrix)?',
+    options: ['The entries of $\\mathbf{W}_Q$, $\\mathbf{W}_K$ and $\\mathbf{W}_V$, which training changes', 'The entries of $\\mathbf{A}$, which training changes until each row is best', 'The entries of $\\mathbf{Q}$, $\\mathbf{K}$ and $\\mathbf{V}$, which training changes directly', 'The entries of $\\mathbf{Z}$, which training changes to fit the targets'],
+    answer: 0,
+    explain: 'Only the three matrices are parameters, and the gradient reaches them through the softmax and the scores. $\\mathbf{Q}$, $\\mathbf{K}$, $\\mathbf{V}$, $\\mathbf{A}$ and $\\mathbf{Z}$ are computed from the input $\\mathbf{X}$ and the matrices every time, so they are different for every sentence.',
+  },
+  {
+    q: 'In the example, the score of river asking about bank is 2 and the score of bank asking about river is 8. What makes the two scores differ?',
+    options: ['The first pairs the query of river with the key of bank, the second does the reverse', 'The softmax is applied to each row separately, so the second row can be larger than the first', 'The first row is divided by the square root of the key width and the second row is not', 'The values of the two tokens differ, and the score uses the values of both tokens'],
+    answer: 0,
+    explain: 'The score of row $i$ and column $j$ is the dot product of the query of $i$ with the key of $j$. Queries and keys come from different matrices, so swapping the two tokens changes the product. The softmax comes after the scores, and the same division by $\\sqrt{d_k}$ applies to every score. The values are not used in the scores at all.',
+  },
+  {
+    q: 'One head has $d_{\\text{model}}=512$ and $d_k=d_v=64$, no biases. How many numbers do $\\mathbf{W}_Q$, $\\mathbf{W}_K$ and $\\mathbf{W}_V$ hold together?',
+    options: ['$98{,}304$, because each of the three matrices has $512\\cdot64$ numbers in it', '$32{,}768$, because the three matrices share the width $64$ and the width $512$', '$786{,}432$, because each matrix has $512\\cdot512$ numbers in the model', '$196{,}608$, because each of the three matrices has $512\\cdot128$ numbers'],
+    answer: 0,
+    explain: 'Each matrix has shape $(512,64)$, which is $32{,}768$ numbers, and there are three of them: $98{,}304$. The number $786{,}432$ is for eight heads. The value $32{,}768$ is the size of only one matrix. No matrix has a width of $128$.',
+  },
+  {
+    q: 'Which matrix does the final weighted average use for the rows it mixes?',
+    options: ['$\\mathbf{V}$, because the weights set how much of each value goes in the new row', '$\\mathbf{K}$, because the keys are what was matched and so what is handed over', '$\\mathbf{X}$, because the output of the layer must be made of the original tokens', '$\\mathbf{Q}$, because the asking token decides what it receives from the others'],
+    answer: 0,
+    explain: 'The output is $\\mathbf{Z}=\\mathbf{A}\\mathbf{V}$. The keys only take part in the scores, and the queries too. The original $\\mathbf{X}$ enters only through $\\mathbf{W}_V$ (it equals the values only when $\\mathbf{W}_V$ is the identity, as in the lesson’s example).',
+  }
+]} />
+
+## Exercises
+
+1. Two tokens $\mathbf{x}_1=(1,0)$ and $\mathbf{x}_2=(0,1)$, with $d_k=d_v=1$ and $\mathbf{W}_Q=\begin{pmatrix}1\\2\end{pmatrix}$, $\mathbf{W}_K=\begin{pmatrix}2\\1\end{pmatrix}$, $\mathbf{W}_V=\begin{pmatrix}1\\3\end{pmatrix}$. Give the shapes of $\mathbf{W}_Q$, $\mathbf{Q}$, $\mathbf{Q}\mathbf{K}^\top$ and $\mathbf{Z}$, then compute $\mathbf{Z}$. <Answer>$\mathbf{W}_Q$ is $(2,1)$, $\mathbf{Q}$ is $(2,1)$, $\mathbf{Q}\mathbf{K}^\top$ is $(2,2)$ and $\mathbf{Z}$ is $(2,1)$. The queries are $(1,2)^\top$, the keys $(2,1)^\top$ and the values $(1,3)^\top$, as columns. $\mathbf{Q}\mathbf{K}^\top=\begin{pmatrix}2&1\\4&2\end{pmatrix}$, and $\sqrt{d_k}=1$. The weights of row 1 are $0.731$ and $0.269$ (softmax of $2$ and $1$), and of row 2 are $0.881$ and $0.119$ (softmax of $4$ and $2$). So the first output is $0.731\cdot1$ plus $0.269\cdot3$, which is $1.538$, and the second is $0.881\cdot1$ plus $0.119\cdot3$, which is $1.238$. Hence $\mathbf{Z}=(1.538,\,1.238)^\top$.</Answer>
+2. P5.15 scores one token against three tokens as $2$, $1$, $0$ and gives the three values $10$, $0$, $4$ (numbers, so $d_v=1$). Find the output and say what $\mathbf{A}$ and $\mathbf{V}$ are. <Answer>The row of $\mathbf{A}$ is the softmax of the three scores: $0.665$, $0.245$ and $0.090$. $\mathbf{V}$ is the column $(10,0,4)^\top$, shape $(3,1)$. The output is $0.665\cdot10$ plus $0.245\cdot0$ plus $0.090\cdot4$, which is $7.01$ ($7.0125$ before rounding).</Answer>
+3. For $T=100$ and one head with $d_{\text{model}}$, $d_k$ and $d_v$ all equal to $256$, count the multiply-adds of the three projections, of $\mathbf{Q}\mathbf{K}^\top$ and of $\mathbf{A}\mathbf{V}$. <Answer>Projections: three times $100\cdot256\cdot256$, which is $19{,}660{,}800$. $\mathbf{Q}\mathbf{K}^\top$: $100^2\cdot256$, which is $2{,}560{,}000$. $\mathbf{A}\mathbf{V}$: the same, $2{,}560{,}000$. The total is $24{,}780{,}800$; the output matrix of P7.5 comes on top.</Answer>
+4. In the widget, with the lesson’s matrices and the phrase “the river bank”, set $\mathbf{W}_V$ row 2 column 2 to 0. What is the output for *bank*, and why do the weights not change? <Answer>$(1.638,\,0)$. The weights come from $\mathbf{Q}$ and $\mathbf{K}$ only, and these did not change. Every value now has money number 0, so every weighted average has money number 0, while the water numbers are the same as before: $1.638$.</Answer>
+
+**Next:** P7.4 explains the division by $\sqrt{d_k}$ and what happens to the softmax without it. P7.5 runs several of these computations side by side with the output matrix $\mathbf{W}_O$ (multi-head attention), P7.6 gives the layer a sense of order, P7.8 adds masks, P7.9 uses queries from one sequence and keys and values from another, and P7.12 returns to the cost of the $(T,T)$ matrix.
