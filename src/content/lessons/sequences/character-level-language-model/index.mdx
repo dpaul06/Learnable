@@ -1,0 +1,389 @@
+---
+id: P6.10
+title: Character-level language model
+description: Train a small recurrent network to predict the next letter of a first name, then let it write new names. Letters as tokens with an end marker, training pairs shifted by one, the embedding, GRU and linear model with its shapes and parameter count, loss and perplexity per character against counting baselines on held-out names, overfitting with a bigger network, sampling one letter at a time, temperature with a worked example, and a measurement of how many generated names are copies. A widget runs the trained network in the browser, and a Colab notebook reproduces every number.
+minutes: 40
+difficulty: 3
+prerequisites: [P6.2, P6.5, P6.8]
+whyItMatters:
+  summary: "A language model trained on one next letter at a time, then run in a loop on its own output, is the whole recipe of text generation, and the temperature decides how adventurous the result is."
+  uses:
+    - text: "Large language models are trained with the same loss, next-token prediction scored by perplexity, and generate with the same loop, one token at a time with a sampling rule."
+      lesson: P10.A1
+    - text: "Temperature and top-k are two of the decoding settings of large language models, and the same division of the scores by $T$ is used there."
+      lesson: P10.A5
+    - text: "The decoder of a translation model writes one word at a time and feeds each word back as its next input, the loop of this lesson with a source sentence added."
+      lesson: P6.11
+objectives:
+  - "Turn a list of names into training pairs (the same name shifted by one letter, with an end marker), and say what the model sees and predicts at each step"
+  - "Build and read the model (embedding, GRU, linear; shapes; $16{,}617$ parameters), score it with per-character loss and perplexity on held-out names, and compare it with letter-counting models"
+  - "Generate names by sampling one letter at a time, explain temperature (divide the scores by $T$) with a worked example, and judge generated names honestly: copies, held-out names and new strings"
+summary:
+  - "A **character-level language model** uses the 26 letters plus one marker `.` as its 27 tokens. A name of length $L$ gives $L+1$ training pairs: the inputs are the marker and the letters, the targets the letters and the marker (teacher forcing, P6.5). The network is an embedding of size 10, a GRU with 64 units and a linear layer to 27 scores: $16{,}617$ parameters."
+  - "It is scored by the average cross-entropy per character and its exponential, the **perplexity**. On names it never saw, the GRU reached a loss of $2.0661$ (perplexity $7.89$) on the validation names and $2.0563$ on the test names, against $3.2958$ (27) for a uniform guess, $2.4635$ for a letter bigram and $2.2402$ for a trigram. A 4-gram counting model had a lower training loss than the GRU ($1.9235$ against $1.9842$) and a higher validation loss ($2.1352$)."
+  - "**Generating** runs the model in a loop: start from the marker and a zero state, turn the scores into probabilities, draw a letter, feed it back as the next input, stop when the marker is drawn. Only forward-only layers can do this (P6.9). **Temperature** divides the scores by $T$ before the softmax: $T\\to0$ is greedy, $T=1$ is the model's own distribution, $T>1$ is flatter."
+  - "Temperature trades copies for new strings, and it does not change the weights. In 5,000 samples per setting, $52.7\\%$ of the names at $T=0.5$ were names from the training list, $15.4\\%$ at $T=1$ and $6.1\\%$ at $T=1.5$. At $T=1.5$ many new strings are not name-like. A bigger network trained for longer copied more: $47.0\\%$ at $T=1$ after 20 epochs, while its validation loss rose from $2.0094$ to $2.1228$."
+reviewed: 2026-12-04
+---
+import CharlmSampler from '../../../../widgets/sequences/CharlmSampler.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+Here are ten names written by a network with $16{,}617$ numbers: *manzy, mikya, blaheel, elanie, denolla, zaraed, bribe, mohyon, mutttiy, audrion*. Two of them, *mikya* and *elanie*, are names the network saw while it learned. The other eight are new strings, and most of them look like names. The network was never told what a name is, what a vowel is, or where a name ends. It only practised one task, many thousands of times: **given the letters so far, guess the next letter.**
+
+That task is a language model (P6.2) on letters, and a recurrent network (P6.5, P6.8) carries a state from letter to letter. This lesson trains one, measures it against counting, and uses it to write.
+
+## The notebook
+
+[Open the notebook in Colab](https://colab.research.google.com/github/dpaul06/Learnable/blob/main/notebooks/P6.10-character-level-language-model.ipynb) ([source on GitHub](https://github.com/dpaul06/Learnable/blob/main/notebooks/P6.10-character-level-language-model.ipynb)). Every run result on this page comes from it: **one run with seed 0**. Results vary with the library version and the hardware, so yours will differ a little; the shape of the story should match. A **CPU runtime is enough**. On the laptop CPU used for this lesson (PyTorch 2.9.1, 4 threads) the main training run took under 30 seconds and the whole notebook about 4 minutes. A free Colab CPU has fewer cores and will be slower (not measured). The notebook downloads a text file of about 228 KB. No paid service is needed.
+
+## Characters as tokens
+
+P6.1 compared tokens. Here the token is a **character**. The vocabulary is the 26 letters and one marker `.` that means "the name starts here" at the input and "the name ends here" at the output. P6.1 used two markers, `<bos>` and `<eos>`; one shared id is a common shortcut, because the start is never predicted and the end is never read as input. So there are $27$ ids, with `.` as id 0 and `a` to `z` as 1 to 26.
+
+What this choice buys and costs:
+
+- **A tiny vocabulary.** 27 output scores per step instead of tens of thousands, and an embedding table with 27 rows.
+- **No unknown tokens.** Any name made of the 26 letters can be written, so there is nothing like the `<unk>` of P6.1.
+- **Longer sequences.** A name of 6 letters is 7 steps. The network must learn spelling itself: it gets no help from word units, and it has to keep the earlier letters in its state to know where it is in the name.
+
+## The data: a list of first names
+
+The names come from `names.txt` in Andrej Karpathy's `makemore` repository (MIT licence). Its README says the file holds the most common names from the US Social Security Administration baby-name data for 2018. The file has $32{,}033$ lines, but only $29{,}494$ **distinct** names, so we keep each name once. A name that stayed in the data twice could land in both the training part and the held-out part, and then "held-out" would not be new.
+
+Shuffle the names with a fixed seed and cut them: $23{,}595$ to **train** on, $2{,}949$ for **validation** (to compare settings) and $2{,}950$ for **test** (looked at once, at the end), the 80/10/10 split of P3.A4. Names have 2 to 15 letters, 6.17 on average, all lowercase. The $23{,}595$ training names give $169{,}087$ characters to predict ($145{,}492$ letters and $23{,}595$ end markers).
+
+This is a list of names from one country in one year. The model learns whatever the list contains, and nothing about other naming traditions.
+
+## Training pairs: the same name, shifted by one
+
+Teacher forcing (P6.5) feeds the network the true text and asks for the next token at every step. For a name, the input is the marker and the letters, and the target is the letters and the marker, the same sequence shifted by one. For *emma*:
+
+| Step | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|
+| Input | `.` | e | m | m | a |
+| Target | e | m | m | a | `.` |
+
+A name of length $L$ gives $L+1$ pairs, so *emma* gives 5. At step 1 the network sees only the marker and must guess the first letter. At step 5 it has read *emma* and must guess that the name ends. Names are padded to the length of the longest in a batch, and the padding is left out of the loss (P6.5). Shapes with `batch_first=True` (P6.1): ids $(N,T)$, one row per name.
+
+## The model
+
+Three layers, all of which you have met:
+
+1. **Embedding** (P4.21): each of the 27 ids becomes a vector of 10 numbers. Shape $(N,T)\to(N,T,10)$.
+2. **GRU** (P6.8) with 64 units, reading left to right. At each step it combines the new letter's vector with its state $\mathbf{h}_{t-1}$ and gives the new state $\mathbf{h}_t$. Shape $(N,T,10)\to(N,T,64)$.
+3. **Linear layer** from 64 to 27 numbers: one score (logit) per next character. Shape $(N,T,64)\to(N,T,27)$.
+
+The softmax (P3.A8) turns the 27 scores of each step into probabilities, $p(c_{t+1}\mid c_1,\dots,c_t)$, and it sits inside the loss. The parameter count is $27\cdot10=270$ for the embedding, $3\cdot64\cdot(10+64+2)=14{,}592$ for the GRU (P6.8's formula with two biases) and $64\cdot27+27=1{,}755$ for the linear layer, together $16{,}617$. The 8-sentence model of P6.5 had 774.
+
+The **hidden state is the model's memory of the prefix**. It starts at zero and has 64 numbers. After *ann* the state is whatever the network has made of the three letters, and every later guess depends on the letters only through it. We come back to what it remembers below.
+
+**Why forward only.** P6.9 showed that a bidirectional layer in a language model reads the answer: the backward half at step $t$ has read the letter to be predicted. The model here, and any model used for generation, is forward only.
+
+## How well does it predict?
+
+The score is the **average cross-entropy per character** over all letters to predict, including the end marker, in nats (P1.E3). Its exponential is the **perplexity** per character (P1.E5): the model is as unsure as a fair choice among that many characters. A uniform guess over 27 ids has loss $\ln27=3.2958$ and perplexity $27$. The untrained network starts at $3.3009$ on the training names, close to that.
+
+Training used Adam with learning rate $0.003$, batches of 64 names, gradient norm clipped to 1 (P6.6) and 12 passes over the training names (epochs). After each epoch the notebook measures the loss on all training names and on all validation names:
+
+- Epoch 1: train $2.2273$, validation $2.2480$.
+- Epoch 4: train $2.0795$, validation $2.1163$.
+- Epoch 8: train $2.0135$, validation $2.0785$.
+- Epoch 12: train $1.9842$, validation $2.0661$.
+
+The final **validation perplexity is $7.89$**, the training perplexity $7.27$. The validation loss was nearly flat from epoch 10 ($2.0694$) to epoch 12 ($2.0661$).
+
+### Against counting
+
+Is a recurrent network worth it? Count letters instead (P6.2, on letters rather than words). A model with history $h$ predicts the next letter from the last $h$ letters, with the marker padding the start. Counts come from the training names, the add-$k$ smoothing constant $k$ is chosen on the validation names from $0.01$, $0.03$, $0.1$, $0.3$ and $1$ ($0.01$, $1$, $0.3$ and $0.1$ were chosen for history 0 to 3), and the loss is the same average negative log-probability. Validation loss and perplexity:
+
+- Uniform guess: $3.2958$, $27.0$.
+- Letter frequencies (history 0): $2.8234$, $16.8$.
+- Bigram (history 1): $2.4635$, $11.8$.
+- Trigram (history 2): $2.2402$, $9.40$.
+- 4-gram (history 3): $2.1352$, $8.46$.
+- **GRU: $2.0661$, $7.89$.**
+
+The network is better than every counting model here, though not by much over the 4-gram. Two cautions. The smoothing constants were chosen on the validation names, so the counting models were tuned on the names that score them. And the 4-gram, with $5{,}421$ contexts, has a training loss of $1.9235$, lower than the GRU's $1.9842$, yet a higher validation loss: its gap between training and validation is $0.21$, the GRU's $0.08$. Scored once on the **test names**: GRU $2.0563$ (perplexity $7.82$), 4-gram $2.1376$, trigram $2.2395$, bigram $2.4608$. The ranking is the same.
+
+### When the network is too big
+
+A network with 256 units ($213{,}033$ parameters) trained on the same names with the same recipe behaves differently. Its training loss keeps falling, from $2.1548$ at epoch 1 to $1.9664$, $1.8603$, $1.7202$ and $1.6174$ at epochs 3, 5, 10 and 20. Its validation loss falls to $2.0094$ at epoch 5 (better than the small network) and then **rises**: $2.0336$ at epoch 10, $2.1228$ at epoch 20. It has started to memorise training names instead of learning what names look like. This is overfitting (P3.A3, P4.17), and the usual answer is to stop at the best validation epoch (early stopping) or use a smaller or regularised network. The 64-unit network is used in the rest of the lesson. We will see below that the overfitted network also copies more.
+
+
+## Generating: feed each sample back
+
+To write a name, run the trained model in a loop (the **one-to-many** pattern of P6.5, with the output fed back):
+
+1. Set the state to zero and the input to the marker `.`.
+2. Compute the 27 scores, turn them into probabilities, **draw** one character.
+3. If it is the marker, stop. Otherwise append it to the name and feed it back as the next input, keeping the state.
+4. Repeat. Stop anyway after 20 letters.
+
+The only thing the model is given is the start marker. Everything else is chosen by chance, one letter at a time, from the model's own probabilities. Training used true letters as inputs, and generation uses the model's own draws (a Go-deeper box below). Here is one run of the notebook, with a fixed random seed (P1.G3). The first step's probabilities are the model's idea of how names start; the most common first letters in the training names are *a* (14.0%), *k* (9.2%), *m* (8.1%) and *j* (7.5%), and the model gives *a* $0.124$, *k* $0.102$, *m* $0.098$ and *j* $0.084$ (the largest gap over all 26 letters is $0.018$). Then:
+
+- Input `.`: drew *a*, probability $0.124$.
+- Input *a*: drew *m*, probability $0.145$.
+- Input *m*: drew *e*, probability $0.163$.
+- Input *e*: drew *l*, probability $0.275$.
+- Input *l*: drew *i*, probability $0.445$.
+- Input *i*: drew the end marker, probability $0.156$.
+
+The name is *ameli*, and its probability under the model is the product of the six numbers, $5.6\cdot10^{-5}$, about 1 in $17{,}859$. No single step was likely, and the name is not rare either: there are many names. *ameli* happens to be in the training list.
+
+The probability of a whole name is the product of the step probabilities (the chain rule of P6.2). Because the end marker is one of the choices, the model also decides how long a name is. The mean length of 5,000 samples at $T=1$ was $6.12$ letters, close to the average of the list ($6.17$).
+
+## Temperature
+
+Sampling from the model's probabilities is not the only choice. The **temperature** $T$ reshapes them: divide the scores by $T$ before the softmax,
+
+$$
+p_i(T)=\frac{e^{y_i/T}}{\sum_j e^{y_j/T}}.
+$$
+
+At $T=1$ nothing changes, and you sample from the model's own distribution. Take three letters with scores $y=(2,1,0)$:
+
+| $T$ | $p_1$ | $p_2$ | $p_3$ |
+|---|---|---|---|
+| $0.5$ | $0.867$ | $0.117$ | $0.016$ |
+| $1$ | $0.665$ | $0.245$ | $0.090$ |
+| $2$ | $0.506$ | $0.307$ | $0.186$ |
+| $10$ | $0.367$ | $0.332$ | $0.301$ |
+
+At $T=0.5$ the scores become $(4,2,0)$ and the leader gains: $0.867$. At $T=2$ they become $(1,0.5,0)$ and the three are closer. Two limits: as $T\to0$ all probability moves to the largest score (**greedy** choice, always the top letter), and as $T\to\infty$ every letter gets the same probability. Ratios follow one rule: $p_i/p_j=e^{(y_i-y_j)/T}$, so $T$ stretches or squeezes the gaps between scores. The order of the letters never changes, only how strongly the top ones win.
+
+On the trained model, after the prefix *ma*, the next letter is *r* with probability $0.219$ at $T=1$, $0.499$ at $T=0.5$ and $0.142$ at $T=1.5$. At the first step the top letter *a* has $0.234$ at $T=0.5$, $0.124$ at $T=1$ and $0.090$ at $T=1.5$.
+
+Temperature changes **how we sample, not what the model has learned**: the weights are the same at every $T$. It is also not a quality knob in one direction. Low $T$ gives safe, repeated choices, high $T$ gives variety and mistakes.
+
+## The widget
+
+The network runs in your browser: the notebook's weights (a file of about 89 KB) and a forward pass written in TypeScript, which matches PyTorch's scores to about $10^{-6}$. In the same browser, a seed and a temperature give the same names. Each name shows the model's own probability for the whole name, "1 in N". The lists button downloads the name lists (about 211 KB) and marks each name as a **training** name, a **held-out** name (in the validation or test names, never seen in training) or in neither list.
+
+<Figure caption="Names written by the trained GRU, with the temperature T, a seed and a New samples button. Presets: greedy (T = 0), 0.5, 1 and 1.5. The lower half shows the probabilities of the next letter after a prefix you type, after dividing the scores by T; each blue bar is a button that adds its letter. After the lists are loaded, a count button draws 1,000 names and gives the shares. The names are not filtered: random letters can spell an unfortunate word. In Lite Mode nothing is animated.">
+  <CharlmSampler client:visible />
+</Figure>
+
+Things to try:
+
+1. Press **Greedy**. All ten names are *amaria*: with no randomness the loop gives one name every time. Every step takes the most likely letter. (*amaria* is a training name.)
+2. Set T to 1, seed 1: *manzy, mikya, blaheel, elanie, denolla, zaraed, bribe, mohyon, mutttiy, audrion*. Press the lists button: *mikya* and *elanie* are training names, and the others are in neither list.
+3. Choose T = 1.5 with seed 1: *manzy, mikyah, jaelaira, alixa, nishkamy, raileah, beartazle, nyvitry, avetosi, nyaz*. The same random numbers as at T = 1 give names that drift, and some are not pronounceable. Try 2: many strings are noise.
+4. Type the prefix *ma*. At T = 1 the top bars are *r* ($0.219$), *l* ($0.115$), *k* ($0.092$). Move T to 0.5: *r* grows to $0.499$. Press the *r* bar to add it and see what follows *mar*.
+5. Press **Count 1,000 samples** at T = 0.5, 1 and 1.5 with seed 1: about $53\%$, $16\%$ and $7\%$ are training names. They differ by a few points from the notebook's.
+
+## What the samples show
+
+To measure copying, the notebook drew 5,000 names at each temperature and checked each against the training names and against the held-out names (validation and test). A held-out name is a real name from the same list that the network never saw; a name in neither list is a new string, which does not mean it is a good name (the list holds about 32,000 names, $29{,}494$ of them distinct, from one year, so a real, rarer name can be in neither list).
+
+- $T=0.5$: $52.7\%$ training names, $8.9\%$ held-out, $38.4\%$ neither; 3,203 different names among the 5,000.
+- $T=0.8$: $27.8\%$ training, $4.9\%$ held-out, $67.3\%$ neither; 4,629 different.
+- $T=1$: $15.4\%$ training, $3.1\%$ held-out, $81.5\%$ neither; 4,903 different.
+- $T=1.2$: $9.8\%$ training, $2.5\%$ held-out, $87.7\%$ neither; 4,956 different.
+- $T=1.5$: $6.1\%$ training, $1.3\%$ held-out, $92.5\%$ neither; 4,973 different. Ten of the 5,000 were empty (the end marker came first).
+
+At a low temperature the model picks its likeliest letters, which follow the names it saw, so more than half the names are copies and about a third of the 5,000 repeat an earlier name. At $T=1$ most names are new strings. At $T=1.5$ almost all are, because the flatter distribution makes rare letters likely, and many stop looking like names (*flanchxuorsu* was one). **New is not the same as good.**
+
+Compare the counting models of P6.2, sampled from their unsmoothed counts at $T=1$ (5,000 names each). The bigram copies $7.9\%$ of its names from the training list, the trigram $17.3\%$ and the 4-gram $28.4\%$. A higher order copies more, which P6.2 found for words. The GRU at $T=1$ sits between the bigram and the trigram ($15.4\%$), and the 256-unit network trained for 20 epochs copies $47.0\%$ at $T=1$. So copying depends on the model's capacity and training, as well as on the temperature. At $T=1$ the GRU wrote held-out names (real names it was never shown) in $3.1\%$ of its samples, against $3.0\%$ for the bigram, $4.9\%$ for the trigram and $5.7\%$ for the 4-gram, so this count does not separate the network from counting. Each share is one run of 5,000 draws, with a standard error of about $0.3$ to $0.7$ points; the widget's 1,000 draws have about 2.2 times more.
+
+### What does the state remember?
+
+A trigram model sees only the last two letters. Four prefixes that all end in *an*: *an*, *dan*, *jan* and *brian*. The trigram gives each the same probability of ending, $0.262$. The GRU, which has read the whole prefix, gives $0.001$, $0.018$, $0.003$ and $0.130$. Among the training names that start with these letters, 0 of 480 are exactly *an*, 1 of 80 are *dan*, 0 of 87 are *jan* and 1 of 11 are *brian*. The state carries more than two letters (for example that the name is still short, so that it is likely to go on). What exactly 64 numbers store is not something this lesson tests.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+**Autocomplete on letters.** A phone suggests the next word from the words you have typed. The model here suggests the next letter from the letters of the name so far, and its state is a running summary of those letters. Writing a name is accepting a suggestion, over and over, except that we roll a die weighted by the suggestions instead of always taking the top one.
+
+**Temperature as a dial on the die.** At a low temperature the die is loaded heavily toward the top suggestion. At a high temperature it is nearly fair. The analogy breaks in one place: a real die has no scores, and here the same scores yield every setting of the dial.
+
+</Tab>
+<Tab name="Math">
+
+With $c_0=$ `.` and a name $c_1,\dots,c_L$, $c_{L+1}=$ `.`, the model is
+
+$$
+\begin{aligned}
+\mathbf{x}_t&=\mathbf{E}[c_{t-1}],\\
+\mathbf{h}_t&=\mathrm{GRU}(\mathbf{x}_t,\mathbf{h}_{t-1}),\\
+\mathbf{h}_0&=\mathbf{0},\\
+\mathbf{y}_t&=\mathbf{W}_{hy}\mathbf{h}_t+\mathbf{b}_y,\\
+p(c_t\mid c_{<t})&=\mathrm{softmax}(\mathbf{y}_t)_{c_t}.
+\end{aligned}
+$$
+
+The probability of a name is the product over its $L+1$ steps, $p(\text{name})=\prod_{t=1}^{L+1}p(c_t\mid c_{<t})$. With $M$ targets in total over the training names, the loss and perplexity are
+
+$$
+\begin{aligned}
+\mathcal{L}&=-\frac1M\sum_{\text{targets}}\ln p(c_t\mid c_{<t}),\\
+\mathrm{PPL}&=e^{\mathcal{L}}.
+\end{aligned}
+$$
+
+In bits per character divide by $\ln2$: the validation loss $2.0661$ nats is $2.98$ bits. A uniform guess over 27 ids is $\log_227=4.75$ bits.
+
+**Temperature.** $p_i(T)\propto e^{y_i/T}$. Since $e^{y_i/T}=(e^{y_i})^{1/T}$, it is the same as raising each probability at $T=1$ to the power $1/T$ and renormalising. At $T=0.5$ that is squaring: probabilities $(0.5,0.3,0.2)$ become $(0.658,0.237,0.105)$. The entropy of the three-letter example above is $0.441$, $0.832$ and $1.020$ nats at $T=0.5$, $1$ and $2$: it grows with $T$.
+
+**Greedy.** $T\to0$ gives $\arg\max_i y_i$. It is not the same as the most probable whole name: choosing the best letter at each step does not maximise the product of the steps. P10.A5 compares search methods.
+
+</Tab>
+<Tab name="Code">
+
+PyTorch 2.9.1, layout `batch_first=True`: ids $(N,T)$. The model and the training step, shortened from the notebook:
+
+```python
+class CharLM(nn.Module):
+    def __init__(self, d=10, hidden=64):
+        super().__init__()
+        self.emb = nn.Embedding(27, d)
+        self.rnn = nn.GRU(d, hidden, batch_first=True)
+        self.out = nn.Linear(hidden, 27)
+
+    def forward(self, x, h=None):      # x: (N, T)
+        o, h = self.rnn(self.emb(x), h)  # (N, T, 64)
+        return self.out(o), h            # (N, T, 27)
+
+model = CharLM()
+print(sum(p.numel() for p in model.parameters()))
+logits, _ = model(Xtr[:4])
+print(tuple(Xtr[:4].shape), tuple(logits.shape))
+```
+
+```text
+16617
+(4, 16) (4, 16, 27)
+```
+
+The loss ignores the padding, and the gradient is clipped:
+
+```python
+loss = F.cross_entropy(model(x)[0].reshape(-1, 27),
+                       y.reshape(-1), ignore_index=-100)
+opt.zero_grad(); loss.backward()
+nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+opt.step()
+```
+
+Sampling, with the state carried from step to step and the scores divided by $T$:
+
+```python
+@torch.no_grad()
+def sample_name(m, T=1.0, gen=None, max_len=20):
+    x, h, out = torch.tensor([[0]]), None, []
+    for _ in range(max_len):
+        logits, h = m(x, h)           # one step
+        s = logits[0, -1]             # (27,)
+        if T == 0:
+            i = int(s.argmax())       # greedy
+        else:
+            p = F.softmax(s / T, dim=-1)
+            i = int(torch.multinomial(p, 1, generator=gen))
+        if i == 0:
+            break                     # end marker
+        out.append(itos[i]); x = torch.tensor([[i]])
+    return "".join(out)
+```
+
+The state `h` goes back in at every step. Without it the model would see only the last letter, with an empty memory. Calling the function with `T=0` always returns `amaria` for the trained model of the notebook.
+
+</Tab>
+</Depth>
+
+<GoDeeper title="Top-k sampling and the repetition problem of greedy decoding">
+
+A temperature changes every probability. **Top-$k$ sampling** instead keeps only the $k$ most likely characters, sets the rest to zero, renormalises and draws from them. After the prefix *ma* at $T=1$ the three most likely letters are *r* ($0.219$), *l* ($0.115$) and *k* ($0.092$), which together hold $0.426$ of the probability; with $k=3$ they become $0.514$, $0.271$ and $0.215$, and a rare letter can no longer be drawn. This cuts off the tail that makes high-temperature names strange. Top-$k$, top-$p$ and their relatives are the subject of P10.A5.
+
+Greedy decoding gives one name here, so repetition shows up as copies, not as loops. For long text it is different: Holtzman and colleagues (2019, published at ICLR 2020) report, in the abstract of their paper on neural language models, that using likelihood as a decoding objective leads to text that is bland and strangely repetitive.
+</GoDeeper>
+
+<GoDeeper title="Plain RNN, GRU or LSTM: which cell?">
+
+The same recipe with a plain RNN (6,889 parameters), a GRU (16,617) and an LSTM (21,481), all with 64 units and the same seed, gave validation loss $2.1153$, $2.0661$ and $2.0595$. In this run the gated cells beat the plain cell (P6.7, P6.8). The gap between the GRU and the LSTM is one run, and it should not be read as a ranking.
+
+</GoDeeper>
+
+<GoDeeper title="Training on true letters, generating from our own">
+
+During training every input is a true letter. During generation every input after the first is the model's own draw. If the model draws an unlikely letter, the next step receives a context unlike most that it was trained on, and the errors can build up. This mismatch between training with true inputs and generating from one's own output is sometimes called exposure bias. For names the sequences are short and the effect is small in the samples above, but it is a reason that long generations drift. Fixes (such as training on the model's own samples) are beyond this lesson.
+
+</GoDeeper>
+
+## Try it in Python
+
+This cell is the temperature on three scores in NumPy: the probabilities at five temperatures, a check by drawing 10,000 letters, and the entropy.
+
+<CodeRunner client:visible title="Temperature on three letters" code={`
+import numpy as np
+np.set_printoptions(precision=3, suppress=True)
+
+y = np.array([2.0, 1.0, 0.0])        # scores of three letters
+
+def probs(y, T):
+    e = np.exp((y - y.max()) / T)    # subtract the max: no overflow
+    return e / e.sum()
+
+for T in (0.1, 0.5, 1, 2, 10):
+    print("T =", T, probs(y, T))
+
+rng = np.random.default_rng(0)
+for T in (0.5, 1, 2):
+    draws = rng.choice(3, size=10000, p=probs(y, T))
+    print("share of draws", T, np.bincount(draws) / 10000)
+
+for T in (0.5, 1, 2):
+    p = probs(y, T)
+    print("entropy", T, round(-(p * np.log(p)).sum(), 3))
+`} />
+
+Running it prints the table of the lesson, then shares of draws of about $(0.87, 0.11, 0.02)$ at $T=0.5$, $(0.66, 0.25, 0.09)$ at $T=1$ and $(0.51, 0.30, 0.18)$ at $T=2$ (these are random draws, so they match the probabilities to about a percentage point), then entropies $0.441$, $0.832$ and $1.020$. Change `y` to $(3,1,0)$: at $T=1$ the leader has $0.844$ and at $T=2$, $0.629$.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think a low temperature makes the model better and a high one makes it worse, or that the temperature is something the network learns. It is only a setting of the sampling step: the weights, and so the loss and perplexity, are the same at every $T$. A low $T$ gives the most typical names, so in the measurement above more than half the names at $T=0.5$ were copies of training names and the 5,000 samples held only 3,203 different names; a high $T$ gives variety and more strings that are not name-like. Which setting is best depends on what you want from the samples.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A character-level model is trained on the name “ana”. What are the inputs and the targets, in order, with `.` as the marker?',
+    options: ['Inputs `.`, a, n, a and targets a, n, a, `.`, because each target is the next character', 'Inputs a, n, a and targets n, a, `.`, because the marker is only needed at the end of a name', 'Inputs `.`, a, n, a and targets `.`, a, n, a, because the model learns to copy a letter', 'Inputs a, n, a, `.` and targets `.`, a, n, a, because each target is the previous one'],
+    answer: 0,
+    explain: 'Teacher forcing shifts the name by one: the model reads the marker and the letters and must predict the letters and then the marker, so the name has 4 pairs. Dropping the start marker would leave nothing to predict the first letter from. Copying each letter would be an easy task with no language in it. Predicting the previous character reverses the direction of the task.',
+  },
+  {
+    q: 'The scores of three letters are $(2,1,0)$. What happens to the probabilities when the temperature goes from $1$ to $0.5$?',
+    options: ['The top letter goes from $0.665$ to $0.867$, because dividing by $0.5$ widens the gaps', 'The top letter goes from $0.665$ to $0.506$, because dividing by a smaller number flattens the scores', 'The three letters keep $0.665$, $0.245$ and $0.090$, because the order of the scores does not change', 'The top letter goes from $0.665$ to $1.000$, because a temperature of $0.5$ means picking the top letter'],
+    answer: 0,
+    explain: 'At $T=0.5$ the scores become $(4,2,0)$, so the top letter gets $e^4/(e^4+e^2+1)=0.867$. The value $0.506$ belongs to $T=2$, where the scores shrink to $(1,0.5,0)$. The order is unchanged, but the probabilities are not. Picking the top letter with certainty is the limit $T\\to0$, which this setting only approaches.',
+  },
+  {
+    q: 'The validation loss of the GRU is $2.0661$ per character. What does the perplexity $e^{2.0661}=7.89$ say?',
+    options: ['On held-out names the model is about as unsure as a fair choice among 7.9 characters at each step, on average', 'On held-out names about one prediction in 7.9 is correct, because the perplexity gives the error rate', 'On the training names the model needs 7.9 guesses per name, because perplexity counts guesses per name', 'On held-out names the model is about 7.9 times better than guessing, because the uniform guess has perplexity 1'],
+    answer: 0,
+    explain: 'Perplexity is the exponential of the average negative log-probability, the effective number of equally likely choices per character. It is not an error rate or a count of guesses per name. The uniform guess over 27 characters has perplexity 27, not 1, so the ratio to guessing is about 3.4. Held-out names are the ones the value was measured on.',
+  },
+  {
+    q: 'A bigger network’s training loss keeps falling over 20 epochs, but its validation loss falls to $2.0094$ at epoch 5 and then rises to $2.1228$. What is the best reading and response?',
+    options: ['It is memorising the training names after epoch 5, so stopping near epoch 5 or using a smaller network is likely to help', 'It is still learning, because the training loss keeps falling, so more epochs are likely to lower the validation loss too', 'It is broken, because a validation loss above the training loss is likely a bug that the notebook should fix', 'It has probably learned the end marker, because the rise starts when the names are long enough to end'],
+    answer: 0,
+    explain: 'A falling training loss with a rising validation loss is the sign of overfitting, and the usual answers are early stopping at the best validation epoch, a smaller network or regularisation. The training loss does not say how the network does on new names. A validation loss above the training loss is normal, and the rising trend is the signal here. The end marker has nothing to do with the epoch at which the loss turns.',
+  },
+  {
+    q: 'In 5,000 samples, $52.7\\%$ of the names at $T=0.5$ and $6.1\\%$ at $T=1.5$ were training names. What does this support?',
+    options: ['A low temperature tends to repeat likely letters, often copying training names, while a high one tends to vary', 'A high temperature probably makes the network forget its training names, because the weights change when $T$ changes', 'A low temperature probably gives better names than a high one, because a copy of a real name is more useful than a new string', 'A high temperature probably makes the model better at new names, because the share of new strings is larger there'],
+    answer: 0,
+    explain: 'Lower temperatures favour the most likely letters, and the likely paths through the model often follow names it saw; higher ones spread the choices. The weights do not change with $T$. Whether a copy is more useful than a new string depends on the goal, and the data do not say so. A larger share of new strings at $T=1.5$ came with many strings that are not name-like, so it does not show a better model.',
+  }
+]} />
+
+## Exercises
+
+1. The scores of three letters are $(3,1,0)$. What are the probabilities at $T=1$ and at $T=2$? <Answer>At $T=1$: $e^3=20.09$, $e^1=2.718$, $e^0=1$, total $23.80$, so $(0.844,\,0.114,\,0.042)$. At $T=2$ the scores are $(1.5,0.5,0)$: $4.482$, $1.649$, $1$, total $7.130$, so $(0.629,\,0.231,\,0.140)$. The top letter loses probability when the temperature goes up.</Answer>
+2. How many (input, target) pairs does the name *anna* give, and what is the target at the last step? <Answer>The name has 4 letters, so $4+1=5$ pairs. The inputs are `.`, a, n, n, a and the targets are a, n, n, a and `.`. The target at the last step is the end marker.</Answer>
+3. The test loss of the GRU is $2.0563$ nats per character. What is the perplexity, and how many bits per character is that? <Answer>$e^{2.0563}=7.82$. In bits, $2.0563/\ln2=2.97$ bits per character. A uniform guess over 27 characters is $4.75$ bits.</Answer>
+
+**Next:** P6.11 uses the same loop, a state, a sampled or chosen token fed back, in a decoder that writes a translation, and adds an encoder that reads the source sentence. P6.12 lets the decoder look back at the source. P10.A1 and P10.A5 scale the same next-token idea to large language models and cover decoding in detail.
