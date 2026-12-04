@@ -1,0 +1,436 @@
+---
+id: P7.8
+title: Masking
+description: Attention lets every token read every token, and two situations forbid some of those reads. Pad tokens carry nothing, and a model that writes text from left to right must not read the words it is asked to predict. A mask is a table of 0 and minus infinity added to the scores before the softmax, so the blocked weights are exactly 0 and every row still adds up to 1. The lesson works this out on the numbers of P7.3, shows how a model could cheat without the causal mask, builds the padding mask and its shapes, combines the two, and covers the row in which every key is blocked, left and right padding, and the opposite boolean conventions of two PyTorch functions. A widget shows an attention matrix with the causal triangle and the padding mask as toggles.
+minutes: 40
+difficulty: 2
+prerequisites: [P7.3, P7.7, P6.1]
+whyItMatters:
+  summary: "A mask is what makes the same attention layer usable on batches of unequal lengths and on text that is written one word after another: it decides which of the reads between tokens are allowed."
+  uses:
+    - text: "A small GPT is trained on every position of a text in one pass, which works only because a causal mask stops each position from reading the words it has to predict."
+      lesson: P7.11
+    - text: "The decoder of the 2017 model masks its self-attention, and its cross-attention over the source uses a padding mask on the source side."
+      lesson: P7.9
+    - text: "The word “mask” also names the hidden word of a BERT-style model, which is a different thing from an attention mask."
+      lesson: P7.10
+objectives:
+  - "Add a mask to the scores before the softmax and say why blocked weights are exactly 0 and the rows still add up to 1"
+  - "Build a causal mask and a padding mask, give their shapes, and combine them"
+  - "Explain with a test why a language model trained on all positions at once needs the causal mask"
+  - "Say what happens to a row in which every key is blocked, and which boolean convention each of two PyTorch functions uses"
+summary:
+  - "A **mask** $\\mathbf{M}$ is added to the scores before the softmax: $\\mathbf{A}=\\mathrm{softmax}_{\\text{row}}(\\mathbf{Q}\\mathbf{K}^\\top/\\sqrt{d_k}+\\mathbf{M})$, with $M_{ij}=0$ where the read is allowed and $-\\infty$ where it is not. Since $\\mathrm{e}^{-\\infty}=0$, blocked weights are exactly 0 and the rest of the row still adds up to 1."
+  - "Setting weights to 0 **after** the softmax leaves rows that add up to less than 1. Dividing by the new sum gives the same weights as masking before."
+  - "The **causal mask** allows $j\\le i$ (a lower triangle, diagonal included), so row $i$ depends only on tokens $1,\\dots,i$. One pass over a text then gives the prediction at every position, with no position able to read its own target."
+  - "The **padding mask** blocks the pad columns for every query and has shape $(N,1,1,T)$ against scores $(N,h,T,T)$. With it, the outputs of the real tokens equal those of the unpadded sentence."
+  - "Masks combine as AND of the allowed cells. With a causal mask and **left** padding, the pad rows have no allowed key, and a plain softmax gives NaN there. In `scaled_dot_product_attention` a boolean `True` means allowed, in `nn.MultiheadAttention` it means blocked."
+reviewed: 2026-12-04
+---
+import MaskingMatrix from '../../../../widgets/transformers/MaskingMatrix.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+In P7.3 to P7.7 every token reads every token. Two situations need some reads forbidden. One is **padding**: sentences of different lengths share a batch, and the short ones are filled up with tokens that mean nothing. The other is **writing text from left to right**: a model that learns to guess each next word must not read that word. One small tool, the mask, handles both.
+
+<KeyIdea>
+A mask is a table of $0$ and $-\infty$ **added to the scores before the softmax**. Where it holds $-\infty$ the weight becomes exactly $0$, and the softmax shares the whole weight of 1 among the other keys. The same tool does two jobs: the padding mask hides pad tokens, and the causal mask hides the future.
+</KeyIdea>
+
+## Two reasons to forbid a read
+
+**Padding.** A batch is a rectangle, so P6.1 padded each sentence to the length $T$ of the longest one with a reserved token `<pad>`. In its batch of three sentences $T=7$, and the real lengths are $7$, $6$ and $4$ (mask rows $1111111$, $1111110$, $1111000$). A pad token holds no information. If a real token reads it, some of its weight goes to nothing, and the result depends on how much padding the batch happened to have.
+
+**Looking ahead.** A language model is trained to give the next token at each position (P6.5). With teacher forcing the model gets the true text as input, and the target at each position is the input shifted by one:
+
+- inputs: `<bos> the cat sat on the mat .` (8 tokens)
+- targets: `the cat sat on the mat . <eos>` (8 tokens)
+
+A recurrent network cannot look ahead. Attention reads **all** tokens at once, so at the position that holds `mat` it can read `.`, which is what it is asked to predict. Here is a way to cheat. Let the values be the one-hot vectors of the input tokens, and let row $t$ put weight $1$ on token $t+1$. The output of row $t$ is then the one-hot vector of its target, and the loss can fall to nearly nothing without any language learned. At test time the next word does not exist, and this model is useless. The first Try-it cell runs this attack: it reproduces all 7 of the 7 targets that appear in the input.
+
+Both problems have the same cure: for some pairs (query $i$, key $j$), make the weight exactly $0$.
+
+## How: add a mask before the softmax
+
+Call the scaled scores of P7.3 $\mathbf{U}=\mathbf{Q}\mathbf{K}^\top/\sqrt{d_k}$, a $(T,T)$ table with rows = queries and columns = keys ($d_k$ is the number of entries in a query). The mask $\mathbf{M}$ has the same shape. Its entry is $0$ if query $i$ may read key $j$ and $-\infty$ if not:
+
+$$
+\mathbf{A}=\mathrm{softmax}_{\text{row}}\!\left(\mathbf{U}+\mathbf{M}\right),
+$$
+
+with $M_{ij}=0$ if the read is allowed and $M_{ij}=-\infty$ if it is blocked. Adding $0$ changes nothing, and adding $-\infty$ gives $-\infty$. The softmax of row $i$ has the terms $\mathrm{e}^{u_{ij}+M_{ij}}$, and $\mathrm{e}^{-\infty}=0$: a blocked key gets weight $0$ and adds $0$ to the denominator of every other weight. The original transformer paper puts it this way: “We implement this inside of scaled dot-product attention by masking out (setting to $-\infty$) all values in the input of the softmax which correspond to illegal connections.” (Vaswani et al., 2017, Section 3.2.3.)
+
+**By hand, with the numbers of P7.3.** The three tokens *the*, *river*, *bank* had the scaled scores (rounded)
+
+$$
+\mathbf{U}\approx\begin{pmatrix}1.24&2.83&2.47\\0.71&0&1.41\\2.47&5.66&4.95\end{pmatrix}
+$$
+
+and, with no mask, the weights $\mathbf{A}$ with rows $(0.107,0.525,0.368)$, $(0.284,0.140,0.576)$ and $(0.027,0.652,0.321)$. Now forbid every read of a **later** token (the causal mask, made precise in the next section). Row 1 may read only token 1, row 2 tokens 1 and 2, row 3 all three:
+
+$$
+\mathbf{U}+\mathbf{M}=\begin{pmatrix}1.24&-\infty&-\infty\\0.71&0&-\infty\\2.47&5.66&4.95\end{pmatrix}
+$$
+
+- **Row 1:** only $\mathrm{e}^{1.24}$ is left, so the weights are $(1,0,0)$. The sum is 1 because one term is divided by itself.
+- **Row 2:** $\mathrm{e}^{0.707}=2.028$ and $\mathrm{e}^{0}=1$, which add up to $3.028$. The weights are $(0.670,\,0.330,\,0)$.
+- **Row 3:** nothing is blocked, so it is the old row, $(0.027,0.652,0.321)$.
+
+Every row still adds up to 1. The new vectors are the weighted sums of the values of P7.3. Row 1 is the value of *the* alone, $(0.5,0.5)$. Row 2 is $0.670\,(0.5,0.5)+0.330\,(2,0)=(0.995,\,0.335)$. Row 3 is the old $(1.638,\,0.335)$, because the last token could already read everything. Without the mask the rows were $(1.471,0.422)$, $(0.998,0.718)$ and $(1.638,0.335)$.
+
+**Why not set the weights to 0 after the softmax?** Zero the blocked entries of the unmasked weights and the rows become $(0.107,0,0)$, $(0.284,0.140,0)$ and $(0.027,0.652,0.321)$, which add up to $0.107$, $0.424$ and $1$. A row that does not add up to 1 is no longer a weighted **average**: its output shrinks towards zero by an amount that depends on how much was blocked. Dividing each row by its new sum repairs this and gives exactly the weights of masking before (row 2: $0.284/0.424=0.670$), because removing the blocked terms from the denominator is the same as dividing by the smaller sum. Masking before the softmax does it in one step, without computing weights that are thrown away.
+
+**In code,** $-\infty$ is `-np.inf`, `float("-inf")` or `masked_fill(mask, float("-inf"))`. Some code uses a large negative finite number instead (for example $-10^{9}$). It gives weights that are $0$ in practice but behaves differently on a fully blocked row (below), and in 16-bit numbers the constant must fit in the type (P1.G2).
+
+## The causal mask
+
+Number the tokens $1,\dots,T$. The **causal** (or look-ahead) mask lets query $i$ read key $j$ only if $j\le i$. For $T=4$ the mask $\mathbf{M}$ is
+
+$$
+\begin{pmatrix}0&-\infty&-\infty&-\infty\\0&0&-\infty&-\infty\\0&0&0&-\infty\\0&0&0&0\end{pmatrix}.
+$$
+
+The allowed cells form a **lower triangle with the diagonal included**: a token may read itself. The paper lets “each position in the decoder … attend to all positions in the decoder up to and including that position”, because “We need to prevent leftward information flow in the decoder to preserve the auto-regressive property” (Section 3.2.3; leftward means from later tokens to earlier ones). Row $i$ has $i$ allowed keys, so the first token reads only itself and its weights are always $(1,0,\dots,0)$. For $T=8$, $36$ of the $64$ cells are allowed and $28$ are blocked; in general $T(T+1)/2$ are allowed.
+
+**What the mask buys in training.** Position $t$ gets input token $t$ and must predict token $t+1$. With the causal mask, row $t$ of every attention layer reads only tokens $1,\dots,t$, which come before its target. So **all $T$ positions can be trained in one pass**, each with its own loss term and none able to read its own answer. The RNN of P6.5 needed $T$ steps in a row for the same $T$ outputs, and P7.1 named this as the training-time gain. The paper states the arrangement in Section 3.1: the masking, “combined with fact that the output embeddings are offset by one position, ensures that the predictions for position $i$ can depend only on the known outputs at positions less than $i$”. The offset by one is the shift between inputs and targets.
+
+**A test for “no peeking”.** In a causal layer, changing the token at position $p$ cannot change the output at any row before $p$. The second Try-it cell checks this on a small random attention layer with 8 tokens: changing the sixth token changes **all 8** rows without a mask and only rows 6, 7 and 8 with the causal mask. It holds for a whole stack by induction over the layers, as long as every other piece of the block works on each row alone, as the feed-forward network, LayerNorm and residual additions do (P7.7), and the position vectors of P7.6 are added per token.
+
+**Generating text.** The model writes one token per pass and the later tokens do not exist yet, so there is nothing to hide. What matters is that the mask was part of training: the model learned to predict each token from earlier ones only, which is the situation at generation time. Because of the mask, the keys and values of earlier tokens do not depend on later ones, so they can be stored instead of recomputed: that is the KV cache of P10.C2. The writing loop is P7.11. The causal padding of P6.13 gave a convolution the same property: output $t$ reads inputs up to $t$.
+
+## The padding mask
+
+A padding mask blocks every **pad column** for **every** query: $M_{ij}=-\infty$ if key $j$ is a pad token. It depends on the sequence, not on the query. Start from the real mask of shape $(N,T)$, `True` for a real token (P6.1). The scores have shape $(N,h,T,T)$, and the mask must apply to all heads and all queries of sequence $n$. The shape $(N,1,1,T)$ does that, because broadcasting (P1.B14, P2.3) stretches a length-1 axis: the entries of sequence $n$ run along the key axis and repeat for every head and query. A mask of shape $(N,T)$ would **not** work: it would be matched with the last two axes, $(T,T)$, and the batch axis would meet the query axis.
+
+**An example.** Take the three tokens of P7.3 and add one pad token at the end. Its embedding is the zero vector (P4.21), and the matrices of P7.3 have no bias, so its query, key and value are all $\mathbf{0}$ and its score is $0$ with every token. That is a property of the toy: in a real model the vector of a pad token is not zero once positions (P7.6) are added and after the first layer. The scores are those of P7.3 plus a column and a row of zeros:
+
+$$
+\mathbf{U}\approx\begin{pmatrix}1.24&2.83&2.47&0\\0.71&0&1.41&0\\2.47&5.66&4.95&0\\0&0&0&0\end{pmatrix}
+$$
+
+Without a mask, row 2 (*river*) becomes $\mathrm{e}^{0.707},\mathrm{e}^{0},\mathrm{e}^{1.414},\mathrm{e}^{0}$, which add up to $2.028+1+4.113+1=8.141$. The weights are $(0.249,0.123,0.505,0.123)$: **the pad token takes $0.123$ of the weight**, and its value is $\mathbf{0}$, so the output $(0.875,\,0.630)$ is the right output $(0.998,\,0.718)$ pulled towards zero. With the padding mask the fourth column is $-\infty$ and the weights return to $(0.284,0.140,0.576,0)$: the output is exactly that of P7.3. Running the code confirms that the three real rows equal the unpadded ones, so **padding does not change the output of any real token**: a sentence gets the same result alone or in a batch with longer ones.
+
+**The rows of the pad tokens.** A pad token is also a query, and its row is computed. With the mask it reads the real tokens with weights $(\tfrac13,\tfrac13,\tfrac13,0)$ here, a harmless average that nothing reads, because the real tokens cannot read the pad column. Its output is not meaningful and must stay out of the loss (the masked mean of P6.1) and out of any pooling over positions. The pad positions are still computed and thrown away, as P6.1 noted.
+
+## Putting the masks together
+
+**Decoder self-attention** needs both. A cell is allowed only if both masks allow it, the **AND** of the two tables (or the sum of the two additive tables, because $0+(-\infty)=-\infty$). The causal mask has shape $(T,T)$ and the padding mask $(N,1,1,T)$; they broadcast to $(N,1,T,T)$, which broadcasts against the scores $(N,h,T,T)$.
+
+**Right padding.** With the pads at the end, every pad lies in the future of every real token, so the causal mask already hides it from them and the padding mask changes nothing for the real rows. A pad query can still read the real tokens before it, so no row is empty.
+
+**Left padding.** With the pads at the start (some code does this so that the last position of every row is a real token), the pads lie in the **past** of the real tokens, so the causal mask lets them be read and the padding mask is now required. A second effect appears: the causal mask lets a pad query read only itself and the pads before it, and the padding mask blocks all of those. **Its row has no allowed key.** Positions also shift, as P7.6 noted, unless the code computes positions that skip the pads.
+
+**The row with no allowed key.** A softmax needs at least one finite score. If a whole row is $-\infty$, the shift by the maximum gives $-\infty-(-\infty)$, which is NaN, and the row of weights is NaN (P1.G2). Because $0\times\text{NaN}$ is NaN, a loss that multiplies those positions by a zero mask is still NaN (checked in PyTorch), so the loss mask cannot be the only fix. The usual cures:
+
+- let every query read at least one key, for example each pad query itself;
+- compute the softmax and then replace the rows with no allowed key by zeros (the first cell does this with `np.where`);
+- use a large finite constant such as $-10^{9}$, which turns an empty row into a **uniform** one, $(\tfrac14,\tfrac14,\tfrac14,\tfrac14)$ for $T=4$, silently: the pad query then reads all tokens, pads included.
+
+Whichever is used, the row belongs to a pad position and its output must never reach the loss.
+
+## Which mask goes where
+
+- **Encoder self-attention** (P7.9): padding mask only. Every real token may read every real token, both directions.
+- **Decoder self-attention** (P7.9): causal mask and padding mask.
+- **Cross-attention** (P7.9): the queries come from the decoder and the keys and values from the encoder. It uses the padding mask of the **source** sequence, shape $(N,1,1,T_{\text{src}})$, and no causal mask, because the source is given in full.
+- **A model with only a decoder**, such as the GPT of P7.11: causal mask, plus a padding mask when the batch is padded.
+
+**The word “mask” has a second meaning.** In BERT-style models some input words are replaced by a special token `[MASK]` and the model learns to fill them in (P7.10). That changes the **input**; attention still reads the token like any other. An attention mask changes **which reads are allowed** and leaves the input alone. The two share only the name.
+
+**Costs and edges.** A mask has no parameters: the count of P7.5 is the same with or without it. In the plain implementation the whole $(T,T)$ table of scores is computed first, so under a causal mask almost half of it, $T(T-1)/2$ of $T^2$ entries, is computed and discarded. Efficient kernels can skip blocked blocks (P7.12, P10.C4). Other masks exist, such as a window of the nearest tokens (P7.13).
+
+## Do it yourself
+
+The widget is one attention matrix for “the cat sat on the mat” plus two pad tokens, 8 positions. The query and key vectors are **made up** for the lesson (two numbers per token) and nothing was trained, so the weights only show the mechanism. Rows are queries and columns are keys, as in P7.3.
+
+<Figure caption="One attention matrix over 8 positions: six real tokens (the cat sat on the mat) and two pad tokens, at the end or at the start. The scores come from invented two-number query and key vectors, divided by the square root of 2, as in P7.3. Buttons turn the causal mask and the padding mask on and off, choose between the scores before the softmax and the weights after it, and move the pads. Blocked cells are hatched and show no weight (in the scores view they show minus infinity). The column marked sum gives the total of each row, which is 1 for every row that has an allowed key and reads none for a row that has none. Choose a query token to see its row as bars and a line that gives the weight it puts on later tokens and on pad tokens.">
+<MaskingMatrix client:visible />
+</Figure>
+
+Things to try. (1) With both masks off, choose *cat*: it puts weight on later tokens and on pads. Turn on the causal mask: the weight on later tokens falls to 0 and the row adds up to 1 over two keys, and the row of *the* is $(1,0,\dots,0)$. (2) Causal off, padding on: the pad columns are hatched and the real rows are renormalised over the six real tokens. (3) Switch to scores: blocked cells show $-\infty$ and the allowed scores are unchanged. (4) Turn on **both** masks and move the pads to the start: the rows of the two pad tokens show *none*; at the end they are fine.
+
+<Depth>
+<Tab name="Intuition">
+
+**A card over the page.** Read a book with a card laid over everything after the word you are on: you see the text up to your position and nothing beyond. That is the causal mask. A second card covers the blank pages at the end of the notebook: the padding mask. A card does not shrink the hidden text, it takes it out of the competition, so every other word gets a bigger share of the same total.
+
+**Where it breaks.** A real card is moved by hand. A mask is fixed by position and by the padding bookkeeping, never by what a word means, and a model cannot learn to ignore it. That is the point: without the causal mask the training task would be trivial.
+
+</Tab>
+<Tab name="Math">
+
+**The mask in the formula.** $\mathbf{A}=\mathrm{softmax}_{\text{row}}(\mathbf{Q}\mathbf{K}^\top/\sqrt{d_k}+\mathbf{M})$ and $\mathbf{Z}=\mathbf{A}\mathbf{V}$. With the set $S_i=\{j:M_{ij}=0\}$ of keys that query $i$ may read,
+
+$$
+A_{ij}=\frac{\mathrm{e}^{u_{ij}}}{\sum_{k\in S_i}\mathrm{e}^{u_{ik}}}\quad(j\in S_i),
+$$
+
+and $A_{ij}=0$ for $j\notin S_i$. This is the softmax of the row restricted to $S_i$, and it needs $S_i\neq\varnothing$.
+
+**Renormalising gives the same weights.** Let $a_{ij}$ be the unmasked weights. Then $A_{ij}=a_{ij}/\sum_{k\in S_i}a_{ik}$ for $j\in S_i$, because dividing numerator and denominator of $a_{ij}=\mathrm{e}^{u_{ij}}/\sum_k\mathrm{e}^{u_{ik}}$ by the same sum leaves the ratio $\mathrm{e}^{u_{ij}}/\sum_{k\in S_i}\mathrm{e}^{u_{ik}}$.
+
+**Gradient.** The derivative of a softmax output $A_{ij}$ with respect to a score $u_{ik}$ is $A_{ij}(\delta_{jk}-A_{ik})$. For a blocked key $k$ we have $A_{ik}=0$, and then the derivative is $0$ for $j=k$ (it is $A_{ik}(1-A_{ik})$) and for $j\neq k$ (it is $A_{ij}(0-0)$). So a blocked score has no influence on any weight, and the queries and keys receive no gradient through blocked cells.
+
+**The two masks.** Causal: $M_{ij}=0$ if $j\le i$, else $-\infty$. Padding with lengths $\ell_n$ (positions from 1): right padding allows $j\le\ell_n$ and left padding $j>T-\ell_n$, for every $i$. Both: allowed$_{ij}$ = causal$_{ij}$ AND padding$_j$.
+
+**Shapes.** Scores $(N,h,T,T)$; causal $(T,T)$; padding $(N,1,1,T)$; their combination $(N,1,T,T)$. In cross-attention the scores are $(N,h,T_{\text{tgt}},T_{\text{src}})$ and the padding mask is $(N,1,1,T_{\text{src}})$.
+
+</Tab>
+<Tab name="Code">
+
+Masks in PyTorch 2.9.1, run on the machine used for this lesson (CPU). Layout: batch first, per-head tensors $(N,h,T,d_k)$. The two functions below use **opposite** conventions for a boolean mask. In `F.scaled_dot_product_attention`, `attn_mask=True` means the read **is allowed** (“a boolean mask where a value of True indicates that the element should take part in attention”, from its documentation). In `nn.MultiheadAttention`, `key_padding_mask=True` and a boolean `attn_mask=True` mean the position is **ignored**. The wrong one raises no error: it silently reads the pads and ignores the real tokens, as the last lines show.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.manual_seed(0)
+N, h, T, d_k = 2, 2, 4, 3
+q, k, v = (torch.randn(N, h, T, d_k) for _ in range(3))
+lengths = torch.tensor([4, 2])
+sdpa = F.scaled_dot_product_attention
+
+# True = real token, shape (N, T)
+real = torch.arange(T)[None, :] < lengths[:, None]
+
+# scaled_dot_product_attention: boolean True = read ALLOWED
+pad_ok = real[:, None, None, :]                    # (N, 1, 1, T)
+causal_ok = torch.ones(T, T, dtype=torch.bool).tril()
+out = sdpa(q, k, v, attn_mask=causal_ok & pad_ok)
+print("output:", tuple(out.shape))
+
+a = sdpa(q, k, v, is_causal=True)
+b = sdpa(q, k, v, attn_mask=causal_ok)
+print("is_causal=True is the triangle:", torch.allclose(a, b))
+
+# by hand: scores, masked_fill with -inf, softmax
+s = q @ k.transpose(-2, -1) / d_k ** 0.5           # (N, h, T, T)
+ok = causal_ok & pad_ok                            # (N, 1, T, T)
+w = s.masked_fill(~ok, float("-inf")).softmax(dim=-1)
+print("by hand = SDPA:", torch.allclose(w @ v, out, atol=1e-6))
+print("sample 2, head 1 weights:")
+print(w[1, 0])
+
+# nn.MultiheadAttention: key_padding_mask True = key IGNORED
+mha = nn.MultiheadAttention(6, 2, batch_first=True)
+x = torch.randn(N, T, 6)
+_, wt = mha(x, x, x, key_padding_mask=~real)
+print("right, sample 2, row 1:", wt[1, 0].detach())
+_, wt = mha(x, x, x, key_padding_mask=real)
+print("flipped, sample 2, row 1:", wt[1, 0].detach())
+
+# a boolean attn_mask here is also True = NOT allowed
+no_future = torch.triu(torch.ones(T, T, dtype=torch.bool), 1)
+_, wt = mha(x, x, x, attn_mask=no_future)
+print("causal, row 2:", wt[0, 1].detach())
+```
+
+```text
+output: (2, 2, 4, 3)
+is_causal=True is the triangle: True
+by hand = SDPA: True
+sample 2, head 1 weights:
+tensor([[1.0000, 0.0000, 0.0000, 0.0000],
+        [0.2377, 0.7623, 0.0000, 0.0000],
+        [0.4245, 0.5755, 0.0000, 0.0000],
+        [0.4022, 0.5978, 0.0000, 0.0000]])
+right, sample 2, row 1: tensor([0.5349, 0.4651, 0.0000, 0.0000])
+flipped, sample 2, row 1: tensor([0.0000, 0.0000, 0.5630, 0.4370])
+causal, row 2: tensor([0.3954, 0.6046, 0.0000, 0.0000])
+```
+
+The output has shape $(N,h,T,d_v)=(2,2,4,3)$. Sample 2 has two real tokens, so every row of its weights reads only keys 1 and 2, and the first row is $(1,0,0,0)$ because of the causal mask. In the `nn.MultiheadAttention` lines, `wt` has shape $(N,T,T)$ because the weights are averaged over the heads by default. The function `generate_square_subsequent_mask` of `nn.Transformer` returns the causal mask in the **float** form (0 and $-\infty$) that is added to the scores.
+
+</Tab>
+</Depth>
+
+<GoDeeper title="A row with no allowed key, in PyTorch">
+
+With left padding, a causal mask and a padding mask, the first rows have no allowed key. On the machine used for this lesson (PyTorch 2.9.1, CPU), a hand-written `masked_fill(..., float("-inf")).softmax(-1)` gave NaN for those rows, as the NumPy cell below does. `F.scaled_dot_product_attention` gave rows of zeros for the same masks. `nn.MultiheadAttention` returned NaN rows in its output and its weights by default, and zeros for the output when called with `need_weights=False`, the form that can use the fused function. These results depend on the version, the device and the kernel that is chosen, so they are not a rule. Check what your own code gives on a row that is fully blocked, and avoid the case by design, as listed above.
+
+</GoDeeper>
+
+<GoDeeper title="Other attention patterns that are masks">
+
+A mask is any table of allowed cells. Some setups pack several short documents into one row of a batch, and then use a mask that blocks reads across the boundary between two documents; whether a given training recipe does so differs. A **sliding window** lets each token read only the nearest few tokens (P7.13). The two masks of this lesson are the ones every original transformer needs, and the rest of the family only changes the shape of the allowed region.
+
+</GoDeeper>
+
+## Try it in Python
+
+The first cell applies masks to the scores of P7.3, checks sums and zeros, compares zeroing after the softmax with masking before, builds the padding mask with its shapes, and ends with the row that has no allowed key and three ways to handle it.
+
+<CodeRunner client:visible title="Causal and padding masks, shapes, the empty row" code={`
+import numpy as np
+np.set_printoptions(precision=3, suppress=True)
+
+def softmax_rows(U):
+    E = np.exp(U - U.max(axis=-1, keepdims=True))
+    return E / E.sum(axis=-1, keepdims=True)
+
+# the scores of P7.3 ("the river bank")
+X  = np.array([[.5, .5], [2., 0.], [1., 1.]])
+WQ = np.array([[1., 0.], [0., 2.]])
+WK = np.array([[0., 2.], [1., 1.]])
+U  = (X @ WQ) @ (X @ WK).T / np.sqrt(2)
+print("scores:"); print(U)
+
+# causal mask: token i may read token j only if j <= i
+T = 3
+i = np.arange(T)
+allowed = i[:, None] >= i[None, :]
+M = np.where(allowed, 0.0, -np.inf)
+A = softmax_rows(U + M)
+print("causal weights:"); print(A)
+print("row sums:", A.sum(axis=1))
+print("masked weights are 0:", (A[~allowed] == 0).all())
+
+# zero after the softmax instead: rows no longer add to 1
+A_zero = softmax_rows(U) * allowed
+print("zeroed after, sums:", A_zero.sum(axis=1))
+A_ren = A_zero / A_zero.sum(axis=1, keepdims=True)
+print("renormalised = masked before:", np.allclose(A_ren, A))
+
+# a padding mask for a batch, and its shapes
+rng = np.random.default_rng(0)
+N, h, T = 2, 2, 4
+lengths = np.array([4, 2])
+real = np.arange(T)[None, :] < lengths[:, None]
+print("real mask:", real.shape)
+S = rng.normal(size=(N, h, T, T))
+Mp = np.where(real[:, None, None, :], 0.0, -np.inf)
+print("scores", S.shape, "mask", Mp.shape)
+W = softmax_rows(S + Mp)
+print("result", W.shape)
+print("sample 2, head 1, row 1:"); print(W[1, 0, 0])
+print("largest weight on a pad:", W[1, :, :, 2:].max())
+
+# left padding with a causal mask: some rows have no allowed key
+real_left = np.arange(T)[None, :] >= (T - lengths)[:, None]
+causal4 = np.tril(np.ones((T, T), bool))
+both = causal4 & real_left[:, None, None, :]
+print("allowed, sample 2:"); print(both[1, 0].astype(int))
+with np.errstate(all="ignore"):
+    Bad = softmax_rows(np.where(both, S, -np.inf))
+print("plain softmax, row 1:", Bad[1, 0, 0])
+Big = softmax_rows(np.where(both, S, -1e9))
+print("-1e9, row 1:", Big[1, 0, 0])
+Fix = np.where(both.any(axis=-1, keepdims=True), Bad, 0.0)
+print("zeroed, row 1:", Fix[1, 0, 0])
+`} />
+
+The causal weights are $(1,0,0)$, $(0.670,0.330,0)$ and $(0.027,0.652,0.321)$, and the masked entries are exactly 0. Zeroing after the softmax gives row sums $0.107$, $0.424$ and $1$; dividing by them gives the weights of masking before. The padding mask $(2,1,1,4)$ broadcasts against the scores $(2,2,4,4)$, and sample 2, with two real tokens, puts $0.332$ and $0.668$ on them. With left padding, sample 2 has two rows with no allowed key: the plain softmax gives NaN, the constant $-10^{9}$ gives $(0.25,0.25,0.25,0.25)$, and `np.where` gives zeros.
+
+The second cell runs the cheating attack and the test for no peeking on the sentence of this lesson.
+
+<CodeRunner client:visible title="Cheating without the causal mask, and the no-peeking test" code={`
+import numpy as np
+np.set_printoptions(precision=3, suppress=True)
+
+def softmax_rows(U):
+    E = np.exp(U - U.max(axis=-1, keepdims=True))
+    return E / E.sum(axis=-1, keepdims=True)
+
+vocab = ["<bos>", "the", "cat", "sat", "on", "mat", ".", "<eos>"]
+inputs  = [0, 1, 2, 3, 4, 1, 5, 6]      # <bos> the cat sat on the mat .
+targets = [1, 2, 3, 4, 1, 5, 6, 7]      # the cat sat on the mat . <eos>
+T = len(inputs)
+onehot = np.eye(len(vocab))
+V = onehot[inputs]                       # (8, 8): value of each input token
+
+# 1. cheating without a mask: read the NEXT token
+A_cheat = np.zeros((T, T))
+for t in range(T - 1):
+    A_cheat[t, t + 1] = 1.0              # row t looks at token t + 1
+out = A_cheat @ V
+pred = out.argmax(axis=1)
+print("copied targets:", int((pred[:-1] == targets[:-1]).sum()), "of", T - 1)
+
+# 2. the same wish with a causal mask
+i = np.arange(T)
+allowed = i[:, None] >= i[None, :]
+scores = np.where(i[None, :] == i[:, None] + 1, 10.0, 0.0)
+A_masked = softmax_rows(np.where(allowed, scores, -np.inf))
+print("weight on the next token:", A_masked[np.arange(T - 1), np.arange(1, T)].max())
+print("weights of row 4, first 5:")
+print(A_masked[3, :5])
+
+# 3. the future-change test, random weights
+rng = np.random.default_rng(1)
+E  = rng.normal(size=(len(vocab), 4))
+Wq, Wk, Wv = (rng.normal(size=(4, 4)) for _ in range(3))
+
+def attention(ids, causal):
+    X = E[ids]
+    S = (X @ Wq) @ (X @ Wk).T / 2.0
+    if causal:
+        S = np.where(allowed, S, -np.inf)
+    return softmax_rows(S) @ (X @ Wv)
+
+changed = list(inputs)
+changed[5] = 2                          # token 6, "the", becomes "cat"
+for causal in (False, True):
+    a = attention(inputs, causal)
+    b = attention(changed, causal)
+    rows = np.where(~np.isclose(a, b).all(axis=1))[0]
+    print("causal" if causal else "no mask", "- rows changed:")
+    print(rows + 1)
+`} />
+
+Without a mask, putting weight $1$ on the next token reproduces 7 of the 7 targets that appear among the inputs (the eighth, `<eos>`, is not in the input). With the causal mask the same wish is blocked: the weight on the next token is 0, and row 4 spreads its weight evenly over the 4 tokens it may read, because every allowed score is 0. Changing the sixth token changes all 8 rows without a mask and only rows 6, 7 and 8 with it.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that **the “mask” of a masked language model is the same thing as an attention mask**. They share a word and nothing else. In BERT-style training, some input words are replaced by a `[MASK]` token, which attention reads like any other token, and the model must fill the word in (P7.10). An attention mask is a table of allowed reads, added to the scores, and no input is changed. A model can use both at once.
+</Misconception>
+
+<Misconception>
+It is tempting to think that **once pad tokens are masked, padding costs nothing and has no side effects**. The mask makes the outputs of the real tokens independent of the padding, which is all it promises. The pad positions are still computed (a batch of short sentences next to one long sentence is mostly wasted work, P6.1), the outputs at those positions are meaningless and must be kept out of the loss, and padding on the left changes the position of every real token unless the positions are computed to skip the pads (P7.6). With a causal mask, left padding also produces rows that have no allowed key.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A language model is trained on a text with every position in one pass, with teacher forcing. What goes wrong if its self-attention has no causal mask?',
+    options: ['The output at position $t$ can read token $t+1$, which is its training target', 'The rows of weights stop adding up to 1, because the later tokens add extra weight', 'The pad tokens at the end of the batch are read by every real token of the row', 'The $(T,T)$ score table becomes too large to compute for the longest texts'],
+    answer: 0,
+    explain: 'The target at position $t$ is the input token at position $t+1$. Without a mask, attention can read it directly and the loss can fall without any language being learned, and there is no next token to copy at generation time. The weights of a softmax still add up to 1 with or without a mask. Padding is handled by the padding mask, a different table, and the $(T,T)$ table is the same size with or without a mask.',
+  },
+  {
+    q: 'The scores of one row are $(2.0, 1.0, 0.5)$ and the last position is blocked by a mask. What are the weights of the row?',
+    options: ['$(0.731,\\ 0.269,\\ 0)$, the softmax of the two scores that are left', '$(0.629,\\ 0.231,\\ 0)$, the old weights with the last one set to 0', '$(0.667,\\ 0.333,\\ 0)$, each remaining score divided by their sum', '$(0.629,\\ 0.231,\\ 0.140)$, because a mask only lowers the last weight a little'],
+    answer: 0,
+    explain: 'Adding $-\\infty$ to the last score removes its term from the softmax, so the weights are those of the softmax of $(2.0,1.0)$: $\\mathrm{e}^{2}=7.389$ and $\\mathrm{e}^{1}=2.718$, which add up to $10.107$, giving $0.731$ and $0.269$. Zeroing the old weights after the softmax leaves a row that adds up to $0.860$, which is not a softmax. Dividing the scores by their sum is not a softmax. A mask does not leave the blocked weight at a small positive value; it makes it exactly 0.',
+  },
+  {
+    q: 'The scores have shape $(N,h,T,T)=(8,4,10,10)$ and you hold a boolean table of real tokens of shape $(8,10)$. Which shape of the padding mask blocks the pad keys for every head and every query of each sequence?',
+    options: ['$(8,1,1,10)$, so the sequence axis and the key axis line up', '$(8,10)$, because it has one entry for every token', '$(8,10,1,1)$, because the tokens come second after the batch', '$(10,10)$, because it is a table of tokens against tokens'],
+    answer: 0,
+    explain: 'Broadcasting lines the shapes up from the right. A mask of shape $(8,1,1,10)$ has the batch axis first and the key axis last, and its length-1 axes are stretched over the heads and the queries. The shape $(8,10)$ would be matched with the last two axes, $(10,10)$, and the batch axis would meet the query axis, which fails or gives a wrong mask. The shape $(8,10,1,1)$ puts the tokens on the head axis. A $(10,10)$ table is the shape of a causal mask and is the same for all sequences, so it cannot hide different pads for different sequences.',
+  },
+  {
+    q: 'You build `real` with `True` for real tokens and call `nn.MultiheadAttention(...)(x, x, x, key_padding_mask=real)`. What happens?',
+    options: ['It ignores the real tokens and lets every query read the pads, with no error message', 'It works as intended, because `True` marks the tokens that take part', 'It raises an error, because a boolean mask must first become a float table of 0 and $-\\infty$', 'It raises a shape error, because the mask needs the shape $(N,1,1,T)$'],
+    answer: 0,
+    explain: 'In `nn.MultiheadAttention`, a `True` in `key_padding_mask` means that key is ignored, the opposite of `F.scaled_dot_product_attention`, where `True` means the read is allowed. The boolean table of shape $(N,T)$ is a type and shape the function accepts, so nothing is raised, and the real tokens are blocked instead of the pads. The code in the Code tab prints this case.',
+  },
+  {
+    q: 'A batch is padded on the **left**, and the decoder self-attention uses a causal mask together with a padding mask. Which rows of the score table have no allowed key?',
+    options: ['The rows of the pad tokens, whose only allowed keys are pads before them', 'The row of the first real token, which may read only itself and nothing before it', 'The last row of every sequence, which has the most keys to read', 'None, because the causal mask always allows the diagonal of the table'],
+    answer: 0,
+    explain: 'The causal mask lets a pad row read only itself and the pads before it, and the padding mask blocks all of them, so those rows are empty. A real token at the start of the sentence also reads only itself, but itself is a real token and is allowed. A row at the end of a sequence reads the most keys, not the fewest. The diagonal is allowed by the causal mask, but the padding mask removes it for a pad position, so the combined table can have empty rows.',
+  }
+]} />
+
+## Exercises
+
+1. In a table of four tokens, rows 3 and 4 both have the scores $(1,2,3,4)$ before masking. What are the weights of each row under the causal mask? <Answer>Row 3 may read tokens 1 to 3. Its weights are the softmax of $(1,2,3)$: $\mathrm{e}^1=2.718$, $\mathrm{e}^2=7.389$, $\mathrm{e}^3=20.086$, which add up to $30.193$, so the weights are $(0.090,\,0.245,\,0.665)$ and the weight on token 4 is $0$. Row 4, which may read all four, has $\mathrm{softmax}(1,2,3,4)=(0.032,0.087,0.237,0.644)$.</Answer>
+2. How many cells of the $T\times T$ score table does a causal mask allow, and how many does it block, for $T=8$ and for $T=1000$? What share is allowed? <Answer>Allowed $T(T+1)/2$, blocked $T(T-1)/2$. For $T=8$: $36$ allowed, $28$ blocked, a share of $36/64=0.5625$. For $T=1000$: $500{,}500$ allowed and $499{,}500$ blocked, a share of $0.5005$. For long texts the share tends to one half.</Answer>
+3. A sequence of length 3 is padded on the right to $T=4$. Write the allowed table (1 for allowed) when both the causal mask and the padding mask are used. Which row is the pad query, and what does it read? <Answer>Rows: $(1,0,0,0)$, $(1,1,0,0)$, $(1,1,1,0)$ and $(1,1,1,0)$. Row 4 is the pad query: it reads tokens 1 to 3 (the causal mask allows all four, the padding mask removes the pad column). The pad is in the future of every real token, so the causal mask alone already hid it from the real rows.</Answer>
+4. A row of unmasked weights is $(0.5,0.3,0.2)$ and the last key is blocked after the softmax by setting its weight to 0. What does the row add up to, and which weights does renormalising give? Which scores before the softmax would give the same result? <Answer>The row adds up to $0.8$. Dividing by $0.8$ gives $(0.625,0.375,0)$. Scores with $u_1-u_2=\ln(0.5/0.3)=0.511$ and the last one blocked (for example $(0.511,0,-\infty)$) give $\mathrm{softmax}=(0.625,0.375,0)$: masking before the softmax and renormalising after are the same thing.</Answer>
+5. In a batch of $N=4$ sequences with $h=8$ heads and $T=12$, give the shape of the scores, of a causal mask, of a padding mask, and of the combined mask. <Answer>Scores $(4,8,12,12)$. Causal $(12,12)$. Padding $(4,1,1,12)$. Combined $(4,1,12,12)$, which broadcasts against the scores.</Answer>
+6. In a causal model with 6 layers, you change the input token at position 5 of 8. Which rows of the output of the last layer can change? <Answer>Rows 5, 6, 7 and 8, and only those. In layer 1, row $i$ reads only rows $1,\dots,i$ of the input, so rows 1 to 4 are unchanged. The same argument applies to each next layer, and the feed-forward network, LayerNorm and residual additions work on each row alone, so the claim holds through all 6 layers.</Answer>
+
+**Next:** P7.9 uses queries from one sequence and keys and values from another (cross-attention) and assembles the full encoder-decoder model of the 2017 paper, with the three uses of masks named above. P7.10 compares the three families, including the hidden-word objective of BERT-style models, and P7.11 builds a small GPT with a causal mask. P7.12 returns to the cost of the $(T,T)$ table, and P7.13 shows attention patterns that restrict each token to a window.
