@@ -1,5 +1,5 @@
 // P7.9: the steps of the 2017 encoder-decoder Transformer for the walk-through widget.
-// A 4-token source and a 3-token target; base-model sizes (d_model 512, h 8, N 6, shared vocabulary of about 37,000).
+// A 4-token source and a 3-token target; base-model sizes (d_model 512, h 8, 6 blocks per stack, shared vocabulary of about 37,000).
 // Nothing here is computed from a trained model: shapes and rules only.
 
 export type Mode = 'train' | 'gen';
