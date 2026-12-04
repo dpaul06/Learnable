@@ -3813,7 +3813,8 @@ test('P1.B15 concept map: keyboard, previous/next, links and layout', async ({ p
     expect(await w.getByTestId('cm-la').getByTestId('cm-soon').count()).toBe(0);
   }
   expect(links).toBeGreaterThan(15);
-  expect(soon).toBeGreaterThan(5);
+  // "coming soon" entries turn into links as lessons are published, so count both together
+  expect(links + soon).toBeGreaterThan(21);
   // a known link
   await w.getByTestId('cm-node-qkv').click();
   await expect(w.getByTestId('cm-la').locator('a', { hasText: 'P1.B14' })).toHaveAttribute('href', TB);
