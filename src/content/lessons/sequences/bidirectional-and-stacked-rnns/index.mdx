@@ -1,0 +1,376 @@
+---
+id: P6.9
+title: Bidirectional and stacked RNNs
+description: Two ways to make a recurrent network more capable. A bidirectional layer reads the sequence forward and backward with separate weights and joins the two states at every position, so a tagger can use words on both sides, but it needs the whole input and cannot predict the next token. Stacked layers feed the output sequence of one layer to the next. The lesson covers the equations and shapes, a hand-computed example, what PyTorch returns (and the trap in the last position of the output), padding and packed sequences, parameter counts of a 2-layer bidirectional LSTM, dropout between layers, how deep stacks are used, and a small experiment with honest counts.
+minutes: 30
+difficulty: 3
+prerequisites: [P6.5, P6.7, P6.8]
+whyItMatters:
+  summary: "A recurrent state at position t has read only the words before it, so a tagger or an encoder that needs the words after it must read the sequence in both directions, and a deeper stack lets later layers build on earlier ones."
+  uses:
+    - text: "The encoder of a translation model reads the whole source sentence, so it can use both directions; for example the bottom encoder layer of Google's 2016 translation system was bidirectional."
+      lesson: P6.11
+    - text: "Attention over an encoder (Bahdanau and Luong) uses one state per source word, and a bidirectional encoder makes each of those states describe the word with its left and right neighbours."
+      lesson: P6.12
+    - text: "Encoder-only transformers such as BERT let every token use the tokens on both sides, the same goal that a bidirectional layer reaches with two recurrent passes."
+      lesson: P7.10
+objectives:
+  - "Explain why a forward-only state cannot use later words, build a bidirectional layer (separate weights, concatenated states, output size $2d_h$), and compute one by hand"
+  - "Say which tasks may use a bidirectional layer and why a language model may not, and read the right state in PyTorch (`output`, `h_n`, the layout $(\\text{layers}\\cdot\\text{directions},N,d_h)$, padding and packed sequences)"
+  - "Stack layers, count the parameters of a 2-layer bidirectional LSTM ($630{,}784$ for input 100 and 128 units), and say what dropout between layers does and how deep stacks are used in practice"
+summary:
+  - "A forward recurrent state $\\mathbf{h}_t$ depends on $x_1,\\dots,x_t$ only. A **bidirectional** layer adds a second cell with its own weights that reads from $x_T$ back to $x_1$, and joins the two states at each position: $\\mathbf{h}_t=[\\mathbf{h}^{\\rightarrow}_t;\\mathbf{h}^{\\leftarrow}_t]$ of size $2d_h$. Schuster and Paliwal introduced it in 1997."
+  - "It needs the **whole input** before it can output anything. That suits tagging, classification and encoders. It does not suit next-token prediction: the backward half would read the token that is the target, so a model would copy it. In the lesson's toy task a forward-only GRU stayed near $0.54$ and a bidirectional one reached $1.00$."
+  - "**In PyTorch** with `bidirectional=True`, `output` is $(N,T,2d_h)$ with the forward half first, and `h_n` is $(\\text{layers}\\cdot2,N,d_h)$, viewed as $(\\text{layers},2,N,d_h)$. In `output[:, -1]` the forward half has read the whole sequence but the backward half has read **one token**; the backward summary of the whole sequence is `output[:, 0]` (the second half) and `h_n`. With padding, use `pack_padded_sequence`."
+  - "**Stacking.** Layer $\\ell$ reads the output sequence of layer $\\ell-1$ and has its own weights. A layer above a bidirectional layer reads $2d_h$ numbers per position. `nn.LSTM(100, 128, num_layers=2, bidirectional=True)` has $235{,}520+395{,}264=630{,}784$ parameters. More layers in one direction add no look-ahead; the `dropout` argument acts between layers, not after the last."
+  - "**Cost.** A bidirectional layer has twice the parameters and compute of a forward one and cannot stream. Deep stacks are used with care: Wu et al. (2016) report that plain stacked LSTMs worked well up to 4 layers and poorly beyond 8 in their translation experience, and used residual connections for 8 layers."
+reviewed: 2026-12-04
+---
+import BirnnDiagram from '../../../../widgets/sequences/BirnnDiagram.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+A tagger must decide what the word “bank” means in **The bank approved the loan** and in **The bank was flooded**. At the word “bank” a left-to-right recurrent network (P6.5) has read only “The” and “bank”. The deciding words come **after** it. Two small changes to the recurrent layer fix this and add capacity: reading the sentence in both directions, and stacking layers. Both work with any cell, plain, LSTM (P6.7) or GRU (P6.8).
+
+## Why one direction is not enough
+
+The state of a recurrent layer at position $t$ is a function of $x_1,\dots,x_t$ and of nothing else: the layer reads one token at a time and the state is all it keeps. That is the right design when the future does not exist yet, as when a model writes text. It is a handicap when the whole sentence is already there and every word needs a label, the many-to-many tagging of P6.5.
+
+The sense of “bank” above is an example where the right label depends on later words. A forward pass can still guess from the earlier words, but the later words are a better clue. The fix is a second pass over the same sentence, from the end to the start, and then to give each position both summaries.
+
+## The bidirectional layer
+
+A **bidirectional** layer is two recurrent cells with **separate weights**. The forward cell reads $x_1,x_2,\dots,x_T$. The backward cell reads $x_T,x_{T-1},\dots,x_1$. Each position gets the two states side by side:
+
+$$
+\begin{aligned}
+\mathbf{h}^{\rightarrow}_t&=f\big(\mathbf{W}^{\rightarrow}_{xh}\mathbf{x}_t\\
+&\qquad+\mathbf{W}^{\rightarrow}_{hh}\mathbf{h}^{\rightarrow}_{t-1}+\mathbf{b}^{\rightarrow}\big),\\
+\mathbf{h}^{\leftarrow}_t&=f\big(\mathbf{W}^{\leftarrow}_{xh}\mathbf{x}_t\\
+&\qquad+\mathbf{W}^{\leftarrow}_{hh}\mathbf{h}^{\leftarrow}_{t+1}+\mathbf{b}^{\leftarrow}\big),\\
+\mathbf{h}_t&=\big[\mathbf{h}^{\rightarrow}_t;\ \mathbf{h}^{\leftarrow}_t\big]\in\mathbb{R}^{2d_h}.
+\end{aligned}
+$$
+
+The forward state starts at $\mathbf{h}^{\rightarrow}_0=\mathbf{0}$ and the backward state at $\mathbf{h}^{\leftarrow}_{T+1}=\mathbf{0}$.
+
+Here $f$ is any cell, from $\tanh$ of the plain cell to a whole LSTM or GRU update. The two cells do not talk to each other inside the layer: the backward cell reads $\mathbf{x}_t$ and $\mathbf{h}^{\leftarrow}_{t+1}$, never a forward state. The forward half $\mathbf{h}^{\rightarrow}_t$ summarises $x_1,\dots,x_t$ (the past and the current word), the backward half $\mathbf{h}^{\leftarrow}_t$ summarises $x_t,\dots,x_T$ (the current word and the future), and together they cover the whole sentence. **Schuster and Paliwal (1997)**, in *IEEE Transactions on Signal Processing*, introduced this idea so that a network can use input on both sides of a position.
+
+Things that are easy to mix up:
+
+- The weights are shared **across positions** inside a direction (parameter sharing in time, P6.5) but **not between the two directions**. So a bidirectional layer has twice the parameters of a forward one.
+- It is not two models trained separately: the readout after the layer reads both halves, and the whole thing is trained together by backpropagation through time (P6.6), with one pass in each direction.
+- The output has $2d_h$ numbers per position. Whatever reads it (a classifier, or the next layer) must expect $2d_h$ inputs.
+- Joining by **concatenation** is the common choice. Summing or averaging the two halves keeps the size at $d_h$ and is possible (Go-deeper box), but PyTorch's `nn.RNN`, `nn.LSTM` and `nn.GRU` always concatenate.
+
+### One layer by hand
+
+Reuse the example of P6.5: $d=2$, $d_h=2$, $\mathbf{x}_1=(1,0)$, $\mathbf{x}_2=(0,1)$, $\mathbf{x}_3=(1,1)$, plain $\tanh$ cell, and its weights for the **forward** cell. Its states were $\mathbf{h}^{\rightarrow}_1=(0.7616,\,0.4621)$, $\mathbf{h}^{\rightarrow}_2=(-0.5506,\,0.9711)$ and $\mathbf{h}^{\rightarrow}_3=(-0.2685,\,0.9367)$. The **backward** cell has its own, new weights, chosen for easy arithmetic:
+
+$$
+\begin{aligned}
+\mathbf{W}^{\leftarrow}_{xh}&=\begin{bmatrix}0&1\\1&0\end{bmatrix},\\
+\mathbf{W}^{\leftarrow}_{hh}&=\begin{bmatrix}0.5&0\\0&0.5\end{bmatrix},\\
+\mathbf{b}^{\leftarrow}&=\mathbf{0}.
+\end{aligned}
+$$
+
+It starts at the **last** word. **Position 3:** $\mathbf{W}^{\leftarrow}_{xh}\mathbf{x}_3=(1,1)$ and the state is zero, so $\mathbf{h}^{\leftarrow}_3=\tanh(1,1)=(0.7616,\,0.7616)$. **Position 2:** the input part is $\mathbf{W}^{\leftarrow}_{xh}\mathbf{x}_2=(1,0)$, the state part is $\tfrac12\mathbf{h}^{\leftarrow}_3=(0.3808,0.3808)$, so $\mathbf{a}=(1.3808,\,0.3808)$ and $\mathbf{h}^{\leftarrow}_2=(0.8811,\,0.3634)$. **Position 1:** $\mathbf{W}^{\leftarrow}_{xh}\mathbf{x}_1=(0,1)$ and $\tfrac12\mathbf{h}^{\leftarrow}_2=(0.4406,0.1817)$, so $\mathbf{a}=(0.4406,\,1.1817)$ and $\mathbf{h}^{\leftarrow}_1=(0.4141,\,0.8280)$. The layer's output at each position is the two joined:
+
+- **Position 1:** forward half $(0.7616,\,0.4621)$, backward half $(0.4141,\,0.8280)$.
+- **Position 2:** forward half $(-0.5506,\,0.9711)$, backward half $(0.8811,\,0.3634)$.
+- **Position 3:** forward half $(-0.2685,\,0.9367)$, backward half $(0.7616,\,0.7616)$.
+
+Check the dependence. The forward half at position 1 is the same as in P6.5: it has seen only $\mathbf{x}_1$. The backward half at position 3 has seen only $\mathbf{x}_3$. Change the last word and the forward halves of positions 1 and 2 stay the same, while all three backward halves change. The Try it cell at the end shows this.
+
+## The diagram
+
+<Figure caption="One or two recurrent layers over a five-word sentence, time running downward. Blue circles with → are forward units and arrows point down; pink circles with ← are backward units and arrows point up; dashed boxes group the two halves that are joined at each position. Choose a position, the direction, the number of layers and the cell. The filled circles are the units that the top layer’s output at that position depends on, the words marked →, ← or ↔ are the ones it reads, and the readout gives the parameter count of the matching PyTorch layer (input size 100, 128 units per direction).">
+  <BirnnDiagram client:visible />
+</Figure>
+
+Things to try:
+
+1. Choose both directions, one layer, and position 2, “bank”. The forward half reads “The” and “bank”, the backward half reads “bank”, “approved”, “the” and “loan”, and together the output depends on all five words. Switch to forward only: the output at “bank” reads “The” and “bank” and no more.
+2. Choose forward only and two layers, and position 4. The output still depends only on words 1 to 4: **stacking forward layers adds no look-ahead**.
+3. Choose both directions and two layers, and position 1. The top layer's forward unit at the first word reads all five words. It reads layer 1's output at position 1, which includes a backward unit that has read the whole sentence.
+4. Choose the LSTM. One forward layer has $117{,}760$ parameters, one bidirectional layer has $235{,}520$ (twice), and two forward layers have $249{,}856$. Two bidirectional layers have $630{,}784$: the second layer is larger than the first ($395{,}264$ against $235{,}520$) because it reads $256$ numbers per position instead of $100$. Switch to the GRU ($473{,}088$) or the plain cell ($157{,}696$).
+
+## Which tasks can use it
+
+A bidirectional layer needs the **whole input** before it can give any output, because the backward cell starts at the last word. So the question is whether the whole input exists when the answer is needed.
+
+- **Yes:** tagging every word of a finished sentence (the example above, part-of-speech tags, entities), classifying a whole text (the readout uses both final states, see the PyTorch section), and the **encoder** of a sequence-to-sequence model that reads a complete source sentence (P6.11, P6.12).
+- **No:** predicting the next token. A language model (P6.2, P6.5) must output $p(x_{t+1}\mid x_1,\dots,x_t)$, and a bidirectional layer reading $x_{t+1}$ in its backward half has the answer in its input. The network does not have to learn language, only to copy. The same holds if the bidirectional layer sits anywhere below the output, because the layers above read its output. Generation (P6.10, P6.11) is a one-token-at-a-time process, so it also needs forward-only layers.
+- **Streaming** inputs (live speech, sensor data), where an answer is needed before the rest arrives, cannot wait for the backward pass either.
+
+### A small experiment
+
+To see the leak in numbers, use a toy tagging task where the label depends on the neighbour. Each sequence has $T=12$ random tokens from 6 types; the types $3,4,5$ are “closing” tokens. The label at position $t$ is one of three things: **previous** (is $x_{t-1}$ a closing token), **next** (is $x_{t+1}$ one) or **both** (the previous and the next are both closing). A forward-only network can see the previous token but never the next one.
+
+The recipe: an embedding of size 8, a GRU, a linear readout of the concatenated output to 2 classes, Adam with learning rate $0.01$, gradient clipping at 1, 300 steps of 64 fresh random sequences, and accuracy over all positions of 2,000 held-out sequences, 10 seeds per setting. The forward-only GRU has 24 units (2,448 parameters) and the bidirectional GRU has 16 units per direction (2,496 parameters), so the forward-only network is not the smaller one.
+
+| Label | Forward-only | Bidirectional |
+|---|---|---|
+| previous token | $1.000$ in 10 of 10 runs | $1.000$ in 10 of 10 |
+| next token | $0.541$ ($0.537$ to $0.546$) | $1.000$ in 10 of 10 |
+| previous and next | $0.793$ ($0.790$ to $0.794$) | $1.000$ in 10 of 10 |
+
+The forward-only numbers equal what the best guess without the next token scores. For **next**, the first 11 positions are coin flips and the last always has label 0 (there is no next token), so $(11\cdot0.5+1)/12=0.542$. For **both**, it is $(10\cdot0.75+2)/12=0.792$. Giving the forward-only network 16 or 32 units instead of 24 changed nothing visible ($0.541$ and $0.543$ for **next**), and an LSTM instead of a GRU gave the same pattern. This shows that for this task the missing right context, not the size of the network, explained the gap. The task is artificial, and the result says nothing about how much a bidirectional layer helps on real text. The **next** row is also exactly the leak above: a network that reads the next token can copy it.
+
+## Reading the right state in PyTorch
+
+`nn.RNN`, `nn.LSTM` and `nn.GRU` take `bidirectional=True`. The rules:
+
+- `output` is $(N,T,2d_h)$ with `batch_first=True` (or $(T,N,2d_h)$ otherwise). The **forward half comes first**: `output[..., :d_h]` is forward and `output[..., d_h:]` is backward.
+- `h_n` is $(2\cdot\text{layers},N,d_h)$, and **keeps this layout even with `batch_first=True`**. View it as $(\text{layers},2,N,d_h)$ with `h_n.view(layers, 2, N, d_h)`: index 0 on the second axis is forward, 1 is backward. For an LSTM the same holds for `c_n`.
+- The initial state, if you give one, has the same $(2\cdot\text{layers},N,d_h)$ layout.
+
+**The trap.** The documentation warns that for bidirectional layers `h_n` is not the last element of `output`. The two halves of `output` at the last position are different things:
+
+- The forward half at position $T$ has read the whole sequence. It equals the forward row of `h_n`.
+- The backward half at position $T$ has read **one token**, $x_T$. It has just started. The backward cell's summary of the whole sequence is at position **1** (index 0), and it equals the backward row of `h_n`.
+
+So for a whole-text classifier, take the forward half at the last position and the backward half at the first, which is what `h_n` of the top layer holds, joined: $[\mathbf{h}^{\rightarrow}_T;\ \mathbf{h}^{\leftarrow}_1]$. Taking `output[:, -1]` and treating it as a summary of both directions silently gives half a summary.
+
+**Padding.** In a padded batch the backward cell starts at the last **padded** position, so it reads the padding first and the real tokens afterwards, and its state is different from one computed on the real tokens alone. The forward half at the end has the problem of P6.5, too. The fix is **packed sequences**: `pack_padded_sequence(x, lengths, batch_first=True)` makes the backward cell start at each sequence's last real token, and `h_n` is then the real summary. The Code tab shows a run in which the padded `h_n` differs from the real one by $0.029$ and the packed one matches.
+
+## Stacked layers
+
+A **stacked** (or deep) recurrent network feeds the **output sequence** of one layer to the next. Layer 1 reads the inputs $\mathbf{x}_1,\dots,\mathbf{x}_T$ and produces states $\mathbf{h}^{(1)}_1,\dots,\mathbf{h}^{(1)}_T$. Layer 2 reads those as its inputs, $\mathbf{x}^{(2)}_t=\mathbf{h}^{(1)}_t$, and produces $\mathbf{h}^{(2)}_t$, and so on up to $L_{\text{layers}}$ layers. Each layer has **its own weights**.
+
+The unrolled picture of P6.5 is already deep **in time**; stacking makes it deep **in space** as well, the way an MLP has several layers (P4.3). The usual hope is that lower layers build simple features and higher layers combine them. That is a hope and not a rule: this lesson does not test what the layers learn.
+
+What to keep track of:
+
+- **Input size.** Layer 1 has input size $d$. Layer $\ell>1$ has input size $d_h$ for a forward-only stack and $2d_h$ for a bidirectional one. Only the size of the weight matrix $\mathbf{W}_{xh}$ differs.
+- **Parameters.** One layer of PyTorch cell with $k$ weight blocks ($k=1$ plain, $3$ GRU, $4$ LSTM), input size $d_{\text{in}}$, $d_h$ units and $D$ directions has $D\,k\,d_h\,(d_{\text{in}}+d_h+2)$ parameters. For a stack, add the layers up, with $d_{\text{in}}=d$ for layer 1 and $d_{\text{in}}=D\,d_h$ above it.
+- **Reach.** In a forward-only stack the top output at $t$ still reads $x_1,\dots,x_t$. Depth adds computation, not look-ahead. With a bidirectional layer, even the forward unit of the next layer reads the whole sequence (item 3 of the diagram).
+- **Dropout between layers.** The `dropout` argument of PyTorch's recurrent layers adds a dropout layer (P4.17) on the output of each layer **except the last**, and only in training mode. With `num_layers=1` and a `dropout` above 0, PyTorch warns that non-zero dropout expects more than one layer. Dropout of the final output is up to you: put an `nn.Dropout` before the readout.
+- **How deep.** More layers do not always help, and they make training harder. Wu et al. (2016), describing Google's translation system, report that in their experience with large translation tasks plain stacked LSTMs worked well up to 4 layers, barely with 6 and very poorly beyond 8, and that adding **residual connections** between layers (the skip paths of P4.20, here along the depth axis) let them train 8-layer encoders and decoders. There is no rule for the best depth: it is found by trying, starting small.
+- **Cost.** A layer above a bidirectional layer must wait for the whole backward pass, because its first input includes a backward state that is computed last. Forward-only layers can run as a **pipeline**: layer 2 can start step 1 as soon as layer 1 has finished it. Wu et al. used a bidirectional layer **only at the bottom** of their 8-layer encoder for this reason.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+**Reading a sentence twice.** Read a sentence left to right and write notes in the margin, then read it again from the end and write a second set of notes. Each word's final note is the two notes together. The analogy breaks in one place: the two readers never see each other's notes inside the layer, only the pair is shown to whoever reads next.
+
+**Stacking** is a second reader who does not read the text at all, but only the first reader's notes, and writes notes about the notes. With two readers in each direction, the second reader of the forward direction reads margins that already contain the other direction's thoughts about the later words.
+
+</Tab>
+<Tab name="Math">
+
+For a stack with $D\in\{1,2\}$ directions, input $\mathbf{x}^{(1)}_t=\mathbf{x}_t$, and layers $\ell=1,\dots,L_{\text{layers}}$:
+
+$$
+\begin{aligned}
+\mathbf{h}^{\ell,\rightarrow}_t&=f^{\ell,\rightarrow}\big(\mathbf{x}^{\ell}_t,\ \mathbf{h}^{\ell,\rightarrow}_{t-1}\big),\\
+\mathbf{h}^{\ell,\leftarrow}_t&=f^{\ell,\leftarrow}\big(\mathbf{x}^{\ell}_t,\ \mathbf{h}^{\ell,\leftarrow}_{t+1}\big),\\
+\mathbf{x}^{\ell+1}_t&=\big[\mathbf{h}^{\ell,\rightarrow}_t;\ \mathbf{h}^{\ell,\leftarrow}_t\big].
+\end{aligned}
+$$
+
+Parameters with $k$ blocks of $d_h$ rows (1 plain, 3 GRU, 4 LSTM), two biases, input size $d$:
+
+$$
+\begin{aligned}
+\#&=\sum_{\ell=1}^{L_{\text{layers}}}D\,k\,d_h\,\big(d_\ell+d_h+2\big),\\
+d_1&=d,\quad d_{\ell>1}=D\,d_h.
+\end{aligned}
+$$
+
+For `nn.LSTM(100, 128, num_layers=2, bidirectional=True)`: $2\cdot4\cdot128\cdot(100+128+2)=235{,}520$ and $2\cdot4\cdot128\cdot(256+128+2)=395{,}264$, together $630{,}784$.
+
+**What a position depends on.** Write $R^{\ell,\rightarrow}(t)$ for the set of input positions that the forward unit of layer $\ell$ at position $t$ depends on. In layer 1, $R^{1,\rightarrow}(t)=\{1,\dots,t\}$ and $R^{1,\leftarrow}(t)=\{t,\dots,T\}$. In a higher layer the forward unit reads the layer below at positions $1,\dots,t$, so its set is the union of the sets of those units (both directions, if the layer below is bidirectional). In a forward-only stack the union stays $\{1,\dots,t\}$. With a bidirectional layer below, $R^{2,\rightarrow}(1)=R^{1,\leftarrow}(1)=\{1,\dots,T\}$.
+
+</Tab>
+<Tab name="Code">
+
+PyTorch 2.9.1. Layout: `batch_first=True`, so the input is $(N,T,d)$. First a bidirectional GRU on one sequence:
+
+```python
+import torch, torch.nn as nn
+torch.manual_seed(0)
+gru = nn.GRU(2, 3, batch_first=True, bidirectional=True)
+x = torch.randn(1, 4, 2)                  # (N, T, d)
+out, h_n = gru(x)
+print(out.shape, h_n.shape)
+print(torch.equal(out[0, -1, :3], h_n[0, 0]))   # fwd, last
+print(torch.equal(out[0, 0, 3:], h_n[1, 0]))    # bwd, first
+one, _ = gru(x[:, -1:])                   # read only x_T
+print(torch.equal(out[0, -1, 3:], one[0, 0, 3:]))
+```
+
+```text
+torch.Size([1, 4, 6]) torch.Size([2, 1, 3])
+True
+True
+True
+```
+
+`out` is $(N,T,2d_h)=(1,4,6)$ and `h_n` is $(2,1,3)$, not batch first. The forward half at the last position is the forward `h_n`, the backward half at the first position is the backward `h_n`, and the backward half at the **last** position is what the backward cell gives after reading only the last token.
+
+Padding and packing, with two sequences of length 5 and 3 (the second padded with zero vectors):
+
+```python
+from torch.nn.utils.rnn import pack_padded_sequence
+torch.manual_seed(1)
+x = torch.randn(2, 5, 2)
+lens = torch.tensor([5, 3])
+x[1, 3:] = 0                              # padding
+_, h = gru(x)
+real = gru(x[1:2, :3])[1]                 # the short one alone
+print((h[1, 1] - real[1, 0]).abs().max() > 1e-3)
+_, hp = gru(pack_padded_sequence(x, lens, batch_first=True))
+print(torch.allclose(hp[1, 1], real[1, 0], atol=1e-6))
+```
+
+```text
+True
+True
+```
+
+The padded run's backward state of the short sequence differs from the real one (by $0.029$ in the largest entry on this run), and the packed run matches. Now two stacked bidirectional layers, and the layers-and-directions view:
+
+```python
+lstm = nn.LSTM(10, 16, num_layers=2,
+               bidirectional=True, batch_first=True)
+o, (h, c) = lstm(torch.randn(7, 5, 10))   # N=7, T=5
+print(o.shape, h.shape)
+v = h.view(2, 2, 7, 16)     # (layers, dirs, N, d_h)
+summary = torch.cat([v[-1, 0], v[-1, 1]], dim=-1)
+print(summary.shape)
+```
+
+```text
+torch.Size([7, 5, 32]) torch.Size([4, 7, 16])
+torch.Size([7, 32])
+```
+
+`v[-1]` is the top layer and `summary` joins its forward and backward final states: the input of a whole-sequence classifier (the forward half equals `o[:, -1, :16]` and the backward half equals `o[:, 0, 16:]`). Parameter counts, input 100 and 128 units, two layers, both directions:
+
+```python
+for name, c in (("RNN", nn.RNN), ("GRU", nn.GRU), ("LSTM", nn.LSTM)):
+    m = c(100, 128, num_layers=2, bidirectional=True)
+    print(name, sum(p.numel() for p in m.parameters()))
+```
+
+```text
+RNN 157696
+GRU 473088
+LSTM 630784
+```
+
+The weights are named `weight_ih_l0`, `weight_ih_l0_reverse`, `weight_ih_l1` and `weight_ih_l1_reverse`. For the LSTM their shapes are $(512,100)$ for layer 0 and $(512,256)$ for layer 1, in both directions: layer 1 reads $256=2\cdot128$ numbers per position.
+
+</Tab>
+</Depth>
+
+<GoDeeper title="Other ways to join the directions and to place the layers">
+
+PyTorch concatenates the two halves. You can combine them differently after the call: add them (`out[..., :d_h] + out[..., d_h:]`), or average, which keeps size $d_h$ so that the layer above has the same input size as in a forward-only stack. Both choices lose the information of which half said what, and no result in this lesson compares them.
+
+Not every layer needs to be bidirectional. The system of Wu et al. (2016) has a bidirectional bottom encoder layer and unidirectional layers above it, because bidirectional layers all the way up would force each layer to wait for the one below (the cost point above). The decoder of a translation model, which writes one word at a time, is forward only (P6.11).
+
+To get a deeper network without the training trouble of plain stacking, residual connections add the input of a layer to its output, $\mathbf{x}^{\ell+1}_t=\mathbf{h}^{\ell}_t+\mathbf{x}^{\ell}_t$. The sizes must match, which is why a bidirectional layer (output $2d_h$) needs an input of the same size to be used this way.
+
+</GoDeeper>
+
+## Try it in Python
+
+This cell is the hand example in plain NumPy: the forward cell of P6.5, the backward cell above, the output of shape $(T,2d_h)$, the effect of changing the last word, and the parameter formula.
+
+<CodeRunner client:visible title="A bidirectional layer by hand with NumPy" code={`
+import numpy as np
+np.set_printoptions(precision=4, suppress=True)
+
+def run(X, Wx, Wh, b):
+    h = np.zeros(2)
+    out = []
+    for x in X:                      # read in the order given
+        h = np.tanh(Wx @ x + Wh @ h + b)
+        out.append(h)
+    return np.array(out)
+
+# forward weights: the example of P6.5; backward: new
+Wxf = np.array([[1., -1.], [0., 1.]])
+Whf = np.array([[.5, 0.], [.5, .5]])
+bf = np.array([0., .5])
+Wxb = np.array([[0., 1.], [1., 0.]])
+Whb = np.array([[.5, 0.], [0., .5]])
+bb = np.zeros(2)
+
+def birnn(X):
+    fwd = run(X, Wxf, Whf, bf)
+    bwd = run(X[::-1], Wxb, Whb, bb)[::-1]   # stored by position
+    return np.concatenate([fwd, bwd], axis=1)
+
+X = np.array([[1., 0.], [0., 1.], [1., 1.]])  # (T, d)
+Y = birnn(X)
+print(Y)                              # (T, 2 d_h)
+
+X2 = X.copy()
+X2[2] = [0., 0.]                      # change the last word
+moved = np.abs(birnn(X2) - Y) > 1e-12
+print(moved[:, :2].any(axis=1))       # forward half
+print(moved[:, 2:].any(axis=1))       # backward half
+
+def params(k, d, dh, layers, bi):
+    D = 2 if bi else 1
+    return sum(D * k * dh * ((d if i == 0 else D * dh) + dh + 2)
+               for i in range(layers))
+for name, k in (("RNN", 1), ("GRU", 3), ("LSTM", 4)):
+    print(name, params(k, 100, 128, 2, True))
+`} />
+
+Running it prints the table of the worked example, then \[False, False, True\] for the forward half (only position 3 reads the last word) and \[True, True, True\] for the backward half, then $157{,}696$, $473{,}088$ and $630{,}784$. Try `bi=False` and one layer for the LSTM: $117{,}760$.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to read `output[:, -1]` of a bidirectional layer as “the summary of the sequence, in both directions”, as it is for a forward-only layer. Only the forward half is. The backward half at the last position has read one token. The backward summary is at position 1 (`output[:, 0]`, second half), and `h_n` of the top layer holds both final states. Padding makes it worse: without packing, the backward cell reads the padding first.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A forward-only tagger reads “The bank approved the loan”. What has the state at “bank” read?',
+    options: ['Only “The” and “bank”, because the state depends on the inputs up to that word', 'All five words, because the weights are shared across all positions of the sentence', 'Only “bank”, because the state is reset at each content word of the sentence', '“The”, “bank” and “approved”, because the state also carries one word of look-ahead'],
+    answer: 0,
+    explain: 'A forward recurrent state is computed from the previous state and the current word, so it depends on the words up to the current one and no more. Sharing weights across positions does not let a state see later words. The state is not reset at content words: it carries the earlier words. There is no look-ahead in a forward cell, which is why the word “approved” is not available at “bank”.',
+  },
+  {
+    q: 'In PyTorch, a bidirectional `nn.GRU` with `batch_first=True` returns `out` and `h_n` for a batch without padding. Where is the backward direction’s summary of the whole sequence?',
+    options: ['In the second half of `out[:, 0]`, because the backward pass ends at position 1', 'In the second half of `out[:, -1]`, because the last position holds both final states', 'In the first half of `out[:, -1]`, because the backward half is stored first', 'In `h_n` at the batch index 0 only, because `h_n` is stored with the batch first'],
+    answer: 0,
+    explain: 'The backward cell ends at position 1, so its state there has read every word, and `h_n` holds that state. At the last position the backward half has read one token. The forward half is the first half of the output, not the backward one. The array `h_n` keeps the layout (layers times directions, batch, units) even with `batch_first=True`, so its first axis is not the batch.',
+  },
+  {
+    q: 'How many parameters does `nn.GRU(10, 20, num_layers=2, bidirectional=True)` have in PyTorch (two bias vectors)?',
+    options: ['$11{,}280$, because layer 2 reads $40$ numbers per position, two halves of layer 1', '$7{,}680$, because both layers read $10$ numbers per position and are otherwise equal', '$8{,}880$, because layer 2 reads $20$ numbers per position, one half of layer 1', '$5{,}640$, because only one direction is counted and the other shares its weights'],
+    answer: 0,
+    explain: 'Layer 1 has $2\\cdot3\\cdot20\\cdot(10+20+2)=3{,}840$ and layer 2 has $2\\cdot3\\cdot20\\cdot(40+20+2)=7{,}440$, together $11{,}280$. The count $7{,}680$ would double layer 1 and ignore that layer 2 reads $40$ numbers. The count $8{,}880$ gives layer 2 an input of $20$ numbers and forgets the other direction. The count $5{,}640$ is half the true value: the two directions have separate weights, not shared ones.',
+  },
+  {
+    q: 'Which task is a poor fit for a bidirectional layer, and why?',
+    options: ['Predicting every next token of a text with teacher forcing, because the backward half would read the target', 'Tagging each word of a finished sentence, because the backward half would read words the tagger should not use', 'Classifying a whole review, because a classifier needs only the forward state at the last position', 'Encoding a source sentence for translation, because the decoder later predicts one word after another'],
+    answer: 0,
+    explain: 'For next-token prediction the backward half at position $t$ has read $x_{t+1}$, the label, so the model learns to copy it. Tagging a finished sentence may use the words on both sides, that is the point of the layer. A classifier of a whole review can use both final states, so its need is not limited to the forward state. The encoder of a translation model reads a complete source sentence, so its direction is free; the one-word-at-a-time prediction is the decoder’s job.',
+  },
+  {
+    q: 'In the toy task, a forward-only GRU with 24 units (2,448 parameters) scored about $0.54$ on the “next token” label and a bidirectional GRU with 16 units per direction (2,496 parameters) scored $1.00$. What does this support?',
+    options: ['On this task the missing right context explains the gap better than size does, though one toy task shows little', 'A bidirectional layer is probably a better design for tagging tasks on real text, because it won here with similar size', 'The forward-only network would probably have scored $1.00$ with more training steps, because its accuracy was still rising', 'The bidirectional layer has learned the language, because it reached a perfect score on held-out sequences'],
+    answer: 0,
+    explain: 'The forward-only networks with 16, 24 and 32 units all stayed near the best guess without the next token ($0.54$), so size does not explain the gap, and the best guess is exactly what the forward-only network could reach. The experiment used one artificial task, so it does not show how much real text gains. The forward-only scores were at the ceiling of what its input allows, not still rising. The perfect score comes from copying the next token, not from knowing a language.',
+  }
+]} />
+
+## Exercises
+
+1. How many parameters does `nn.LSTM(50, 64, num_layers=2, bidirectional=True)` have? <Answer>Layer 1: $2\cdot4\cdot64\cdot(50+64+2)=59{,}392$. Layer 2 reads $2\cdot64=128$ numbers: $2\cdot4\cdot64\cdot(128+64+2)=99{,}328$. Together $158{,}720$.</Answer>
+2. A one-layer bidirectional layer reads a sentence of 5 words. Which words does the forward half at position 4 read, which does the backward half at position 4 read, and which does the output depend on? <Answer>The forward half reads words 1 to 4, the backward half reads words 4 and 5, and the output depends on all five words.</Answer>
+3. Two sequences of length 5 and 3 are padded to length 5 and fed to a bidirectional GRU. Why is the backward `h_n` of the short sequence not the summary of its three real words, and how do you fix it? <Answer>The backward cell starts at position 5, a padded position, so it reads the padding first and the real words after it. In the code of this lesson the state differed from the real one by $0.029$. Pack the batch with `pack_padded_sequence(x, lengths, batch_first=True)`: the backward cell then starts at each sequence's last real word.</Answer>
+
+**Next:** P6.10 trains a character-level language model with a recurrent network, which must be forward only, and generates names from it. P6.11 and P6.12 use a bidirectional encoder for translation.
