@@ -1,0 +1,483 @@
+---
+id: P7.4
+title: Scaled dot-product attention
+description: Why attention divides its scores by the square root of the number of entries in a query. A dot product of random vectors grows wider with their length, a wide spread turns the softmax into an almost hard maximum, and an almost hard maximum gives the scores very little learning signal. The lesson derives the variance, shows the saturation with small numbers and with averages over many random draws, and states the assumptions and where they fail. A widget lets you change the length, switch the division on and off, and watch the weights and the softmax gradient. It also gives the full formula with its shapes, the view of the division as a temperature, and what PyTorch does by default.
+minutes: 35
+difficulty: 2
+prerequisites: [P7.3, P1.D4]
+whyItMatters:
+  summary: "Every attention layer of a transformer divides its scores by the square root of the number of entries in a query. This lesson shows what that division fixes: it keeps the softmax of a wide layer from turning into a hard maximum that learns very little."
+  uses:
+    - text: "Every head of multi-head attention uses this formula with its own, smaller number of entries per query, so the same division keeps each head's weights well spread."
+      lesson: P7.5
+    - text: "A softmax that has become one-hot gives almost no gradient. Keeping attention scores moderate is one of the training-stability questions that large models face, and some recipes normalise queries and keys for it."
+      lesson: P10.B7
+    - text: "The division is a fixed temperature, the same operation as the temperature that sets how adventurous a language model's sampling is."
+      lesson: P10.A5
+objectives:
+  - "Show that for independent entries with mean 0 and variance 1, the dot product of a query and a key has mean 0 and variance $d_k$, so a typical score has size $\\sqrt{d_k}$, and that dividing by $\\sqrt{d_k}$ gives variance 1 for every $d_k$"
+  - "Explain with numbers what large score gaps do to the softmax weights and to its gradient, and why a saturated softmax gives little learning signal to the scores"
+  - "Write the full formula $\\mathrm{softmax}(\\mathbf{Q}\\mathbf{K}^\\top/\\sqrt{d_k})\\mathbf{V}$ with the shape of every matrix, and say what PyTorch's built-in attention function uses as its default scale"
+  - "State the assumptions of the variance argument, where they fail, and which parts are shown and which are only suspected"
+summary:
+  - "A score is a sum of $d_k$ products. If the entries of $\\mathbf{q}$ and $\\mathbf{k}$ are independent with mean 0 and variance 1, each product has mean 0 and variance 1, so $\\mathbf{q}\\cdot\\mathbf{k}$ has mean 0 and variance $d_k$: a typical score has size $\\sqrt{d_k}$, which is 8 for $d_k=64$."
+  - "Dividing by $c$ divides the variance by $c^2$, so dividing by $\\sqrt{d_k}$ gives variance 1 whatever $d_k$ is. Dividing by $d_k$ would overshoot: the scores would be so small that the weights are almost equal."
+  - "Large score gaps **saturate** the softmax: the weights of two scores differ by a factor $e^{\\text{gap}}$, so scores $(8,0,0)$ give weights $(0.9993,0.0003,0.0003)$ and the same scores divided by 8 give $(0.576,0.212,0.212)$. The softmax gradient is then tiny: $0.0027$ against $1.157$."
+  - "The learning signal for a score is proportional to its own weight, $\\partial\\mathbf{z}/\\partial u_j=\\alpha_j(\\mathbf{v}_j-\\mathbf{z})$, so a saturated softmax can hardly change which key it picks. Original paper (Vaswani et al., 2017): “we suspect” this is what goes wrong without the division."
+  - "The full formula is $\\mathrm{softmax}(\\mathbf{Q}\\mathbf{K}^\\top/\\sqrt{d_k})\\mathbf{V}$, and PyTorch's built-in attention function uses $1/\\sqrt{d_k}$ by default. The division is a fixed temperature $\\tau=\\sqrt{d_k}$. The argument is about random vectors at the start of training, so it is a convention and not a law about trained models."
+reviewed: 2026-12-04
+---
+import ScaledAttentionSaturation from '../../../../widgets/transformers/ScaledAttentionSaturation.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+In P7.3 every score was divided by $\sqrt2$, because each query had two entries, and the lesson promised an explanation. At $d_k=2$ the division hardly matters. The row of *bank* has raw scores $(3.5,\,8,\,7)$. Without the division the weights are $0.008$, $0.725$, $0.267$, and with it $0.027$, $0.652$, $0.321$. Similar. But the original transformer has $d_k=64$, and there the same division changes the whole picture. This lesson shows how, and why the number is $\sqrt{d_k}$.
+
+<KeyIdea>
+A score is a sum of $d_k$ products, so its **spread grows like $\sqrt{d_k}$**. A wide spread **saturates** the softmax: one weight is close to 1, the others close to 0, and the softmax has almost no gradient. Dividing by $\sqrt{d_k}$ brings the spread back to about 1 for every $d_k$.
+</KeyIdea>
+
+## A score is a sum of $d_k$ products
+
+The score of a pair is a sum of $d_k$ products:
+
+$$
+\begin{aligned}
+\mathbf{q}\cdot\mathbf{k}&=q_1k_1+q_2k_2\\
+&\quad+\dots+q_{d_k}k_{d_k}.
+\end{aligned}
+$$
+
+Each term can be positive or negative. A longer vector adds more terms, and the sum wanders further from 0, like a walk in which every step is random.
+
+**An exact case.** Let every entry be $+1$ or $-1$ with equal chance (mean 0, variance 1). Each product $q_ik_i$ is then $+1$ or $-1$ with equal chance. For $d_k=2$ the score is $-2$, $0$ or $2$, with probabilities $\tfrac14$, $\tfrac12$, $\tfrac14$. Its variance is $4\cdot\tfrac14+4\cdot\tfrac14=2$. For $d_k=3$ the score is $-3$, $-1$, $1$ or $3$ with probabilities $\tfrac18$, $\tfrac38$, $\tfrac38$, $\tfrac18$, and the variance is $3$. So far the variance equals $d_k$.
+
+**The general rule.** Assume the entries of $\mathbf{q}$ and $\mathbf{k}$ are all independent (knowing one tells nothing about another, P1.D5), with mean 0 and variance 1. This is exactly the assumption of the original paper (Vaswani et al., 2017, footnote 4 of Section 3.2.1). Three facts from P1.D4 do the work:
+
+1. **Each product has mean 0.** For independent variables the mean of a product is the product of the means:
+
+$$
+\begin{aligned}
+\mathbb{E}[q_ik_i]&=\mathbb{E}[q_i]\,\mathbb{E}[k_i]\\
+&=0\cdot0=0.
+\end{aligned}
+$$
+
+2. **Each product has variance 1.** Because the mean is 0, the variance is the mean of the square, and the square of a product is a product of squares:
+
+$$
+\begin{aligned}
+\mathrm{Var}(q_ik_i)&=\mathbb{E}[q_i^2k_i^2]\\
+&=\mathbb{E}[q_i^2]\,\mathbb{E}[k_i^2]=1\cdot1=1.
+\end{aligned}
+$$
+
+3. **Variances of independent terms add.** The $d_k$ products are independent, so their sum has variance $d_k\cdot1$.
+
+$$
+\begin{aligned}
+\mathbb{E}[\mathbf{q}\cdot\mathbf{k}]&=0,\\
+\mathrm{Var}(\mathbf{q}\cdot\mathbf{k})&=d_k,\\
+\text{standard deviation}&=\sqrt{d_k}.
+\end{aligned}
+$$
+
+The same calculation gives the variance of a neuron's sum in P4.12. For $d_k=64$ the standard deviation is $8$: a typical score is about $\pm8$, and about one in three scores lies outside that range.
+
+**The fix.** Dividing a variable by $c$ divides its variance by $c^2$ (P1.D4). With $c=\sqrt{d_k}$,
+
+$$
+\mathrm{Var}\!\left(\frac{\mathbf{q}\cdot\mathbf{k}}{\sqrt{d_k}}\right)=\frac{d_k}{\left(\sqrt{d_k}\right)^2}=1
+$$
+
+for every $d_k$. The mean stays 0.
+
+**Check by simulation.** With random normal entries (cell 1 below, seed 0, 20,000 pairs for each $d_k$):
+
+| $d_k$ | variance of $\mathbf{q}\cdot\mathbf{k}$ | after dividing |
+|---|---|---|
+| 1 | 1.01 | 1.009 |
+| 4 | 3.99 | 0.998 |
+| 16 | 16.19 | 1.012 |
+| 64 | 63.27 | 0.989 |
+| 256 | 255.13 | 0.997 |
+
+The variance follows $d_k$ up to simulation noise, and after the division it stays near 1.
+
+**What the argument needs.** (1) Independent entries. (2) Mean 0. (3) The same variance for every entry, equal to 1. (4) $d_k$ is the number of entries in the **query and key** (their last axis), not $d_{\text{model}}$. The last section returns to how well these hold.
+
+## What a wide spread does to the softmax
+
+The softmax gives two scores weights in the ratio $e^{\text{gap}}$ (P3.A8). At $d_k=64$ a typical score is about 8 away from 0, so gaps of that size are common. A gap of 8 is a ratio of $e^8\approx2981$ to 1. Take one query and three keys with these scores, and the same scores divided by 8:
+
+| scores | weights |
+|---|---|
+| $(8,\,0,\,0)$ | $(0.9993,\,0.0003,\,0.0003)$ |
+| $(1,\,0,\,0)$ | $(0.576,\,0.212,\,0.212)$ |
+
+Without the division, key 1 takes almost everything and the other two keys are nearly ignored. With it, key 1 still leads, but the other two keys keep a share. The first case is called **saturation**: the softmax behaves like a hard maximum, as a sigmoid does far from 0 (P4.4).
+
+Saturation is not wrong by itself. A trained layer may want a sharp pick. The question is whether the layer **can learn** to pick, and whether it **starts** from a sharp pick for no reason.
+
+## Why a saturated softmax is hard to learn from
+
+Training changes the scores by gradient descent, so what matters is how the weights react when a score changes. That is the softmax Jacobian (P1.C7): with weights $\mathbf{a}$, the entry $\partial\alpha_i/\partial u_j$ is $\alpha_i(\delta_{ij}-\alpha_j)$, where $\delta_{ij}$ is 1 when $i=j$ and 0 otherwise. For the output $\mathbf{z}=\sum_i\alpha_i\mathbf{v}_i$ this gives a short result:
+
+$$
+\frac{\partial\mathbf{z}}{\partial u_j}=\alpha_j\,(\mathbf{v}_j-\mathbf{z}).
+$$
+
+**The learning signal for a score is proportional to the weight of its own key.** Raising the score of a key with weight $0.0003$ changes the output by $0.0003$ times a vector of ordinary size. In the saturated case, two of three keys have such weights, and key 1 has $0.9993$ but a tiny gap $\mathbf{v}_1-\mathbf{z}$, because $\mathbf{z}$ is almost $\mathbf{v}_1$. Nothing in the layer moves easily.
+
+To put one number on it, add up the absolute values of all entries of the Jacobian. Call the sum the **size of the softmax gradient**. It equals $2\,(1-\sum_i\alpha_i^2)$ (derivation in the Math tab). It is $0$ for a one-hot weight vector and largest, $2(1-1/n)$ for $n$ keys, when all weights are equal.
+
+- Scores $(8,0,0)$: size $0.0027$ (largest single entry $0.0007$).
+- Scores $(1,0,0)$: size $1.157$ (largest single entry $0.244$).
+
+The gradient is more than $400$ times smaller in the first case.
+
+**What the paper says.** After equation 1, Vaswani et al. write that for small $d_k$ additive attention (P6.12) and unscaled dot-product attention perform similarly, and that additive attention does better for larger $d_k$, citing an earlier study (Britz et al., 2017). They then say: “We suspect that for large values of $d_k$, the dot products grow large in magnitude, pushing the softmax function into regions where it has extremely small gradients.” Footnote 4 is the variance argument above. Note the word **suspect**: the paper gives the argument and the fix, and does not report a with-and-without comparison of its own. The next sections show what can be measured.
+
+## Do it yourself
+
+The widget has one query and six keys. Their entries are random numbers with mean 0 and variance 1, from a fixed seed, so the page shows the same draw every time. The slider sets $d_k$ (the same random numbers, only longer vectors). The two buttons switch the division by $\sqrt{d_k}$ on and off. For each key you see the score and the softmax weight. The orange readout is the size of the softmax gradient from the previous section. The chart at the bottom does not depend on the draw: it averages the largest weight over 300 other draws for every $d_k$.
+
+<Figure caption="One random query and six random keys (entries with mean 0 and variance 1; the numbers are random on purpose, nothing is trained). Slider: the number of entries in a query and key, from 2 to 512; the same random numbers are reused, so a larger number only makes the vectors longer. Buttons: no scaling, or divide the scores by the square root of that number; a new random draw. Each row shows the score of one key (a signed bar on a fixed axis from minus 68 to 68, and the number) and its softmax weight (a bar and the number). The readouts give the typical size of a score, the range of the scores, the largest weight and the size of the softmax gradient (the sum of the absolute values of the 36 entries of the softmax Jacobian). The chart shows the average largest weight over 300 draws for every size, with and without the division; the line at one sixth is the equal share.">
+<ScaledAttentionSaturation client:visible />
+</Figure>
+
+Things to try. (1) At $d_k=64$ with draw 3 and no scaling, key 4 gets $0.936$ and the gradient size is $0.243$. Press the **Divide by** button: the largest weight is $0.387$ and the size $1.440$. (2) Without scaling, move the slider from 2 up to 512 and watch the weights collapse onto one key. With scaling, the same move changes the numbers but not the picture. (3) One draw can mislead. Draw 7 at $d_k=64$ with no scaling has a largest weight of only $0.357$, because its scores happen to be close together. The chart is the fair comparison: over 300 draws the average largest weight is $0.89$ without scaling at $d_k=64$ and $0.42$ with it, and at $d_k=512$ it is $0.95$ against $0.41$ (equal weights would be $0.17$). (4) Look at the typical size of a score: $\sqrt{d_k}$ without scaling and $1$ with it.
+
+**Where the picture is simplified.** The vectors are random draws that satisfy the assumptions, not the queries and keys of a trained model. The six keys are the only keys in the row. Real rows have as many keys as there are tokens, and with more keys the largest weight is smaller at the same spread.
+
+## Averages over many draws
+
+The widget's chart and cell 2 below do the same measurement: six keys, many random draws, for several $d_k$. Cell 2 (seed 1, 2000 draws each) gives:
+
+Average largest weight:
+
+| $d_k$ | no scaling | scaled |
+|---|---|---|
+| 4 | 0.575 | 0.400 |
+| 16 | 0.775 | 0.412 |
+| 64 | 0.888 | 0.421 |
+| 256 | 0.944 | 0.420 |
+
+Average size of the softmax gradient:
+
+| $d_k$ | no scaling | scaled |
+|---|---|---|
+| 4 | 1.102 | 1.438 |
+| 16 | 0.626 | 1.431 |
+| 64 | 0.315 | 1.418 |
+| 256 | 0.159 | 1.421 |
+
+Without the division, the weights get sharper and the softmax gradient smaller as $d_k$ grows. With it, both stay about where they were. (Equal weights would give largest weight $0.167$ and gradient size $1.667$.)
+
+## Why the square root, and not $d_k$
+
+Dividing by $d_k$ also removes the growth, and it overshoots. The variance becomes $d_k/d_k^2=1/d_k$, so the standard deviation is $1/\sqrt{d_k}$: at $d_k=64$ it is $0.125$. Scores that close together give almost equal weights: over 4,000 random draws at $d_k=64$ the average largest weight of six keys is $0.194$, against the equal share $0.167$. The layer could hardly pick any key. The square root is the exact factor that gives standard deviation $1$.
+
+## The full formula, with shapes
+
+Put the pieces of P7.3 together, with the division included:
+
+$$
+\begin{aligned}
+&\mathrm{Attention}(\mathbf{Q},\mathbf{K},\mathbf{V})\\
+&\quad=\mathrm{softmax}\!\left(\frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{d_k}}\right)\mathbf{V}.
+\end{aligned}
+$$
+
+This is equation 1 of Vaswani et al. (2017). The softmax acts on each row. Rows are tokens, as before:
+
+| Matrix | Shape |
+|---|---|
+| $\mathbf{Q}$, $\mathbf{K}$ | $(T,d_k)$ |
+| $\mathbf{V}$ | $(T,d_v)$ |
+| $\mathbf{U}=\mathbf{Q}\mathbf{K}^\top/\sqrt{d_k}$ | $(T,T)$ |
+| $\mathbf{A}=\mathrm{softmax}_{\text{row}}(\mathbf{U})$ | $(T,T)$ |
+| $\mathbf{Z}=\mathbf{A}\mathbf{V}$ | $(T,d_v)$ |
+
+For a batch of $N$ sequences each matrix gets a leading axis $N$, so the scores have shape $(N,T,T)$. $d_k$ is the size of the **last axis of the query**. With several heads, each head has its own $d_k$ (P7.5).
+
+**What PyTorch does.** The built-in function `F.scaled_dot_product_attention` (in `torch.nn.functional`) computes this formula. Its signature in PyTorch 2.9.1 is
+
+```python
+scaled_dot_product_attention(
+    query, key, value, attn_mask=None,
+    dropout_p=0.0, is_causal=False,
+    scale=None, enable_gqa=False)
+```
+
+and the equivalent code in its documentation sets `scale_factor = 1 / math.sqrt(query.size(-1))` when `scale` is `None`. A given `scale` replaces that number. The arguments `attn_mask` and `is_causal` add masks, which are P7.8. The Code tab checks both facts.
+
+## The division is a temperature
+
+P6.10 divided the scores by a number $T$ before the softmax and called it the **temperature**. This lesson uses $T$ for the number of tokens, so write the temperature as $\tau$:
+
+$$
+\mathrm{softmax}(\mathbf{u}/\tau),\qquad \tau=\sqrt{d_k}.
+$$
+
+So scaled attention is the softmax of the raw scores at temperature $\sqrt{d_k}$, and everything of P6.10 carries over: small $\tau$ pushes towards one-hot, large $\tau$ towards equal weights. The scores $(8,0,0)$ at $\tau=8$ are the second row of the table above. The difference is who chooses it. In sampling you choose $\tau$ when you generate. Here it is a constant built into the layer, chosen so that the spread of the scores is about 1 when $d_k$ changes.
+
+## Where the argument stops
+
+The variance argument is exact for the assumptions it makes, and the assumptions are about **random vectors**.
+
+- **Trained vectors are not random.** After training, queries and keys are shaped by the data. They need not be independent, have mean 0 or have variance 1, and the scores of a trained layer need not have variance 1. A trained layer may well want a sharp pick. The division fixes the **starting point**, not the end point.
+- **The start is not exactly unit variance either.** In the first Go-deeper box, PyTorch's default initialisation gives $\mathrm{Var}(\mathbf{q}\cdot\mathbf{k})\approx d_k/9$, not $d_k$. The argument still says how the spread changes with $d_k$, which is what the division has to cancel.
+- **What is shown and what is suspected.** The variance of a sum is a fact. That a saturated softmax makes learning slow is the explanation the paper suspects, and the measurements above show that the softmax gradient shrinks. The second Go-deeper box shows what they do not show.
+
+Other choices exist. A model can learn its scale, or normalise queries and keys before the dot product (called QK-norm, one of the stability tools of P10.B7), and the matrices could absorb a constant scale (third Go-deeper box). This lesson does not teach them.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+**A mixing desk.** Each of the $d_k$ products is one instrument, some loud in one direction, some in the other. Adding instruments makes the sum swing more wildly, by $\sqrt{d_k}$. The softmax is a “loudest wins” machine: give it a very loud signal and the loudest wins so completely that everyone else is silent, and nothing you do to the quiet ones is heard. Dividing by $\sqrt{d_k}$ turns the master volume down, so the same mix sounds the same whether there are 2 instruments or 512.
+
+**Where it breaks.** The “instruments” are random numbers and the loudness is a spread, not a setting that someone chose. A trained layer may want a very loud signal for a sharp pick, and the division does not forbid it.
+
+</Tab>
+<Tab name="Math">
+
+**Variance.** Assume the $2d_k$ entries are independent with $\mathbb{E}=0$ and $\mathrm{Var}=1$. Then $\mathbb{E}[q_ik_i]=0$, $\mathrm{Var}(q_ik_i)=\mathbb{E}[q_i^2]\mathbb{E}[k_i^2]=1$, and $\mathrm{Var}(\sum_iq_ik_i)=\sum_i\mathrm{Var}(q_ik_i)=d_k$. With entries of variance $\sigma_q^2$ and $\sigma_k^2$ the result is $d_k\sigma_q^2\sigma_k^2$, so the division by $\sqrt{d_k}$ leaves a variance $\sigma_q^2\sigma_k^2$, which is 1 only for unit variance. A sum of many independent terms is roughly bell-shaped (P1.D8), so about two thirds of the scores lie within one standard deviation.
+
+**Jacobian and its size.** With $\mathbf{a}=\mathrm{softmax}(\mathbf{u})$, $\mathbf{J}=\mathrm{diag}(\mathbf{a})-\mathbf{a}\mathbf{a}^\top$ (P1.C7). The diagonal entries $\alpha_i(1-\alpha_i)$ are at least 0 and the off-diagonal entries $-\alpha_i\alpha_j$ are at most 0, so the sum of absolute values is
+
+$$
+\begin{aligned}
+\sum_{i,j}\lvert J_{ij}\rvert&=\sum_i\alpha_i(1-\alpha_i)\\
+&\quad+\sum_i\sum_{j\ne i}\alpha_i\alpha_j\\
+&=2\sum_i\alpha_i(1-\alpha_i)\\
+&=2\Bigl(1-\sum_i\alpha_i^2\Bigr).
+\end{aligned}
+$$
+
+The output derivative: $\partial\mathbf{z}/\partial u_j=\sum_i\alpha_i(\delta_{ij}-\alpha_j)\mathbf{v}_i=\alpha_j\mathbf{v}_j-\alpha_j\mathbf{z}$.
+
+**Temperature.** $\mathrm{softmax}(\mathbf{u}/\sqrt{d_k})_j\propto e^{u_j/\sqrt{d_k}}$. In batched form, scores have shape $(N,T,T)$ and the softmax acts on the last axis.
+
+</Tab>
+<Tab name="Code">
+
+The same facts in PyTorch 2.9.1, run on the machine used for this lesson. Queries and keys are random with unit variance, $T=6$ tokens and $d_k=64$. The built-in function is compared with the explicit formula, once with its default scale and once with `scale=1.0`, which removes the division.
+
+```python
+import torch
+import torch.nn.functional as F
+
+torch.manual_seed(0)
+d_k = 64
+Q = torch.randn(1, 6, d_k)   # (N, T, d_k)
+K = torch.randn(1, 6, d_k)   # (N, T, d_k)
+V = torch.randn(1, 6, 8)     # (N, T, d_v)
+
+U_raw = Q @ K.transpose(-2, -1)   # (N, T, T)
+for name, c in [("raw", 1.0),
+                ("scaled", d_k ** -0.5)]:
+    A = torch.softmax(U_raw * c, dim=-1)
+    print(name, "score std:",
+          round((U_raw * c).std().item(), 2))
+    print(name, "mean largest weight:",
+          round(A.max(-1).values.mean().item(), 3))
+
+Z = F.scaled_dot_product_attention(Q, K, V)
+Z_hand = torch.softmax(U_raw / d_k ** 0.5, -1) @ V
+print("default = divide by sqrt(d_k):",
+      torch.allclose(Z, Z_hand, atol=1e-6))
+
+Z1 = F.scaled_dot_product_attention(
+    Q, K, V, scale=1.0)
+Z1_hand = torch.softmax(U_raw, -1) @ V
+print("scale=1.0 = no scaling:",
+      torch.allclose(Z1, Z1_hand, atol=1e-5))
+```
+
+```text
+raw score std: 7.45
+raw mean largest weight: 0.816
+scaled score std: 0.93
+scaled mean largest weight: 0.324
+default = divide by sqrt(d_k): True
+scale=1.0 = no scaling: True
+```
+
+The raw scores have a standard deviation near $\sqrt{64}=8$, the scaled ones near 1. This is one draw of $6\times6$ scores, so the numbers are close to the theory and not equal to it.
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+Cell 1 checks the variance. It enumerates all $\pm1$ vectors for $d_k=2$ and $3$, then simulates normal entries for several $d_k$. Cell 2 computes the weights and softmax gradient size of the two hand examples, then averages them over 2000 random draws, and also measures the gradient that reaches the scores and $\mathbf{q}$ for a made-up loss $L=\mathbf{r}\cdot(\mathbf{A}\mathbf{V})$ with random $\mathbf{V}$ and $\mathbf{r}$.
+
+<CodeRunner client:visible title="Variance of q·k against the number of entries" code={`
+import numpy as np
+rng = np.random.default_rng(0)
+
+# exact check with entries +1 or -1 (mean 0, variance 1)
+for d in (2, 3):
+    n = 2 ** d
+    vals = []
+    for q in range(n):
+        for k in range(n):
+            qv = [1 if (q >> i) & 1 else -1 for i in range(d)]
+            kv = [1 if (k >> i) & 1 else -1 for i in range(d)]
+            vals.append(sum(a * b for a, b in zip(qv, kv)))
+    vals = np.array(vals)
+    print("d_k =", d, " mean", vals.mean(), " var", vals.var())
+
+# random normal entries, 20000 pairs per d_k
+print("d_k   var(q.k)  var(q.k/sqrt)")
+for d in (1, 4, 16, 64, 256):
+    q = rng.standard_normal((20000, d))
+    k = rng.standard_normal((20000, d))
+    s = (q * k).sum(axis=1)
+    print(f"{d:4d}  {s.var():8.2f}  {(s / np.sqrt(d)).var():8.3f}")
+`} />
+
+It prints variance $2.0$ and $3.0$ (mean $0$) for the exact cases, then the table of the section above: $1.01$, $3.99$, $16.19$, $63.27$ and $255.13$ before the division and $1.009$, $0.998$, $1.012$, $0.989$ and $0.997$ after it.
+
+<CodeRunner client:visible title="Saturation: weights and the softmax gradient" code={`
+import numpy as np
+np.set_printoptions(precision=4, suppress=True)
+
+def softmax(u):
+    e = np.exp(u - u.max(axis=-1, keepdims=True))
+    return e / e.sum(axis=-1, keepdims=True)
+
+def jac_size(a):                      # sum of |J| over all entries
+    J = np.diag(a) - np.outer(a, a)   # J[i, j] = d a_i / d u_j
+    return np.abs(J).sum()
+
+# the hand example: scores (8, 0, 0) and (1, 0, 0)
+for u in ([8., 0, 0], [1., 0, 0]):
+    a = softmax(np.array(u))
+    print(u, "->", a)
+    print("   gradient size", round(jac_size(a), 4))
+
+# six keys, 2000 random draws for each d_k
+rng = np.random.default_rng(1)
+T, n = 6, 2000
+print("d_k | no scaling | scaled")
+print("    | max w  size | max w  size")
+grads = []
+for d in (4, 16, 64, 256):
+    q = rng.standard_normal((n, 1, d))
+    K = rng.standard_normal((n, T, d))
+    V = rng.standard_normal((n, T, 4))
+    r = rng.standard_normal((n, 1, 4))
+    u = (K * q).sum(axis=-1)          # (n, T) scores
+    row, g_row = [], []
+    for c in (1.0, 1 / np.sqrt(d)):
+        a = softmax(u * c)
+        size = 2 * (1 - (a ** 2).sum(axis=-1))
+        row += [a.max(axis=-1).mean(), size.mean()]
+        # loss L = r . (A V); g = dL/da, then dL/du = J^T g
+        g = (V * r).sum(axis=-1)
+        gu = a * (g - (a * g).sum(axis=-1, keepdims=True))
+        gq = c * (gu[:, :, None] * K).sum(axis=1)
+        g_row += [np.linalg.norm(gu, axis=-1).mean(),
+                  np.linalg.norm(gq, axis=-1).mean()]
+    print(f"{d:3d} | {row[0]:.3f} {row[1]:.3f} | {row[2]:.3f} {row[3]:.3f}")
+    grads.append((d, g_row))
+print()
+print("average gradient norm")
+print("d_k | on scores   | on q")
+print("    | raw  scaled | raw  scaled")
+for d, g in grads:
+    print(f"{d:3d} | {g[0]:.3f} {g[2]:.3f} | {g[1]:.3f} {g[3]:.3f}")
+`} />
+
+The first lines give the weights $(0.9993,\,0.0003,\,0.0003)$ with size $0.0027$ and $(0.5761,\,0.2119,\,0.2119)$ with size $1.1565$. The first table repeats the averages above. The last table is the one the next box explains: the gradient norm **on the scores** shrinks without scaling ($0.666$ to $0.222$ at $d_k=64$, $0.642$ to $0.118$ at $d_k=256$), but the norm of the gradient **on $\mathbf{q}$** does not (at $d_k=64$ it is $1.748$ without scaling and $0.659$ with it).
+
+<GoDeeper title="The measured gradient on the query">
+
+The paper's suspicion is about small gradients. The table of cell 2 shows what is and is not true for a simple random loss. The gradient at the **scores** shrinks without scaling, as the Jacobian says. But a score is $u_j=\mathbf{q}\cdot\mathbf{k}_j$, divided by $\sqrt{d_k}$ when scaled, so the chain rule gives
+
+$$
+\begin{aligned}
+\frac{\partial L}{\partial\mathbf{q}}&=c\sum_j\frac{\partial L}{\partial u_j}\,\mathbf{k}_j,\\
+c&=\frac1{\sqrt{d_k}}\ \text{(scaled)},\\
+c&=1\ \text{(not scaled)}.
+\end{aligned}
+$$
+
+The keys $\mathbf{k}_j$ have size about $\sqrt{d_k}$. Without scaling there is no factor $c$ to cancel that size, so the small gradient at the scores is multiplied by a large number. In this simulation the two effects do not cancel exactly: the norm on $\mathbf{q}$ without scaling is larger, not smaller, and it grows with $d_k$ ($1.023$ at $d_k=4$ to $1.879$ at $256$).
+
+So this lesson does **not** claim that the total gradient reaching $\mathbf{q}$ is smaller without the division. What the measurements support is narrower: without the division the softmax saturates, its weights stop reacting to small changes in the scores, and the gradient at the scores is small. Whether and how much that hurts training depends on the loss, the optimiser and the model, and the original paper states it as a suspicion. One thing is not in doubt: without the division, the attention weights at the start of training depend strongly on $d_k$, and with it they do not.
+
+</GoDeeper>
+
+<GoDeeper title="Where the unit-variance assumption fails: the default start of a linear layer">
+
+The queries and keys of a real layer are $\mathbf{q}=\mathbf{x}\mathbf{W}_Q$ and $\mathbf{k}=\mathbf{x}\mathbf{W}_K$, so their variance depends on the input and on how $\mathbf{W}_Q$ and $\mathbf{W}_K$ are initialised (P4.12). PyTorch's default for `nn.Linear` draws weights uniformly from $[-1/\sqrt{n_{\text{in}}},\,1/\sqrt{n_{\text{in}}}]$, which has variance $1/(3n_{\text{in}})$. With unit-variance inputs (for example after a layer normalisation, P4.19, ignoring its learned gain), the variance of an entry of $\mathbf{q}$ is $n_{\text{in}}\cdot\frac1{3n_{\text{in}}}=\frac13$. Then each product has variance $\frac13\cdot\frac13=\frac19$, and the score has variance about $d_k/9$.
+
+A run with $d_{\text{model}}=512$, $d_k=64$ and 20,000 random input pairs gave an entry variance of $0.332$ and a variance of $\mathbf{q}\cdot\mathbf{k}$ of $7.12$ (theory $64/9=7.11$). After the division by $\sqrt{d_k}$ it is $0.111$. So with this start the scaled scores are narrower than the “variance 1” of the argument, and the unscaled scores have a standard deviation of $2.7$ and not $8$. The scores still grow like $\sqrt{d_k}$ as $d_k$ grows, which is what the division cancels. This is why the lesson calls the division a convention that keeps the start independent of $d_k$, and does not claim that it makes the variance exactly 1 in every model. Other starting rules, and the effect of training on these numbers, are model-specific, and this lesson does not teach them.
+
+</GoDeeper>
+
+<GoDeeper title="The scale could be learned, and other choices">
+
+The scores are bilinear: $(\mathbf{x}\mathbf{W}_Q/c)\cdot(\mathbf{x}\mathbf{W}_K)=\mathbf{x}\mathbf{W}_Q\cdot\mathbf{x}\mathbf{W}_K/c$. So dividing the scores by a constant is the same as dividing $\mathbf{W}_Q$ by it. A model without the division could in principle learn smaller matrices. The division therefore does not limit **what** can be learned. It sets where training starts and how big the early updates are in comparison with the weights, and the paper's claim concerns that start.
+
+Variants exist. Some models make the scale a learned number, and some normalise queries and keys before the dot product, called QK-norm and named among the stability tools in P10.B7. Details differ between models, and this lesson does not teach them. Masks that add $-\infty$ to some scores before the softmax are P7.8, and the cost of the $(T,T)$ matrix is P7.12.
+
+</GoDeeper>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that the division by $\sqrt{d_k}$ is there to stop $e^{\text{score}}$ from **overflowing**. Overflow is avoided by subtracting the largest score from every score before the exponential, which does not change the weights (P1.G2). The division does change them: it makes the weights less peaked.
+</Misconception>
+
+<Misconception>
+It is tempting to think that the variance argument **proves** that the scores of a trained model have variance 1. It is a statement about random vectors with independent entries, which describes roughly the start of training. Trained queries and keys are not random, and a trained layer may attend sharply on purpose.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'The entries of $\\mathbf{q}$ and $\\mathbf{k}$ are independent with mean 0 and variance 1, and $d_k=64$. What are the mean and the standard deviation of $\\mathbf{q}\\cdot\\mathbf{k}$?',
+    options: ['Mean 0 and standard deviation 8, because the variance of the sum of 64 products is 64', 'Mean 0 and standard deviation 64, because each of the 64 products adds one unit of spread', 'Mean 0 and standard deviation 1, because each product has variance 1 and does not add up', 'Mean 64 and standard deviation 8, because each product has mean 1 over the 64 entries'],
+    answer: 0,
+    explain: 'Each product has mean 0 and variance 1, and variances of independent terms add, so the variance is 64 and the standard deviation is $\\sqrt{64}=8$. A standard deviation of 64 would be the variance. A standard deviation of 1 would be the spread of one product, and the products do add up. The mean of each product is $0\\cdot0=0$, not 1.',
+  },
+  {
+    q: 'After the scores are divided by $\\sqrt{d_k}$, what is their variance (same assumptions)?',
+    options: ['1, because dividing by $c$ divides the variance by $c^2$, which here is $d_k$', '$1/\\sqrt{d_k}$, because dividing by $\\sqrt{d_k}$ divides the variance by $\\sqrt{d_k}$', '$\\sqrt{d_k}$, because the division only changes the mean and not the spread', '$d_k$, because the variance is a property of the vectors and the division is ignored'],
+    answer: 0,
+    explain: 'The variance before is $d_k$, and dividing a variable by $c$ divides its variance by $c^2$, here $(\\sqrt{d_k})^2=d_k$. The result is 1. The factor $\\sqrt{d_k}$ would be the change of the standard deviation, and it is applied to the standard deviation, not to the variance. The division does change the spread, and it is applied to the scores, so the variance changes with them.',
+  },
+  {
+    q: 'Scores $(8,0,0)$ give weights $(0.9993,0.0003,0.0003)$. Why can a layer in this state hardly learn to move weight to key 2?',
+    options: ['The learning signal of a score is proportional to its own weight, which is tiny for key 2', 'The weights add up to more than 1, so the gradient of the softmax is undefined for these scores', 'The softmax ignores the largest score, so the other two scores carry no information', 'The exponential of 8 overflows, so the weights are NaN and no gradient can be computed from them'],
+    answer: 0,
+    explain: 'The derivative of the output with respect to the score of a key is $\\alpha_j(\\mathbf{v}_j-\\mathbf{z})$, which is almost 0 when $\\alpha_j=0.0003$. The weights add up to exactly 1. The softmax does not ignore the largest score. And $e^8\\approx2981$ is a small number for a computer, and the weights printed above are ordinary numbers.',
+  },
+  {
+    q: 'A colleague divides the scores by $d_k$ instead of $\\sqrt{d_k}$. With $d_k=64$ and the same assumptions, what happens?',
+    options: ['Standard deviation 0.125 and almost equal weights, because the variance is divided by $64^2$', 'Variance 1 as before, because $d_k$ and its square root differ only by a constant', 'Standard deviation 8 and peaked weights, because the division by $d_k$ has no effect on the spread', 'Variance 64 and the weights of no division, because the divisor only matters when it is a square root'],
+    answer: 0,
+    explain: 'Dividing by $d_k=64$ divides the variance by $64^2$, so the variance is $64/4096=1/64$ and the standard deviation $0.125$. Scores that close together give nearly equal weights. The standard deviation 8 and the variance 64 are those with no division at all. The variance is 1 only when the divisor is $\\sqrt{d_k}$.',
+  },
+  {
+    q: 'What scale does PyTorch’s built-in attention function use when `scale` is not given?',
+    options: ['One over the square root of the size of the last axis of the query', 'One over the size of the last axis of the query, with no square root', 'One over the square root of the model width, which is the size of the input', 'No scale, because the user has to pass the factor of the paper'],
+    answer: 0,
+    explain: 'The documentation gives the default as `1 / math.sqrt(query.size(-1))`, which is $1/\\sqrt{d_k}$. It is the square root, not $d_k$ itself. The size involved is that of the query (and key), which in a multi-head layer is the size per head, not the model width. The scale argument is optional, and `scale=1.0` removes the division.',
+  }
+]} />
+
+## Exercises
+
+1. The entries of $\mathbf{q}$ and $\mathbf{k}$ are independent with mean 0 and variance 1, and $d_k=16$. Give the standard deviation of $\mathbf{q}\cdot\mathbf{k}$, and of $\mathbf{q}\cdot\mathbf{k}/\sqrt{d_k}$. <Answer>The variance is $16$, so the standard deviation is $4$. After the division the variance is $16/16=1$ and the standard deviation is $1$. Cell 1 shows $16.19$ for the variance at $d_k=16$.</Answer>
+2. Two keys have scores $(4,0)$ for $d_k=16$. Find the weights with and without the division by $\sqrt{d_k}$, and for each the Jacobian entry $\alpha_1(1-\alpha_1)$. <Answer>Without: the weights are $0.982$ and $0.018$, and the Jacobian entry is their product, $0.0177$. With: the scores are $(1,0)$, the weights are $0.731$ and $0.269$, and the entry is $0.197$. The entry is about 11 times larger with the division.</Answer>
+3. Suppose every entry of $\mathbf{q}$ and $\mathbf{k}$ has variance 4 instead of 1 (independent, mean 0). Find the standard deviation of $\mathbf{q}\cdot\mathbf{k}$ at $d_k=16$, and after dividing by $\sqrt{d_k}$. What does this say about the assumption? <Answer>Each product has variance $4\cdot4=16$, so the sum has variance $16\cdot16=256$ and standard deviation $16$. After the division it is $16/4=4$, not 1. The division gives variance 1 only for unit-variance entries; the scores' spread is $\sigma_q\sigma_k$ after the division, so the assumption about the entries matters.</Answer>
+4. A model has $d_k=256$ and calls PyTorch’s built-in attention function with an explicit `scale`. Which value reproduces the default, and which value turns the division off? <Answer>The default is one over the square root of $256$, which is $1/16=0.0625$, so `scale=0.0625` reproduces it. `scale=1.0` turns the division off.</Answer>
+
+**Next:** P7.5 runs several of these computations side by side, each with its own $d_k$ (multi-head attention). P7.6 gives the layer a sense of order, and P7.8 adds masks. P7.12 returns to the cost of the $(T,T)$ matrix, and P10.B7 returns to keeping attention stable in large models.
