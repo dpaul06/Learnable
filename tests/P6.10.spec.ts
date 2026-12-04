@@ -138,12 +138,12 @@ test('P6.10: the name lists mark names and the 1,000-sample count is near the no
     const tr = parseFloat((await t(w, 'cl-big-train').innerText()).replace('%', ''));
     const ho = parseFloat((await t(w, 'cl-big-held').innerText()).replace('%', ''));
     const nw = parseFloat((await t(w, 'cl-big-new').innerText()).replace('%', ''));
-    expect(Math.abs(tr - train)).toBeLessThan(5); // notebook: 53.3, 15.7, 4.1 (a different random generator)
+    expect(Math.abs(tr - train)).toBeLessThan(5); // notebook, 5,000 samples: 52.7, 15.4, 6.1 (a different random generator)
     expect(Math.abs(tr + ho + nw - 100)).toBeLessThan(0.3);
   };
-  await check('0.5', 53.3);
-  await check('1', 15.7);
-  await check('1.5', 4.1);
+  await check('0.5', 52.7);
+  await check('1', 15.4);
+  await check('1.5', 6.1);
   expect(errors).toEqual([]);
 });
 
