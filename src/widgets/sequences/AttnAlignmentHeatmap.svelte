@@ -334,7 +334,7 @@
       {#if recA}On 500 new sentences with {kNow} {kNow === 1 ? 'phrase' : 'phrases'}, the recorded run of the model with attention got <b>{pc(recA[0])}</b> exactly right{#if recB}, and the recorded run of the model without attention got <b>{pc(recB[0])}</b>{/if}.{:else}Sources with more than {K_MAX} phrases were not in the training sentences, and no accuracy was recorded for them.{/if}
     </p>
   {/if}
-  <p class="widget-hint">The trained network of the notebook, run in your browser. One source says little: the recorded accuracy is the evidence. Blue and pink are values computed by the model.</p>
+  <p class="widget-hint">The trained network of the notebook, run in your browser. One source says little: the recorded accuracy is the evidence. In the strips, blue is a positive and pink a negative value of the model (see the key under them).</p>
 </div>
 
 <style>
