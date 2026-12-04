@@ -206,6 +206,6 @@ test('P7.3: Python cells print the numbers of the lesson', async ({ page }) => {
   await ready(runners.nth(1));
   await runners.nth(1).getByRole('button', { name: /Run/ }).click();
   const out1 = runners.nth(1).locator('.runner-out');
-  await expect(out1).toContainText('equivariant: True', { timeout: 90_000 });
+  await expect(out1).toContainText('rows follow: True', { timeout: 90_000 });
   await expect(out1).toContainText('inside the range of V: True');
 });
