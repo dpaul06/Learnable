@@ -1,0 +1,511 @@
+---
+id: P8.4
+title: GANs
+description: Training a generator by making it fool a classifier. The value function, the best discriminator for a fixed generator, the Jensen–Shannon divergence behind the game, the non-saturating generator loss, and why training is hard (a game is not a minimization, mode collapse, a perfect discriminator, no loss that measures quality). A toy GAN trains live in the browser.
+minutes: 40
+difficulty: 3
+prerequisites: [P8.1, P1.E4, P1.F3, P4.6]
+whyItMatters:
+  summary: "A generative adversarial network (GAN) learns to make samples by playing a game: a generator tries to fool a classifier, which tries not to be fooled. No formula for the probability of an image is needed."
+  uses:
+    - text: "GAN variants (DCGAN, WGAN, conditional GANs, CycleGAN, StyleGAN) keep this game and change the architecture, loss or conditioning."
+      lesson: P8.5
+    - text: "A GAN gives samples and no likelihood, so its quality is judged with sample-based scores such as FID."
+      lesson: P8.15
+    - text: "Diffusion models are trained with a plain regression loss and not a two-player game, so they have no balance between two players to keep."
+      lesson: P8.7
+objectives:
+  - Write the GAN value function and say what each player maximizes or minimizes
+  - Derive the best discriminator for a fixed generator and say what the generator then minimizes
+  - Explain, with numbers, why the original generator loss saturates and how the non-saturating loss fixes it
+  - Describe four ways GAN training goes wrong and recognize three of them in a toy run
+summary:
+  - "A GAN has a generator $G$ that turns noise $\\mathbf{z}$ into a sample $G(\\mathbf{z})$, and a discriminator $D$ that outputs the probability that its input is real. The generator defines a distribution $p_g$ implicitly: it is easy to sample from and has no formula for $p_g(\\mathbf{x})$."
+  - "The value function is $V(D,G)=\\mathbb{E}_{\\mathbf{x}\\sim p_{\\text{data}}}[\\log D(\\mathbf{x})]+\\mathbb{E}_{\\mathbf{z}\\sim p_{\\mathbf{z}}}[\\log(1-D(G(\\mathbf{z})))]$; $D$ maximizes it (it is a binary cross-entropy with the sign flipped) and $G$ minimizes it."
+  - "For a fixed $G$ the best discriminator is $D^*(\\mathbf{x})=p_{\\text{data}}(\\mathbf{x})/(p_{\\text{data}}(\\mathbf{x})+p_g(\\mathbf{x}))$. Putting it back gives $\\max_D V=-\\ln4+2\\,\\mathrm{JS}(p_{\\text{data}}\\,\\|\\,p_g)$, smallest exactly when $p_g=p_{\\text{data}}$, where $D^*=\\tfrac12$ everywhere."
+  - "Early on, $D$ rejects the generator’s samples with confidence, $D(G(\\mathbf{z}))\\approx0$, and the gradient of $\\log(1-D(G(\\mathbf{z})))$ with respect to $D$’s logit is $-D$, close to zero. Training $G$ to minimize $-\\log D(G(\\mathbf{z}))$ instead has slope $-(1-D)$, close to $-1$, and the same fixed point."
+  - "Training is hard because it is a game, not one minimization: simultaneous gradient steps can circle or spiral outward, the generator can collapse onto a few outputs (mode collapse), a near-perfect discriminator leaves the generator without a useful gradient, and no loss value measures sample quality."
+reviewed: 2026-12-07
+---
+import GanToyTrainer from '../../../../widgets/generative/GanToyTrainer.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+A counterfeiter wants to print banknotes that pass inspection. A detective wants to catch every fake. If both keep improving, the fakes get better and better. In 2014, Goodfellow and co-authors turned this story into a way to train a generative model, and called it a **generative adversarial network**, or GAN.
+
+In the toy below, a generator that starts as a blob learns the two peaks of a real distribution within a few hundred steps. Changing two learning rates makes the same code collapse onto one peak or get thrown far off the plot. This lesson explains the game and why it is so touchy.
+
+## Two networks, one game
+
+A GAN has two networks (P8.1 introduced generative models; a GAN is the “implicit” family on its map).
+
+- The **generator** $G$ takes a random **noise** vector $\mathbf{z}$, drawn from a simple distribution $p_{\mathbf{z}}$ such as a standard Gaussian, and outputs a sample $\mathbf{x}=G(\mathbf{z})$. The distribution of those samples is called $p_g$. In this lesson $\mathbf{x}$ is one number, so everything can be drawn.
+- The **discriminator** $D$ takes a sample $\mathbf{x}$ and outputs one number between 0 and 1: its estimate of the probability that $\mathbf{x}$ is **real**, meaning drawn from the training data, and not made by $G$.
+
+$G$ is an **implicit model**. Sampling from it is one forward pass, but there is no formula for $p_g(\mathbf{x})$. Goodfellow et al. list this as a disadvantage in their paper: “there is no explicit representation of $p_g(\mathbf{x})$”. You cannot ask a GAN how likely a given image is.
+
+$D$ is an ordinary binary classifier (P3.A7, P4.6) with the labels “real” $=1$ and “from $G$” $=0$. It is trained on examples of both. The unusual part is $G$. It has no data to copy. It is trained through $D$: $G$ is told how to change its output to make $D$ more likely to say “real”. For that, $D$ must be differentiable, so that the gradient of $D$’s output with respect to its input $\mathbf{x}$ can flow back through $D$ and into $G$. A detective who only returns “fake” teaches the counterfeiter little; one who also says which part of the note looks wrong teaches a lot, and $D$’s gradient is that second kind of feedback.
+
+## The value function
+
+Write $\mathbb{E}_{\mathbf{x}\sim p_{\text{data}}}$ for the average over real data and $\mathbb{E}_{\mathbf{z}\sim p_{\mathbf{z}}}$ for the average over noise. The paper (Goodfellow et al., NeurIPS 2014, Eq. 1) defines the **value function** and the game:
+
+$$
+\begin{aligned}
+&\min_G\max_D V(D,G)\\
+&={}\mathbb{E}_{\mathbf{x}\sim p_{\text{data}}(\mathbf{x})}\bigl[\log D(\mathbf{x})\bigr]\\
+&\quad+\mathbb{E}_{\mathbf{z}\sim p_{\mathbf{z}}(\mathbf{z})}\bigl[\log(1-D(G(\mathbf{z})))\bigr].
+\end{aligned}
+$$
+
+Here $\log$ is the natural logarithm (the base only rescales the numbers). Read it one term at a time with small numbers. Suppose $D$ gives a real example the score $0.9$ and a generated example the score $0.2$. Then
+
+$$
+\begin{aligned}
+\ln0.9&=-0.1054,\\
+\ln(1-0.2)&=-0.2231,\\
+\text{sum}&=-0.3285 .
+\end{aligned}
+$$
+
+The first term is the log of what $D$ says “real” for a real example, so it is large (near 0) when $D$ is right and confident. The second is the log of what $D$ says “fake” for a generated one, so it is also near 0 when $D$ is right. $V$ is at most 0, and $D$ wants it as **large** as possible. This is the binary cross-entropy of P1.E3 with the sign flipped: maximizing $V$ is the same as minimizing the classification loss of $D$.
+
+$G$ wants the opposite. It appears only in the second term, and it wants $D(G(\mathbf{z}))$ large, which makes $\log(1-D(G(\mathbf{z})))$ very negative, so $G$ **minimizes** $V$. That is the “min” in $\min_G\max_D$.
+
+One value to remember: if $D$ outputs $\tfrac12$ for every input, then $V=\ln\tfrac12+\ln\tfrac12=-2\ln2=-\ln4\approx-1.386$, whatever $G$ does. $D$ is guessing.
+
+## The best discriminator for a fixed generator
+
+Fix $G$, so $p_g$ is fixed. What should $D$ output at a point $x$? Say that at one point the real density is $p_{\text{data}}(x)=0.3$ and the generator’s is $p_g(x)=0.1$. The part of $V$ that depends on $D(x)$ at that point is $0.3\ln D+0.1\ln(1-D)$. Trying a few values:
+
+- $D=0.5$: $-0.2773$.
+- $D=0.6$: $-0.2449$.
+- $D=0.75$: $-0.2249$.
+- $D=0.9$: $-0.2619$.
+
+The best is $D=0.75=0.3/(0.3+0.1)$. In general (Goodfellow et al., Proposition 1) the best discriminator is
+
+$$
+D^*(\mathbf{x})=\frac{p_{\text{data}}(\mathbf{x})}{p_{\text{data}}(\mathbf{x})+p_g(\mathbf{x})}.
+$$
+
+It is the share of “real” among all the points that land at $\mathbf{x}$, which is Bayes' rule (P1.D6) with real and generated examples equally likely a priori. Where only real data lives, $D^*=1$. Where only $G$ lives, $D^*=0$. Where the two densities are equal, $D^*=\tfrac12$.
+
+A full example in one dimension. Let the data be a Gaussian with mean $2$ and standard deviation $1$, and let $G$ produce a Gaussian with mean $0$ and standard deviation $1$. Then $p_g/p_{\text{data}}=\mathrm{e}^{-2x+2}$, so $D^*(x)=\sigma(2x-2)$ with $\sigma$ the sigmoid. At $x=-1,0,1,2,3$ it is $0.018$, $0.119$, $0.500$, $0.881$, $0.982$. The detective is sure on the far sides and unsure only at $x=1$, where the two curves cross. The grey dotted curve in the widget below is this $D^*$, computed for the current $G$.
+
+## What the generator minimizes against a perfect discriminator
+
+Put $D^*$ back into $V$. The value that is left depends only on $G$. Goodfellow et al. (Theorem 1, Eqs. 4 to 6) show that it is
+
+$$
+\begin{aligned}
+\max_D V(D,G)&=-\ln4\\
+&\quad+2\,\mathrm{JS}\bigl(p_{\text{data}}\,\|\,p_g\bigr).
+\end{aligned}
+$$
+
+$\mathrm{JS}$ is the Jensen–Shannon divergence from P1.E4: with $m=\tfrac12(p+q)$, $\mathrm{JS}(p,q)=\tfrac12\mathrm{KL}(p\|m)+\tfrac12\mathrm{KL}(q\|m)$. It is symmetric, never negative, zero only when $p=q$, and at most $\ln2$. So against a perfect discriminator, $G$ is minimizing a distance-like gap between $p_g$ and the data, and the smallest possible value, $-\ln4$, is reached exactly when $p_g=p_{\text{data}}$. There $D^*=\tfrac12$ everywhere: the detective cannot do better than a coin flip.
+
+Numbers, for the Gaussian pair above with the generator’s mean at $0$, $1$ and $2$ (data mean $2$): $\mathrm{JS}$ is $0.3368$, $0.1114$ and $0$, and $\max_D V$ is $-0.7126$, $-1.1635$ and $-1.3863$. Each equals $-\ln4+2\,\mathrm{JS}$. The cell below checks this by numerical integration.
+
+<CodeRunner client:visible title="The best discriminator and the value of the game" code={`
+import numpy as np
+
+x = np.linspace(-12, 14, 26001)
+dx = x[1] - x[0]
+
+def pdf(m, s):
+    return np.exp(-0.5*((x - m)/s)**2) / (s*np.sqrt(2*np.pi))
+
+def kl(a, b):
+    ok = a > 1e-300
+    r = np.where(ok, a, 1) / np.where(ok, b, 1)
+    return (np.where(ok, a*np.log(r), 0) * dx).sum()
+
+def js(p, q):
+    m = (p + q) / 2
+    return 0.5*kl(p, m) + 0.5*kl(q, m)
+
+data = pdf(2.0, 1.0)             # p_data = N(2, 1)
+print("best D at some x (p_g = N(0,1))")
+gen = pdf(0.0, 1.0)
+Dstar = data / (data + gen)
+for v in (-1, 0, 1, 2, 3):
+    i = np.argmin(abs(x - v))
+    print(f"  x = {v:2d}: D* = {Dstar[i]:.3f}")
+
+print("V(D*, G) against -ln4 + 2 JS")
+for m in (0.0, 1.0, 2.0):
+    gen = pdf(m, 1.0)
+    D = data / (data + gen)
+    V = ((data*np.log(D) + gen*np.log(1 - D)) * dx).sum()
+    J = js(data, gen)
+    print(f"  mean {m}: V {V:.4f}",
+          f"| {2*J - np.log(4):.4f}")
+
+print("JS for narrow bumps (sd 0.1)")
+for gap in (0.2, 0.5, 1, 2, 4, 8):
+    J = js(pdf(0.0, 0.1), pdf(gap, 0.1))
+    print(f"  gap {gap:3}: JS = {J:.4f}")
+print("ln 2 =", round(np.log(2), 4))
+`} />
+
+Running the cell prints the values above. The last block is for later: for two narrow bumps, the $\mathrm{JS}$ value is $0.3368$ when they are $0.2$ apart (two standard deviations), $0.6759$ at $0.5$, and $0.6931=\ln2$ at every gap from $1$ upward. Once the bumps stop overlapping, $\mathrm{JS}$ no longer says how far apart they are.
+
+<KeyIdea>
+A GAN is a classifier game. For a fixed generator, the best classifier is $p_{\text{data}}/(p_{\text{data}}+p_g)$, and the value of the game against it is $-\ln4$ plus twice the Jensen–Shannon divergence between the data and the generator. A perfect generator leaves the classifier guessing at $\tfrac12$.
+</KeyIdea>
+
+<GoDeeper title="Where the best discriminator and the divergence come from">
+
+**The best discriminator.** Because $D$ can output anything at each point, $V=\int\bigl[p_{\text{data}}(x)\ln D(x)+p_g(x)\ln(1-D(x))\bigr]\mathrm{d}x$ (the second expectation over $\mathbf{z}$ is rewritten as one over $\mathbf{x}\sim p_g$) is maximized point by point. For $a=p_{\text{data}}(x)$ and $b=p_g(x)$, the function $y\mapsto a\ln y+b\ln(1-y)$ has the derivative $a/y-b/(1-y)$, which is zero at $y=a/(a+b)$, and the second derivative is negative, so that is the maximum.
+
+**The divergence.** Put $D^*$ into $V$: $\max_DV=\mathbb{E}_{p_{\text{data}}}\bigl[\ln\frac{p_{\text{data}}}{p_{\text{data}}+p_g}\bigr]+\mathbb{E}_{p_g}\bigl[\ln\frac{p_g}{p_{\text{data}}+p_g}\bigr]$. Write $m=\tfrac12(p_{\text{data}}+p_g)$, so $p_{\text{data}}+p_g=2m$ and each fraction is $\frac{p}{2m}$. Then each logarithm equals $\ln\frac{p}{m}-\ln2$, and the two expectations give $\mathrm{KL}(p_{\text{data}}\|m)+\mathrm{KL}(p_g\|m)-2\ln2=2\,\mathrm{JS}-\ln4$.
+
+**A by-product.** $D^*/(1-D^*)=p_{\text{data}}/p_g$, so $\ln\frac{D^*}{1-D^*}$ is the log of the density ratio: a classifier trained on real against generated points learns the ratio of the two densities, which is the same idea as the logistic-regression view of P3.A7.
+
+**What the theory does not promise.** The result assumes that $D$ is the best possible function for every $G$, that $G$ and $D$ can represent any distribution or function, and (for the convergence result, Proposition 2) that $p_g$ itself is updated. Real GANs have small networks and take gradient steps on their weights. The authors say as much: they optimize the parameters $\theta_g$ and not $p_g$, and a multilayer perceptron brings “multiple critical points in parameter space”. The theorem tells you what the game aims at, not that training reaches it.
+
+</GoDeeper>
+
+## Training: take turns
+
+In practice $D$ and $G$ are updated by minibatch gradient steps, in turns. This is Algorithm 1 of the paper. Each round:
+
+1. Take $k$ steps for $D$: draw $m$ noise vectors and $m$ real examples, and ascend the gradient of $\frac1m\sum_i\bigl[\log D(\mathbf{x}^{(i)})+\log(1-D(G(\mathbf{z}^{(i)})))\bigr]$.
+2. Take one step for $G$: draw $m$ fresh noise vectors and change $G$’s weights so that $D$ rates its samples as more real.
+
+The authors used $k=1$, “the least expensive option”, and momentum. Why not train $D$ to completion first? The paper’s answer: optimizing $D$ to completion in the inner loop is computationally prohibitive and would overfit a finite data set, so the two alternate, keeping $D$ near its optimum “so long as $G$ changes slowly enough”. They add a warning that comes back below: $G$ “must not be trained too much without updating $D$”.
+
+## See it: a GAN learning two peaks
+
+The widget trains a real, tiny GAN in your browser. The data is two bell curves, centred at $-1.5$ and $1.5$. $G$ and $D$ are small networks (12 hidden units each). The blue curve is the real density, the pink dashed curve is the density of what $G$ makes, the green curve is $D(x)$, and the grey dotted curve is the best $D$ for the current $G$. Below it, the two losses. Press **Play** (or **Step** and **+100 steps**). The loss that is plotted for $G$ is $-\log D(G(\mathbf{z}))$, the one explained in the next section.
+
+<Figure caption="A toy 1-D GAN trained live in the browser. Top: the real density (blue), the generator’s density (pink dashed), D(x) (green) and the best D for the current generator (grey dotted). Bottom: the two losses against the step. Three presets set the learning rates, k and the seed. In Lite Mode there is no autoplay: use Step and +100 steps.">
+  <GanToyTrainer client:visible />
+</Figure>
+
+What the presets do. The training code has its own `exp`, `log` and `tanh`, built from addition, multiplication and division only, so a seed gives the same run in every browser and the numbers below are what you will see.
+
+1. **Works** (both learning rates $0.003$, $k=1$, seed 1). At step 0, $G$ is a narrow blob. By step 100 it has both peaks (spread $1.52$; the real data has $1.55$), it overshoots around step 200, and at step 1000 it has $49\%$ of its samples on the left and $7\%$ in the gap between the peaks (real data: $3\%$). $D(x)$ is nearly flat at $0.5$ and the losses are near $1.38$ and $0.71$, close to $2\ln2$ and $\ln2$: $D$ can no longer tell. On seeds 1 to 10, step 3000 gave $49\%$ to $51\%$ on the left.
+2. **Mode collapse** ($D$ rate $0.0005$, $G$ rate $0.01$, $k=1$, seed 2). By step 50 all of $G$’s samples are in one narrow spike on the left peak. At step 1000 it is at $-1.41$ with spread $0.01$. By step 2000 it has hopped to the right peak ($1.39$). It never covers both. On seeds 1 to 10, 9 were still a spike (spread at most $0.13$) at step 4000.
+3. **Rates too large** (both rates $0.1$, $k=1$, seed 6). Fine until step 350. At step 380, $84\%$ of $G$’s samples are outside the plot, and at step 490 all of them are: $D$ is nearly certain ($D$ loss $0.11$, $G$ loss $6.47$). By step 600 $G$ is back, but as a narrow spike. Other seeds are thrown off at other steps; 3 of 14 tried never had half their samples off the plot in 600 steps.
+
+## Why the generator’s loss is flipped
+
+Look at what the original objective gives $G$ early in training. Say $D$ already rejects the generator’s samples: $D(G(\mathbf{z}))=0.01$. $D$’s last step is a sigmoid, $D=\sigma(a)$ with $a$ the **logit**. $G$ minimizes $\log(1-D)$, and its slope with respect to the logit is
+
+$$
+\begin{aligned}
+\frac{\partial}{\partial a}\log\bigl(1-\sigma(a)\bigr)&=-\sigma(a)\\
+&=-D=-0.01 .
+\end{aligned}
+$$
+
+Almost flat: the loss **saturates**, as a sigmoid does when it is far from its middle (P1.A5). $G$ gets a tiny signal exactly when it needs a large one. The paper’s remedy is to train $G$ to **maximize** $\log D(G(\mathbf{z}))$, that is, to minimize $-\log D(G(\mathbf{z}))$. Its slope with respect to the logit is
+
+$$
+\begin{aligned}
+\frac{\partial}{\partial a}\bigl[-\log\sigma(a)\bigr]&=-(1-\sigma(a))\\
+&=-(1-D)\\
+&=-0.99 .
+\end{aligned}
+$$
+
+That is $99$ times larger at $D=0.01$. When $D=0.5$ the two slopes are equal ($0.5$), so the remedy only matters when $G$ is losing badly. The authors say this changes the strength of the early gradients and “results in the same fixed point of the dynamics of $G$ and $D$”: the game still ends where $D=\tfrac12$. This is the **non-saturating** generator loss, and it is what the widget and the code below use. In code it is the same loss as for $D$ with the label set to “real”.
+
+<CodeRunner client:visible title="Saturating against non-saturating generator loss" code={`
+import numpy as np
+
+sig = lambda a: 1 / (1 + np.exp(-a))
+sat = lambda a: np.log(1 - sig(a))
+non = lambda a: -np.log(sig(a))
+
+def slope(f, a, h=1e-6):
+    return (f(a + h) - f(a - h)) / (2*h)
+
+print("G's loss gradient w.r.t. D's logit")
+print(" D(G(z))   saturating   non-sat.")
+for D in (0.5, 0.1, 0.01, 0.001):
+    a = np.log(D / (1 - D))
+    print(f" {D:6}   {slope(sat, a):9.4f}  {slope(non, a):9.4f}")
+
+D = 0.01
+print("D = 0.01: logit a =", round(np.log(D/(1 - D)), 3))
+print("formulas: -D =", -D, "and -(1-D) =", -(1 - D))
+print("ratio:", round((1 - D) / D, 1))
+`} />
+
+Running the cell gives, for $D(G(\mathbf{z}))=0.5$, $0.1$, $0.01$ and $0.001$: saturating slopes $-0.5$, $-0.1$, $-0.01$, $-0.001$ and non-saturating slopes $-0.5$, $-0.9$, $-0.99$, $-0.999$. At $D=0.01$ the logit is $-4.595$ and the ratio of the slopes is $99$.
+
+<GoDeeper title="What the non-saturating loss really optimizes">
+
+The paper’s claim is about the fixed point, not the objective. Arjovsky and Bottou (2017) worked out what the $-\log D$ update is. With the best discriminator for the current generator held fixed, its expected gradient equals the gradient of $\mathrm{KL}(p_g\|p_{\text{data}})-2\,\mathrm{JS}(p_g\|p_{\text{data}})$ (their Theorem 2.5). The two terms pull in opposite directions, which is odd for a single objective, and the KL here has $p_g$ first, so it punishes $G$ heavily for making samples the data would not make and lightly for leaving out parts of the data. They connect this to the common view that GANs give good-looking samples but drop parts of the data.
+
+They also show that, if $D$ is a noisy approximation to the best one and the real and generated supports are separate, each coordinate of the $-\log D$ gradient is a centred Cauchy random variable with infinite mean and variance (Theorem 2.6), which they offer as an explanation for the unstable updates seen in practice. These are results under stated assumptions (white-noise error in $D$ and separate supports), not a measurement of any particular network.
+
+</GoDeeper>
+
+## Why training is hard
+
+The loss above fixes one problem. Four more are worth knowing, and three of them show up in the widget.
+
+### 1. A game is not a minimization
+
+Gradient descent on one loss goes downhill, and every step lowers the loss (for a small enough step, P1.F3). In a game, each player’s step changes the other player’s problem. The simplest example is $f(x,y)=xy$, where the “generator” $x$ minimizes and the “discriminator” $y$ maximizes. The only equilibrium is $(0,0)$, a saddle point of $f$ (P1.F2). If both players take a simultaneous gradient step with step size $\eta$, starting at $(1,0)$,
+
+$$
+x\leftarrow x-\eta y,\qquad y\leftarrow y+\eta x .
+$$
+
+Then $x^2+y^2$ is multiplied by $1+\eta^2$ at every step, because $(x-\eta y)^2+(y+\eta x)^2=(1+\eta^2)(x^2+y^2)$. With $\eta=0.1$ the distance from $(0,0)$ is $1.05$ after 10 steps, $1.28$ after 50 and $1.645$ after 100: an outward spiral, though each player is following its own gradient. Updating in turns, with $y$ using the new $x$, does not blow up here: the distance stays between $0.976$ and $1.026$ over 100 steps. It circles the solution and does not reach it.
+
+<CodeRunner client:visible title="Simultaneous against alternating steps on f(x, y) = xy" code={`
+import numpy as np
+
+def play(eta, steps, alternate):
+    x, y = 1.0, 0.0       # x minimises xy, y maximises it
+    r = [np.hypot(x, y)]
+    for _ in range(steps):
+        if alternate:
+            x = x - eta * y
+            y = y + eta * x   # uses the new x
+        else:
+            x, y = x - eta*y, y + eta*x
+        r.append(np.hypot(x, y))
+    return np.array(r)
+
+sim = play(0.1, 100, False)
+alt = play(0.1, 100, True)
+print("distance from the solution (0, 0)")
+print(" step  simultaneous  alternating")
+for t in (0, 10, 50, 100):
+    print(f" {t:4d}  {sim[t]:11.3f}  {alt[t]:11.3f}")
+print("theory 1.01^(t/2):", round(1.01**50, 3))
+print("alternating: range", round(alt.min(), 3),
+      "to", round(alt.max(), 3))
+`} />
+
+Running the cell gives the distances $1.000$, $1.051$, $1.282$ and $1.645$ for the simultaneous steps and $1.000$, $1.024$, $0.989$, $1.023$ for the alternating ones, and $1.01^{50}=1.645$ as the theory says. A GAN’s two losses are not $xy$, but this is the same shape of problem: two opposed players with plain gradient steps have no guarantee of settling. The “Rates too large” preset is what it can look like.
+
+### 2. Mode collapse
+
+A **mode** is a peak of the data distribution. In **mode collapse** the generator covers only one or a few of them. The paper warned about it in its discussion of disadvantages: $G$ must not be trained too much without updating $D$, “in order to avoid ‘the Helvetica scenario’ in which $G$ collapses too many values of $\mathbf{z}$ to the same value of $\mathbf{x}$ to have enough diversity to model $p_{\text{data}}$”. A milder version, where only some regions of the data are missing, is called **mode dropping**.
+
+The widget’s collapse preset shows how it unfolds. $G$ learns faster than $D$ and finds a point where $D$ is fooled. Every noise value goes there. $D$ is slow, but it learns that this point is fake. $G$ then jumps to wherever $D$ still says “real”, and the spike hops, as in the run above. One reason it is allowed to happen: $D$ scores each sample alone, so a batch of 64 identical samples is not penalised as a batch.
+
+The remedy in the widget is the one the paper hints at: give $D$ more weight. Run the preset for about 1000 steps, until the spike is sitting on one peak, then move the $D$ learning rate to $0.005$ and keep playing: within about 500 more steps $G$ has both peaks again (on this seed, $52\%$ of the samples on the left, spread $1.47$ at step 1750). Setting $k=5$ instead also works, but takes about 1000 more steps. Both runs are single seeds, so they show that the balance matters, not the exact numbers.
+
+### 3. A perfect discriminator leaves nothing to learn from
+
+The best discriminator is the one the theory wants, but it can be too good. Arjovsky and Bottou (2017) show that if the real and generated samples occupy disjoint regions (or, more generally, lie on separate low-dimensional surfaces), a perfect discriminator exists, and its gradient is zero around both sets (their Theorem 2.1). Then, as $D$ approaches it, the gradient the original loss passes to $G$ goes to zero (Theorem 2.4). The $\mathrm{JS}$ numbers from the first cell show why: two narrow bumps give $\mathrm{JS}=\ln2$ at every gap of at least ten standard deviations, so the divergence has no slope to follow. A $G$ that is far from the data gets no hint of which way to go. The authors' summary is that either $D$’s updates are inaccurate, or the gradient vanishes, and that this leaves the right amount of $D$ training to the user. Whether real data lies on such separate low-dimensional sets is an assumption. In the toy the two distributions overlap (a bell curve has tails everywhere), which is one reason it trains easily at moderate rates.
+
+### 4. Nothing tells you how good the samples are
+
+The two losses in the chart are not quality scores. Each player’s loss is measured against an opponent that keeps changing, so a rise in $D$’s loss can mean $G$ improved. In the collapse preset the losses move around $1$ and look unremarkable. Only the spread readout shows that something is wrong. With images, there is no such readout, and a GAN gives samples but no likelihood, so quality must be measured from samples (FID and related scores, P8.15).
+
+Fixes for these problems have names, which P8.5 introduces: architecture rules (DCGAN), a different distance between the distributions (WGAN), and limits on how fast $D$ can change (spectral normalization), among others.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A GAN is a **forger and a detective** who train each other. The detective sees a pile of real notes and a pile of fakes and learns to separate them. The forger never sees a real note: it only hears from the detective which of its notes passed and which way to change the next one. If the detective is useless, the forger has no direction. If the detective is perfect, the forger hears “fake” for everything and has no direction either. A good game needs them to keep pace.
+
+The picture breaks in three places. The forger gets a **gradient**, a direction of improvement, and not just a verdict, which a real detective would not give. The detective is a network that **changes after every round**, and both are updated together and in small steps, not in turns of years. And a human forger would try many styles; a generator in trouble can fall back to the one output that works, which is mode collapse.
+
+</Tab>
+<Tab name="Math">
+
+The value function and the game:
+
+$$
+\begin{aligned}
+&\min_G\max_D V(D,G)\\
+&={}\mathbb{E}_{p_{\text{data}}}[\log D(\mathbf{x})]\\
+&\quad+\mathbb{E}_{p_{\mathbf{z}}}[\log(1-D(G(\mathbf{z})))].
+\end{aligned}
+$$
+
+Best discriminator and value:
+
+$$
+\begin{aligned}
+D^*&=\frac{p_{\text{data}}}{p_{\text{data}}+p_g},\\
+\max_DV&=-\ln4+2\,\mathrm{JS}\\
+&\ge-\ln4 .
+\end{aligned}
+$$
+
+With $D=\sigma(a)$, the slopes of the two generator losses with respect to the logit $a$ are
+
+$$
+\begin{aligned}
+\frac{\partial}{\partial a}\log(1-D)&=-D,\\
+\frac{\partial}{\partial a}\bigl[-\log D\bigr]&=-(1-D).
+\end{aligned}
+$$
+
+The generator’s gradient reaches its weights through $D$’s input derivative: for $\mathbf{x}=G(\mathbf{z};\boldsymbol{\theta}_g)$ and the non-saturating loss $L_G=-\log D(\mathbf{x})$,
+
+$$
+\begin{aligned}
+\nabla_{\boldsymbol{\theta}_g}L_G&=\frac{\partial L_G}{\partial\mathbf{x}}\,\frac{\partial\mathbf{x}}{\partial\boldsymbol{\theta}_g},\\
+\frac{\partial L_G}{\partial\mathbf{x}}&=-(1-D)\,\nabla_{\mathbf{x}}a ,
+\end{aligned}
+$$
+
+where $a$ is $D$’s logit. That is why $D$ has to be differentiable with respect to its input, and why a flat $D$ gives $G$ nothing to follow.
+
+</Tab>
+<Tab name="Code">
+
+The same GAN as the widget, in PyTorch: two small networks, the binary cross-entropy loss with logits, Adam with $\beta_1=0.5$, one $D$ step per $G$ step. The generator step uses the label “real” for generated samples, which is $-\log D(G(\mathbf{z}))$.
+
+```python
+import torch
+import torch.nn as nn
+
+torch.manual_seed(0)
+
+def real(n):  # two bell curves
+    c = torch.randint(2, (n, 1))
+    x = 3.0 * c - 1.5
+    e = 0.4 * torch.randn(n, 1)
+    return x + e
+
+def mlp():
+    return nn.Sequential(
+        nn.Linear(1, 12),
+        nn.Tanh(),
+        nn.Linear(12, 1))
+
+G, D = mlp(), mlp()  # D: logits
+bce = nn.BCEWithLogitsLoss()
+
+def adam(m):
+    return torch.optim.Adam(
+        m.parameters(), lr=3e-3,
+        betas=(0.5, 0.999))
+
+oG, oD = adam(G), adam(D)
+one = torch.ones(64, 1)
+zero = torch.zeros(64, 1)
+zs = torch.randn(5000, 1)
+
+for step in range(1, 1501):
+    z = torch.randn(64, 1)
+    fake = G(z).detach()
+    x = real(64)
+    lossD = bce(D(x), one)
+    lossD += bce(D(fake), zero)
+    oD.zero_grad()
+    lossD.backward()
+    oD.step()
+
+    # G loss: -log D(G(z))
+    z = torch.randn(64, 1)
+    lossG = bce(D(G(z)), one)
+    oG.zero_grad()
+    lossG.backward()
+    oG.step()
+
+    if step % 500 == 0:
+        with torch.no_grad():
+            s = G(zs)
+        m, sd = s.mean(), s.std()
+        neg = (s < 0).sum() / 5e3
+        print(f"step {step}:",
+              f"D {lossD:.2f}",
+              f"G {lossG:.2f}")
+        print(f" mean {m:.2f}",
+              f"std {sd:.2f}",
+              f"left {neg:.2f}")
+```
+
+Output from a local run (CPU, PyTorch 2.9.1, a few seconds):
+
+```text
+step 500: D 1.36 G 0.73
+ mean -0.01 std 1.57 left 0.50
+step 1000: D 1.38 G 0.69
+ mean -0.00 std 1.46 left 0.49
+step 1500: D 1.39 G 0.70
+ mean -0.03 std 1.48 left 0.50
+```
+
+The `.detach()` in the $D$ step stops the discriminator’s loss from sending gradients into $G$. The generator step does not detach: the gradient flows through $D$ into $G$, and `oG` updates only $G$’s weights (`oD.zero_grad()` clears $D$’s gradients at the next round). The samples have mean near $0$, standard deviation near the real $1.55$ and half of them on each side: both peaks are covered. The two losses are close to $2\ln2=1.386$ and $\ln2=0.693$, where $D$ is guessing. This is one run with one seed and the setting that works; the settings of the widget’s other presets can be tried by changing `lr`.
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that a stronger discriminator always means a better generator, since $D$ is the teacher. The theory does use the best possible $D$, but a $D$ far ahead of $G$ is a poor teacher: the original loss gives $G$ a slope close to zero, the non-saturating loss repairs only that part, and a perfect $D$ on separate supports leaves nothing to follow. The aim is a $D$ that stays informative for the generator it currently faces, so the learning rates and $k$ need balancing.
+</Misconception>
+
+## Try it
+
+1. Choose **Works** and press **+100 steps** a few times. Compare the green $D(x)$ with the grey dotted best $D$. Where is $D(x)$ near $0$ or $1$ early on, and where is it near $0.5$ at the end?
+2. Choose **Mode collapse** and read the left share at steps 50, 1000 and 2000. Then, from step 1000, change the $D$ learning rate to $0.005$ and play on.
+3. Choose **Rates too large** and press **+100 steps** five times. At step 500 most samples are off the plot: what do the two $D$ readouts say?
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'At a point $x$ the data density is $0.2$ and the generator’s density is $0.6$. What does the best discriminator output there?',
+    options: [
+      '$0.25$, because it is the data’s share of the total density at that exact point',
+      '$0.75$, because it is the generator’s share of the total density at that point',
+      '$0.33$, because it is the ratio of the data density to the generator’s density',
+      '$0.5$, because a discriminator that cannot be sure of the source should output one half',
+    ],
+    answer: 0,
+    explain: 'The best discriminator is $p_{\\text{data}}/(p_{\\text{data}}+p_g)=0.2/0.8=0.25$: the share of “real” among the points that land at $x$. The generator’s share, $0.75$, is what the discriminator would output if the labels were swapped. The plain ratio $0.2/0.6$ is not a probability that follows from the game. One half is right only where the two densities are equal, which is not the case here.'
+  },
+  {
+    q: 'Early in training, $D(G(\\mathbf{z}))=0.05$. Compared with minimizing $\\log(1-D(G(\\mathbf{z})))$, what does minimizing $-\\log D(G(\\mathbf{z}))$ give the generator?',
+    options: [
+      'A slope on $D$’s logit about 19 times larger, because the slopes are $1-D$ and $D$',
+      'A slope on $D$’s logit about 19 times smaller, because it has a larger value when $D$ is small',
+      'The same slope, because both losses have the same fixed point at $D=\\tfrac12$',
+      'A slope about twice as large, because the two losses differ only in sign and a factor of two',
+    ],
+    answer: 0,
+    explain: 'With $D=\\sigma(a)$, the slope of $\\log(1-D)$ is $-D=-0.05$ and the slope of $-\\log D$ is $-(1-D)=-0.95$, so the second is $0.95/0.05=19$ times larger. The reverse, smaller, has it upside down: the original loss is the one that is flat when $D$ is small. Sharing a fixed point does not mean sharing slopes; the slopes differ except at $D=\\tfrac12$. The two losses are not the same up to sign and a constant.'
+  },
+  {
+    q: 'Both players of $f(x,y)=xy$ take simultaneous gradient steps of size $\\eta=0.2$ from the point $(1,0)$, $x$ descending and $y$ ascending. What happens to the distance from the solution $(0,0)$?',
+    options: [
+      'It grows steadily, because every step multiplies the squared distance by the factor $1.04$',
+      'It shrinks to zero, because each player follows its own gradient and $(0,0)$ is the equilibrium',
+      'It stays exactly constant, because the update is a rotation of the point about the origin',
+      'It shrinks at first and then grows, because the players overshoot when they get close',
+    ],
+    answer: 0,
+    explain: 'One simultaneous step maps $(x,y)$ to $(x-\\eta y,\\,y+\\eta x)$, and $(x-\\eta y)^2+(y+\\eta x)^2=(1+\\eta^2)(x^2+y^2)$, so with $\\eta=0.2$ the squared distance is multiplied by $1.04$ every step. Following one’s own gradient does not make the pair converge: the equilibrium is a saddle. A rotation would keep the distance, but this map is a rotation combined with a stretch. There is no shrinking phase, since the factor is above one from the first step.'
+  },
+  {
+    q: 'Real and generated samples sit in separate regions, and the discriminator separates them perfectly. What does the original generator loss $\\log(1-D(G(\\mathbf{z})))$ give the generator?',
+    options: [
+      'Almost no gradient, because the perfect discriminator is flat around the generated samples',
+      'A very large gradient, because the discriminator is certain and the loss is steepest then',
+      'A useful gradient, because the Jensen–Shannon divergence keeps growing as the supports move apart',
+      'A gradient that points toward the real data, because $D$ equals $1$ there',
+    ],
+    answer: 0,
+    explain: 'A perfect discriminator is constant around each set, so its input gradient is zero where the generated samples are, and the slope $-D$ on the logit is also tiny there. A large gradient would need a steep $D$ at the generated points, and it is flat. The divergence does not keep growing: it stops at $\\ln2$ once the supports are apart, so it carries no distance information. $D$ being $1$ at the data does not help, since $D$ is flat between the two sets and the gradient at the samples is what the generator receives.'
+  },
+]} />
+
+## Exercises
+
+1. A discriminator gives a real example $0.8$ and a generated one $0.4$. Compute the two terms of $V$ and their sum. Compared with the value $-\ln4=-1.386$ of a coin-flip discriminator, who is ahead? <Answer>$\ln0.8+\ln0.6=-0.2231-0.5108=-0.7340$. $V$ is larger than $-1.386$, and $D$ wants $V$ large, so $D$ is ahead.</Answer>
+2. The data is $\mathcal{N}(1,1)$ and the generator makes $\mathcal{N}(-1,1)$. Show that $D^*(x)=\sigma(2x)$ and find $D^*(0.5)$. <Answer>$\ln\frac{p_{\text{data}}}{p_g}=-\frac{(x-1)^2}{2}+\frac{(x+1)^2}{2}=2x$, and $D^*=\frac{1}{1+p_g/p_{\text{data}}}=\sigma(2x)$. At $x=0.5$, $\sigma(1)=0.731$.</Answer>
+3. Show that $x\leftarrow x-\eta y,\ y\leftarrow y+\eta x$ multiplies $x^2+y^2$ by $1+\eta^2$. With $\eta=0.5$ and the start $(1,0)$, what is the distance from the origin after 4 steps? <Answer>$(x-\eta y)^2+(y+\eta x)^2=x^2+\eta^2y^2+y^2+\eta^2x^2=(1+\eta^2)(x^2+y^2)$, since the cross terms $-2\eta xy$ and $+2\eta xy$ cancel. After 4 steps the squared distance is $1.25^4=2.441$, so the distance is $1.5625$.</Answer>
+4. If the real and generated distributions have disjoint supports, what are the best discriminator’s outputs on each set, and what is $V$? Check it against $-\ln4+2\,\mathrm{JS}$. <Answer>$D^*=1$ on the data and $0$ on the generator’s samples, so $V=\ln1+\ln1=0$. For disjoint supports $\mathrm{JS}=\ln2$, and $-\ln4+2\ln2=0$.</Answer>
+5. Give one reason the paper does not train $D$ to completion at every step, and one reason that a very strong $D$ can still be a problem for $G$. <Answer>The paper’s reason: training $D$ to completion is computationally prohibitive and would overfit a finite data set. A very strong $D$ can leave $G$ with almost no gradient, for example through the saturating loss, or when a perfect $D$ is flat around the generated samples.</Answer>
+
+**Next:** P8.5 meets the GAN variants that made the game work on images, including DCGAN, WGAN, conditional GANs, CycleGAN and StyleGAN. P8.2 and P8.3 contrast it with autoencoders, and P8.15 shows how to judge samples when there is no likelihood.
