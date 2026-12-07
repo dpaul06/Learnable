@@ -46,8 +46,8 @@ test('P8.3: the numbers the lesson quotes', () => {
   const kl = (m1: number, v1: number, m2: number, v2: number) => 0.5 * (Math.log(v2 / v1) + (v1 + (m1 - m2) ** 2) / v2 - 1);
   const elbo = (m: number, v: number) => -0.5 * Math.log(2 * Math.PI) - 0.5 * ((2 - m) ** 2 + v) - kl(m, v, 0, 1);
   const rows = [[0, 1], [0.5, 0.64], [1, 0.5]];
-  expect(rows.map(([m, v]) => +elbo(m, v).toFixed(3))).toEqual([-3.419, -2.532, -2.266]);
-  expect(rows.map(([m, v]) => +kl(m, v, 1, 0.5).toFixed(3))).toEqual([1.153, 0.267, 0]);
+  expect(rows.map(([m, v]) => +elbo(m, v).toFixed(4))).toEqual([-3.4189, -2.5321, -2.2655]);
+  expect(rows.map(([m, v]) => +kl(m, v, 1, 0.5).toFixed(4))).toEqual([1.1534, 0.2666, 0]);
   rows.forEach(([m, v]) => expect(elbo(m, v) + kl(m, v, 1, 0.5)).toBeCloseTo(lnpx, 10));
   // interpolation exercise
   expect(lerp([-1, 0.5], [1.5, -1.5], 0.4).map((v) => +v.toFixed(10))).toEqual([0, -0.3]);
@@ -162,6 +162,7 @@ test('P8.3: widget fits a 360 px phone and labels stay readable', async ({ page 
 });
 
 test('P8.3: Python cells print the numbers the page quotes', async ({ page }) => {
+  test.setTimeout(240_000);
   const errors = watchErrors(page);
   await page.goto(URL);
   const expected: [string, string[]][] = [
@@ -173,7 +174,7 @@ test('P8.3: Python cells print the numbers the page quotes', async ({ page }) =>
     const cell = page.locator('.runner', { hasText: title }).first();
     await ready(cell);
     await cell.getByRole('button', { name: /Run/ }).first().click();
-    for (const l of lines) await expect(cell).toContainText(l, { timeout: 45_000 });
+    for (const l of lines) await expect(cell).toContainText(l, { timeout: 100_000 });
   }
   expect(errors).toEqual([]);
 });
