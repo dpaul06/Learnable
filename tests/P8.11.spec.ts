@@ -222,8 +222,7 @@ test('P8.11: Python cells print the numbers the page quotes', async ({ page }) =
   await page.goto(URL);
   const expected: [string, string[]][] = [
     ['Step 1: how much smaller is the latent?', ['SD v1 numbers: 786432 -> 16384 (48x)', 'positions: 262144 -> 4096 (64x)', 'attention pairs N*N: 4096 x more', '32     8x8x32      2048   96x']],
-    ['Step 2: count the passes', ['50 steps, guidance       100', '1000 steps, guidance    2000', 'latent space: 1638400', 'pixel space : 78643200', '100 passes x 0.1 s = 10 s']],
-    ['Step 3: a tiny latent diffusion model', ['2  /32   0.0534', '8  /8    0.0247', '32  /2    0.0027', 'latent spread before scaling: 0.63', 'closest class mean of sample 0: 3']],
+    ['Step 2: a tiny latent diffusion model', ['2  /32   0.0534', '8  /8    0.0247', '32  /2    0.0027', 'latent spread before scaling: 0.63', 'closest class mean of sample 0: 3']],
   ];
   for (const [title, lines] of expected) {
     const cell = page.locator('.runner', { hasText: title }).first();
