@@ -1,0 +1,462 @@
+---
+id: P7.11
+title: Build a GPT from scratch
+description: Write a small decoder-only GPT in PyTorch, about 80 lines for the model, and train it to predict the next character of Shakespeare's plays. The lesson walks through the code with the shape of every tensor, counts the parameters by part with a formula, shows why the loss starts near the logarithm of the vocabulary size, trains with AdamW, warm-up, a cosine schedule and gradient clipping, and shows overfitting on a small text. It then writes text with temperature and top-k, repeats the experiment with a small byte-pair-encoding vocabulary and compares the two fairly in bits per character. A widget runs the trained model in the browser, and a Colab notebook reproduces every number.
+minutes: 45
+difficulty: 3
+prerequisites: [P7.7, P7.8, P6.10]
+whyItMatters:
+  summary: "A GPT is the blocks of P7.7 with a causal mask, trained to predict the next token at every position of a text; building one shows that the rest is bookkeeping: data windows, a loss, an optimiser and a sampling loop."
+  uses:
+    - text: "Large language models are trained with this loss on this kind of model, only far bigger, and they write with the same loop of one token at a time."
+      lesson: P10.A1
+    - text: "Modern decoders keep this skeleton (token table, blocks, final norm, head) and change parts of it, such as the norm, the feed-forward part and the positions."
+      lesson: P10.C1
+    - text: "The choice of tokens changes the sequence length and the size of the token table, which is the trade made in tokenisation."
+      lesson: P10.A2
+objectives:
+  - "Read a small GPT in PyTorch line by line, with the shape of every tensor, and count its parameters with a formula"
+  - "Build inputs and targets shifted by one, say why every position gives a loss in one pass, and what loss to expect before training"
+  - "Train with AdamW, warm-up, a cosine schedule and clipping, spot overfitting, and write text with temperature and top-k"
+  - "Compare a character-level and a subword model fairly, in bits per character"
+summary:
+  - "A small **decoder-only GPT** is a token table plus a learned position table, $L$ pre-LN blocks with causal multi-head self-attention and a GELU feed-forward part, a final LayerNorm, and a head tied to the token table. Here $d_{\\text{model}}=48$, 4 heads, 2 blocks, block size 64, vocabulary 80: $63{,}552$ parameters, from the formula $Vd+Td+L(12d^2+13d)+2d$."
+  - "A text becomes **windows**: the input is $T$ tokens and the target is the same window shifted by one, so one pass gives $T$ losses, which the causal mask allows. A batch of 64 windows of 64 characters gives 4,096 loss terms per step."
+  - "The loss starts near $\\ln V$ ($4.39$ against $\\ln 80=4.38$). After 6,000 steps (37 seconds on the laptop GPU used here) the validation loss was $1.8055$ nats per character: perplexity $6.08$, $2.605$ bits per character. A bigger model on a small text overfit: training loss $0.65$, validation loss rising from $1.73$ to $2.43$."
+  - "Text is written by sampling: greedy decoding wrote “I will” and then kept repeating “the shall”. Temperature and top-k reshape the probabilities, and the context is cropped to the block size."
+  - "Loss per token cannot be compared between tokenisers. A 480-token BPE model had $3.457$ nats per token against $1.806$ per character; per character they were $2.392$ and $2.605$ bits."
+reviewed: 2026-12-07
+---
+import GptWriter from '../../../../widgets/transformers/GptWriter.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+Here is text written by a network with $63{,}552$ numbers, started with the word `ROMEO.` and trained for 37 seconds on the plays and poems of Shakespeare:
+
+> ROMEO. I so hare stay heart with forther, here’s the his your live the do friend of heard is off that with shall the as this dounders Acce acch that that you, pray helse Both own of leave This liegne of you.
+
+(Line breaks are shown as spaces.) It is not good English, but it looks like a play: speaker names, line breaks, many real words. The network was only ever asked one question, millions of times: **given the characters so far, which character comes next?** This lesson builds that network, a small GPT, line by line.
+
+<KeyIdea>
+A GPT is the transformer blocks of P7.7 with a **causal mask** (P7.8), a table that turns token ids into vectors at the start and a linear layer that turns vectors into scores at the end. It is trained to give the next token at **every** position of a text, and it writes by drawing one token at a time. Everything else in the notebook is bookkeeping around that.
+</KeyIdea>
+
+## The notebook
+
+[Open the notebook in Colab](https://colab.research.google.com/github/dpaul06/Learnable/blob/main/notebooks/P7.11-build-a-gpt-from-scratch.ipynb) ([source on GitHub](https://github.com/dpaul06/Learnable/blob/main/notebooks/P7.11-build-a-gpt-from-scratch.ipynb)). Every run result on this page comes from **one run** with seed 0. GPU runs are not bit-for-bit repeatable, so yours will differ a little. A free Colab **GPU runtime** is best. On the laptop GPU used here (RTX 3050 Ti, 4 GB, PyTorch 2.9.1) a training step took about 6 ms, the main run of 6,000 steps 37 seconds and the whole notebook about 6 minutes. On a CPU the notebook uses 1,500 steps and a batch of 32: on the 16-thread laptop CPU used here a step took about 23 ms and the validation loss reached $2.097$ (perplexity $8.14$), worse than the GPU run below. No paid service is needed.
+
+The model is written from scratch, without `nn.Transformer`. For further reading, Andrej Karpathy’s [nanoGPT](https://github.com/karpathy/nanoGPT) (MIT licence) is a well-known small GPT, and its README links to a video that builds one.
+
+## The text and its tokens
+
+The text is *The Complete Works of William Shakespeare*, [Project Gutenberg ebook #100](https://www.gutenberg.org/ebooks/100). The plays and poems are in the public domain, and Project Gutenberg’s licence lets its public-domain texts be reused once its name and licence are removed. The notebook downloads the file (5,638,481 bytes on the day of the run; it checks a size range, because the file is updated now and then), keeps the text between the two `***` marker lines, and turns curly quotes and accents into plain ASCII. The cleaned text has $5{,}350{,}564$ characters of $80$ kinds: letters of both cases, digits, punctuation, space and the new line.
+
+A **token** is the unit the model reads and predicts (P6.1). In stage one every character is a token with an id from 0 to 79, so the vocabulary size is $V=80$. The last 10 % of the text is kept for validation (P3.A4), cut by position: $4{,}815{,}507$ characters to train on and $535{,}057$ to validate on, made of whole works that training never sees.
+
+## Windows: the input and the same window shifted by one
+
+The model reads a **window** of $T$ tokens, where $T$ is the **block size**. The target is the same window moved one place left. For “to be, or not to be” and $T=4$ the input is `to b` and the target is `o be`: position 0 sees `t` and must say `o`, position 1 sees `to` and must say a space, position 2 sees `to ` and must say `b`, and position 3 sees `to b` and must say `e`.
+
+So one window gives $T$ questions with $T$ answers. P7.8 explained why that is allowed: with the causal mask no position can read its own answer. P7.8 and P7.10 put a start token before the text; a window cut from the middle of a long text needs none. The windows are equal in length, so no padding mask is needed (P7.8).
+
+Training takes **random windows**: `get_batch` draws $N=64$ start positions and stacks the windows into an $(N,T)$ array of ids; the targets have the same shape. One step asks $64\times64=4{,}096$ questions. The first **Try it** cell builds the pairs and a batch on the tiny text.
+
+## The model, class by class
+
+A batch is $(N,T,d_{\text{model}})$, one row per token (P7.5, P7.7), with $d_{\text{model}}=48$ here. Three classes make the model; the page shows the notebook’s code with shorter lines. First, attention with the causal mask of P7.8 and $h=4$ heads of $d_k=12$ (P7.5):
+
+```python
+class CausalSelfAttention(nn.Module):
+    def __init__(self, d, h, T, p):
+        super().__init__()
+        self.h = h
+        self.qkv = nn.Linear(d, 3 * d)
+        self.proj = nn.Linear(d, d)   # W_O
+        self.drop = nn.Dropout(p)
+        ok = torch.tril(torch.ones(T, T)).bool()
+        add = torch.zeros(T, T)
+        add = add.masked_fill(~ok, -inf)
+        self.register_buffer("mask", add)
+
+    def forward(self, x):        # (N, T, d)
+        N, T, d = x.shape
+        dk = d // self.h
+        q, k, v = self.qkv(x).split(d, 2)
+        q, k, v = (t.view(N, T, self.h, dk)
+                   .transpose(1, 2)
+                   for t in (q, k, v))
+        # each (N, h, T, d_k)
+        s = q @ k.transpose(-2, -1) / sqrt(dk)
+        # s: (N, h, T, T)
+        s = s + self.mask[:T, :T]  # before softmax
+        w = softmax(s, dim=-1)
+        out = self.drop(w) @ v     # (N, h, T, d_k)
+        out = out.transpose(1, 2).reshape(N, T, d)
+        return self.drop(self.proj(out))
+```
+
+The three weight matrices of all heads are **one** linear layer, split into $\mathbf{Q}$, $\mathbf{K}$, $\mathbf{V}$ and then into heads (P7.5). The mask is a fixed $(T,T)$ table of $0$ and $-\infty$, **added to the scores before the softmax** (P7.8), so each row of weights adds up to 1 and nothing is read from later positions. Second, one pre-LN block (P7.7): the LayerNorm is on the branch and the skip path carries the vector past the sublayer untouched.
+
+```python
+class Block(nn.Module):
+    def __init__(self, d, h, T, p):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(d)
+        self.ln2 = nn.LayerNorm(d)
+        self.attn = CausalSelfAttention(d, h, T, p)
+        self.ffn = nn.Sequential(
+            nn.Linear(d, 4 * d),
+            nn.GELU(approximate="tanh"),
+            nn.Linear(4 * d, d),
+            nn.Dropout(p))
+
+    def forward(self, x):        # (N, T, d) in, out
+        x = x + self.attn(self.ln1(x))
+        return x + self.ffn(self.ln2(x))
+```
+
+The feed-forward part widens each row to $4d=192$, applies GELU and narrows it again, on each token alone. Third, the whole model:
+
+```python
+class GPT(nn.Module):
+    def __init__(self, V, T, d, h, L, p):
+        super().__init__()
+        self.tok = nn.Embedding(V, d)  # (V, d)
+        self.pos = nn.Embedding(T, d)  # (T, d)
+        self.drop = nn.Dropout(p)
+        self.blocks = nn.Sequential(
+            *[Block(d, h, T, p) for _ in range(L)])
+        self.ln_f = nn.LayerNorm(d)
+        self.head = nn.Linear(d, V, bias=False)
+        self.head.weight = self.tok.weight
+
+    def forward(self, ids, targets):  # (N, T)
+        N, T = ids.shape
+        pos = self.pos(torch.arange(T))
+        x = self.tok(ids) + pos   # (N, T, d)
+        x = self.blocks(self.drop(x))
+        logits = self.head(self.ln_f(x))
+        # logits: (N, T, V)
+        loss = F.cross_entropy(
+            logits.reshape(N * T, -1),
+            targets.reshape(N * T))
+        return logits, loss
+```
+
+(The notebook also lets `targets` be missing and sets the starting weights to small random numbers with `std=0.02`.) The shapes follow the pictures of the last lessons:
+
+- `tok(ids)`: $(N,T)$ integers become $(N,T,d)$ vectors, one row per token (P4.21). `pos(arange(T))` is the learned table of P7.6, $(T,d)$, added to every sequence, so each counts from 0.
+- In a block, `qkv` and the reshape give $\mathbf{Q}$, $\mathbf{K}$, $\mathbf{V}$ as $(N,h,T,d_k)$. The scores are $(N,h,T,T)$ with rows = queries and columns = keys (P7.3); the $(T,T)$ mask broadcasts over $N$ and $h$.
+- `w @ v` is $(N,h,T,d_k)$; transpose and reshape join the heads into $(N,T,d)$ (P7.5), and `proj` is $\mathbf{W}_O$.
+- After the last block, `ln_f` is the **final LayerNorm** of a pre-LN stack (P7.7), and `head` turns each row into $V$ scores: $(N,T,V)$. Row $t$ holds the scores for the token **after** position $t$.
+
+The notebook runs the first block by hand on 2 windows, printing these shapes, and checks the result against the module’s.
+
+**Weight tying.** `self.head.weight = self.tok.weight` makes the head reuse the input table: the score of token $v$ is the dot product of the final vector with the row that is also the input vector of token $v$. This model **uses** tying, which saves $Vd=3{,}840$ numbers; the saving grows with the vocabulary.
+
+## Counting the parameters
+
+Let $d=d_{\text{model}}$. The token table has $Vd=3{,}840$ numbers and the position table $Td=3{,}072$. One block has two LayerNorms ($4d$), `qkv` ($3d^2+3d$), `proj` ($d^2+d$) and two feed-forward layers ($4d^2+4d$ and $4d^2+d$): $12d^2+13d=28{,}272$ in all. Two blocks give $56{,}544$, the final LayerNorm $2d=96$, and the tied head nothing. The total is
+
+$$
+\begin{aligned}
+&Vd+Td+L\,(12d^2+13d)+2d\\
+&=63{,}552,
+\end{aligned}
+$$
+
+and `sum(p.numel() for p in model.parameters())` prints the same (a tied weight is counted once); the notebook and the third **Try it** cell check each part. Untied, the head adds $3{,}840$ more: $67{,}392$. The formula with $V=50{,}257$, $T=1{,}024$, $d=768$ and 12 blocks gives $124{,}439{,}808$, the 124M quoted for the smallest GPT-2 (Radford et al., 2019, which has learned positions, pre-LN blocks and a tied head). This lesson’s model is about 2,000 times smaller.
+
+## Before training, and a check of the mask
+
+At the start the weights are small random numbers, all scores are nearly equal and each character gets probability near $1/V$, so the cross-entropy (P1.E3) is about $\ln V$. The notebook prints $\ln 80=4.3820$ and $4.3904$ on training and $4.3910$ on validation windows for the untrained model. **A first loss far from $\ln V$ points to a bug.**
+
+Two checks of the mask. The model’s attention agrees with PyTorch’s built-in causal attention (`F.scaled_dot_product_attention`) to $7\times10^{-7}$. And the “no peeking” test of P7.8: change the input character at position 40 of a validation window of 64. Only rows 40 to 63, **24 rows**, change; the 40 rows before it are identical.
+
+## Training
+
+- **AdamW** (P4.13): peak rate $3\times10^{-3}$, $\beta=(0.9,0.95)$, weight decay $0.1$ on matrices and tables only.
+- **Warm-up and cosine decay** (P4.14): 100 linear steps, then a cosine down to 10 % of the peak at step 6,000.
+- **Gradient clipping** (P4.16) at norm 1, and **dropout** $0.1$ (P4.17), off when measuring and writing.
+- **Batch** of 64 windows of 64 characters. No mixed precision (half-size numbers, P1.G1; it matters at larger sizes).
+
+The loss on validation windows (training windows in brackets) fell from $4.3910$ ($4.3904$) at step 0 to $2.2405$ ($2.2219$) at step 500, $2.0568$ ($2.0268$) at 1,000, $1.9182$ at 2,000, $1.8365$ at 4,000 and $1.8079$ ($1.7491$) at 6,000. On the **whole** validation text, in blocks of 64 with no overlap, the final loss is $1.8055$ nats per character: perplexity $\mathrm{e}^{1.8055}=6.08$ (P1.E5), as unsure as a fair choice among six characters, or $1.8055/\ln2=2.605$ bits per character. A uniform guess over 80 characters is $4.38$ nats, $6.32$ bits, perplexity 80.
+
+The gap between training and validation is small, about $0.06$ (partly because the works differ): the model does **not** memorise. It has 63,552 numbers and was asked $24.6$ million questions, 5 times the text’s length.
+
+**Every position counts, not equally.** On 2,000 validation windows the loss was $2.563$ at position 0, $2.091$ at position 1, $1.819$ at position 3 and $1.76$ to $1.87$ at positions 15, 31 and 63: the first characters have little to go on.
+
+## Writing text
+
+`generate` is a loop. It crops the context to the last $T$ tokens, runs the model, takes the scores of the **last** row, turns them into probabilities, draws one token, appends it and repeats:
+
+```python
+for _ in range(n_new):
+    logits, _ = self(ids[:, -self.T:])
+    logits = logits[:, -1, :]   # (N, V)
+    if temperature == 0:
+        nxt = logits.argmax(-1, keepdim=True)
+    else:
+        logits = logits / temperature
+        if top_k is not None:
+            kth = topk(logits, top_k).values[:, [-1]]
+            logits = logits.masked_fill(
+                logits < kth, -inf)
+        p = softmax(logits, -1)
+        nxt = torch.multinomial(p, 1)
+    ids = torch.cat([ids, nxt], dim=1)
+```
+
+- **The block size limits what is read, not what is written.** The position table has 64 rows, so each new character sees only the last 64. Without the crop, position 64 has no row.
+- **Why sample, not take the largest score.** With `temperature == 0` this model loops: it wrote “I will” and then went on with “the shall” for the rest of the text. The probabilities are the model’s honest uncertainty, and always taking the top one drops it.
+- **Temperature** $T$ divides the scores before the softmax (P6.10). At $T=0.5$ the notebook wrote “I so have stay heart with more his here. PON PEDRICE…”, at $T=1.3$ “Do o play, twa now Wasind, Who his held. But Whis…”: common words at low $T$, invented ones at high $T$.
+- **Top-$k$** keeps the $k$ highest scores and sets the rest to $-\infty$ before the softmax. At $T=0.8$ and $k=5$ it wrote “I so have it stand a brangen the pares. BERIA…”. Top-$p$ and other rules are in P10.A5.
+- **Cost.** Each new character reruns all 64 positions; storing the earlier keys and values is the KV cache (P10.C2), and the cost of the score table is P7.12.
+
+## Write with the trained model
+
+The model in the widget is **this** one: the 63,552-number model of the notebook, trained by gradient descent for 6,000 steps on the text above. Its weights are shipped as 8-bit integers with one scale per row (98 KB in all) and the forward pass is written in TypeScript. Rounding to 8 bits changed the validation loss from $1.8055$ to $1.8058$.
+
+<Figure caption="The character-level GPT of this lesson, writing in your browser. Choose or type a start text, set the temperature (0 is greedy) and the top-k, and press Step to draw one character, or Write 20. The bars show the probabilities of the eight likeliest next characters after the temperature and top-k; a bar is a button that adds that character itself. Grey text is older than the last 64 characters, which the model no longer reads. Weights trained in the notebook; nothing is made up by hand.">
+<GptWriter client:visible />
+</Figure>
+
+Things to try. (1) Temperature 0 and Step: the text soon loops. (2) Top-k 3: the bars below the top three go to zero. (3) Write 20 until the text passes 64 characters: the oldest turn grey.
+
+## Overfitting on a small text
+
+A model can learn a text **by heart**. The notebook trains a wider, deeper model ($d_{\text{model}}=128$, 4 blocks, $811{,}776$ parameters) on only $135{,}000$ characters, validating on $15{,}000$, with no dropout. The training loss fell from $1.4619$ at step 1,000 to $0.9727$ at 2,000 and $0.6454$ at 3,000, while the validation loss went from $1.7263$ to $1.9994$ and $2.4323$: **overfitting**, the model stores the text instead of what carries over (P3.A4, P4.17). The best checkpoint was at step 1,000. With dropout $0.2$ the same model ended at $1.4527$ and $1.6468$. Remedies: dropout, more data, a smaller model, stopping early. These numbers cannot be compared with the main model’s: the validation text differs.
+
+## Stage two: byte-pair encoding
+
+A character is a small unit. **Byte-pair encoding** (BPE) builds longer units from the data: start with the characters, find the most frequent pair of neighbours in the training text, make it a new token, and repeat for a fixed number of **merges**. Details and what real tokenisers add are in P10.A2. The notebook has a plain version of about 40 lines: it cuts the text into words first so that no token crosses a word, and learns from the **training part only**.
+
+With 400 merges (47 seconds) the vocabulary is $V=480$. The first merges are ` t`, `he`, ` a`, `ou`, ` s`, `in`. The 42-character sentence “To be, or not to be, that is the question.” becomes 15 tokens, from `To` ` be` `,` to ` qu` `est` `ion` `.`. A token is $2.060$ characters on average in training and $2.085$ in validation: $2{,}337{,}064$ and $256{,}617$ tokens.
+
+**What changes.** Only the vocabulary size. With the same architecture, steps and batch, the token table (and so the head) grows from $80\cdot48=3{,}840$ to $480\cdot48=23{,}040$ numbers and the total from $63{,}552$ to $82{,}752$. The untrained loss is $\ln480=6.17$. A step still has 4,096 positions, but they are tokens of about 2 characters, so a step trains on about twice as much text.
+
+**Why loss per token is not comparable.** The final validation loss was $3.4573$ nats per **token** for BPE and $1.8055$ per character for the character model. Guessing the next token among 480 is a harder job than guessing the next character among 80, since a token carries about 2 characters, so a bigger vocabulary has a bigger loss per token whatever the quality. The fair measure is the total negative log-probability of the same validation text divided by its number of **characters**:
+
+$$
+\begin{aligned}
+\text{bpc}&=\frac{\text{loss per token (nats)}}{\ln 2\cdot c}\\
+&=\frac{3.4573}{0.6931\times2.085}=2.392,
+\end{aligned}
+$$
+
+where $c=2.085$ is the characters per token and bpc is bits per character. The character model has $2.605$ bits per character (perplexity $6.08$ per character) and the BPE model $2.392$ ($5.25$ per character, $31.7$ per token): better by about 0.21 bits in this run.
+
+**What the run does and does not show.** The two models had the same number of steps, not the same amount of text or parameters: the BPE model saw about twice as much text and has 30 % more parameters, all in the table. Perhaps it only reads further back (64 tokens are about 130 characters)? The notebook tests that with a character model with a block of 160 (68,160 parameters): $2.618$ bits, no better than $2.605$. So reach is not the explanation; the run cannot separate the other causes. Its sample at $T=0.8$ starts “I know you, I take youreetaint, So rous office peace…”. One run, one seed and one corpus say nothing about large models.
+
+## What changes at real scale
+
+Large language models keep this skeleton and change the numbers and parts: far more and cleaner text (P10.B1), planned compute and memory (P10.B4), mixed precision on many machines (P10.B5, P10.B6), an updated block (P7.14, P10.C1) and a cache for writing (P10.C2). This page makes no claim about any closed model.
+
+## Three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+**An exam made of a text.** Read a page through a card that covers everything right of the word you are on, and write the next word at each word. A page of $T$ words is $T$ questions, and the page itself, moved one place, is the answer sheet. The card is the causal mask: it lets you hand in all $T$ answers at once.
+
+**Where it breaks.** A person may remember the page. The model does not remember its answers, but it can learn the text by heart if it has room, which is overfitting. And the card is fixed by position; the model cannot choose to look.
+
+</Tab>
+<Tab name="Math">
+
+For a batch of $N$ windows with targets shifted by one, the loss is the average next-token cross-entropy (P1.E3) over all $NT$ positions:
+
+$$
+\begin{aligned}
+\mathcal{L}=-\frac1{NT}&\sum_{n=1}^{N}\sum_{t=1}^{T}\\
+&\log p_{\boldsymbol{\theta}}\!\left(x^{(n)}_{t+1}\mid x^{(n)}_{\le t}\right),
+\end{aligned}
+$$
+
+where $x^{(n)}_{\le t}$ is the first $t$ tokens of window $n$. With all scores equal, $\mathcal{L}=\ln V$. The perplexity is $\mathrm{e}^{\mathcal{L}}$, the bits per token are $\mathcal{L}/\ln2$, and with $c$ characters per token the bits per **character** are $\mathcal{L}/(c\ln2)$.
+
+A block has $2\cdot2d$ (LayerNorms), $4(d^2+d)$ (attention) and $(4d^2+4d)+(4d^2+d)$ (feed-forward) numbers: $12d^2+13d$. With a tied head the model has $Vd+Td+L(12d^2+13d)+2d$.
+
+</Tab>
+<Tab name="Code">
+
+One training step in plain PyTorch (the notebook adds the learning-rate update, evaluation and timing):
+
+```python
+x, y = get_batch(train_data, 64, 64, g)
+logits, loss = model(x, y)   # (64, 64, V)
+opt.zero_grad(set_to_none=True)
+loss.backward()
+torch.nn.utils.clip_grad_norm_(
+    model.parameters(), 1.0)
+opt.step()
+```
+
+</Tab>
+</Depth>
+
+<GoDeeper title="Why weight tying works at all">
+
+Without tying, the table at the input and the matrix at the head are two different $V\times d$ arrays. With tying, one array does both jobs. At the input, row $v$ is the vector for token $v$. At the output the score of token $v$ is $\mathbf{h}\cdot\mathbf{e}_v$, where $\mathbf{h}$ is the final vector (after `ln_f`) and $\mathbf{e}_v$ is row $v$. Tokens that should be predicted in similar places then get similar rows, and the gradient from both uses trains the same numbers. For $V=80$ it saves $3{,}840$ numbers of 67,392; for $V=480$ it saves $23{,}040$ of 105,792, a fifth. Many published models tie these two matrices and others do not.
+
+</GoDeeper>
+
+<GoDeeper title="Why the position table limits the context">
+
+The position table is $(T,d)$ with $T=64$ rows. A window longer than 64 has no row for its 65th position, so the loop crops the context. This is a feature of **learned** position tables (P7.6). Other ways to encode position, such as the rotary positions of P7.14, work differently. The window is also what the model is trained on: a model trained only on windows of 64 has never seen a position past 63, even if its encoding could give one.
+
+</GoDeeper>
+
+<GoDeeper title="What 8-bit weights cost">
+
+The widget ships 62,208 numbers as 8-bit integers (one byte each, with one float scale per row) and the 9,408 biases, LayerNorm numbers and scales as 32-bit floats: $71{,}616$ bytes before the text encoding that makes the file 98 KB. For each row of a matrix the largest absolute value is mapped to 127 and the rest are rounded to the nearest of the 255 steps (P1.G1). The validation loss went from $1.8055$ to $1.8058$, and the widget’s greedy text for `ROMEO.` and its top-five probabilities equal those the notebook computes with the same rounded weights.
+
+</GoDeeper>
+
+## Try it
+
+Three NumPy cells, each standing alone. The first builds windows, targets and a batch on a tiny text.
+
+<CodeRunner client:visible title="Windows: inputs, targets and a batch" code={`
+import numpy as np
+
+text = "to be, or not to be"
+chars = sorted(set(text))                      # the alphabet of this tiny text
+stoi = {c: i for i, c in enumerate(chars)}
+ids = np.array([stoi[c] for c in text])
+print("alphabet:", chars)
+print("ids:", ids)
+
+T = 4                                          # block size (window length)
+x, y = ids[0:T], ids[1:T + 1]                  # y is x shifted by one
+for t in range(T):
+    print(f"t={t}: sees {text[:t+1]!r:7} -> target {text[t+1]!r}")
+
+def get_batch(ids, B, T, rng):
+    ix = rng.integers(0, len(ids) - T, size=B)             # random window starts
+    x = np.stack([ids[i:i + T] for i in ix])               # (B, T)
+    y = np.stack([ids[i + 1:i + T + 1] for i in ix])       # (B, T)
+    return ix, x, y
+
+rng = np.random.default_rng(0)
+ix, xb, yb = get_batch(ids, 3, T, rng)
+print("starts:", ix)
+for i in range(3):
+    print(repr(text[ix[i]:ix[i] + T]), "->", repr(text[ix[i] + 1:ix[i] + T + 1]))
+print("batch shapes:", xb.shape, yb.shape, "| losses per step:", xb.size)
+`} />
+
+The second runs one causal head on a window of 4 characters with made-up matrices (**nothing is trained**): zero weights above the diagonal, one pass with four losses, and the effect of changing a token.
+
+<CodeRunner client:visible title="One causal head: four questions, four losses" code={`
+import numpy as np
+np.set_printoptions(precision=3, suppress=True)
+
+# window "to b" and its targets "o be" (alphabet: ' ', b, e, o, t = ids 0..4)
+x_ids = np.array([4, 3, 0, 1]);  y_ids = np.array([3, 0, 1, 2])
+E_tok = np.array([[1, 0, 1, 0], [0, 1, 0, 1], [1, 1, 0, 0], [0, 0, 1, 1], [1, 0, 0, 1]], float)   # (V, d) = (5, 4)
+P = np.array([[0, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]], float) * 0.5                # (T, d) learned table
+Wq = np.array([[1, 0], [0, 1], [1, 1], [0, 1]], float)       # (d, d_k)
+Wk = np.array([[1, 1], [0, 1], [1, 0], [1, 0]], float)
+Wv = np.array([[1, 0], [0, 1], [1, 0], [0, 1]], float)
+W_out = np.array([[1, 0, 0, 1, 0], [0, 1, 1, 0, 0]], float)  # (d_k, V): scores for the 5 characters
+
+def head(x_ids):
+    n = len(x_ids)
+    X = E_tok[x_ids] + P[:n]                                # (T, d)
+    Q, K, Vv = X @ Wq, X @ Wk, X @ Wv                       # (T, d_k)
+    U = Q @ K.T / np.sqrt(2)                                # (T, T) scores
+    M = np.where(np.tril(np.ones((n, n))) == 1, 0.0, -np.inf)   # 0 allowed, -inf blocked
+    S = U + M                                               # mask BEFORE the softmax
+    A = np.exp(S - S.max(axis=1, keepdims=True))
+    A /= A.sum(axis=1, keepdims=True)
+    return U, A, A @ Vv
+
+U, A, Z = head(x_ids)
+print("scores U (T, T):\\n", U)
+print("weights A (rows add to 1, 0 above the diagonal):\\n", A)
+print("row sums:", A.sum(axis=1))
+logits = Z @ W_out                                          # (T, V)
+p = np.exp(logits - logits.max(1, keepdims=True))
+p /= p.sum(1, keepdims=True)
+loss = -np.log(p[np.arange(4), y_ids])                      # one loss per position
+print("p(true next char) per position:", p[np.arange(4), y_ids])
+print("loss per position:", loss, "| mean:", loss.mean().round(3))
+
+x2 = x_ids.copy(); x2[3] = 4                                # change the LAST token
+Z2 = head(x2)[2]
+print("rows 1-3 unchanged when token 4 changes:", np.allclose(Z[:3], Z2[:3]))
+x3 = x_ids.copy(); x3[0] = 1                                # change the FIRST token
+print("rows changed when token 1 changes:", [int(not np.allclose(a, b)) for a, b in zip(Z, head(x3)[2])])
+print("uniform guess: ln 5 =", np.log(5).round(3))
+`} />
+
+The third counts parameters with the formula, matching the notebook’s `numel`.
+
+<CodeRunner client:visible title="A parameter counter for a GPT" code={`
+def count_params(V, T, d, L, tie=True):
+    block = 12 * d * d + 13 * d        # ln1 + qkv + proj + ln2 + two FFN layers
+    parts = {"token table": V * d, "position table": T * d,
+             "blocks": L * block, "final LayerNorm": 2 * d,
+             "head": 0 if tie else V * d}
+    return parts, sum(parts.values())
+
+for name, cfg in [("lesson model", dict(V=80, T=64, d=48, L=2)),
+                  ("BPE model", dict(V=480, T=64, d=48, L=2)),
+                  ("overfitting model", dict(V=80, T=64, d=128, L=4))]:
+    parts, total = count_params(**cfg)
+    print(f"{name}: {total:,}")
+    for k, v in parts.items():
+        print(f"   {k:16s}{v:>9,}")
+print("untied head, lesson model:", f"{count_params(80, 64, 48, 2, tie=False)[1]:,}")
+print("GPT-2 small shape:", f"{count_params(50257, 1024, 768, 12)[1]:,}")
+`} />
+
+Challenge: in the second cell, change the first token to another id. Which rows change? In the third, how many blocks $L$ make the block parameters equal the token and position tables together?
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that **a lower loss per token means a better model, whatever the vocabulary**. A token of a bigger vocabulary is a bigger step: here a BPE token is about 2 characters. So $3.457$ nats per token and $1.806$ nats per character cannot be ranked. Divide by the characters of the same text: $2.392$ and $2.605$ bits.
+</Misconception>
+
+<Misconception>
+It is tempting to think that **the best text is the text with the highest probability at every step**, so that temperature 0 should write the best sentences. It writes the most typical ones: the model kept choosing “the shall” because each next word was the likeliest. Sampling uses the probabilities, and a low temperature or top-$k$ trades variety for safety (P10.A5).
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A GPT has a block size of 128, 4 blocks, a tied head and a vocabulary of 65 characters. It is rebuilt for 1,000 BPE tokens. Which parts change in size?',
+    options: ['Only the token table, which the head reuses, because only it has a row per token', 'The token table and the blocks, because longer tokens need wider attention in each block', 'Only the head, because the input table is only looked up and so it is never trained', 'Only the position table, because each token spans more characters of the window'],
+    answer: 0,
+    explain: 'The vocabulary size $V$ appears only in the token table, which a tied head reuses, so the model grows by $(1000-65)\\cdot64=59{,}840$ numbers and nothing else. The blocks depend on $d_{\\text{model}}$ and the number of blocks, not on $V$. The input table is trained like any weight, and the head is the same array. The position table depends on the block size, which has not changed.'
+  },
+  {
+    q: 'A new GPT with 100 tokens shows a loss of about 9.8 on its first batch. What is the sensible reading?',
+    options: ['Something is wrong, because equal scores would give $\\ln 100\\approx4.6$', 'Nothing is wrong, because an untrained model should be as wrong as it can be on every token', 'The learning rate is too small, because the loss should already be near 0 after one batch', 'The block size is too big, because long windows raise the loss of a model at the start'],
+    answer: 0,
+    explain: 'With nearly equal scores each token gets about $1/100$ and the loss is about $\\ln100=4.6$. A loss twice that means the initial scores are far from equal, which points to a bug such as a bad initialisation or a wrong target. A random guess costs $\\ln V$, not more. The loss starts near $\\ln V$ whatever the learning rate, which only matters once training begins. The block size does not change the loss of equal scores.'
+  },
+  {
+    q: 'In a 64-token window with a causal mask, the token at position 40 (from 0) is replaced. How many of the 64 rows of output scores can change?',
+    options: ['24, because rows 40 to 63 are the ones that read position 40', '64, because attention reads every token of the window', '23, because only the rows after position 40 read it', '40, because the rows before position 40 are the ones that see it'],
+    answer: 0,
+    explain: 'Row $t$ reads only tokens $0$ to $t$. Rows $0$ to $39$ cannot read position 40, but row 40 reads itself and rows 41 to 63 read it, so $64-40=24$ rows can change. All 64 would change without the mask. Row 40 changes too, because a token may read itself, so 23 undercounts. The rows before the change are the ones that cannot change.'
+  },
+  {
+    q: 'From step 1,000 to step 3,000 the training loss of a model falls from 1.46 to 0.65 and the validation loss rises from 1.73 to 2.43. What should you do?',
+    options: ['Stop earlier or add dropout or data, because the model has begun to memorise it', 'Train longer, because the training loss is still falling and the model is improving', 'Raise the learning rate, because the validation loss is not falling any more', 'Do nothing, because a validation loss above the training loss is normal and fixed'],
+    answer: 0,
+    explain: 'Training loss falling while validation loss rises is overfitting: the model stores the training text. Stopping early, dropout, more data or a smaller model are the usual remedies. Training longer would widen the gap. A higher learning rate does not give the model new text to learn from. A gap is normal, but a gap that grows and a validation loss that rises are not.'
+  }
+]} />
+
+## Exercises
+
+1. Count the parameters of a GPT with $V=65$, $T=128$, $d_{\text{model}}=64$, 4 blocks and a tied head. <Answer>Token table $65\cdot64=4{,}160$. Position table $128\cdot64=8{,}192$. One block $12\cdot64^2+13\cdot64=49{,}152+832=49{,}984$, so four blocks $199{,}936$. Final LayerNorm $128$. Total $212{,}416$. Untied, add $4{,}160$.</Answer>
+2. A step uses 64 windows of 64 characters, and the lesson trains for 6,000 steps on $4{,}815{,}507$ training characters. How many next-character questions does one step ask, how many in all, and how many times the length of the text is that? <Answer>$64\cdot64=4{,}096$ per step, $24{,}576{,}000$ in all, about $5.1$ times the number of training characters. The windows are random, so some characters are used more often than others.</Answer>
+3. A BPE model has a validation loss of $3.4573$ nats per token, and a token spells $2.085$ characters on average in the validation text. How many bits per character is that? <Answer>$3.4573/\ln2=4.988$ bits per token, and $4.988/2.085=2.392$ bits per character.</Answer>
+4. The model of the lesson has a block size of 64 and is asked to write 300 new characters. How many characters does it read to choose the 300th? What if the loop did not crop the context? <Answer>The last 64. Without the crop it would be given a window longer than 64 and fail, because the position table has only 64 rows.</Answer>
+
+**Next:** P7.12 returns to the cost of the $(T,T)$ table of scores that every step of this lesson computes, and P7.13 covers attention that avoids it. P7.14 changes how positions are encoded. In Part 10, P10.A1 and P10.B2 take next-token training to large language models, P10.A2 goes deep on tokenisation, and P10.A5 covers decoding.
