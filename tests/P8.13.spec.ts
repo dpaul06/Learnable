@@ -171,11 +171,15 @@ test('P8.13: training-batch view (matrix, outlined diagonal, losses, scale)', as
   await expect(w.locator('.mc')).toHaveCount(64);
   await expect(w.locator('.mc.diag')).toHaveCount(8);
   await expect(t(w, 'cz-caps').locator('li')).toHaveCount(8);
+  await expect(t(w, 'cz-bscale-out')).toHaveText('5.0');
+  const loss5 = Number(await t(w, 'cz-loss').innerText());
+  await t(w, 'cz-bscale-reset').click();
   const loss0 = Number(await t(w, 'cz-loss').innerText());
-  expect(loss0).toBeLessThan(0.6);
+  expect(loss0).toBeLessThan(loss5);
+  expect(loss0).toBeLessThan(0.3);
   await t(w, 'cz-bscale').fill('1');
   const loss1 = Number(await t(w, 'cz-loss').innerText());
-  expect(loss1).toBeGreaterThan(loss0);
+  expect(loss1).toBeGreaterThan(loss5);
   expect(loss1).toBeLessThan(2.08);
   await t(w, 'cz-bscale-reset').click();
   // cell display modes

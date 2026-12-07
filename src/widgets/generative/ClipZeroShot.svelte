@@ -129,7 +129,7 @@
   const byClass: number[][] = cls10.map(() => []);
   for (let i = 0; i < N_HELD; i++) byClass[heldLabel(i)].push(i);
   let seed = $state(1);
-  let bScale = $state(LOGIT_SCALE);
+  let bScale = $state(5);
   let bShow = $state<'cos' | 'row' | 'col'>('cos');
   const batch = $derived.by(() => {
     const rnd = mulberry32(seed);
@@ -165,7 +165,7 @@
   data-scale={scale} data-ink={nsum.toFixed(2)} role="group" aria-label="Tiny CLIP zero-shot classifier">
   <div class="tabs" role="group" aria-label="View">
     <button type="button" aria-pressed={view === 'zs'} data-testid="cz-view-zs" onclick={() => (view = 'zs')}>Zero-shot classifier</button>
-    <button type="button" aria-pressed={view === 'batch'} data-testid="cz-view-batch" onclick={() => (view = 'batch')}>Training batch</button>
+    <button type="button" aria-pressed={view === 'batch'} data-testid="cz-view-batch" onclick={() => (view = 'batch')}>Batch view</button>
   </div>
 
   {#if view === 'zs'}
@@ -328,7 +328,7 @@
   .tsl output { font-variant-numeric: tabular-nums; font-family: var(--font-mono); font-weight: 700; color: var(--accent); }
   .tsl input[type='range'] { width: 100%; height: 36px; margin: 0; accent-color: var(--accent); cursor: pointer; touch-action: pan-y; }
   .rows { margin: 0.5rem 0; }
-  .head { display: grid; grid-template-columns: 1fr 1fr; font-size: 0.75rem; color: var(--text-muted); padding-left: 0; }
+  .head { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; font-size: 0.75rem; color: var(--text-muted); padding-left: 1.9rem; }
   .head span:first-child { display: none; }
   .crow { padding: 0.3rem 0.3rem; border-bottom: 1px solid color-mix(in srgb, var(--text-muted) 35%, transparent); border-left: 4px solid transparent; }
   .crow.win { border-left-color: var(--c-good, #18864b); background: color-mix(in srgb, var(--c-good, #18864b) 10%, transparent); }
@@ -352,11 +352,11 @@
   .read p { margin: 0.25rem 0; }
   .mono { font-family: var(--font-mono); font-size: 0.8rem; word-spacing: 0; white-space: pre-wrap; }
   .mat { margin: 0.5rem 0; }
-  .mrow { display: grid; grid-template-columns: 30px repeat(8, 1fr); gap: 2px; margin-bottom: 2px; align-items: stretch; }
+  .mrow { display: grid; grid-template-columns: 30px repeat(8, 1fr); gap: 3px; margin-bottom: 3px; align-items: stretch; }
   .ch { text-align: center; font-weight: 700; font-size: 0.8rem; }
   .rh { display: flex; align-items: center; }
   .thumb { width: 28px; height: 28px; border: 1px solid color-mix(in srgb, var(--text-muted) 60%, transparent); }
-  .mc { display: flex; align-items: center; justify-content: center; min-height: 30px; font-size: 0.66rem; font-family: var(--font-mono); font-variant-numeric: tabular-nums; border-radius: 3px; overflow: hidden;
+  .mc { display: flex; align-items: center; justify-content: center; min-height: 30px; font-size: 0.6rem; font-family: var(--font-mono); font-variant-numeric: tabular-nums; border-radius: 3px; overflow: hidden;
     background: color-mix(in srgb, var(--c-value, #1f6fd1) calc(var(--s) * 60%), var(--bg-elev)); color: var(--text); }
   .mc.diag { outline: 2px solid var(--c-good, #18864b); outline-offset: -1px; font-weight: 800; }
   .caps { list-style: none; margin: 0.4rem 0; padding: 0; display: grid; grid-template-columns: 1fr; gap: 0.1rem; font-size: 0.82rem; }
