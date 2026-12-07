@@ -68,7 +68,7 @@
   // Finish runs in chunks, one per animation frame, so that no single update blocks the page for long
   function finish() {
     stop();
-    const chunk = Math.max(1, Math.ceil(sampler.total / 30));
+    const chunk = Math.max(1, Math.ceil(sampler.total / 60));
     const go = () => {
       advance(chunk);
       if (!sampler.done) jumpRaf = requestAnimationFrame(go);
@@ -166,7 +166,7 @@
         {@const g = bg[i]}
         {#if g > 0.02}
           <rect class="bg" x={s.sx(-R + (i % BG) * ((2 * R) / BG))} y={s.sy(R - (Math.floor(i / BG) + 1) * ((2 * R) / BG))}
-            width={(s.sx(R) - s.sx(-R)) / BG + 0.6} height={(s.sy(-R) - s.sy(R)) / BG + 0.6} opacity={0.5 * Math.sqrt(g)} />
+            width={Math.max(0, (s.sx(R) - s.sx(-R)) / BG + 0.6)} height={Math.max(0, (s.sy(-R) - s.sy(R)) / BG + 0.6)} opacity={0.5 * Math.sqrt(g)} />
         {/if}
       {/each}
       {#each field as a (`${a.x},${a.y}`)}
@@ -220,6 +220,7 @@
     <button type="button" class="btn btn-small" data-testid="sf-reset" onclick={reset}>Reset</button>
     <button type="button" class="btn btn-small" data-testid="sf-seed" onclick={nextSeed}>Seed {seed} (next)</button>
   </div>
+  {#if method === 'ddpm'}<p class="widget-hint">DDPM steps use the DDIM formula with &eta; = 1, which has noise variance &beta;&#771;<sub>t</sub> = (1 &minus; &alpha;&#772;<sub>t&minus;1</sub>)/(1 &minus; &alpha;&#772;<sub>t</sub>)&middot;&beta;<sub>t</sub>, not &beta;<sub>t</sub> as in Algorithm 2 of Ho et al.</p>{/if}
   {#if calm}<p class="widget-hint">Lite Mode or reduced motion is on, so there is no autoplay: use Step and Finish.</p>{/if}
 
   <div class="widget-controls two">
@@ -235,8 +236,8 @@
     <li><span>Noise level shown, <i>t</i></span><b data-testid="sf-t">{shown}</b></li>
     <li><span><i>&alpha;&#772;<sub>t</sub></i> and &radic;(1 &minus; <i>&alpha;&#772;<sub>t</sub></i>)</span><b data-testid="sf-abar">{f3(ABAR[shown])} and {f3(sigmaOf(shown))}</b></li>
     <li><span>Score evaluations per sample so far</span><b data-testid="sf-calls">{view.k}</b></li>
-    <li><span>Samples in the {mix.groupNames[1]} (data {pct(mix.shareB)})</span><b data-testid="sf-groupb">{pct(view.groupB)}</b></li>
-    <li><span>Stray: more than 3 s from every centre</span><b data-testid="sf-stray">{pct(view.stray)}</b></li>
+    <li><span>Samples in the {mix.groupNames[1]} (data {pct(mix.shareB)})</span><b data-testid="sf-groupb">{view.k === 0 ? '\u2014' : pct(view.groupB)}</b></li>
+    <li><span>Stray: more than 3 s from every centre</span><b data-testid="sf-stray">{view.k === 0 ? '\u2014' : pct(view.stray)}</b></li>
     <li><span>Probe: score</span><b data-testid="sf-score">({f2(probe.sx)}, {f2(probe.sy)})</b></li>
     <li><span>Probe: exact noise prediction</span><b data-testid="sf-eps">({f2(probe.ex)}, {f2(probe.ey)})</b></li>
   </ul>

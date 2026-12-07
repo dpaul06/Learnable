@@ -283,3 +283,16 @@ test('P8.9: the Go-deeper box exists and the page has the signature elements', a
   await expect(page.getByText('Common mistakes')).toBeVisible();
   await expect(page.getByText('Why this matters')).toBeVisible();
 });
+
+test('P8.9: no console errors on load, and results are not shown before a run', async ({ page }) => {
+  const errors = watchErrors(page);
+  const w = await open(page);
+  await page.waitForTimeout(500);
+  await expect(t(w, 'sf-groupb')).toHaveText('\u2014');
+  await expect(t(w, 'sf-stray')).toHaveText('\u2014');
+  await t(w, 'sf-step').click();
+  await expect(t(w, 'sf-groupb')).toHaveText(/%$/);
+  await t(w, 'sf-method-ddpm').click();
+  await expect(w).toContainText('not \u03b2');
+  expect(errors).toEqual([]);
+});
