@@ -1,0 +1,441 @@
+---
+id: P8.10
+title: Conditioning and classifier-free guidance
+description: How a diffusion model is told what to draw and how strongly to obey. The label enters the denoiser as an extra input (a class embedding, or text read by cross-attention). Classifier guidance adds the gradient of a classifier of noisy images, and classifier-free guidance gets the same push from one network trained with the label sometimes dropped. A slider moves through pre-generated digits at six guidance scales with measured agreement and diversity, and two NumPy cells use exact scores on two Gaussians.
+minutes: 40
+difficulty: 2
+prerequisites: [P8.7, P8.8, P8.9, P1.D6, P7.9]
+whyItMatters:
+  summary: "A generator that cannot be told what to draw is a toy. Conditioning puts the request into the denoiser, and one extra number, the guidance scale, sets how hard the sampler pushes towards it, at the price of less variety."
+  uses:
+    - text: "Text-to-image systems built on latent diffusion read the prompt with cross-attention and expose a guidance-scale setting, the number studied here."
+      lesson: P8.11
+    - text: "CLIP gives the shared image-text embedding that some text-to-image systems use as their condition."
+      lesson: P8.13
+    - text: "Raising the guidance scale improves some scores and worsens others (a fidelity and diversity trade-off), so evaluating a generator needs more than one number."
+      lesson: P8.15
+objectives:
+  - "Say how a class label or a text prompt enters a diffusion denoiser, and what the training loss looks like with a condition"
+  - "Use Bayes' rule on scores to explain classifier guidance, its scale $s$, and why its classifier must be trained on noisy images"
+  - "Train with the label dropped, then write the classifier-free guided prediction in the three conventions of the literature and convert between them"
+  - "Predict what raising the guidance scale does to agreement with the label, diversity and saturation, and name its cost: two network passes per step"
+summary:
+  - "A **conditional** diffusion model predicts the noise from the noisy input, the step and the condition: $\\boldsymbol\\epsilon_\\theta(\\mathbf{x}_t,t,y)$. A class label is a learned embedding; text is a sequence of vectors from a text encoder, read by cross-attention."
+  - "Bayes' rule on scores: $\\nabla\\log p(\\mathbf{x}_t\\mid y)=\\nabla\\log p(\\mathbf{x}_t)+\\nabla\\log p(y\\mid\\mathbf{x}_t)$. **Classifier guidance** (Dhariwal and Nichol, 2021) adds $s$ times the second term, using a classifier trained on noisy images."
+  - "**Classifier-free guidance** (Ho and Salimans) trains one network with the label replaced by a null token with probability $p_{\\text{uncond}}$, and samples with $\\tilde{\\boldsymbol\\epsilon}=\\boldsymbol\\epsilon_\\varnothing+s(\\boldsymbol\\epsilon_y-\\boldsymbol\\epsilon_\\varnothing)$. Their $w$ is $s-1$; Imagen's $w$ and the diffusers library's guidance scale are this $s$."
+  - "By Bayes' rule $\\boldsymbol\\epsilon_y-\\boldsymbol\\epsilon_\\varnothing$ acts as a classifier gradient, $-\\sqrt{1-\\bar\\alpha_t}\\,\\nabla\\log p(y\\mid\\mathbf{x}_t)$, though not exactly, since it comes from a neural network."
+  - "Larger $s$ gives samples that agree more with the label and vary less (on the digits, diversity falls from $0.44$ to $0.39$ between $s=1$ and $s=8$). On ImageNet the best FID came at small guidance, the best Inception score at strong guidance, and strongly guided samples looked saturated."
+  - "Guidance costs two network evaluations per step: with the label and with the null label."
+reviewed: 2026-12-07
+---
+import GuidanceScaleGrid from '../../../../widgets/generative/GuidanceScaleGrid.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+The denoiser of P8.7 turns noise into a digit, but you cannot ask it for a particular one: you get whatever the noise lands on. A text-to-image system is different. Type “a red bicycle” and you get a red bicycle. Two questions follow. **How does the request get into the denoiser?** And why do these systems also use a trick that makes them follow the request more strongly than the model was trained to?
+
+Notation follows P8.7 to P8.9: $\mathbf{x}_t$ is the noisy image at step $t$, $\boldsymbol\epsilon_\theta$ the network that guesses the noise, and $\bar\alpha_t$ the signal share of the schedule. New are the condition $y$ and the **null label** $\varnothing$, meaning “no condition”.
+
+## Conditional generation: the denoiser also gets $y$
+
+P8.1 separated a model of $p(\mathbf{x})$ from a model of $p(\mathbf{x}\mid y)$, the data **given** a condition. Drawing “a 3” from class-conditional Gaussians was already conditional generation. For a diffusion model the change is small. The network receives the condition as one more input:
+
+$$\boldsymbol\epsilon_\theta(\mathbf{x}_t,\,t,\,y)$$
+
+Training is the recipe of P8.7 with the pairs $(\mathbf{x}_0,y)$ taken from the data: pick a random step $t$, noise the image to $\mathbf{x}_t$, and minimise the squared error $\lVert\boldsymbol\epsilon-\boldsymbol\epsilon_\theta(\mathbf{x}_t,t,y)\rVert^2$ (latent diffusion papers write the loss exactly this way, with a text encoder inside $\boldsymbol\epsilon_\theta$). Sampling is the same loop as before, with $y$ passed in at every step.
+
+**Why does this help?** P8.7 showed that a one-jump denoiser returns the *average* of all clean images that could have produced the input. Given $y$, the average runs over the images that match $y$ only, so the guess is sharper.
+
+### How the condition gets in
+
+- **A class label** is a number from a short list, so the network keeps a table with one learned vector per class (an **embedding**, as in P4.21). In the ADM network of Dhariwal and Nichol the timestep and class embeddings are projected together to a scale and a shift used in every residual block (their Section 3.1). The toy model here simply adds the class vector to its first hidden layer, next to the time features.
+- **A text prompt** is first cut into tokens and read by a **text encoder**, a transformer (P7.9), which gives one vector per token. The denoiser’s attention layers then read these vectors with **cross-attention** (P7.9): queries come from the image features, keys and values from the text vectors. Rombach and others (2021, Section 3.3) write this as $Q=W_Q\,\varphi(\mathbf{z}_t)$, $K=W_K\,\tau_\theta(y)$, $V=W_V\,\tau_\theta(y)$.
+- **Other conditions** fit the same slot. In diffusion upsamplers the bicubically enlarged low-resolution picture is stacked with the noisy input as extra channels (GLIDE, Section 2.1).
+
+A conditional GAN (P8.5) feeds $y$ to both $G$ and $D$. A diffusion model has no discriminator, so the condition goes only into the denoiser. Where the text vectors come from differs between systems, as the list near the end shows.
+
+## Classifier guidance: steer with a classifier’s gradient
+
+A conditional model samples $p(\mathbf{x}\mid y)$ with all its variety, including odd and ambiguous examples, and often a user wants the clear one. Dhariwal and Nichol (2021) found that sharpening the conditional distribution with a classifier improved their ImageNet samples at the price of variety. Here is how.
+
+Bayes’ rule (P1.D6) for the noisy image $\mathbf{x}_t$ and the label $y$ is
+
+$$p(\mathbf{x}_t\mid y)=\frac{p(y\mid\mathbf{x}_t)\,p(\mathbf{x}_t)}{p(y)}.$$
+
+Take the logarithm, then the gradient with respect to $\mathbf{x}_t$. The term $p(y)$ does not contain $\mathbf{x}_t$, so its gradient is zero:
+
+$$\nabla_{\mathbf{x}_t}\log p(\mathbf{x}_t\mid y)=\nabla_{\mathbf{x}_t}\log p(\mathbf{x}_t)+\nabla_{\mathbf{x}_t}\log p(y\mid\mathbf{x}_t).$$
+
+Each gradient of a log density is a **score** (P8.9): an arrow pointing towards where the density is higher. The equation says: *the arrow for “images of class $y$” is the arrow for “images” plus the arrow that increases the classifier’s belief in $y$*. A diffusion model’s noise guess is a rescaled score, $\nabla\log p(\mathbf{x}_t)\approx-\boldsymbol\epsilon_\theta(\mathbf{x}_t)/\sqrt{1-\bar\alpha_t}$ (Dhariwal and Nichol, Equation 11; P8.9 explains it). So a plain, unconditional denoiser can be turned into a conditional one by correcting its output with the classifier’s gradient:
+
+$$\hat{\boldsymbol\epsilon}=\boldsymbol\epsilon_\theta(\mathbf{x}_t)-s\,\sqrt{1-\bar\alpha_t}\;\nabla_{\mathbf{x}_t}\log p_\phi(y\mid\mathbf{x}_t).$$
+
+Here $p_\phi(y\mid\mathbf{x}_t)$ is a classifier with weights $\phi$ and $s$ the **gradient scale** (Equation 14 is the case $s=1$; Section 4.3 adds the scale). The sampler then runs as usual with $\hat{\boldsymbol\epsilon}$ in place of $\boldsymbol\epsilon_\theta$: at each step the classifier says which small changes would make the noisy picture look more like the class, and the sampler steps that way.
+
+**The scale $s$.** Because $s\,\nabla\log p(y\mid\mathbf{x})=\nabla\log\bigl(p(y\mid\mathbf{x})^s/Z\bigr)$ for a constant $Z$, scaling the gradient samples as if the classifier were sharpened to $p(y\mid\mathbf{x})^s$. For $s=1$ this is exactly Bayes’ rule above. For $s>1$ it asks for images the classifier is surer about. Dhariwal and Nichol report that for an unconditional ImageNet model a scale of 1 gave samples that the classifier gave about 50% to the wanted class but that did not look like it, and a larger scale fixed this (their Figure 3: FID $33.0$ at scale $1$, $12.0$ at scale $10$).
+
+**The catch: the classifier must see noise.** At step $t$ the input is $\mathbf{x}_t$, a noisy image. A classifier trained on clean photos has never seen such inputs, so the guidance classifier must be trained on images noised in the same way as the diffusion model. This makes an existing classifier hard to reuse and adds a second model to train (Ho and Salimans).
+
+**What it bought, with numbers.** Dhariwal and Nichol’s Table 4 (ImageNet at $256\times256$) compares a conditional model without guidance to the same model with the gradient scale raised from 1 to 10. Precision, their measure of fidelity, went from $0.82$ to $0.88$. Recall, their measure of diversity, fell from $0.52$ to $0.32$. FID, which depends on both, was $4.59$ at scale 1 and $9.11$ at scale 10; they note that FID is best at an intermediate scale. P8.15 explains these metrics.
+
+## Classifier-free guidance: the classifier inside the model
+
+Ho and Salimans (posted 2022, after a NeurIPS 2021 workshop paper) asked whether the classifier is needed at all. Their answer has two parts.
+
+**Part 1: train one network on both jobs.** In each training step, replace the condition by the null label $\varnothing$ with a small probability $p_{\text{uncond}}$ (their Algorithm 1). Everything else is ordinary conditional training. One network now learns two things: $\boldsymbol\epsilon_\theta(\mathbf{x}_t,t,y)$ when it sees a label, and $\boldsymbol\epsilon_\theta(\mathbf{x}_t,t,\varnothing)$, the noise guess of an **unconditional** model, when it sees the null label. We write them $\boldsymbol\epsilon_y$ and $\boldsymbol\epsilon_\varnothing$ below. The null label is just one more entry in the embedding table, or an empty text prompt.
+
+**Part 2: the difference of the two guesses is a classifier gradient.** Rearrange Bayes’ rule from the last section: $p(y\mid\mathbf{x}_t)\propto p(\mathbf{x}_t\mid y)/p(\mathbf{x}_t)$. Its gradient of the logarithm is
+
+$$\nabla\log p(y\mid\mathbf{x}_t)=\nabla\log p(\mathbf{x}_t\mid y)-\nabla\log p(\mathbf{x}_t)\approx-\frac{\boldsymbol\epsilon_y-\boldsymbol\epsilon_\varnothing}{\sqrt{1-\bar\alpha_t}}.$$
+
+Both scores on the right are what the two outputs of the network estimate. So the network contains a classifier’s gradient without any classifier: Ho and Salimans call it an **implicit classifier**. Insert it into the classifier-guided formula, starting from the unconditional guess:
+
+$$\tilde{\boldsymbol\epsilon}=\boldsymbol\epsilon_\varnothing-s\sqrt{1-\bar\alpha_t}\,\nabla\log p(y\mid\mathbf{x}_t)=\boldsymbol\epsilon_\varnothing+s\,(\boldsymbol\epsilon_y-\boldsymbol\epsilon_\varnothing).$$
+
+Read this as a direction: start at the “no label” guess and walk towards the “with label” guess. At $s=1$ you arrive at $\boldsymbol\epsilon_y$, the plain conditional model. At $s>1$ you walk **past** it, further along the direction in which the label changes the guess. At $s=0$ you stay at $\boldsymbol\epsilon_\varnothing$ and the label has no effect.
+
+### Three conventions for one formula
+
+The same sampler is written with different numbers in different places:
+
+- **GLIDE and this lesson:** $\boldsymbol\epsilon_\varnothing+s(\boldsymbol\epsilon_y-\boldsymbol\epsilon_\varnothing)$, with $s\ge1$ and $s=1$ meaning no guidance. Imagen’s Equation 2, $w\,\boldsymbol\epsilon_c+(1-w)\,\boldsymbol\epsilon_\varnothing$, is the same with $w=s$.
+- **Ho and Salimans:** $(1+w)\,\boldsymbol\epsilon_y-w\,\boldsymbol\epsilon_\varnothing$, with $w=0$ meaning no guidance. Expand it: it equals $\boldsymbol\epsilon_\varnothing+(1+w)(\boldsymbol\epsilon_y-\boldsymbol\epsilon_\varnothing)$, so $s=1+w$.
+- **The Hugging Face diffusers library**, whose source code for Stable Diffusion computes `uncond + guidance_scale * (text - uncond)` with a default `guidance_scale` of 7.5 when this lesson was written. Its comments say this scale is analogous to Imagen’s $w$, so $1$ means no guidance.
+
+The widget below uses $s$, and adds $s=0$ (the label is ignored).
+
+### Training details and cost
+
+**How often to drop the label.** Ho and Salimans tried $p_{\text{uncond}}$ of $0.1$, $0.2$ and $0.5$ on ImageNet $64\times64$: $0.5$ was worse over the whole range of guidance, and $0.1$ and $0.2$ were about equal, so only a small part of the capacity needs to go to the unconditional task. Other systems report $10\%$ (Imagen) and $20\%$ of the captions emptied while fine-tuning GLIDE. The model below uses $0.15$, our own choice in that range.
+
+**Two passes per step.** Every sampling step needs $\boldsymbol\epsilon_y$ and $\boldsymbol\epsilon_\varnothing$, so guided sampling costs about twice the compute of unguided sampling. Ho and Salimans name this as the method’s disadvantage, since a classifier can be smaller than the generator. Running both in one batch of twice the size does not reduce the arithmetic; fewer steps (P8.9) is the usual way to win time back.
+
+<GoDeeper title="What distribution does guidance sample from, and is the implicit classifier real?">
+
+For classifier guidance with exact scores, the sampler aims at the distribution proportional to $p(\mathbf{x}\mid y)\,p(y\mid\mathbf{x})^{w}$ (Ho and Salimans, Section 3.1). Because $p(y\mid\mathbf{x})\propto p(\mathbf{x}\mid y)/p(\mathbf{x})$, this equals $p(\mathbf{x}\mid y)^{s}\,p(\mathbf{x})^{1-s}$ with $s=1+w$. The conditional density is raised to a power above 1 and the unconditional one to a negative power. That is like lowering the temperature of the conditional distribution (sharpening it) and also pushing away from images that are likely under any label. It is only an approximation to what the step-by-step sampler does, because the guided prediction at different $t$ does not come from one fixed distribution.
+
+The implicit classifier is also not exactly a classifier. Ho and Salimans note that the guided score is built from the outputs of an unconstrained network, which in general are not the gradient of any function, so there need not be any classifier $p(y\mid\mathbf{x}_t)$ whose gradient equals $\boldsymbol\epsilon_y-\boldsymbol\epsilon_\varnothing$ times a constant. They add that classifiers derived through Bayes’ rule from a model that does not match the data exactly can behave worse than one trained directly. The justification for the method is therefore empirical: it worked, in their experiments, as well as classifier guidance.
+
+</GoDeeper>
+
+## Try it: the guidance-scale grid
+
+The widget ships samples made in advance. The model is a small class-conditional denoiser trained for this lesson on the $8\times8$ digits (UCI “Optical Recognition of Handwritten Digits”, E. Alpaydin and C. Kaynak, CC BY 4.0, as in P8.3 and P8.7), with the setup of P8.7: an MLP, $T=100$ steps, the same $1{,}437$ training digits, and the label dropped for $15\%$ of the training examples. For each digit and each of six scales $s$ it drew $200$ samples, with the same start noise at every scale. The page shows the first $12$ of each (**none were selected**) and ships them as one $46$ KB block of pixel bytes; nothing is sampled in your browser. A logistic-regression digit classifier (98.1% accurate on the 360 held-out real digits) says which digit each sample looks like, and “diversity” is the average pairwise pixel distance between samples (root mean square over the 64 pixels, pixels between $-1$ and $1$).
+
+<Figure caption="Pre-generated samples of the class-conditional digits model at six guidance scales s (s = 0: the label is ignored). Readouts and table: measured on 200 samples per digit and scale. The digits were generated by the model, not drawn by people.">
+<GuidanceScaleGrid client:visible />
+</Figure>
+
+Things to try:
+
+1. **$s=0$.** The label does nothing: the classifier names the requested digit for about $10\%$ of the samples, which is chance. This is the unconditional model of P8.7.
+2. **$s=1$, the plain conditional model.** Averaged over all digits the classifier agrees for $98.4\%$ of the samples, and some pictures are faint or ambiguous. Ten clean classes are an easy conditioning problem; a text prompt asks for much more.
+3. **Move up to $s=8$.** Agreement is about $100\%$ from $s=2$ on. The same noise seed gives a bolder, more standard version of the digit. Averaged over all digits the diversity falls from $0.57$ (no label) to $0.44$ at $s=1$, $0.40$ at $s=3$ and $0.39$ at $s=8$. The real training digits score $0.56$, so even $s=1$ has lost some variety.
+4. **Not every digit follows the average.** For digit 8 the diversity is $0.48$ at $s=1$ and **rises** to $0.49$ at $s=8$; for digit 3 it falls from $0.43$ to $0.30$. A pixel distance cannot tell “a different shape” from “the same shape, drawn brighter”, so treat it as a rough guide and look at the pictures.
+
+The classifier only measures; it never touched the sampler, so this is classifier-free guidance. “Agree” is not a human judgement: a logistic regression on $8\times8$ pixels can be fooled.
+
+## The same thing in one dimension, with exact scores
+
+A neural network makes every number hard to interpret, since errors in $\boldsymbol\epsilon_\theta$ and the effect of guidance mix. So take a case where the network is not needed. Let $y\in\{0,1\}$ with $p(y)=\tfrac12$ each, and let $p(x\mid y)=\mathcal{N}(\mu_y,1)$ with $\mu_0=-1$ and $\mu_1=+1$. After forward noising with the $T=1000$ linear schedule of P8.8, $x_t\mid y$ is exactly $\mathcal{N}(\sqrt{\bar\alpha_t}\,\mu_y,\,1)$ (the variance is $\bar\alpha_t+1-\bar\alpha_t=1$ at every step). Every score in the formulas has a closed form, so the cell below uses the **exact** $\boldsymbol\epsilon_y$ and $\boldsymbol\epsilon_\varnothing$ (the latter from the two-component mixture, with Bayes weights).
+
+First the identity of the last section, checked with finite differences.
+
+<CodeRunner client:visible title="Bayes' rule on scores, checked numerically" code={`
+import numpy as np
+
+# Two classes, p(x|y) = N(mu_y, 1), p(y) = 1/2 each.
+# After forward diffusion to step t (T = 1000, linear beta 1e-4 .. 0.02):
+#   x_t | y  ~  N(sqrt(abar) * mu_y,  abar + 1 - abar)  and abar + 1 - abar = 1.
+T = 1000
+abar = np.cumprod(1 - np.linspace(1e-4, 0.02, T))
+mu = np.array([-1.0, 1.0])
+t = 300
+a = abar[t - 1]
+m = np.sqrt(a) * mu                     # class means of x_t
+
+def log_cond(x, y):                     # log p(x_t | y), variance 1
+    return -(x - m[y])**2 / 2 - 0.5*np.log(2*np.pi)
+
+def log_marg(x):                        # log p(x_t) = log sum_y p(y) p(x_t | y)
+    return np.log(0.5*np.exp(log_cond(x, 0)) + 0.5*np.exp(log_cond(x, 1)))
+
+def log_post(x, y):                     # log p(y | x_t), by Bayes' rule
+    return log_cond(x, y) + np.log(0.5) - log_marg(x)
+
+def grad(f, x, h=1e-5):                 # numerical derivative in x
+    return (f(x + h) - f(x - h)) / (2*h)
+
+x = np.array([-0.7, 0.2, 1.5])
+lhs = grad(lambda u: log_post(u, 1), x)
+rhs = grad(lambda u: log_cond(u, 1), x) - grad(log_marg, x)
+print("Bayes   ", np.round(lhs, 4))
+print("scores  ", np.round(rhs, 4))
+
+# The same from noise predictions: eps = -sqrt(1 - abar) * score
+c = np.sqrt(1 - a)
+eps_y = -c * grad(lambda u: log_cond(u, 1), x)
+eps_null = -c * grad(log_marg, x)
+print("eps     ", np.round(-(eps_y - eps_null) / c, 4))
+`} />
+
+```text
+Bayes    [0.8904 0.5508 0.1654]
+scores   [0.8904 0.5508 0.1654]
+eps      [0.8904 0.5508 0.1654]
+```
+
+The three lines agree: the gradient of the log posterior (“Bayes”), the difference of the two scores (“scores”) and the rescaled difference of the two noise guesses (“eps”) are one number.
+
+Now sample the class “1” and the class “0” with $s=0,1,3,7$, using $\tilde{\boldsymbol\epsilon}=\boldsymbol\epsilon_\varnothing+s(\boldsymbol\epsilon_y-\boldsymbol\epsilon_\varnothing)$ in the ordinary DDPM update of P8.8.
+
+<CodeRunner client:visible title="Guided sampling with exact scores" code={`
+import numpy as np
+
+T = 1000
+beta = np.linspace(1e-4, 0.02, T)
+alpha = 1 - beta
+abar = np.cumprod(alpha)
+mu = np.array([-1.0, 1.0])              # class means; p(x|y) = N(mu_y, 1)
+
+def eps_exact(x, t, y=None):
+    """Exact noise prediction for x_t at step t (1..T): -sqrt(1-abar) * score."""
+    a = abar[t - 1]
+    m = np.sqrt(a) * mu                 # means of x_t given each class (variance 1)
+    if y is not None:                   # conditional: score of N(m_y, 1)
+        score = -(x - m[y])
+    else:                               # unconditional: mixture of the two
+        logp = -(x[:, None] - m)**2 / 2
+        r = np.exp(logp - logp.max(1, keepdims=True))
+        r /= r.sum(1, keepdims=True)    # responsibilities p(y | x_t)
+        score = (r * -(x[:, None] - m)).sum(1)
+    return -np.sqrt(1 - a) * score
+
+def sample(y, s, n=1500, seed=0):
+    rng = np.random.default_rng(seed)
+    x = rng.standard_normal(n)          # x_T
+    for t in range(T, 0, -1):
+        e0 = eps_exact(x, t)            # null label
+        e = e0 + s * (eps_exact(x, t, y) - e0)
+        x = (x - beta[t-1] / np.sqrt(1 - abar[t-1]) * e) / np.sqrt(alpha[t-1])
+        if t > 1:
+            x += np.sqrt(beta[t-1]) * rng.standard_normal(n)
+    return x
+
+print("s  class   mean   std  right side")
+for s in [0, 1, 3, 7]:
+    for y in [0, 1]:
+        x = sample(y, s)
+        ok = (x > 0).mean() if y == 1 else (x < 0).mean()
+        print(f"{s}    {y}    {x.mean():+.2f}  {x.std():.2f}  {ok:.3f}")
+`} />
+
+```text
+s  class   mean   std  right side
+0    0    -0.00  1.41  0.509
+0    1    -0.00  1.41  0.491
+1    0    -1.01  0.99  0.841
+1    1    +0.99  0.99  0.845
+3    0    -1.76  0.74  0.997
+3    1    +1.74  0.74  0.998
+7    0    -2.28  0.68  1.000
+7    1    +2.26  0.68  1.000
+```
+
+Read the table:
+
+- **$s=0$:** the label is ignored. Both “classes” give the same mixture, with mean $0$ and standard deviation $\sqrt2\approx1.41$.
+- **$s=1$:** each class is its own bump, $\mathcal{N}(\pm1,1)$. The sampler works. The bumps overlap, so about $84\%$ of the samples fall on the class’s own side of zero and $16\%$ cross over. That is correct for $p(x\mid y)$: it is the “ambiguous 3 that looks like a 5”.
+- **$s=3$ and $s=7$:** the bump moves **away from the other class** (mean $1.74$, then $2.26$ for class 1) and narrows (standard deviation $0.74$, then $0.68$), and more than $99\%$ of the samples are on the correct side. Nothing new was learned: the formula exaggerates what the label changes.
+
+A mean of $2.26$ is far beyond the class’s true mean of $1$. Guidance does not return samples that look more like the *data*; it returns samples that look more like what the label *distinguishes*. Figure 2 of Ho and Salimans shows the same on three two-dimensional Gaussians: guided classes are pushed away from each other into smaller regions.
+
+## What guidance costs and what it can break
+
+**Variety.** The digits table and the narrowing bump above show it. Ho and Salimans warn that where parts of the data are underrepresented, lost diversity can do harm in deployed models. Ethics of generated media is P8.16.
+
+**More is not better.** On ImageNet $64\times64$ (their Table 1, $p_{\text{uncond}}=0.1$) FID was $1.80$ and the Inception score $53.71$ without guidance. At $w=0.1$ FID improved to $1.55$ and the score rose to $66.11$. At $w=4$ the score was $260.2$ but FID had grown to $26.22$. The best FID came with a small amount of guidance and the best Inception score with strong guidance, which is why P8.15 uses several metrics.
+
+**Saturation.** Ho and Salimans noticed that strongly guided samples “display saturated colors” (their Figure 3). Imagen’s authors traced a cause: the network’s guess of the clean image should stay inside the pixel range seen in training, but high guidance weights push it outside, and the model is then fed its own out-of-range output. They clip the guess (“static thresholding”) or rescale it by a percentile (“dynamic thresholding”). The sampler of this lesson clips too, as in P8.7.
+
+<GoDeeper title="Saturation in the digits model">
+
+With the clipping in place the digits model shows only a mild version: the share of pixels at the extreme values $\pm1$ rises from $0.231$ at $s=1$ to $0.259$ at $s=8$, averaged over the 2,000 samples at each scale. Without clipping the guessed clean images can leave the range, which Imagen’s authors identify as the source of the artefact. We did not test the unclipped sampler on the digits, so treat that as the paper’s finding, not ours.
+
+</GoDeeper>
+
+## Text-to-image systems, named carefully
+
+These are what each paper says about itself; nothing else is claimed.
+
+- **GLIDE** (Nichol and others, posted December 2021). A 3.5-billion-parameter text-conditional diffusion model at $64\times64$ plus a 1.5-billion-parameter upsampler to $256\times256$. Its text transformer is trained together with the diffusion model: the final token embedding goes where a class embedding would, and all token vectors are added to the attention context. Human evaluators preferred classifier-free guidance to a CLIP-based guidance for both photorealism and caption similarity. Code and weights of a smaller model trained on a filtered dataset were released.
+- **DALL·E 2** (Ramesh and others, posted April 2022). A diffusion decoder conditioned on a CLIP image embedding (CLIP is P8.13), and a prior that produces such an embedding from a caption. Guidance on the decoder: CLIP embedding dropped $10\%$ and caption $50\%$ of the time in training.
+- **Imagen** (Saharia and others, posted May 2022). A **frozen** T5-XXL text encoder (a language model trained on text alone, found to work surprisingly well), a $64\times64$ diffusion model and two super-resolution models; classifier-free guidance with a $10\%$ drop, and dynamic thresholding for large weights.
+- **Latent diffusion**, the basis of Stable Diffusion (Rombach and others, posted December 2021). Cross-attention with a domain-specific text encoder, and classifier-free guidance with a scale $s$. P8.11 builds the whole pipeline.
+
+**Negative prompts.** In the diffusers library the “null” input of the formula is an empty string by default. A **negative prompt** replaces it with a text, so the guided guess is $\boldsymbol\epsilon_{\text{neg}}+s(\boldsymbol\epsilon_{\text{prompt}}-\boldsymbol\epsilon_{\text{neg}})$ and the sample is pushed *away* from what the negative prompt describes. This is a feature of that library’s code, which we read; it is not part of the 2022 paper.
+
+## Depth
+
+<Depth>
+<Tab name="Intuition">
+
+**A hint and a louder hint.** Ask a friend for a drawing without telling the subject, and again with it. The difference between the two drawings is “what the subject changes”. Plain conditional sampling uses the second drawing; guidance adds the difference again, as if saying “more of that”.
+
+Where it breaks: guidance is not a free dial for quality. Past the trained range the extrapolation produces things the network never saw, such as saturated colours.
+
+</Tab>
+<Tab name="Math">
+
+Conditional denoiser and loss: $\boldsymbol\epsilon_\theta(\mathbf{x}_t,t,y)$, $\;\mathbb{E}\lVert\boldsymbol\epsilon-\boldsymbol\epsilon_\theta(\mathbf{x}_t,t,y)\rVert^2$.
+
+Bayes on scores: $\nabla\log p(\mathbf{x}_t\mid y)=\nabla\log p(\mathbf{x}_t)+\nabla\log p(y\mid\mathbf{x}_t)$, and $\nabla\log p(\mathbf{x}_t)\approx-\boldsymbol\epsilon_\theta/\sqrt{1-\bar\alpha_t}$.
+
+Classifier guidance: $\hat{\boldsymbol\epsilon}=\boldsymbol\epsilon_\theta(\mathbf{x}_t)-s\sqrt{1-\bar\alpha_t}\,\nabla\log p_\phi(y\mid\mathbf{x}_t)$.
+
+Classifier-free guidance: $\tilde{\boldsymbol\epsilon}=\boldsymbol\epsilon_\varnothing+s(\boldsymbol\epsilon_y-\boldsymbol\epsilon_\varnothing)=(1+w)\boldsymbol\epsilon_y-w\,\boldsymbol\epsilon_\varnothing$, with $s=1+w$.
+
+Implicit classifier: $\nabla\log p(y\mid\mathbf{x}_t)\approx-(\boldsymbol\epsilon_y-\boldsymbol\epsilon_\varnothing)/\sqrt{1-\bar\alpha_t}$.
+
+Image shapes are $(N,C,H,W)$ in PyTorch; the conditions are labels of shape $(N,)$ or text vectors of shape $(N,K,d)$.
+
+</Tab>
+<Tab name="Code">
+
+The training step and one guided sampling step of the digits model, continuing from `scripts/p8-10-guidance.py` (where `net` is the trained denoiser, `Xtr`, `Ytr` the training digits and `ab_t` the $\bar\alpha_t$ list). Output from a real run with PyTorch 2.9.1.
+
+```python
+torch.manual_seed(0)
+B = 128
+i = torch.randint(
+    0, len(Xtr), (B,))
+x0, y = Xtr[i], Ytr[i].clone()
+drop = torch.rand(B) < 0.15
+y[drop] = NULL    # NULL = 10
+n = drop.sum().item()
+print("dropped:", n, "of", B)
+
+t = torch.randint(1, 101, (B,))
+eps = torch.randn_like(x0)
+a = ab_t[t - 1][:, None]
+xt = (a.sqrt()*x0
+      + (1-a).sqrt()*eps)
+pred = net(xt, t, y)
+loss = ((pred - eps)**2).mean()
+print("loss:",
+      round(loss.item(), 4))
+
+# a guided step: two passes
+s = 3.0
+yy = torch.full((4,), 7)
+nul = torch.full((4,), NULL)
+x = torch.randn(4, 64)
+tt = torch.full((4,), 50)
+with torch.no_grad():
+    e_null = net(x, tt, nul)
+    e_y = net(x, tt, yy)
+    e = e_null + s*(e_y - e_null)
+    X2 = torch.cat([x, x])
+    T2 = torch.cat([tt, tt])
+    Y2 = torch.cat([yy, nul])
+    both = net(X2, T2, Y2)
+print("guided:", tuple(e.shape))
+ok1 = torch.allclose(
+    both[:4], e_y, atol=1e-5)
+ok2 = torch.allclose(
+    both[4:], e_null, atol=1e-5)
+print("2B equal:", ok1, ok2)
+```
+
+```text
+dropped: 23 of 128
+loss: 0.0775
+guided: (4, 64)
+2B equal: True True
+```
+
+The loss is small because the network is already trained. Running both guesses as one batch of $2B$ gives the same two answers as two separate passes.
+
+</Tab>
+</Depth>
+
+## Where to look
+
+- The GLIDE authors’ code and the weights of their smaller filtered model: [openai/glide-text2im](https://github.com/openai/glide-text2im) (check the licence before use).
+- The guidance step of Stable Diffusion in the diffusers library: [pipeline_stable_diffusion.py](https://github.com/huggingface/diffusers/blob/main/src/diffusers/pipelines/stable_diffusion/pipeline_stable_diffusion.py). Search for `guidance_scale`.
+- P8.9 for the score view behind the formulas, P8.11 for latent diffusion, P8.13 for CLIP.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that **a higher guidance scale always gives better images**. Guidance trades variety for fidelity and has an optimum. In the ImageNet $64\times64$ results of Ho and Salimans the best FID was at a small guidance strength and FID was far worse at the largest one, while the Inception score kept rising; Imagen’s authors describe saturated and unnatural images at high weights.
+</Misconception>
+
+<Misconception>
+It is tempting to think that **“guidance scale 3” means the same thing in every paper and tool**. In GLIDE, Imagen and diffusers $1$ means no guidance; in the form of Ho and Salimans $0$ does, and the same push as $3$ there is $w=2$. Check which form a paper or library uses before comparing numbers.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'During training one example in six has its label replaced by a null token. What does this make possible when sampling?',
+    options: [
+      'A second noise guess from the same network without the label, because the same weights also learned the unlabelled task',
+      'A classifier hidden in the network that outputs a label, because the null token forces the network to predict the label from the noisy image',
+      'Sampling in far fewer steps than before, because examples without a label give the network an easier job at every step',
+      'Samples that never copy a training image, because the network is never shown the label for every example'
+    ],
+    answer: 0,
+    explain: 'With the null label the network learns the noise guess of an unconditional model as well as the conditional one, and sampling can compare the two. The training loss never asks the network to output a label, so there is no hidden classifier. The null token has no effect on the number of steps. Hiding some labels is not a guarantee against memorising images.'
+  },
+  {
+    q: 'In classifier-free guidance, what does the difference $\\boldsymbol\\epsilon_y-\\boldsymbol\\epsilon_\\varnothing$ estimate?',
+    options: [
+      'The gradient of the log probability of the label, up to a factor, because Bayes’ rule splits the conditional score',
+      'The extra noise that the label adds to the image, because the label is one more input that corrupts the picture',
+      'The size of the classifier’s weights, because the difference of two outputs of one network is itself a set of weights',
+      'The prior probability of the class, because the null-label guess already contains the whole distribution of images'
+    ],
+    answer: 0,
+    explain: 'By Bayes’ rule the gradient of the log of $p(y\\mid\\mathbf{x}_t)$ equals the conditional score minus the unconditional score, and each of those is a rescaled noise guess. The label adds no noise: the noise comes from the forward process. The difference is an arrow in image space, not a set of weights. The class prior does not depend on the image, so its gradient is zero.'
+  },
+  {
+    q: 'A trained model is sampled with guidance scale $s=1$ and then with $s=5$, with the same start noise. What do you expect?',
+    options: [
+      'The $s=5$ samples agree more with the label and vary less, because the label’s effect on each guess is exaggerated',
+      'The $s=5$ samples vary more and agree less with the label, because a larger scale removes more noise in each step',
+      'The $s=5$ samples are the same pictures but take longer to compute, because the scale only changes the number of passes',
+      'The $s=5$ samples agree more with the label and vary just as much, because guidance only moves the average of the samples'
+    ],
+    answer: 0,
+    explain: 'The guided guess walks further along the direction in which the label changes the guess, which pulls samples towards what the label distinguishes and narrows the spread, as in the digit table and the two-Gaussian cell. The scale does not change the number of steps or the cost. In the cell the standard deviation fell as the mean moved, so both change, not only the average.'
+  },
+  {
+    q: 'Why can a classifier trained on clean images not be used as it is for classifier guidance?',
+    options: [
+      'Its input at each step is a noisy image, unlike its clean training data, so it must be trained on noised images',
+      'It gives only a class name, not a gradient, because a classifier has no derivative with respect to its input image',
+      'Its probabilities add up to one, which makes the gradient too small, because softmax outputs are always tiny',
+      'It would have to be as large as the diffusion model, because the sampler can only combine networks of equal size'
+    ],
+    answer: 0,
+    explain: 'During sampling the classifier is applied to $\\mathbf{x}_t$, which at early steps is mostly noise, so it must be trained on noised images at all noise levels (Dhariwal and Nichol; Ho and Salimans). A classifier has gradients with respect to its input like any network. A softmax output is not “always tiny”, and the two networks need not be the same size: Ho and Salimans note that classifiers can be smaller.'
+  },
+  {
+    q: 'In the exact two-Gaussian cell the class-1 samples at $s=7$ have a mean of $2.26$, although the class mean is $1$. What explains this?',
+    options: [
+      'The guided guess goes past the conditional one, away from the other class, because it exaggerates the label’s effect',
+      'The sampler has a bug that adds a constant, because a correct sampler would return the class mean again for every $s$',
+      'The unconditional guess is wrong for large $s$, because the mixture score is only valid for the first few steps',
+      'The classes were moved by guidance, because the training data is changed whenever the scale is raised'
+    ],
+    answer: 0,
+    explain: 'At $s=1$ the same cell returns a mean near $1$, so the sampler is fine. For $s>1$ the guided guess is $\\boldsymbol\\epsilon_\\varnothing+s(\\boldsymbol\\epsilon_y-\\boldsymbol\\epsilon_\\varnothing)$, which goes beyond $\\boldsymbol\\epsilon_y$ and so beyond the class’s own distribution. The scores in the cell are exact for all steps. Guidance changes the sampler only; the data and the networks stay as they were.'
+  }
+]} />
+
+## Exercises
+
+1. For one pixel, $\epsilon_\varnothing=0.40$ and $\epsilon_y=0.50$. Compute the guided value for $s=3$ in the GLIDE form, and then in the form of Ho and Salimans with the $w$ that matches. What would Imagen’s Equation 2 use? <Answer>GLIDE form: $0.40+3(0.50-0.40)=0.70$. Ho and Salimans have $s=1+w$, so $w=2$: $(1+2)(0.50)-2(0.40)=1.50-0.80=0.70$. Imagen’s weight is $w=s=3$: $3(0.50)+(1-3)(0.40)=1.50-0.80=0.70$.</Answer>
+2. A network pass takes $40$ ms for one image (an assumed number). A sampler makes $25$ steps. How long does one image take without guidance, and with classifier-free guidance if the two evaluations are not run in parallel? <Answer>Without guidance: $25\times40=1000$ ms, one second. With guidance each step needs the labelled and the null-label evaluation: $50$ passes, $2000$ ms, two seconds.</Answer>
+3. Take the two classes of the one-dimensional example at step $0$ (clean data): $p(x\mid y)=\mathcal{N}(\mp1,1)$ for $y=0,1$, equal priors. At $x=0.5$, use $\nabla\log p(y{=}1\mid x)=\nabla\log p(x\mid y{=}1)-\nabla\log p(x)$ to compute the classifier gradient, and check it against $p(y{=}1\mid x)=\sigma(2x)$. <Answer>$\nabla\log p(x\mid y{=}1)=-(x-1)=0.5$. The marginal score is the average of the two class scores weighted by the posteriors $\sigma(1)=0.731$ and $0.269$: $0.731\cdot0.5+0.269\cdot(-1.5)=-0.038$. So the gradient is $0.5-(-0.038)=0.538$. Directly: $\frac{d}{dx}\log\sigma(2x)=2\bigl(1-\sigma(2x)\bigr)=2(0.269)=0.538$.</Answer>
