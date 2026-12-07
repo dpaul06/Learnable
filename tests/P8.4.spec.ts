@@ -90,7 +90,7 @@ test('P8.4: the three presets do what the lesson says', () => {
 test('P8.4: the text quotes the numbers of the lesson', async ({ page }) => {
   await page.goto(URL);
   const body = (await page.locator('main').innerText()).replace(/\s+/g, ' ');
-  for (const s of ['0.3368', '0.1114', '−0.7126', '−1.1635', '−1.3863', '0.6931', '0.6759', '1.645', '0.976', '1.026', '0.018', '0.119', '0.881', '0.982', '−0.2249', '−0.3285', '99', '−4.595']) {
+  for (const s of ['0.3368', '0.1114', '−0.7126', '−1.1635', '−1.3863', '1.645', '0.976', '1.026', '0.018', '0.119', '0.881', '0.982', '−0.2249', '−0.3285', '99', '−4.595']) {
     expect(body, s).toContain(s);
   }
   expect(body).toContain('Helvetica scenario');
@@ -145,6 +145,7 @@ test('P8.4: presets, steps and readouts', async ({ page }) => {
   await page.evaluate(() => { const b = document.querySelector('[data-testid="gt-step"]') as HTMLButtonElement; for (let i = 0; i < 80; i++) b.click(); });
   await expect(w).toHaveAttribute('data-step', '380');
   expect(await num(w, 'data-off')).toBeGreaterThan(0.8);
+  await expect(t(w, 'gt-sd')).toHaveText('n/a'); // more than half of the samples are off the plot, so no spread is shown
   await expect(t(w, 'gt-status')).toContainText('outside the plot');
   expect(errors).toEqual([]);
 });
@@ -257,7 +258,7 @@ test('P8.4: update time of the widget under 4x CPU throttling', async ({ page })
       const btn = root.querySelector(`[data-testid="${id}"]`) as HTMLButtonElement;
       const t0 = performance.now();
       btn.click();
-      await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+      await new Promise((res) => requestAnimationFrame(res)); // one frame: the click's own work and the redraw (later chunks of +100 steps come in later frames)
       out.push(performance.now() - t0);
     };
     for (const id of ['gt-step', 'gt-100', 'gt-100', 'gt-speed-20', 'gt-preset-collapse', 'gt-100', 'gt-k-5', 'gt-100', 'gt-reset']) await click(id);

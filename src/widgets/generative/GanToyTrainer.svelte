@@ -98,18 +98,17 @@
     void tick;
     const c = gan.curves();
     const s = gan.samples();
-    let mean = 0;
-    for (let i = 0; i < s.length; i++) mean += s[i];
-    mean /= s.length;
-    let v = 0, off = 0, left = 0, mid = 0, inside = 0;
+    let v = 0, off = 0, left = 0, mid = 0, inside = 0, sum = 0;
     for (let i = 0; i < s.length; i++) {
-      v += (s[i] - mean) ** 2;
       if (s[i] < X_LO || s[i] > X_HI) off++;
-      else { inside++; if (s[i] < 0) left++; if (Math.abs(s[i]) < 0.75) mid++; }
+      else { inside++; sum += s[i]; if (s[i] < 0) left++; if (Math.abs(s[i]) < 0.75) mid++; }
     }
+    // the spread is measured on the samples inside the plot only
+    const mi = inside ? sum / inside : 0;
+    for (let i = 0; i < s.length; i++) if (s[i] >= X_LO && s[i] <= X_HI) v += (s[i] - mi) ** 2;
     const rug: number[] = [];
     for (let i = 6; i < s.length; i += 12) rug.push(s[i]);
-    return { c, rug, sd: Math.sqrt(v / s.length), off: off / s.length, left: inside ? left / inside : 0, mid: inside ? mid / inside : 0, inside, last: gan.last, means: gan.means(), step: gan.step };
+    return { c, rug, sd: Math.sqrt(v / Math.max(1, inside)), off: off / s.length, left: inside ? left / inside : 0, mid: inside ? mid / inside : 0, inside, last: gan.last, means: gan.means(), step: gan.step };
   });
 
   const status = $derived.by(() => {
@@ -212,7 +211,7 @@
   <ul class="readouts">
     <li><span>Mean D: on real data</span><b data-testid="gt-dreal">{f2(view.means.dReal)}</b></li>
     <li><span>Mean D: on G&rsquo;s samples</span><b data-testid="gt-dfake">{f2(view.means.dFake)}</b></li>
-    <li><span>G&rsquo;s spread (real: 1.55)</span><b data-testid="gt-sd">{f2(view.sd)}</b></li>
+    <li><span>Spread inside the plot (real: 1.55)</span><b data-testid="gt-sd">{view.off > 0.5 ? 'n/a' : f2(view.sd)}</b></li>
     <li><span>G&rsquo;s samples on the left of 0</span><b data-testid="gt-left">{view.inside ? pct(view.left) : 'none inside'}</b></li>
     <li><span>G&rsquo;s samples outside the plot</span><b data-testid="gt-off">{pct(view.off)}</b></li>
   </ul>
