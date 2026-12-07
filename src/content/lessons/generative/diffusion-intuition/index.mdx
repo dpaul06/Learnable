@@ -1,0 +1,443 @@
+---
+id: P8.7
+title: "Diffusion: intuition"
+description: "Destroy a picture by adding a little Gaussian noise many times, then train a network to undo one small step of it. Chained together, the learned steps turn pure noise into new pictures. See why many small steps work where one big jump gives a blur, slide a digit from clean to pure noise, and watch a small denoiser trained for this lesson make digits in your browser."
+minutes: 40
+difficulty: 2
+prerequisites: [P8.1, P8.3, P1.D7, P1.D9]
+whyItMatters:
+  summary: "A diffusion model learns to remove a little noise from a picture, and generates by repeating that step from pure noise. Training is plain regression, which is a large part of why this family became a main way to generate images."
+  uses:
+    - text: "The next lesson turns this picture into exact formulas: the one-jump noising rule, the training loss and the sampling algorithm of DDPM."
+      lesson: P8.8
+    - text: "Text-to-image generators steer the denoising steps with a prompt (classifier-free guidance)."
+      lesson: P8.10
+    - text: "Stable Diffusion runs the denoising steps in the compressed latent space of an autoencoder, which makes each step far cheaper."
+      lesson: P8.11
+objectives:
+  - "Explain why adding Gaussian noise in many small steps ends at pure noise, and read the signal share $\\sqrt{\\bar\\alpha_t}$ and the signal-to-noise ratio along a schedule"
+  - "Explain why one big denoising jump gives a blur (the average of the data) while many small steps give sharp samples"
+  - "Describe what the network takes and predicts, how it is trained (random $t$, noise it up, guess the noise), and what one sampling step does"
+  - "Say what diffusion costs (many network passes) and how it differs from VAEs, GANs, autoregressive models and flows"
+summary:
+  - "The forward process adds a little Gaussian noise at each of $T$ steps: $\\mathbf{x}_t=\\sqrt{1-\\beta_t}\\,\\mathbf{x}_{t-1}+\\sqrt{\\beta_t}\\,\\boldsymbol\\epsilon$. With a linear schedule from $10^{-4}$ to $0.02$ over $T=1000$ steps (Ho and co-authors, 2020) the signal share $\\sqrt{\\bar\\alpha_T}$ falls to about $0.006$, so $\\mathbf{x}_T$ is almost pure noise, a draw of $\\mathcal{N}(\\mathbf{0},\\mathbf{I})$."
+  - "Undoing one small step is an easy denoising problem. Undoing all of them at once is not: for a network trained with squared error, the best one-jump guess from pure noise is the average of the data, a blur between the modes."
+  - "A network that takes the noisy picture and the step number $t$ learns to predict the noise that was added. Training: pick an image, pick a random $t$, add noise of that level, and minimize the squared error of the noise guess."
+  - "To generate, start from pure noise and repeat $T$ times: predict the noise, remove a little of it, and (except at the last step) add a little fresh noise. Different starting noise gives different samples."
+  - "Diffusion needs many network passes per sample (1000 in DDPM), which later lessons speed up (P8.9). In exchange, training is simple regression with no adversarial game and no encoder."
+reviewed: 2026-12-07
+---
+import DiffusionNoiseSlider from '../../../../widgets/generative/DiffusionNoiseSlider.svelte';
+import MlpDataRunner from '../../../../widgets/neural-networks/MlpDataRunner.svelte';
+
+Drop a spot of ink into a glass of water. In seconds it spreads until the glass is a uniform grey, and no trace of the original spot is left. Spreading is easy; nobody expects to watch the ink gather back into a drop.
+
+A **diffusion model** turns this one-way street into a two-way street, on pictures. It destroys an image by adding a little random noise many times, and then learns, step by step, to undo the damage. The destruction is simple and needs no learning. The only learned part is a small denoising job. This lesson builds the idea and lets you try it; P8.8 then derives the formulas.
+
+## Destroying a picture is easy
+
+Take a clean image $\mathbf{x}_0$ with pixels scaled to the range $-1$ to $1$ (shape $(N,C,H,W)$ in PyTorch; the digits here are $1\times8\times8$). The **forward process** makes $\mathbf{x}_1$, $\mathbf{x}_2$, and so on up to $\mathbf{x}_T$, one small step at a time:
+
+$$
+\begin{aligned}
+\mathbf{x}_t&=\sqrt{1-\beta_t}\,\mathbf{x}_{t-1}\\
+&\quad+\sqrt{\beta_t}\,\boldsymbol\epsilon,\\
+\boldsymbol\epsilon&\sim\mathcal{N}(\mathbf{0},\mathbf{I}).
+\end{aligned}
+$$
+
+In words: shrink the picture a little, then add fresh Gaussian noise (one independent draw for every pixel, P1.D7). The number $\beta_t$ is a small positive number, the **noise level of step $t$**; the list of all $\beta_t$ is the **noise schedule**. Ho, Jain and Abbeel (2020) used a schedule that rises linearly from $\beta_1=10^{-4}$ to $\beta_T=0.02$ over $T=1000$ steps.
+
+Why shrink the signal by $\sqrt{1-\beta_t}$ as well as add noise? So that the picture keeps a steady scale: see the Go-deeper box below.
+
+Doing $1000$ steps one by one is a long chain, but the noise adds up in a simple way. After $t$ steps the picture is
+
+$$
+\begin{aligned}
+\mathbf{x}_t&=\sqrt{\bar\alpha_t}\,\mathbf{x}_0\\
+&\quad+\sqrt{1-\bar\alpha_t}\,\boldsymbol\epsilon,\\
+\bar\alpha_t&=\prod_{s=1}^{t}(1-\beta_s).
+\end{aligned}
+$$
+
+This is the same recipe as P1.D7's $\mathbf{x}=\boldsymbol\mu+\mathbf{L}\mathbf{z}$ with mean $\sqrt{\bar\alpha_t}\,\mathbf{x}_0$ and spread $\sqrt{1-\bar\alpha_t}$. P8.8 derives it; here it is enough to read it. The number $\sqrt{\bar\alpha_t}$ is the **signal share**: how much of the clean picture is left. $\sqrt{1-\bar\alpha_t}$ is the **noise share**. Their squares add up to $1$. The ratio of the squares, $\bar\alpha_t/(1-\bar\alpha_t)$, is the **signal-to-noise ratio** (SNR): how much stronger the signal is than the noise.
+
+<GoDeeper title="Why the picture is shrunk before noise is added">
+
+Suppose a pixel of $\mathbf{x}_{t-1}$ has variance $v$. After the step it is $\sqrt{1-\beta_t}\,x_{t-1}+\sqrt{\beta_t}\,\epsilon$, and the two parts are independent, so the variance is $(1-\beta_t)\,v+\beta_t$. For $v=1$ this is exactly $1$. With $\beta_t=0.02$ the shrink factor is $\sqrt{0.98}=0.990$ and the noise scale is $\sqrt{0.02}=0.141$. Adding noise without shrinking would give variance $v+\beta_t$, which grows without limit over $1000$ steps. With the shrink, the pictures stay at a steady scale and the end point is exactly a standard normal. This is why the schedule is called variance-preserving.
+
+</GoDeeper>
+
+**How far does it go?** With the linear schedule above, $\bar\alpha_T=4.04\times10^{-5}$, so the signal share at the last step is $\sqrt{\bar\alpha_T}=0.006$. Ho and co-authors report that the leftover KL divergence between the distribution of $\mathbf{x}_T$ and a standard normal is about $10^{-5}$ bits per dimension. So $\mathbf{x}_T$ is almost exactly pure noise, a draw of $\mathcal{N}(\mathbf{0},\mathbf{I})$. That is what lets generation start from a random draw. The first cell below runs the numbers on a real digit, and it also checks that $1000$ small steps and one jump with the formula give the same mean and spread.
+
+<MlpDataRunner client:visible title="Step 1: noise one digit" expected={`abar_T = 4.04e-05
+  t  signal  noise  avg corr
+   0  1.000  0.000      1.00
+  10  0.999  0.044      1.00
+  50  0.985  0.170      0.97
+ 100  0.947  0.321      0.90
+ 250  0.724  0.690      0.59
+ 500  0.280  0.960      0.20
+1000  0.006  1.000      0.01
+100 steps: 0.761 0.32 jump: 0.758 0.321
+1000 steps: 0.01 0.997 jump: 0.005 1.0`} code={`import numpy as np
+rows = open("digits-8x8.txt").read().split()
+X = np.array([[int(c, 17) for c in r[1:]] for r in rows])
+X = X / 16 * 2 - 1                    # (1797, 64), pixels in [-1, 1]
+T = 1000
+beta = np.linspace(1e-4, 0.02, T)     # Ho et al. (2020)
+abar = np.cumprod(1 - beta)           # abar[t-1] is the bar-alpha of step t
+print("abar_T =", f"{abar[-1]:.2e}")
+
+x0 = X[1696]                          # one handwritten digit
+rng = np.random.default_rng(0)
+eps = rng.normal(size=(200, 64))      # 200 noise draws
+print("  t  signal  noise  avg corr")
+for t in [0, 10, 50, 100, 250, 500, 1000]:
+    a = 1.0 if t == 0 else abar[t - 1]
+    xt = np.sqrt(a) * x0 + np.sqrt(1 - a) * eps      # (200, 64)
+    c = np.mean([np.corrcoef(r, x0)[0, 1] for r in xt])
+    print(f"{t:4d}  {np.sqrt(a):.3f}  {np.sqrt(1-a):.3f}  {c:8.2f}")
+
+# check: 1000 one-step additions equal one jump (a pixel of 0.8, 20000 copies)
+x = np.full(20000, 0.8)
+for t in range(1, T + 1):
+    x = np.sqrt(1 - beta[t-1]) * x + np.sqrt(beta[t-1]) * rng.normal(size=x.size)
+    if t in (100, 1000):
+        jump = (np.sqrt(abar[t-1]) * 0.8, np.sqrt(1 - abar[t-1]))
+        print(t, "steps:", round(x.mean(), 3), round(x.std(), 3),
+              "jump:", round(jump[0], 3), round(jump[1], 3))`} />
+
+The last column of the table is the average, over $200$ noise draws, of the correlation between the noisy picture and the clean digit. It is close to $1$ for small $t$ and near $0$ at the end: the noise has taken everything, mostly between $t=100$ and $t=500$.
+
+## Undoing a small step is learnable
+
+Now run the film backwards. Going from $\mathbf{x}_t$ to $\mathbf{x}_{t-1}$ means removing one small dose of noise. Compare two jobs:
+
+- **Tiny noise.** At $t=10$ the signal share is $0.999$. Guessing the clean digit is easy: smooth away the speckles, as a photo-editing tool does.
+- **Almost pure noise.** At $t=1000$ the picture says almost nothing about which digit it came from.
+
+The second cell measures this. For each $t$ it fits the best linear guess of $\mathbf{x}_0$ from $\mathbf{x}_t$ by least squares (a deliberately weak denoiser, P3.A2) and reports the mean squared error per pixel on $360$ digits it has not seen. The error is the number to watch: it falls from $0.289$ at $t=1000$ to $0.002$ at $t=10$.
+
+<MlpDataRunner client:visible title="Step 2: how hard is denoising at each level?" expected={`MSE of the mean digit: 0.289
+  t  MSE of the best linear guess
+1000  0.289
+ 500  0.259
+ 250  0.143
+ 100  0.047
+  50  0.018
+  10  0.002`} code={`# one big jump: the best guess of x0 from x_t, by least squares
+rng = np.random.default_rng(1)
+perm = rng.permutation(len(X))
+tr, te = X[perm[:1437]], X[perm[1437:]]
+mean_digit = tr.mean(axis=0)
+print("MSE of the mean digit:", round(np.mean((te - mean_digit) ** 2), 3))
+
+def best_linear_mse(t, draws=20):
+    a = abar[t - 1]
+    e = rng.normal(size=(draws, 1437, 64))
+    xt = (np.sqrt(a) * tr + np.sqrt(1 - a) * e).reshape(-1, 64)
+    A = np.c_[xt, np.ones(len(xt))]                     # add a constant column
+    W = np.linalg.lstsq(A, np.tile(tr, (draws, 1)), rcond=None)[0]
+    xe = np.sqrt(a) * te + np.sqrt(1 - a) * rng.normal(size=te.shape)
+    return np.mean((np.c_[xe, np.ones(len(xe))] @ W - te) ** 2)
+
+print("  t  MSE of the best linear guess")
+for t in [1000, 500, 250, 100, 50, 10]:
+    print(f"{t:4d}  {best_linear_mse(t):.3f}")`} />
+
+At $t=1000$ the best guess scores $0.289$, the same as the error of the *mean digit* (the average of all training digits, printed on the first line) to three decimals. That is no accident. When $\mathbf{x}_t$ carries no information about $\mathbf{x}_0$, the guess that minimizes the squared error is the average of the data. So a network trained with squared error to jump from pure noise to a clean picture in one step would output the blurry average digit every time, whatever the noise looked like. A model that must commit to one answer for several possible sharp images answers with their blend, which is close to the common explanation for blurry VAE samples (P8.3). (A generator trained another way, such as a GAN, does not have this problem.)
+
+Small steps avoid this. When only a little noise is added, the clean picture is almost determined by what you see, and the network only has to nudge the picture towards "more like real data". Many such nudges, each easy, add up to a long journey.
+
+## Many small steps, with randomness
+
+The generating chain is now clear. Start from $\mathbf{x}_T$, a draw of pure noise, and for $t=T,\dots,1$ do one **reverse step**:
+
+1. Ask the network for its guess of the noise in $\mathbf{x}_t$.
+2. Remove a small, scaled part of that noise. This gives a slightly cleaner picture.
+3. Except at the last step, add a little *fresh* random noise.
+
+P8.8 gives the exact coefficients of steps 2 and 3. The result, $\mathbf{x}_0$, is a new picture.
+
+Step 3 looks odd: why add noise while removing it? Because each reverse step is a *Gaussian distribution* to sample from, not a single value: the network gives its centre, and a draw from around it gives the next picture. Leaving the draw out has a visible cost, shown in the third cell: without it, the spread inside each peak disappears.
+
+The third cell shows the whole story in one dimension, where the best possible denoiser is known exactly. The data are two peaks at $-2$ and $+2$ (each a Gaussian of standard deviation $0.3$). For this mixture the best guess of $x_0$ given $x_t$ has a closed form, so no network is needed, and the cell uses it in two ways: for one big jump from noise, and inside the $1000$-step chain with the schedule above, with and without the fresh noise of step 3.
+
+<MlpDataRunner client:visible title="Step 3: one jump against 1000 small steps, in 1-D" expected={`one jump: min -0.088 max 0.102
+bin from  data  jump  steps  quiet
+    -3.0      2     0      2      0
+    -2.5     22     0     23      0
+    -2.0     23     0     23     49
+    -1.5      2     0      3      0
+    -1.0      0     0      0      0
+    -0.5      0    50      0      0
+     0.0      0    50      0      0
+     0.5      0     0      0      0
+     1.0      2     0      2      0
+     1.5     23     0     23     50
+     2.0     22     0     21      0
+     2.5      3     0      3      0
+std: data 2.02  steps 2.02  quiet 1.8`} code={`import numpy as np
+rng = np.random.default_rng(0)
+T = 1000
+beta = np.linspace(1e-4, 0.02, T)
+alpha = 1 - beta
+abar = np.cumprod(alpha)
+
+# data: two peaks, N(-2, 0.3^2) and N(+2, 0.3^2), half each
+m, s = np.array([-2.0, 2.0]), 0.3
+
+def x0_guess(x, a):
+    """Exact E[x0 | x_t] for this mixture; a is abar at the step."""
+    v = a * s**2 + 1 - a                      # variance of x_t given a peak
+    logw = -(x[:, None] - np.sqrt(a) * m) ** 2 / (2 * v)
+    w = np.exp(logw - logw.max(1, keepdims=True))
+    w /= w.sum(1, keepdims=True)              # which peak, given x_t
+    per_peak = m + np.sqrt(a) * s**2 / v * (x[:, None] - np.sqrt(a) * m)
+    return (w * per_peak).sum(1)
+
+def pct(v):
+    edges = np.arange(-3, 3.01, 0.5)
+    return np.histogram(v, edges)[0] / len(v) * 100
+
+n = 5000
+data = rng.choice(m, n) + s * rng.normal(size=n)
+xT = rng.normal(size=n)                       # pure noise
+jump = x0_guess(xT, abar[-1])                 # one big jump (exact denoiser)
+print("one jump: min", round(jump.min(), 3), "max", round(jump.max(), 3))
+
+def chain(fresh_noise):                       # 1000 small steps
+    x = xT.copy()
+    for t in range(T, 0, -1):
+        a, ab = alpha[t - 1], abar[t - 1]
+        eps_hat = (x - np.sqrt(ab) * x0_guess(x, ab)) / np.sqrt(1 - ab)
+        x = (x - beta[t - 1] / np.sqrt(1 - ab) * eps_hat) / np.sqrt(a)
+        if fresh_noise and t > 1:
+            x += np.sqrt(beta[t - 1]) * rng.normal(size=n)
+    return x
+
+steps = chain(True)
+quiet = chain(False)                          # same, without the fresh noise
+
+print("bin from  data  jump  steps  quiet")
+for lo, p1, p2, p3, p4 in zip(np.arange(-3, 3, 0.5), pct(data), pct(jump), pct(steps), pct(quiet)):
+    print(f"{lo:8.1f}  {p1:5.0f} {p2:5.0f} {p3:6.0f} {p4:6.0f}")
+print("std: data", round(data.std(), 2), " steps", round(steps.std(), 2), " quiet", round(quiet.std(), 2))`} />
+
+The one jump puts all $5000$ samples between $-0.09$ and $0.10$, in the middle of the gap, where the data has no mass. This is the exact denoiser, so it is the best a single jump can do: pure noise says nothing about which peak the sample came from. The chain of small steps returns two peaks at $\pm2$ with the same spread as the data (standard deviation $2.02$ for both). The chain without fresh noise (column *quiet*) puts every sample in two narrow bins next to $\pm2$ and its standard deviation falls to $1.80$.
+
+<KeyIdea>
+Diffusion splits one hard problem (noise to picture) into many easy ones (a little less noise), and each step is a draw, not a fixed value.
+</KeyIdea>
+
+## The network that does the denoising
+
+Every reverse step uses the same network, which takes two inputs:
+
+- the noisy picture $\mathbf{x}_t$, and
+- the step number $t$, because the right amount of cleaning depends on how noisy the input is. Knowing $t$ makes the job easier: a lightly speckled digit and a nearly noise-only picture need very different amounts of cleaning. The number is turned into a vector with sinusoidal features (as the position encoding of a transformer, P7.6) and fed into the layers.
+
+It outputs a guess $\boldsymbol\epsilon_\theta(\mathbf{x}_t,t)$ of the noise that was added, with the same shape as the picture. For real images the usual choice is a **U-Net**, the encoder-decoder with skip connections of P5.13, which keeps both the coarse layout and the fine detail. A transformer is another option, named in P8.12. For the $8\times8$ digits of this lesson a small multilayer perceptron is enough.
+
+**Training**, in words, repeats this:
+
+1. Take a clean image $\mathbf{x}_0$ from the training set.
+2. Pick a step $t$ at random, a different one for every image.
+3. Draw noise $\boldsymbol\epsilon$ and build $\mathbf{x}_t$ with the one-jump formula above.
+4. Ask the network to guess the noise from $(\mathbf{x}_t,t)$, and take the squared error between its guess and the true $\boldsymbol\epsilon$.
+5. Backpropagate and step (P4.8, P1.F4).
+
+That is all: a regression with a known answer, because we made the noise ourselves. P8.8 shows that this simple loss is a re-weighted form of a variational bound on the likelihood, in the same ELBO family as P8.3. The step $t$ is random so that the one network learns every noise level; at test time it is applied to $t=T,\dots,1$.
+
+Why predict the *noise*, not the clean picture? Given $\mathbf{x}_t$, a guess of one fixes a guess of the other (see the box below), so the choice is about what trains well. The mean of the reverse step, written with the noise, has a known form in which only $\boldsymbol\epsilon$ is unknown (P8.8). Ho and co-authors (Section 4.2, Table 2) report that predicting $\boldsymbol\epsilon$ with the simplified squared-error loss gave much better samples than the other options they tried.
+
+<GoDeeper title="From a noise guess to a guess of the clean picture">
+
+Solve the one-jump formula for the clean picture: $\mathbf{x}_0=(\mathbf{x}_t-\sqrt{1-\bar\alpha_t}\,\boldsymbol\epsilon)/\sqrt{\bar\alpha_t}$. Replace the true noise by the network's guess $\boldsymbol\epsilon_\theta$ and you get the network's guess of $\mathbf{x}_0$ at step $t$, which is the second picture the widget below shows. At large $t$ the factor $1/\sqrt{\bar\alpha_t}$ is large, so small errors in the noise guess become big errors in the picture, which is why the guess at early steps is blurry and rough and sharpens only as $t$ falls. The widget clips pixels to $[-1,1]$ in this guess, which is a common practical step.
+
+</GoDeeper>
+
+## See it: from clean to noise and back
+
+The widget has two directions on one slider $t$: *Add noise* to a held-out digit, or *Remove noise* with a small network trained for this lesson, which makes a digit from a fixed seed of pure noise.
+
+**What was trained.** A multilayer perceptron with $65{,}152$ numbers: $64$ pixels and $17$ time features in, two hidden layers of $192$ units with the SiLU activation, $64$ noise values out. It was trained on $1437$ of scikit-learn's $1797$ digits of $8\times8$ pixels (a copy of the test part of the UCI data set “Optical Recognition of Handwritten Digits”, created by E. Alpaydin and C. Kaynak, licensed CC BY 4.0), pixels scaled to $[-1,1]$. The $360$ held-out digits are the ones used on the "add noise" side. **The widget uses $T=100$ steps, not $1000$:** the schedule is rescaled to $\beta_t$ rising linearly from $0.001$ to $0.2$, which ends with a similar total noise ($\bar\alpha_{100}=2.0\times10^{-5}$ against $4.0\times10^{-5}$). Training used $72{,}000$ steps on batches of $128$ digits with a random $t$ for each (Adam, a cosine learning-rate decay, a running average of the weights); the shipped weights are rounded to 8-bit integers (a $89$ KB download). Everything runs on this page. One difference from the cells: the widget's sampler clips the network's clean-picture guess to $[-1,1]$ inside each step, a practical variant that keeps pixels in range. It equals the plain update when nothing is clipped; P8.8 gives the plain update's coefficients, not the clipping.
+
+<Figure caption="Noise a digit, or remove noise from pure noise with a network trained for this lesson. One slider t, 0 = clean and 100 = pure noise. The curve shows the signal share and the noise share; the strips show the picture at six values of t.">
+  <DiffusionNoiseSlider client:visible />
+</Figure>
+
+What to look for:
+
+1. **Add noise, slide $t$.** This schedule is fast: the signal share is $0.73$ at $t=25$ and $0.27$ at $t=50$, and by $t=60$ ($0.15$) the digit is hard to see, though its correlation with the clean digit is still above zero. At $t=100$ nothing is left. Drag back: the same noise draw reappears, which is why the slider is a smooth film, not a re-roll. *New noise* changes the draw.
+2. **Remove noise.** Press *Step* a few times from $t=100$. The first steps change little, then a rough shape appears in the guess before it shows in $\mathbf{x}_t$. Late steps only sharpen. Press *New noise* for another start: different noise, a different digit.
+3. **Be critical.** A separate classifier (logistic regression, $98.1\%$ accurate on held-out real digits) is confident (above $0.9$) for $45\%$ of $1000$ generated pictures, against $84\%$ of held-out real digits. *Make 8 samples* shows the first eight seeds in order, with none left out. The typical sample is not a copy of a training digit: the median squared distance (per pixel, pixels in $[-1,1]$) to its nearest training digit is $0.104$, against $0.065$ for held-out real digits, so the samples are rougher than real digits as well.
+
+## Where the idea came from, and what it costs
+
+Sohl-Dickstein, Weiss, Maheswaranathan and Ganguli (2015) proposed a generative model that destroys the structure of data with a forward diffusion process and learns the reverse, inspired by non-equilibrium thermodynamics. Song and Ermon (NeurIPS 2019) took a related route: they trained a network to estimate the gradient of the log density of noisy data at several noise levels and generated by annealed Langevin dynamics, which P8.9 calls the **score-based view**. Ho, Jain and Abbeel (2020) showed that a simply parameterized diffusion model, trained with a weighted variational bound, makes high-quality images, and linked it to denoising score matching. The name DDPM (denoising diffusion probabilistic model) comes from that paper, and P8.8 is about it.
+
+The price is **speed**. One sample needs $T$ network passes in sequence ($T=1000$ in DDPM), against one pass for a VAE decoder or a GAN generator. P8.9 shows faster samplers, and P8.11 makes each pass cheaper by working in a compressed space. Diffusion models are used in many current image generators (P8.10, P8.11).
+
+| Family | One sample, and what trains the model |
+|---|---|
+| VAE (P8.3) | One decoder pass from a prior draw; trained on the ELBO, with an encoder. |
+| GAN (P8.4) | One generator pass from noise; trained in a game against a discriminator. |
+| Autoregressive (P8.6, P7.11) | One pass per pixel or token, in order; trained on the exact likelihood. |
+| Flow (P8.6) | One pass through an invertible map; trained on the exact likelihood. |
+| Diffusion (this lesson) | Many passes, each removing a little noise; trained by regression on the noise (a re-weighted form of a variational bound, P8.8). |
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+**Ink in water.** The forward process is ink spreading; the learned reverse is a film played backwards, where the network knows, at each moment, which way the spread-out ink would have come from. The picture breaks in one place: real ink has no model of what ink drops look like, but the network does, which is why it can create a drop from a uniform grey that never had one.
+
+**Sculpting.** Start from a rough block (noise) and carve a little each step, first the large shape, then the detail. The picture breaks because a sculptor carves with a plan, while the network has no plan and only a feel for "what a slightly cleaner version looks like". Different starting noise ends in different statues.
+
+**A blurred photo being sharpened.** Each step is a small deblurring or denoising job. The picture breaks because sharpening has the one true photo as its goal, while a diffusion model has none: any picture that looks like the data will do.
+
+</Tab>
+<Tab name="Math">
+
+Named here, derived in P8.8:
+
+$$
+\begin{aligned}
+\mathbf{x}_t&=\sqrt{1-\beta_t}\,\mathbf{x}_{t-1}+\sqrt{\beta_t}\,\boldsymbol\epsilon,\\
+\mathbf{x}_t&=\sqrt{\bar\alpha_t}\,\mathbf{x}_0+\sqrt{1-\bar\alpha_t}\,\boldsymbol\epsilon,
+\end{aligned}
+$$
+
+with $\alpha_t=1-\beta_t$ and $\bar\alpha_t=\prod_{s\le t}\alpha_s$. The training loss of one example is the squared error between the true and the guessed noise,
+
+$$
+L=\bigl\lVert\boldsymbol\epsilon-\boldsymbol\epsilon_\theta(\mathbf{x}_t,t)\bigr\rVert^2,
+$$
+
+averaged over images, random $t$ and noise draws. Shapes are $(N,C,H,W)$ for images, $(N,)$ for the integer steps.
+
+</Tab>
+<Tab name="Code">
+
+PyTorch (not run in the browser): the full training step and the sampling loop with the $T=1000$ schedule, on a one-hidden-layer network, shown with its real output from a local run with PyTorch 2.9.1. The loss starts near $1$, which is what guessing zero noise scores, because the noise has variance $1$. The lesson's own widget network (two hidden layers, time features) was trained by `scripts/p8-7-diffusion.py`.
+
+```python
+import torch, torch.nn as nn
+
+torch.manual_seed(0)
+T = 1000
+beta = torch.linspace(
+    1e-4, 0.02, T)
+alpha = 1 - beta
+abar = torch.cumprod(alpha, 0)
+
+net = nn.Sequential(
+    nn.Linear(65, 128),
+    nn.SiLU(),
+    nn.Linear(128, 64))
+
+def predict(x, t):
+    tt = (t / T)[:, None]
+    h = torch.cat([x, tt], 1)
+    return net(h)
+
+def train_step(x0, opt):
+    n = len(x0)
+    t = torch.randint(0, T, (n,))
+    eps = torch.randn_like(x0)
+    a = abar[t][:, None]
+    xt = (a.sqrt() * x0
+          + (1 - a).sqrt() * eps)
+    err = predict(xt, t) - eps
+    loss = (err ** 2).mean()
+    opt.zero_grad()
+    loss.backward()
+    opt.step()
+    return loss.item()
+
+@torch.no_grad()
+def generate(n):
+    x = torch.randn(n, 64)
+    for t in reversed(range(T)):
+        tt = torch.full((n,), t)
+        e = predict(x, tt)
+        s = (1 - abar[t]).sqrt()
+        c = beta[t] / s
+        x = (x - c * e)
+        x = x / alpha[t].sqrt()
+        z = torch.randn_like(x)
+        b = beta[t].sqrt()
+        if t > 0:
+            x += b * z
+    return x
+
+x0 = torch.rand(128, 64) * 2 - 1
+opt = torch.optim.Adam(
+    net.parameters(), 1e-3)
+for step in range(3):
+    loss = train_step(x0, opt)
+    print("loss", round(loss, 3))
+print("samples:",
+      tuple(generate(4).shape))
+```
+
+```text
+loss 1.027
+loss 1.025
+loss 0.995
+samples: (4, 64)
+```
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The three cells above run on this page: they noise a digit and check that $1000$ steps equal one jump (Step 1), measure how denoising gets easier as the noise falls (Step 2), and compare one jump with a chain of small steps in one dimension (Step 3). **Challenges:** in Step 3, change the peaks to $-1$ and $+1$ (`m = np.array([-1.0, 1.0])`) and see how much the one-jump result moves; change $T$ to $50$ with `beta = np.linspace(1e-4, 0.02, T)` and see that the end of the schedule is no longer pure noise.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that generation *uncovers* a picture that was hidden in the noise, as if the noise were a coded image. The starting noise holds no picture. Each step uses what the network learned about the data to turn the noise into something that looks like it, and different noise gives a different result.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'Why does a diffusion sampler use many small denoising steps instead of one network pass from pure noise to a picture?',
+    options: ['One jump can only return a blur that blends the likely pictures, because noise says nothing about which to make', 'One jump needs a much larger network, because the output picture has more numbers than the input noise', 'One jump cannot be trained at all, because the loss needs the full chain of $T$ steps to be run first, one by one', 'One jump would ignore the step number $t$, because the network sees only one noise level in that case'],
+    answer: 0,
+    explain: 'For a network trained with squared error, when $\\mathbf{x}_t$ carries no information about $\\mathbf{x}_0$ the best guess is the average of the data, which is a blur between the modes. The picture and the noise have the same number of values, so the size argument fails. A one-jump network is trained by the same random-$t$ recipe and needs no chain, and it can use a step number as input like any other network. The failure is the averaging.',
+  },
+  {
+    q: 'In the recipe of this lesson, what is the network trained to output from the noisy picture and the step number?',
+    options: ['The random numbers that corrupted the picture, because the loss compares them with the output', 'The step number $t$, because the noise in a picture shows how many steps were taken', 'The clean image directly, because the loss then compares the output with the training picture', 'A short code for the picture, because the network first compresses it before it removes any noise'],
+    answer: 0,
+    explain: 'The training example is built by adding a known noise $\\boldsymbol\\epsilon$ to a clean image, so the target is available and the loss is a plain squared error. The step number is an input, not the target. Predicting the clean image is a possible variant that gives a different training problem (P8.8), and it is not the recipe here. A short code belongs to autoencoders, not to this network.',
+  },
+  {
+    q: 'The linear schedule ends with a signal share of about $0.006$. Why is a value that small wanted at the last step?',
+    options: ['So that $\\mathbf{x}_T$ is practically a standard normal draw, because sampling can then start from one', 'So that the last steps are cheaper to compute, because a picture with little signal needs a smaller network', 'So that the last steps can be left out of training, because the network only needs to learn the early ones', 'So that the noise share stays small, because large noise at the end would make the schedule unstable'],
+    answer: 0,
+    explain: 'Generation starts from a random draw of $\\mathcal{N}(\\mathbf{0},\\mathbf{I})$, so the end of the forward process must look like one. The cost of a step does not depend on how much signal is left, and the network is the same at every step. No steps are left out: the highest-noise steps are the first ones used when sampling. The noise share at the end is close to $1$, not small.',
+  },
+  {
+    q: 'How is the step $t$ chosen when one training batch is built?',
+    options: ['At random for each image, so that one network learns to remove every noise level', 'Always at $T$, because sampling begins at that step and must be practised most', 'In order from $1$ to $T$ across the batch, because the chain has to be followed from one step to the next', 'By the current loss, with the hardest steps repeated first, because the network learns most from them'],
+    answer: 0,
+    explain: 'A random $t$ per image spreads training over all noise levels, and the same weights are then used at every step of sampling. Training only on $T$ would leave the network unable to clean slightly noisy pictures. The batch does not follow a chain, because the one-jump formula builds $\\mathbf{x}_t$ for any $t$ directly. Picking the hardest steps by the loss is a different method, not this recipe.',
+  },
+]} />
+
+## Exercises
+
+1. A three-step schedule has $\beta_1=0.1$, $\beta_2=0.2$ and $\beta_3=0.3$. Find $\bar\alpha_3$, the signal share and the noise share after step $3$. <Answer>$\alpha=(0.9,0.8,0.7)$, so $\bar\alpha_3=0.9\times0.8\times0.7=0.504$. The signal share is $\sqrt{0.504}=0.710$ and the noise share is $\sqrt{0.496}=0.704$. Their squares add up to $1$.</Answer>
+2. With the linear schedule of the lesson ($T=1000$), the signal share falls below $0.5$ at some step. Is it before or after the middle of the schedule, and what does the ratio of $\bar\alpha_t$ to $1-\bar\alpha_t$ equal there? <Answer>The signal share is below $0.5$ when $\bar\alpha_t<0.25$, which first happens at $t=369$, before the middle. There $\bar\alpha_t/(1-\bar\alpha_t)$ is just under $1/3$, so the noise already has about three times the power of the signal.</Answer>
+3. A U-Net takes $20$ ms for one pass on some hardware. How long do $1000$ reverse steps take for one batch, and how long does a single-pass generator (a GAN) with the same cost per pass take? What would a $50$-step sampler change? <Answer>$1000\times20$ ms $=20$ s against $20$ ms, a factor of $1000$ (the numbers are an assumption for the exercise, not a measurement). A $50$-step sampler takes $1$ s. P8.9 covers samplers that need far fewer steps than $1000$.</Answer>
+4. A student trains a denoiser only at $t=1$ and $t=2$ and then samples with it from pure noise. Why does the chain fail, even though each of those steps is easy? <Answer>Sampling starts at $t=T$ and must pass through every level in between. A network that has never seen a heavily noisy picture has no basis for a good guess there, so its first steps from pure noise are likely to be poor, and the later steps probably cannot repair them. This is why $t$ is chosen at random over the whole range in training.</Answer>
+
+**Next:** P8.8 derives the one-jump formula, the training loss and the sampling algorithm. P8.9 shows the score view and faster samplers, P8.10 adds text conditioning, and P8.11 runs diffusion in a latent space.
