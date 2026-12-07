@@ -1,0 +1,501 @@
+---
+id: P8.5
+title: GAN variants
+description: What each famous GAN changed and why. DCGAN's architecture rules, the conditional GAN's label, the Wasserstein GAN's critic (with a slider comparing the JS divergence and the Wasserstein distance), CycleGAN's cycle-consistency loss for unpaired translation, and StyleGAN's mapping network and per-layer styles, with links to the official code and project pages.
+minutes: 35
+difficulty: 2
+prerequisites: [P8.4, P5.13, P4.19, P1.E4]
+whyItMatters:
+  summary: "Each GAN variant fixes one concrete problem of the plain game of P8.4, such as unstable image networks, no control over the output, or a loss that stops giving directions."
+  uses:
+    - text: "Feeding a label to both networks, the conditional GAN, is the first form of feeding a text prompt to a text-to-image generator."
+      lesson: P8.10
+    - text: "The transposed convolutions of a DCGAN generator are the same layers that segmentation networks use to upsample."
+      lesson: P5.13
+    - text: "The Wasserstein GAN replaces the Jensen–Shannon divergence, which can go flat, by a distance that keeps a slope."
+      lesson: P1.E4
+objectives:
+  - "Say which problem DCGAN, the conditional GAN, WGAN, CycleGAN and StyleGAN each addressed, and what each changed"
+  - "Explain why the JS divergence goes flat for distributions that do not overlap while the Wasserstein-1 distance keeps a slope"
+  - "Write the WGAN critic objective and the cycle-consistency loss"
+summary:
+  - "**DCGAN** (2015): strided convolutions instead of pooling, batch norm, no fully connected hidden layers, ReLU in $G$ with a tanh output, LeakyReLU in $D$."
+  - "A **conditional GAN** (2014) feeds a label $y$ to both $G$ and $D$ and learns $p(\\mathbf{x}\\mid y)$. $D$ must see $y$ too, or $G$ could ignore it."
+  - "For two distributions with no overlap, JS is $\\ln 2\\approx0.693$ and has no slope. The Wasserstein-1 distance of two bumps shifted by $\\theta$ is $\\lvert\\theta\\rvert$ at every $\\theta$."
+  - "**WGAN** (2017) trains a critic (no sigmoid) to maximise $\\mathbb{E}[f(\\mathbf{x})]-\\mathbb{E}[f(G(\\mathbf{z}))]$ over 1-Lipschitz functions. Weight clipping, a gradient penalty ($\\lambda=10$) and spectral normalisation enforce the limit."
+  - "**CycleGAN** (2017) translates without pairs by adding $\\lVert F(G(x))-x\\rVert_1$ to two adversarial losses. **StyleGAN** (2018) maps $\\mathbf{z}$ to $\\mathbf{w}$ and lets $\\mathbf{w}$ set a scale and bias at every layer."
+reviewed: 2026-12-07
+---
+import GanVariantCards from '../../../../widgets/generative/GanVariantCards.svelte';
+import GanWassersteinShift from '../../../../widgets/generative/GanWassersteinShift.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+In P8.4 a generator $G$ and a discriminator $D$ were trained against each other, and with a perfect $D$ the generator shrinks a Jensen–Shannon divergence. The game is fragile: it may never settle, $G$ may cover only a few kinds of samples (mode collapse), and a $D$ that is too good can leave $G$ with almost no gradient. From 2014 to 2019 researchers kept the game and changed one thing at a time. Each change below is a **fix for one problem**.
+
+## The five fixes on one page
+
+Pick a variant. The links go to the papers and the authors’ own pages.
+
+<Figure caption="One card per GAN variant: the problem, the idea, what changes, what it gave, and where to look. The text was written for this lesson.">
+<GanVariantCards client:visible />
+</Figure>
+
+Notation: $p_{\text{data}}$ and $p_g$ are the real and generated distributions; images have shape $(N, C, H, W)$ as in PyTorch.
+
+## DCGAN: rules that made image GANs trainable
+
+Radford, Metz and Chintala (posted November 2015, ICLR 2016) wrote that earlier attempts to scale GANs up with convolutional networks had been unsuccessful, and that after extensive exploration they found a family of architectures that train stably. Their Section 3 gives five guidelines, quoted here:
+
+- “Replace any pooling layers with strided convolutions (discriminator) and fractional-strided convolutions (generator).”
+- “Use batchnorm in both the generator and the discriminator.”
+- “Remove fully connected hidden layers for deeper architectures.”
+- “Use ReLU activation in generator for all layers except for the output, which uses Tanh.”
+- “Use LeakyReLU activation in the discriminator for all layers.”
+
+In plain words:
+
+- **Strided convolutions instead of pooling.** In $D$, a stride-2 convolution halves the image and learns how (P5.4). In $G$, a **fractionally-strided** convolution is the transposed convolution of P5.13: it grows a map.
+- **Batch norm in both** (P4.19). The paper found it critical for getting deep generators to start learning. On every layer it caused oscillation, so it was left off $G$’s output layer and $D$’s input layer.
+- **No fully connected hidden layers.** $G$ starts with one matrix multiplication whose result is reshaped into a small block of feature maps; the rest is convolutional.
+- **ReLU in $G$, tanh at its output**, so pixels lie in $(-1,1)$: real images are rescaled to $[-1,1]$.
+- **LeakyReLU in $D$**: it keeps a small slope (0.2 in the paper) for negative inputs, so gradients can still flow back to $G$.
+
+**How a small map becomes an image.** A transposed convolution with kernel $k=4$, stride $s=2$ and padding $p=1$ has output size $(H-1)s-2p+k=2H$ (the formula of P5.13 with dilation 1 and no output padding). Each such layer doubles height and width, and a first layer with $k=4$, $s=1$, $p=0$ turns a $1\times1$ map into $4\times4$. So $1\to4\to8\to16\to32$. The Code tab at the end of this lesson builds exactly this generator in PyTorch and prints the real shapes.
+
+**Settings** (Section 4): mini-batches of 128, weights from a normal distribution with standard deviation 0.02, Adam (P4.13) with learning rate 0.0002 and $\beta_1=0.5$ (the usual 0.9 caused oscillation). These are tuned values, not laws.
+
+**Arithmetic on latent vectors.** Word vectors had shown that vector(“King”) − vector(“Man”) + vector(“Woman”) lands near vector(“Queen”). In Section 6.3.2 the authors tried the same on $\mathbf{z}$: average the $\mathbf{z}$ of samples that show one visual concept, add and subtract the averages, and feed the result to $G$. Single samples were unstable; **averaging three exemplars** gave results that “semantically obeyed the arithmetic”. These were demonstrations chosen by the authors, not a guarantee.
+
+## Conditional GANs: telling the model what to draw
+
+A plain GAN draws from the data distribution, but you cannot ask for a particular digit. Mirza and Osindero (2014) fixed that in one step: give **both** networks a label $y$ (a class, or other side information). $G$ receives $(\mathbf{z}, y)$ and $D$ receives $(\mathbf{x}, y)$. The game becomes (their Equation 2)
+
+$$
+\begin{aligned}
+\min_G\max_D\ &\mathbb{E}_{\mathbf{x}}[\ln D(\mathbf{x}\mid y)]\\
+&+\mathbb{E}_{\mathbf{z}}[\ln(1-D(G(\mathbf{z}\mid y)))].
+\end{aligned}
+$$
+
+The model learns $p(\mathbf{x}\mid y)$, the “data given a condition” of P8.1. In their MNIST experiment $y$ was a one-hot vector of length 10 and $\mathbf{z}$ had 100 numbers, mapped by separate hidden layers and combined inside $G$. The simplest way to do the same is to **concatenate** them into one input of 110 numbers.
+
+**Why must $D$ see $y$ too?** If it did not, you could ask $G$ for a “3” and get a perfect “7”. An unconditional $D$ sees a realistic digit and is satisfied, so nothing pushes $G$ to obey the label. A $D$ that judges the pair (image of a 7, label 3) can call it fake.
+
+Later variants changed how $y$ reaches $D$: the auxiliary-classifier GAN (Odena and others, 2017) and the projection discriminator (Miyato and Koyama, 2018). When $y$ is itself an image, the idea is **pix2pix** (Isola and others, 2017), a conditional GAN for paired image-to-image translation with an extra L1 term between output and target. Conditioning on a text prompt is P8.10.
+
+## WGAN: a distance that keeps giving directions
+
+P8.4 showed that a very good discriminator can leave the generator without gradient. The Wasserstein GAN (Arjovsky, Chintala and Bottou, 2017) answers by measuring the gap between distributions differently.
+
+### Two point masses
+
+Take the smallest example, a point-mass version of the paper’s Example 1. Real data is always $0$; the generator always outputs $\theta\neq0$. Both are single spikes that never overlap. The mixture $m=\frac12(p_{\text{data}}+p_g)$ puts probability $\frac12$ on each spike, so each KL term of the JS divergence (P1.E4) is $1\cdot\ln\frac{1}{1/2}=\ln2$:
+
+$$
+\mathrm{JS}(p_{\text{data}},p_g)=\ln 2\approx0.693
+$$
+
+for every $\theta\ne0$. Moving the generator from $\theta=5$ to $\theta=1$ changes nothing. A flat loss has zero gradient: this is the vanishing gradient of P8.4 in its simplest form. (P1.E4 said JS lies between $0$ and $\ln2$; here it sits at the top.)
+
+The **Wasserstein-1 distance** $W_1$, or **earth mover’s distance**, treats each distribution as a pile of sand and asks for the least work to reshape one into the other, where work is sand times distance moved. Formally (Equation 1 of the paper) $W_1(p,q)=\inf_{\gamma}\mathbb{E}_{(\mathbf{x},\mathbf{y})\sim\gamma}\lVert\mathbf{x}-\mathbf{y}\rVert$, the smallest average distance over all ways $\gamma$ of pairing points of $p$ with points of $q$. For two spikes all the sand moves a distance $\theta$:
+
+$$
+W_1(p_{\text{data}},p_g)=\lvert\theta\rvert.
+$$
+
+It shrinks steadily as the generator approaches, so it always points the right way. The paper’s Example 1 makes this point with two parallel lines, and says that learning by gradient descent on the EM distance in this case “cannot be done with the other distances and divergences” (JS, KL, reverse KL, total variation), because those are not even continuous in $\theta$.
+
+<GoDeeper title="W1 in one dimension is the area between the two CDFs">
+
+For distributions on a line, $W_1(p,q)=\int\lvert F_p(x)-F_q(x)\rvert\,\mathrm{d}x$, where $F$ is the cumulative distribution function (the probability of being at or below $x$). For two spikes, $F_p$ jumps to 1 at $0$ and $F_q$ at $\theta$, so they differ by exactly 1 on the stretch from $0$ to $\theta$: area $\theta$. The cell and widget below use this formula on a grid. In more dimensions there is no such shortcut, which is why the paper needs the critic.
+
+</GoDeeper>
+
+### Try it: slide the shift
+
+Now with bell curves: real data centred at $0$, generated data centred at $\theta$, same width $\sigma$. The widget computes JS and $W_1$ and the slope of each (orange, as for every gradient in this course).
+
+<Figure caption="Real bump (blue) and generated bump (pink, dashed). Slide the shift θ. The lower plot is the Jensen–Shannon divergence in nats, which flattens at ln 2 = 0.693. The readouts give the Wasserstein-1 distance (always θ) and the slopes with respect to θ, also drawn as orange segments. Computed in the page on a grid.">
+<GanWassersteinShift client:visible />
+</Figure>
+
+Set $\sigma=0.5$ and $\theta=1$: JS is about $0.337$ with slope about $0.45$. At $\theta=2$ JS is about $0.633$ and the slope has fallen to $0.14$; at $\theta=4$ it is close to zero. The slope of $W_1$ stays at $1$. Widening the bumps ($\sigma=1.0$) only delays the flattening.
+
+The cell below repeats the computation in NumPy on the same grid.
+
+<CodeRunner client:visible title="JS divergence vs Wasserstein-1" code={`
+import numpy as np
+
+x = np.linspace(-14, 14, 2801)
+dx = x[1] - x[0]
+# np.trapz in older NumPy versions
+trap = getattr(np, "trapezoid", None) or np.trapz
+
+def bump(m, s):
+    return np.exp(-(x - m)**2 / (2*s**2)) / (s*np.sqrt(2*np.pi))
+
+def kl(a, b):
+    t = np.where(a > 0, a*np.log(np.maximum(a, 1e-300)
+                                  / np.maximum(b, 1e-300)), 0)
+    return trap(t, x)
+
+def js_and_w1(theta, s=0.5):
+    p, q = bump(0, s), bump(theta, s)
+    m = (p + q) / 2
+    js = 0.5*kl(p, m) + 0.5*kl(q, m)
+    w1 = trap(np.abs(np.cumsum(p)*dx - np.cumsum(q)*dx), x)
+    return js, w1
+
+print("theta   JS      W1")
+for th in [0, 0.5, 1, 2, 4, 6]:
+    js, w1 = js_and_w1(th)
+    print(f"{th:<6}  {js:.4f}  {w1:.2f}")
+print("ln 2 =", round(np.log(2), 4))
+`} />
+
+```text
+theta   JS      W1
+0       0.0000  0.00
+0.5     0.1114  0.50
+1       0.3368  1.00
+2       0.6327  2.00
+4       0.6931  4.00
+6       0.6931  6.00
+ln 2 = 0.6931
+```
+
+### The critic and the Lipschitz constraint
+
+We cannot take an infimum over pairings of images. The paper uses a result of Kantorovich and Rubinstein (stated without proof; their Equation 2):
+
+$$
+\begin{aligned}
+W_1(p_{\text{data}},p_g)=\sup_{\lVert f\rVert_L\le1}\ &\mathbb{E}_{p_{\text{data}}}[f(\mathbf{x})]\\
+&-\mathbb{E}_{p_g}[f(\mathbf{x})].
+\end{aligned}
+$$
+
+Read it as a game: choose a scoring function $f$ that gives real data a high average score and generated data a low one. The largest possible gap (the supremum, $\sup$) is $W_1$. The functions allowed are **1-Lipschitz**: the slope is never steeper than 1, that is $\lvert f(a)-f(b)\rvert\le\lvert a-b\rvert$.
+
+The two spikes show why the limit matters. $f(x)=-x$ has slope 1 and gives $\mathbb{E}_{p_{\text{data}}}[f]-\mathbb{E}_{p_g}[f]=0-(-\theta)=\theta=W_1$. But $f(x)=-100x$ gives $100\theta$: without a limit on the slope there is no best $f$. A limit $K$ instead of 1 gives $K\cdot W_1$, which the paper notes is fine, because training only needs the direction.
+
+So the discriminator becomes a **critic** $f_w$ that outputs a plain score (no sigmoid, no probability) and is kept Lipschitz. With $m$ real samples $\mathbf{x}^{(i)}$ and $m$ latent vectors $\mathbf{z}^{(i)}$, the critic raises $\frac1m\sum_i f_w(\mathbf{x}^{(i)})-\frac1m\sum_i f_w(G(\mathbf{z}^{(i)}))$ and the generator lowers $-\frac1m\sum_i f_w(G(\mathbf{z}^{(i)}))$. There is no logarithm. Algorithm 1 of the paper takes $n_{\text{critic}}=5$ critic steps per generator step, with RMSProp, learning rate $0.00005$, batch size 64 and weights clipped to $[-c,c]$ with $c=0.01$ after every step.
+
+### Enforcing the limit, three ways
+
+**Weight clipping** (the original WGAN): clip every critic weight into $[-0.01,0.01]$, so the critic cannot become arbitrarily steep. The authors call it “a clearly terrible way to enforce a Lipschitz constraint”: too small a box can make gradients vanish in deep networks without batch norm. They kept it “due to its simplicity”.
+
+The cell below measures the largest stretch a layer can apply (its largest singular value, P1.B13), the quantity that bounds its Lipschitz constant, after clipping and after the third method.
+
+<CodeRunner client:visible title="Clipping, spectral norm and the penalty" code={`
+import numpy as np
+
+rng = np.random.default_rng(0)
+W = rng.normal(0, 1, (64, 64))
+
+def spec(M):
+    return np.linalg.norm(M, 2)   # largest singular value
+
+c = 0.01
+Wc = np.clip(W, -c, c)
+print("raw spectral norm    ", round(spec(W), 2))
+print("clipped to 0.01      ", round(spec(Wc), 3))
+print("bound c * 64         ", c * 64)
+Wn = W / spec(W)
+print("spectral normalised  ", round(spec(Wn), 3))
+
+# gradient penalty of a linear critic f(x) = w.x
+w = rng.normal(0, 1, 5)
+gnorm = np.linalg.norm(w)   # same everywhere
+print("|grad f| =", round(gnorm, 3))
+print("penalty 10(|g|-1)^2 =", round(10*(gnorm - 1)**2, 3))
+`} />
+
+```text
+raw spectral norm     16.04
+clipped to 0.01       0.159
+bound c * 64          0.64
+spectral normalised   1.0
+|grad f| = 3.139
+penalty 10(|g|-1)^2 = 45.743
+```
+
+A random $64\times64$ layer can stretch a vector 16.04 times. Clipped, the stretch is $0.159$, at most $c\times64=0.64$ (the root of the sum of squares of $4{,}096$ entries each at most $0.01$). A stack of such layers shrinks signals by a product of small numbers: the vanishing gradient again.
+
+**Gradient penalty** (WGAN-GP; Gulrajani and others, 2017). A differentiable function is 1-Lipschitz exactly when its gradient has length at most 1 everywhere, so penalise the critic when the length of its input gradient differs from 1. Their Equation 3 adds to the critic loss
+
+$$
+\lambda\ \mathbb{E}_{\hat{\mathbf{x}}}\Big[\big(\lVert\nabla_{\hat{\mathbf{x}}}D(\hat{\mathbf{x}})\rVert_2-1\big)^2\Big],
+$$
+
+with $\hat{\mathbf{x}}$ a random point on the straight line between a real and a generated sample, and $\lambda=10$ (Adam with learning rate $0.0001$, $\beta_1=0$, $\beta_2=0.9$ in their Algorithm 1). They use layer normalisation instead of batch norm in the critic, because the penalty is per example and batch norm mixes a batch. For a linear critic $\mathbf{w}\cdot\mathbf{x}$ the gradient is $\mathbf{w}$ everywhere, so the penalty is $10(\lVert\mathbf{w}\rVert-1)^2$, as the last lines of the cell show. The Code tab has a PyTorch version.
+
+**Spectral normalisation** (Miyato and others, 2018). Divide each weight matrix by its largest singular value, $\bar{\mathbf{W}}=\mathbf{W}/\sigma(\mathbf{W})$ (their Equation 8), so every layer stretches by exactly 1 (as in the cell). With 1-Lipschitz activations such as ReLU, the whole network is then at most 1-Lipschitz. $\sigma(\mathbf{W})$ is estimated by power iteration, and the method also stabilises ordinary GAN discriminators.
+
+**What the paper reports.** The critic’s loss correlates with sample quality (Section 4.2), which the ordinary GAN loss does not; WGAN was much more robust than a standard GAN when the generator’s architecture changed (Section 4.3, Figures 5 to 7); and the authors saw no mode collapse in their experiments. These are one paper’s results, not guarantees: every way of enforcing the limit is approximate.
+
+## CycleGAN: translating images without pairs
+
+To turn horse photos into zebra photos, a pix2pix-style conditional GAN needs a matching zebra photo for every horse photo, and nobody has those. You do have a pile of horse photos and a pile of zebra photos. Zhu, Park, Isola and Efros (2017) made translation work with exactly that.
+
+An adversarial loss alone is not enough. The paper explains (Section 3.2) that with enough capacity a network can map the same inputs to any random permutation of images in the target domain and still match the target distribution. “Looks like a zebra” does not say “is the zebra version of *this* horse”.
+
+**The fix: go there and come back.** Learn two generators, $G: X\to Y$ (horse to zebra) and $F: Y\to X$, each with its own discriminator, and ask that $x\to G(x)\to F(G(x))\approx x$. The **cycle-consistency loss** (their Equation 2) is the average absolute round-trip error in both directions:
+
+$$
+\begin{aligned}
+\mathcal{L}_{\text{cyc}}(G,F)&=\mathbb{E}_{x}\big[\lVert F(G(x))-x\rVert_1\big]\\
+&\quad+\mathbb{E}_{y}\big[\lVert G(F(y))-y\rVert_1\big].
+\end{aligned}
+$$
+
+The full objective (Equation 3) is the two adversarial losses plus $\lambda\mathcal{L}_{\text{cyc}}$, with $\lambda=10$. If $G$ threw away what made the horse *this* horse, $F$ could not bring it back, so $G$ has to keep the content and change the domain.
+
+The cell checks the idea on four numbers, $x=-2,-1,1,2$: an invertible $G(x)=2x+1$ with its true inverse and with a wrong one, and a $G$ that squares its input (losing the sign) with the best possible $F$, the square root.
+
+<CodeRunner client:visible title="Cycle-consistency on four numbers" code={`
+import numpy as np
+
+x = np.array([-2.0, -1.0, 1.0, 2.0])
+
+def cycle_loss(G, F):
+    return np.mean(np.abs(F(G(x)) - x))
+
+G1 = lambda t: 2*t + 1
+F_good = lambda t: (t - 1) / 2
+F_off = lambda t: t / 2
+print("invertible, F = G^-1 :", cycle_loss(G1, F_good))
+print("invertible, F wrong  :", cycle_loss(G1, F_off))
+
+G2 = lambda t: t**2             # loses the sign
+F_best = lambda t: np.sqrt(t)
+print("G squares, F = sqrt  :", cycle_loss(G2, F_best))
+print("G(x):", G2(x))
+`} />
+
+```text
+invertible, F = G^-1 : 0.0
+invertible, F wrong  : 0.5
+G squares, F = sqrt  : 1.5
+G(x): [4. 1. 1. 4.]
+```
+
+Squaring sends $-2$ and $2$ both to $4$, so no $F$ can tell them apart, and the loss cannot reach zero: the errors are $4$, $2$, $0$, $0$, an average of $1.5$. A $G$ that discards information is penalised.
+
+<GoDeeper title="Training details of CycleGAN">
+
+The paper replaced the log loss of the adversarial part by a least-squares loss, which it found more stable (Section 4): $G$ minimises $\mathbb{E}[(D(G(x))-1)^2]$ and $D$ minimises $\mathbb{E}[(D(y)-1)^2]+\mathbb{E}[D(G(x))^2]$. It trained the discriminators on a buffer of the 50 previously created images, not only the latest ones. For painting-to-photo it added an identity loss, asking $G$ to leave an image of the target domain unchanged, weighted $0.5\lambda$. The paper is open about limits: translations that change colour and texture work, while tasks needing geometric change, such as dogs to cats, fail.
+
+</GoDeeper>
+
+## StyleGAN: a generator with controls
+
+A DCGAN-style generator takes $\mathbf{z}$ at its first layer only. Karras, Laine and Aila (posted December 2018, CVPR 2019) redesigned the generator so the input acts at every layer, and different layers control different scales of the image (their Section 2). It has three parts.
+
+1. **A mapping network.** An 8-layer fully connected network turns $\mathbf{z}$ (512 numbers) into an intermediate vector $\mathbf{w}$ (512 numbers). $\mathbf{z}$ must follow a simple fixed distribution; the authors argue that $\mathbf{w}$ does not have to, so it can bend to match how real images vary.
+2. **Styles at every layer.** The synthesis network starts from a learned $4\times4\times512$ constant, not from $\mathbf{z}$. After each convolution comes **adaptive instance normalisation** (AdaIN): each feature map $x_i$ is normalised on its own (zero mean and unit variance over its pixels, as in the instance norm of P4.19), then scaled and shifted by two numbers from $\mathbf{w}$ through a learned affine map (formula below).
+   Each layer has its own style $\mathbf{y}=(\mathbf{y}_s,\mathbf{y}_b)$. The word “style” comes from style transfer.
+3. **Noise inputs.** Single-channel Gaussian noise is added after each convolution with a learned scale per feature map. It supplies small random details such as where single hairs fall.
+
+$$
+\mathrm{AdaIN}(x_i,\mathbf{y})=y_{s,i}\,\frac{x_i-\mu(x_i)}{\sigma(x_i)}+y_{b,i}.
+$$
+
+An AdaIN example: a feature map with values $1,2,3,6$ has mean $3$ and standard deviation $1.871$, so normalising gives $-1.069,-0.535,0,1.604$. With scale $2$ and bias $1$ the output is $-1.138,-0.069,1,4.207$. The shape of the map is kept; the style sets its strength and offset.
+
+**Style mixing** (Section 3.1). During training some images are made from two different $\mathbf{z}$ vectors, using the first $\mathbf{w}$ for early layers and the second after a random crossover point, which stops neighbouring layers from relying on each other. At test time it gives control. With faces: copying the *coarse* styles ($4^2$ to $8^2$ pixels) from image B changes pose and face shape and keeps A’s colours; copying the *fine* styles ($64^2$ to $1024^2$) changes mainly the colour scheme and microstructure.
+
+The paper’s generator has 26.2 million trainable parameters, against 23.1 million for the traditional one (Figure 1 caption). It introduced **FFHQ**, 70,000 face images at $1024\times1024$ (Appendix A), and started from the **progressive growing** of ProGAN (Karras and others, 2018): train at $4\times4$, then add layers for $8\times8$, $16\times16$ and so on.
+
+**Follow-ups, named only.** **StyleGAN2** (2019) analysed artifacts of the first version, traced the blob-like ones to its normalisation, replaced AdaIN by a weight “demodulation”, revisited progressive growing and added a path-length regulariser. **StyleGAN3** (2021, “Alias-Free GANs”) tackled “texture sticking”, where fine detail seems glued to pixel positions, with signal-processing changes that make the generator equivariant to translation and rotation.
+
+## BigGAN, truncation, and where GANs stand
+
+**BigGAN** (Brock, Donahue and Simonyan, posted September 2018, ICLR 2019) trained class-conditional GANs on ImageNet at large scale. It described the **truncation trick**: at sampling time, resample any entries of $\mathbf{z}$ whose magnitude is above a threshold. A lower threshold gives more typical samples with less variety, a dial between quality and variety. StyleGAN describes a related truncation of $\mathbf{w}$ (its Appendix B).
+
+A GAN makes a sample with one forward pass of $G$, which is fast. The price is the difficult training above and, as P8.1 noted with the generative learning trilemma, a risk of covering the data poorly. For general text-to-image generation, diffusion models (P8.7 onwards) have taken over much of the ground GANs once held. How generators are scored (FID) is P8.15, and what realistic generated faces mean for society is P8.16.
+
+## Depth
+
+<Depth>
+<Tab name="Intuition">
+
+**A counterfeiter and a critic with scores.** In the plain game the critic says “real” or “fake”, and when it is certain the counterfeiter learns nothing. A Wasserstein critic gives a *score*, so the counterfeiter is told which way raises it, however far the fake still is: a hill that always has a slope.
+
+**Sand.** $W_1$ counts how much sand moves and how far. JS only asks whether the piles overlap.
+
+**A mixing desk.** $\mathbf{w}$ feeds one scale and one bias per feature map in each layer: early layers set big shapes, late layers set fine texture.
+
+Where it breaks: the critic does not move sand, it gives scores from which the total cost is read off. And the layers’ controls are only partly independent.
+
+</Tab>
+<Tab name="Math">
+
+DCGAN layer: $H_{\text{out}}=(H_{\text{in}}-1)s-2p+k$.
+
+$$
+\begin{aligned}
+W_1(p,q)&=\inf_{\gamma}\mathbb{E}_{(\mathbf{x},\mathbf{y})\sim\gamma}\lVert\mathbf{x}-\mathbf{y}\rVert\\
+&=\sup_{\lVert f\rVert_L\le1}\mathbb{E}_{p}[f]-\mathbb{E}_{q}[f].
+\end{aligned}
+$$
+
+Two spikes at $0$ and $\theta$: $\mathrm{JS}=\ln2$, $W_1=\lvert\theta\rvert$.
+
+WGAN-GP critic loss (minimise): $\mathbb{E}_{p_g}[D]-\mathbb{E}_{p_{\text{data}}}[D]+\lambda\,\mathbb{E}_{\hat{\mathbf{x}}}[(\lVert\nabla_{\hat{\mathbf{x}}}D\rVert_2-1)^2]$. Spectral normalisation: $\mathbf{W}/\sigma(\mathbf{W})$.
+
+CycleGAN: $\mathcal{L}=\mathcal{L}_{\text{GAN}}(G,D_Y)+\mathcal{L}_{\text{GAN}}(F,D_X)+\lambda\mathcal{L}_{\text{cyc}}$.
+
+StyleGAN: $\mathbf{w}=f(\mathbf{z})$ and AdaIN as above.
+
+</Tab>
+<Tab name="Code">
+
+A DCGAN-style generator for $32\times32$ images. The channel counts (256, 128, 64) are our choice for a small example.
+
+```python
+import torch
+import torch.nn as nn
+
+def up(i, o, k=4, s=2, p=1):
+    return [nn.ConvTranspose2d(
+                i, o, k, s, p,
+                bias=False),
+            nn.BatchNorm2d(o),
+            nn.ReLU(True)]
+
+G = nn.Sequential(
+    *up(100, 256, 4, 1, 0), # to 4x4
+    *up(256, 128),          # to 8x8
+    *up(128, 64),          # to 16x16
+    nn.ConvTranspose2d(
+        64, 3, 4, 2, 1),
+    nn.Tanh())              # 32x32
+
+torch.manual_seed(0)
+h = torch.randn(8, 100, 1, 1)
+for layer in G:
+    h = layer(h)
+    if hasattr(layer, "kernel_size"):
+        print(tuple(h.shape))
+print("range", h.min().item() > -1,
+      h.max().item() < 1)
+print(sum(p.numel()
+          for p in G.parameters()))
+```
+
+```text
+(8, 256, 4, 4)
+(8, 128, 8, 8)
+(8, 64, 16, 16)
+(8, 3, 32, 32)
+range True True
+1068931
+```
+
+Eight latent vectors of shape $(100,1,1)$ become eight colour images of $32\times32$ with values in $(-1,1)$. The WGAN-GP penalty; in training it is added to the critic loss, with $n_{\text{critic}}=5$ critic steps per generator step:
+
+```python
+import torch
+import torch.nn as nn
+
+def penalty(c, real, fake, lam=10.):
+    e = torch.rand(real.size(0),
+                   1, 1, 1)
+    xh = e * real + (1 - e) * fake
+    xh.requires_grad_(True)
+    g, = torch.autograd.grad(
+        c(xh).sum(), xh,
+        create_graph=True)
+    n = g.flatten(1).norm(2, dim=1)
+    return lam * ((n - 1)**2).mean()
+
+torch.manual_seed(0)
+critic = nn.Sequential(
+    nn.Flatten(), nn.Linear(48, 1))
+real = torch.randn(8, 3, 4, 4)
+fake = torch.randn(8, 3, 4, 4)
+w = critic[1].weight
+nw = w.norm().item()
+print("|w| =", round(nw, 3))
+print("penalty:", round(penalty(
+    critic, real, fake).item(), 3))
+print("10(|w|-1)^2 =",
+      round(10 * (nw - 1) ** 2, 3))
+```
+
+```text
+|w| = 0.577
+penalty: 1.793
+10(|w|-1)^2 = 1.793
+```
+
+For this linear critic the penalty equals $10(\lVert\mathbf{w}\rVert-1)^2$, as it must. Training a full GAN is beyond the browser; use the official code below.
+
+</Tab>
+</Depth>
+
+## Where to look: official code and project pages
+
+Check each repository’s licence before using its code or weights; this lesson ships none.
+
+- DCGAN: [PyTorch example](https://github.com/pytorch/examples/tree/main/dcgan). WGAN: [official code](https://github.com/martinarjovsky/WassersteinGAN); WGAN-GP: [official code](https://github.com/igul222/improved_wgan_training); spectral normalisation: [authors’ code](https://github.com/pfnet-research/sngan_projection).
+- pix2pix: [project page](https://phillipi.github.io/pix2pix/). CycleGAN: [project page](https://junyanz.github.io/CycleGAN/) and [PyTorch code for both](https://github.com/junyanz/pytorch-CycleGAN-and-pix2pix).
+- ProGAN: [code](https://github.com/tkarras/progressive_growing_of_gans). StyleGAN: [v1](https://github.com/NVlabs/stylegan), [v2](https://github.com/NVlabs/stylegan2), [v3 page](https://nvlabs.github.io/stylegan3/). BigGAN: [PyTorch code by an author](https://github.com/ajbrock/BigGAN-PyTorch).
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that **a WGAN critic should be trained only a little each round, so it does not overpower the generator**, as is often advised for a standard GAN. For the Wasserstein distance the opposite holds: its gradient stays useful however good the critic is, so a better critic gives a more reliable signal. The paper takes $n_{\text{critic}}=5$ critic steps per generator step and says the critic should be trained “till optimality”.
+</Misconception>
+
+<Misconception>
+It is tempting to think that **the cycle-consistency loss makes the translation correct**. It only makes it reversible: $F$ can undo $G$. Whether the result looks like a plausible zebra is still the adversarial loss’s job, and the paper reports failures such as dogs to cats.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'In a conditional GAN the generator is asked for a “3” and draws a clean, realistic “7”. Why does the discriminator also have to see the label?',
+    options: [
+      'Without the label it would only check that the image looks real, so it would accept the 7',
+      'Without the label it could not tell any real image from a fake one, because images alone carry no sign of being real data, only labels do',
+      'Without the label the generator’s gradient would be exactly zero, because the loss would no longer depend on what the generator outputs',
+      'Without the label it would have to classify the digit itself, and in this game that job belongs to the generator'
+    ],
+    answer: 0,
+    explain: 'An unconditional discriminator judges only whether an image looks like real data, and a clean 7 does. Only a discriminator that judges the pair of image and label can call a mismatch fake. It could still separate some real from fake without the label, as in a plain GAN, and the generator’s gradient would not vanish. Classifying the digit is not a job the basic game gives to either network.'
+  },
+  {
+    q: 'Real data is one spike at 0 and the generator outputs one spike at $\\theta\\neq0$. The generator moves from $\\theta=6$ to $\\theta=3$. What happens to the JS divergence and to $W_1$?',
+    options: [
+      'Both fall, because getting closer to the real data lowers any measure of the gap',
+      'JS stays at $\\ln2$ and $W_1$ falls from 6 to 3, because only $W_1$ depends on how far apart they are',
+      'JS falls from $\\ln6$ to $\\ln3$ and $W_1$ stays the same, because JS follows the distance between spikes',
+      'Neither changes, because two spikes that never overlap are equally far apart'
+    ],
+    answer: 1,
+    explain: 'For spikes that do not overlap, the mixture puts half its mass on each, so each KL term is $\\ln2$ and JS is $\\ln2$ for every shift except $0$. The earth mover’s distance is the distance the mass travels, $\\lvert\\theta\\rvert$, so it falls from 6 to 3. JS does not follow distance once the supports are apart. Saying neither changes would hold for JS only.'
+  },
+  {
+    q: 'A GAN turns horse photos into zebra photos using two unpaired piles of images. Which loss keeps each translated zebra tied to its own horse?',
+    options: [
+      'The adversarial loss on zebra images, because a realistic zebra must come from some specific horse',
+      'The L1 distance between each zebra and its horse, because the two should match in every pixel',
+      'The gradient penalty, because it keeps the generator’s output near the input in every layer',
+      'The cycle-consistency loss, because a second generator must recover the original horse image'
+    ],
+    answer: 3,
+    explain: 'If one generator discarded what made the horse this horse, the other could not bring it back and the round-trip error would be large. The adversarial loss alone is satisfied by any realistic zebra, even one unrelated to the input. A pixel match between horse and zebra would stop the stripes from appearing. The gradient penalty belongs to WGAN-GP and constrains the critic, not the link between input and output.'
+  }
+]} />
+
+## Exercises
+
+1. A DCGAN generator starts with a $1\times1$ map, applies one layer with kernel 4, stride 1 and padding 0, and then layers with kernel 4, stride 2 and padding 1. How many of the second kind give a $64\times64$ image? <Answer>The first layer gives $(1-1)\cdot1-0+4=4$. Each later layer doubles: $4\to8\to16\to32\to64$, so four of them.</Answer>
+2. A WGAN-GP critic is linear, $f(\mathbf{x})=\mathbf{w}\cdot\mathbf{x}$, with $\lVert\mathbf{w}\rVert=2$. What is the gradient penalty with $\lambda=10$, and where does it push $\lVert\mathbf{w}\rVert$? <Answer>The gradient is $\mathbf{w}$ everywhere, so the penalty is $10(2-1)^2=10$. It pushes $\lVert\mathbf{w}\rVert$ toward $1$.</Answer>
+3. In the cycle-consistency cell, change $G_2$ to $t^3$ and $F$ to the cube root. What is the cycle loss, and why? <Answer>Zero: the cube is invertible on all real numbers (unlike the square), so $F(G(x))=x$. Use `np.cbrt` for the cube root, which handles negative numbers.</Answer>
+4. One StyleGAN feature map is $0,2,4,6$. Apply AdaIN with $y_s=3$ and $y_b=0$. <Answer>The mean is $3$ and the standard deviation $\sqrt5\approx2.236$ (the average of $9,1,1,9$ is $5$). Normalised: $-1.342,-0.447,0.447,1.342$; times $3$: $-4.025,-1.342,1.342,4.025$.</Answer>
+
+**Next:** P8.6 covers two families that model the probability of an image exactly, autoregressive pixel models and flows. P8.7 begins diffusion.
