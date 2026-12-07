@@ -20,7 +20,7 @@
   const MAX_SAMPLES = 100;
 
   const side = $derived(Math.min(W > 60 ? W : 300, 440));
-  const padL = 28, padR = 8, padT = 8, padB = 24;
+  const padL = 28, padR = 8, padT = 8, padB = 34;
   const bw = $derived(side - padL - padR);
   const bh = $derived(bw);
   const H = $derived(bh + padT + padB);
@@ -131,7 +131,7 @@
   <g class="axes" aria-hidden="true">
     {#each xt as t (t)}<text x={sx(t)} y={padT + bh + 15} text-anchor="middle">{t}</text>{/each}
     {#each yt as t (t)}<text x={padL - 5} y={sy(t) + 4} text-anchor="end">{t}</text>{/each}
-    <text class="axis-label" x={padL + bw} y={padT + bh + 22} text-anchor="end">x₁</text>
+    <text class="axis-label" x={padL + bw} y={padT + bh + 30} text-anchor="end">x₁</text>
     <text class="axis-label" x={3} y={padT + 10}>x₂</text>
   </g>
 {/snippet}
