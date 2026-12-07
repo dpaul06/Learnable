@@ -124,7 +124,7 @@
   </div>
   {#if dropped > 0}<p class="note" data-testid="gw-dropped">{dropped} character{dropped === 1 ? '' : 's'} of the start text {dropped === 1 ? 'is' : 'are'} not in the model’s alphabet ({model?.vocab.length} plain characters) and {dropped === 1 ? 'was' : 'were'} left out.</p>{/if}
 
-  <Slider label="Temperature T" bind:value={T} min={0} max={2} step={0.1} format={tLabel} oninput={() => { T = Math.round(T * 10) / 10; }} />
+  <Slider label="Temperature τ" bind:value={T} min={0} max={2} step={0.1} format={tLabel} oninput={() => { T = Math.round(T * 10) / 10; }} />
   <div class="widget-row" role="group" aria-label="Top-k: how many of the best characters may be drawn">
     <span class="lab">Top-k</span>
     {#each TOPK as k (k)}
@@ -140,6 +140,7 @@
     <button type="button" class="btn btn-small" data-testid="gw-write" disabled={busy} onclick={write20}>Write 20</button>
     <button type="button" class="btn btn-small" data-testid="gw-reset" disabled={busy} onclick={reset}>Back to the start</button>
   </div>
+  {#if text.length >= MAX_TEXT}<p class="note" role="status" data-testid="gw-full">The text has reached {MAX_TEXT} characters, the most this widget keeps. Press “Back to the start” to begin again.</p>{/if}
   {#if last}<p class="read" data-testid="gw-last">Last character drawn: <b class="mono">{show(last.ch)}</b> (probability {pf(last.p)}).</p>{/if}
 
   <h4 class="sub">The next character after “…<span class="mono">{tail.replace(/\n/g, '↵')}</span>”</h4>
@@ -155,7 +156,7 @@
       {/if}
     </div>
   {/if}
-  <p class="widget-hint">This is the model of the notebook: 2 blocks, width 48, 4 heads, 63,552 numbers, trained by gradient descent on the plays and poems of Shakespeare. Its weights are shipped as 8-bit integers (98 KB) and the forward pass runs in your browser. Bars show the probabilities after dividing the scores by T and keeping the top-k; at T = 0 all of it is on one character. ␣ is a space and ↵ a new line. Press a bar to choose that character yourself.</p>
+  <p class="widget-hint">Bars: probabilities after the temperature τ and the top-k (at τ = 0 all of it is on one character). ␣ is a space, ↵ a new line.</p>
 </div>
 
 <style>

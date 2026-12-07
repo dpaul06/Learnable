@@ -90,6 +90,15 @@ test('P7.11: widget steps, temperature, top-k, bars and keyboard', async ({ page
   await t(w, 'gw-write').click();
   await expect.poll(async () => (await w.getAttribute('data-text'))!.length, { timeout: 15_000 }).toBe('ROMEO.'.length + 20);
   expect(await w.getAttribute('data-text')).toBe(first);
+  // at 400 characters Step stops and says so
+  await t(w, 'gw-start').fill('ROMEO.');
+  await t(w, 'gw-reset').click();
+  for (let k = 0; k < 20; k++) {
+    await t(w, 'gw-write').click();
+    await expect(t(w, 'gw-write')).toBeEnabled({ timeout: 15_000 });
+  }
+  expect((await w.getAttribute('data-text'))!.length).toBe(400);
+  await expect(t(w, 'gw-full')).toBeVisible();
   // a start text with characters outside the alphabet
   await t(w, 'gw-start').fill('Héllo');
   await expect(t(w, 'gw-dropped')).toBeVisible();
@@ -118,7 +127,7 @@ test('P7.11: widget stays inside a 360 px phone and updates quickly', async ({ p
 test('P7.11: the text quotes the numbers of the lesson', async ({ page }) => {
   await page.goto(URL);
   const body = (await page.locator('main').innerText()).replace(/\s+/g, ' ');
-  for (const s of ['63,552', '28,272', '5,350,564', '4,815,507', '535,057', '82,752']) expect(body).toContain(s);
+  for (const s of ['63,552', '28,272', '5,350,564', '4,815,507', '535,057', '82,752', '71,616', '2,352', '117M']) expect(body).toContain(s);
 });
 
 test('P7.11: Python cells print the numbers of the lesson', async ({ page }) => {
@@ -135,7 +144,7 @@ test('P7.11: Python cells print the numbers of the lesson', async ({ page }) => 
   const o1 = await run(1);
   await expect(o1).toContainText('row sums: [1. 1. 1. 1.]', { timeout: 90_000 });
   await expect(o1).toContainText('mean: 1.712');
-  await expect(o1).toContainText('rows 1-3 unchanged when token 4 changes: True');
+  await expect(o1).toContainText('first 3 rows unchanged when the last token changes: True');
   const o2 = await run(2);
   await expect(o2).toContainText('lesson model: 63,552', { timeout: 90_000 });
   await expect(o2).toContainText('BPE model: 82,752');
