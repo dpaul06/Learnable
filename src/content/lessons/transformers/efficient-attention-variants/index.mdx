@@ -1,0 +1,417 @@
+---
+id: P7.13
+title: Efficient attention variants
+description: P7.12 found that attention does work for every pair of tokens. This lesson changes which pairs are computed, or how. It draws the sliding-window, dilated, strided, fixed, global-token and random patterns as tables of allowed cells and counts their work, follows how far information travels after L layers, regroups the product to get linear attention with its running-sum form, shows that a mask alone saves no time, and says what each variant gives up. A widget draws the patterns and follows one query through the layers.
+minutes: 40
+difficulty: 3
+prerequisites: [P7.8, P7.12]
+whyItMatters:
+  summary: "Full attention costs a number of operations proportional to the square of the length; these variants compute fewer pairs or regroup the product, so the cost grows more slowly, at the price of a different model."
+  uses:
+    - text: "Sliding-window attention keeps the cost and the cache fixed however long the text is."
+      lesson: P10.C2
+    - text: "Long-context models mix local windows with other tricks to reach far beyond what full attention can afford."
+      lesson: P10.C6
+    - text: "Linear attention keeps a fixed-size running state, the idea behind state-space and other recurrent alternatives."
+      lesson: P10.C7
+    - text: "A convolution reads a bounded window of neighbours; sliding-window attention is the same bounded field with learned weights."
+      lesson: P6.13
+objectives:
+  - "Draw the window, dilated, strided, fixed, global and random patterns as $T\\times T$ tables of allowed cells, count the cells and turn the count into pair FLOPs ($4\\,d$ per cell)"
+  - "Compute the reach after $L$ layers of a window of $w$ keys, $L(w-1)+1$ tokens, and say what dilation, strides and global tokens do to it"
+  - "Regroup attention as $\\phi(\\mathbf{Q})\\big(\\phi(\\mathbf{K})^\\top\\mathbf{V}\\big)$, find the length $T=d_k$ above which it is cheaper, and write its causal form as a running sum"
+  - "Explain why a mask alone saves no time, and what each variant gives up"
+summary:
+  - "These variants change which pairs are computed or how the product is grouped, so they change the model. FlashAttention (P7.12) computes the same exact attention."
+  - "A pattern is a table of allowed cells. The pair work of a block is $4\\,d_{\\text{model}}$ FLOPs per cell, so a window of $w$ keys (about $T\\,w$ cells) grows in proportion to $T$."
+  - "After $L$ layers of a window of $w$ keys the reach is $L(w-1)+1$ tokens, a bounded field like a convolution's. Global tokens and strides widen it; a dilated window alone leaves gaps."
+  - "Linear attention, $\\phi(\\mathbf{Q})(\\phi(\\mathbf{K})^\\top\\mathbf{V})$, costs about $4\\,T\\,d_k\\,d_{\\text{model}}$ FLOPs, below the full $4\\,T^2d_{\\text{model}}$ once $T>d_k$; its causal form is a fixed-size running state."
+  - "A mask alone saves nothing unless the kernel skips blocked blocks. Each variant gives up something: exact softmax weights, direct long-range links, or sharp focus."
+reviewed: 2026-12-07
+---
+import AttentionPatterns from '../../../../widgets/transformers/AttentionPatterns.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+P7.12 counted what attention costs: one score for every pair of tokens, so $T^2$ of them; at $T=32{,}768$ and 12 heads one layer’s table is 25.8 GB in 16-bit numbers. FlashAttention computes *exactly the same* attention without storing the table. This lesson takes the other road: **do not compute every pair**, or group the product differently. That changes the model, so the new model has to be trained with its pattern.
+
+<KeyIdea>
+Attention does work for each **allowed cell** of a $T\times T$ table. Full attention allows all of them. A sliding window, a strided pattern or global tokens allow only some, so the work grows more slowly with $T$. Linear attention keeps every pair but regroups the product so that the $T\times T$ table never appears. Either way the result is **not** the full softmax attention: it is a different model.
+</KeyIdea>
+
+## A pattern is a table of allowed cells
+
+P7.8 drew masks as tables: rows are queries, columns are keys, a hatched cell is blocked. A causal mask blocks the upper triangle, but a mask need not be a triangle. This lesson uses the same picture for any **pattern**: a set of allowed cells, the rest hatched. Two things follow.
+
+- **Work.** The two pair products of a block ($\mathbf{Q}\mathbf{K}^\top$ and the weights times $\mathbf{V}$) cost $2d_k$ FLOPs per cell each and per head, so $4\,d$ FLOPs per allowed cell over all heads ($d=d_{\text{model}}=h\,d_k$, 2 FLOPs per multiply-add as in P7.12). A pattern with $n_{\text{cells}}$ allowed cells costs $4\,n_{\text{cells}}\,d$, and full attention with $T^2$ cells the $4T^2d$ of P7.12. The table to keep has $n_{\text{cells}}$ entries per head.
+- **A different model.** The softmax of a row is taken over its allowed keys only. A blocked key has weight 0 and the other weights grow, to add up to 1 again, so the same trained weights give a different output. FlashAttention (P7.12) computes all the cells and the same weights, only in a different order.
+
+## Sliding window: read only your neighbours
+
+In a **sliding window** of width $w$, query $i$ reads the $w$ keys ending at itself (causal: positions $i-w+1,\dots,i$), or $w$ keys centred on itself when the model may also read ahead (a bidirectional model, P7.10). Every row of the table has the same number of cells, so the table is a band along the diagonal.
+
+For a causal window the cells number $w\,T-\tfrac12\,w(w-1)$, about $T\,w$ when $w$ is much smaller than $T$. Each query does $w$ keys’ worth of work whatever $T$ is, so the total grows in proportion to $T$. This is the “neighbourhood of size $r$” of P7.1 (Vaswani et al., 2017): the pair work falls from $n^2d$ to $r\,n\,d$, and P7.1’s example ($n=4{,}096$, $d=512$, $r=64$) is $64$ times less pair work, $134{,}217{,}728$ against $8{,}589{,}934{,}592$ multiply-adds.
+
+P7.1 also named the cost: a path. Two tokens farther apart than the window cannot read each other in one layer, but the output of layer 1 at position $j$ already holds what $j$ read, so layer 2 lets position $i$ draw on what $j$ drew on. With a window of $w$ keys each layer moves information by up to $w-1$ positions, so after $L$ layers
+
+$$
+\begin{aligned}
+\text{reach}&=L\,(w-1)+1\ \text{tokens}\\
+&\approx L\,w.
+\end{aligned}
+$$
+
+This is the bounded field of a convolution (P6.13): there a kernel of $k$ taps stacked $L$ times sees $1+L(k-1)$ steps, and the formula above is the same one with $k=w$. A window is a convolution whose weights depend on the content: the weights come from the softmax, not from a fixed kernel. The tokens farther away can still matter, but only through a chain of layers.
+
+**Who uses it.** Longformer (Beltagy, Peters and Cohan, 2020) uses a window of $w/2$ keys on each side, with a reach of $\ell\times w$ at the top layer; its windows are smaller in lower layers and larger higher up, and its authors continued pretraining from a released RoBERTa checkpoint. Mistral 7B (Jiang et al., 2023) uses sliding-window attention with $W=4{,}096$ in 32 layers, a theoretical attention span of about $131$K tokens ($32\times4{,}096$), and a cache that keeps only the last $W$ keys and values (P10.C2).
+
+## The signature picture
+
+<Figure caption="Attention patterns as T by T tables of allowed cells (rows are queries, columns are keys, hatched cells are blocked). Choose a pattern, a length and the sliders it uses, then pick a query: the strips show which tokens its output can depend on after 1 to 4 layers. Invented patterns, nothing trained.">
+<AttentionPatterns client:visible />
+</Figure>
+
+Try it. Start with **Window**, causal, $T=16$, $w=4$, the last query and 3 layers: the status line says 58 of 256 cells and a reach of 10 tokens, $3\times(4-1)+1$. Switch **Causal** off and the band widens on both sides. Switch to **Dilated** with the gap at 2: after four layers the last query reaches only every second token. With **Causal** off, choose **Global + window**: after two layers every query reaches all $T$ tokens. The other patterns are explained next.
+
+## Beyond a plain window
+
+**Dilated window.** Take $w$ keys but space them $s$ positions apart: $i,\,i-s,\,i-2s,\dots$. The work is the same as for a plain window of $w$ keys, but one layer spans $(w-1)s$ positions. Longformer reports a reach of $\ell\times d\times w$ for its dilated window (gap $d$) and used dilation on only some heads, so that the others stay local. Dilation is the idea of P5.4 and P6.13. Alone it leaves holes, as the widget shows: from a given token the reach, after any number of layers, only contains distances that are multiples of $s$. Mixing dilated and local heads or layers fills them.
+
+**Strided and fixed patterns** (Sparse Transformer, Child et al., 2019). The paper factorises attention into two parts so that each position still reaches every other in two steps, with about $\sqrt{T}$ keys per query and $O(T\sqrt{T})$ cells in all. In the **strided** pattern, with stride $l$ close to $\sqrt{T}$, one part reads the previous $l$ positions and the other every $l$-th position back: $\{j:\ i-l\le j\le i\}$ and $\{j:\ (i-j)\bmod l=0\}$. In the **fixed** pattern one part reads the query’s own block of $l$ positions and the other the last $c$ positions of every block, $j \bmod l\ge l-c$ (the paper reports $c$ from 8 to 32 with $l$ from 128 to 256; the widget uses $c=1$). The paper gives each part to its own head or layer; the widget draws their union, the paper’s “merged” option.
+
+**Global tokens** (Longformer, BigBird). A few chosen positions, such as a start-of-text or classification token, read all tokens and are read by all (the symmetric version). Every query is then two steps from every other: one step to a global token, a second from it. The cost stays linear, since the number of global tokens does not grow with $T$. A causal model cannot let an early token read later ones, so with **Causal** on the widget gives global tokens as keys only.
+
+**Random keys** (BigBird, Zaheer et al., 2020). Each query also reads $r$ random keys, together with a window of $w/2$ keys on each side and $g$ global tokens: “random + window + global”. The paper reports linear cost and proves that, with the global tokens, the sparse model can approximate any sequence function as full attention can. Use the seed slider to see another draw.
+
+<GoDeeper title="Why the strided pattern has few cells and a two-step reach">
+
+Take a causal strided pattern with $l=\sqrt{T}$. Query $i$ reads at most $l+1$ nearby keys and about $i/l$ strided ones, so a row has at most about $\sqrt{T}+\sqrt{T}=2\sqrt{T}$ cells, and the average over the rows is about $1.5\sqrt{T}$ (the strided half grows from 0 to $\sqrt{T}$). The table has about $1.5\,T\sqrt{T}$ cells: for $T=4{,}096$ that is $393{,}216$, and counting exactly gives $389{,}152$ (a few cells are in both parts). To go from key $j$ to query $i$ in two steps: first go along the strided positions $j,\,j+l,\dots$ to a position $a$ in the same block as $i$ (that is the strided part), then read from $a$ to $i$ with the local part. The widget’s table shows the same: with $l=4$ and $T=16$ the last query reaches all 16 tokens after 2 layers.
+
+</GoDeeper>
+
+## The numbers
+
+Take the shape of P7.12: $d=768$, $h=12$, $d_k=64$, one block, 16-bit numbers, one sequence, causal. Pair FLOPs are $4\,n_{\text{cells}}\,d$. The last row is linear attention (explained below), with its running state in place of a table. The table counts only what the pattern keeps, and assumes a kernel that skips the blocked blocks (see “A mask alone saves nothing” below).
+
+Pair FLOPs of one block (strided: $l=64$, then $181$; linear: $d_k=64$):
+
+| Pattern | $T=4{,}096$ | $T=32{,}768$ |
+|---|---|---|
+| Dense (P7.12) | $5.15\times10^{10}$ | $3.30\times10^{12}$ |
+| Full causal | $2.58\times10^{10}$ | $1.65\times10^{12}$ |
+| Window 512 | $6.04\times10^{9}$ | $5.11\times10^{10}$ |
+| Strided | $1.20\times10^{9}$ | $2.72\times10^{10}$ |
+| Linear | $8.05\times10^{8}$ | $6.44\times10^{9}$ |
+
+The table kept per layer for 12 heads (the running state for linear attention), at the two lengths: dense 403 MB and 25.8 GB; full causal 201 MB and 12.9 GB; window 47 MB and 400 MB; strided 9.3 MB and 213 MB; linear 0.1 MB at both.
+
+From 4,096 to 32,768 tokens (8 times as many) the full table grows 64 times and the window’s 8.5 times; at 32,768 the window does about 32 times fewer pair FLOPs than full causal attention. With a window the pair share of a block stays fixed: in the middle of the table the pair work per token is $4wd$ against $24d^2$ for the rest, a share of $w/(w+6d)=512/5{,}120=10\%$ at every length, where P7.12 found $T/(T+6d)$, 47% at 4,097 and 88% at 32,768, for full attention.
+
+The reach after $L$ layers of the window $w=512$ is $L\times511+1$: 9 layers are the fewest that let the last of 4,096 tokens draw on the first (8 layers reach 4,089 tokens). Mistral’s figures are $32\times4{,}096$ for $L=32$ and $W=4{,}096$, about 131K.
+
+## Linear attention: regroup the product
+
+The other road keeps every pair but never builds the table. Look at what is computed, with rows as tokens: $\mathbf{Q}$ and $\mathbf{K}$ are $(T,d_k)$, $\mathbf{V}$ is $(T,d_v)$ with $d_v=d_k$ in a head. Softmax attention is $\mathrm{softmax}(\mathbf{Q}\mathbf{K}^\top/\sqrt{d_k})\,\mathbf{V}$: the $(T,T)$ table comes first. Matrix products can be regrouped, $(\mathbf{A}\mathbf{B})\mathbf{C}=\mathbf{A}(\mathbf{B}\mathbf{C})$, and for a product of three matrices one grouping can be much cheaper. But the softmax stands between $\mathbf{Q}\mathbf{K}^\top$ and $\mathbf{V}$, and it acts entry by entry on the table, so it blocks the regrouping.
+
+**The idea** (Katharopoulos, Vyas, Pappas and Fleuret, 2020, “Transformers are RNNs”). Write the score of a query and a key as a product of two feature vectors, $\phi(\mathbf{q})\cdot\phi(\mathbf{k})$, where $\phi$ is applied to each row of $\mathbf{Q}$ and $\mathbf{K}$ and makes every entry positive. The paper’s choice is $\phi(x)=\mathrm{elu}(x)+1$, which is $x+1$ for $x>0$ and $e^x$ otherwise. Then the weight of key $j$ for query $i$ is $\phi(\mathbf{q}_i)\cdot\phi(\mathbf{k}_j)$ divided by the sum of these over $j$, and the output row is
+
+$$
+\mathbf{o}_i=\frac{\phi(\mathbf{q}_i)^\top\Big(\sum_{j}\phi(\mathbf{k}_j)\,\mathbf{v}_j^\top\Big)}{\phi(\mathbf{q}_i)^\top\sum_{j}\phi(\mathbf{k}_j)}.
+$$
+
+The two sums do not depend on $i$. Compute them once: $\mathbf{S}=\phi(\mathbf{K})^\top\mathbf{V}$, of shape $(d_k,d_v)$, and $\mathbf{z}=\sum_j\phi(\mathbf{k}_j)$, of length $d_k$. Then every query just multiplies by them. In matrix form, with the division done row by row,
+
+$$
+\big(\phi(\mathbf{Q})\,\phi(\mathbf{K})^\top\big)\,\mathbf{V}=\phi(\mathbf{Q})\,\big(\phi(\mathbf{K})^\top\mathbf{V}\big).
+$$
+
+The left side builds a $(T,T)$ table first; the right side only ever makes a $(d_k,d_v)$ matrix.
+
+**Cost.** Per head the left side costs $2T^2d_k$ for the table and $2T^2d_k$ for the product with $\mathbf{V}$. The right side costs $2Td_k^2$ for $\phi(\mathbf{K})^\top\mathbf{V}$ and $2Td_k^2$ for the product with $\phi(\mathbf{Q})$. Over $h$ heads ($h\,d_k=d$) that is $4\,T\,d_k\,d$ FLOPs against $4\,T^2d$, so the ratio is $T/d_k$:
+
+$$
+4\,T\,d_k\,d\ \le\ 4\,T^2\,d\quad\Longleftrightarrow\quad T\ge d_k.
+$$
+
+For $d_k=64$ that is above $64$ tokens (not the $6d$ of P7.12: that compared the pair part with the other layers of the block, this compares two groupings of the pair part). At $T=4{,}096$ the ratio is $64$ and at $T=32{,}768$ it is $512$, which gives the last rows of the tables above. The small extra work of $\phi$ and of the normaliser $\mathbf{z}$ is left out. The memory is a $(d_k,d_v)$ matrix and a vector per head: $64\cdot64+64=4{,}160$ numbers, for 12 heads $99{,}840$ bytes in 16-bit numbers, whatever $T$ is.
+
+**The causal version is a running sum.** If token $i$ may read only $j\le i$, the sums run up to $i$: $\mathbf{S}_i=\mathbf{S}_{i-1}+\phi(\mathbf{k}_i)\mathbf{v}_i^\top$ and $\mathbf{z}_i=\mathbf{z}_{i-1}+\phi(\mathbf{k}_i)$, and the output is $\phi(\mathbf{q}_i)^\top\mathbf{S}_i/\phi(\mathbf{q}_i)^\top\mathbf{z}_i$. That is a **recurrent state** $(\mathbf{S}_i,\mathbf{z}_i)$ of fixed size updated once per token, like the hidden state of an RNN (P6.5): this is the paper’s point. When writing text one token at a time, nothing grows with the length: no growing cache of keys and values (P7.12). The cell below checks both claims for $T=6$ tokens and $d_k=4$, with its own random numbers (nothing is trained): the two groupings give the same output, and the running sum matches the masked $(T,T)$ form.
+
+<CodeRunner client:visible title="Two groupings, same numbers" code={`
+import numpy as np
+
+def phi(x):                  # elu(x) + 1 > 0
+    return np.where(x > 0, x + 1,
+                    np.exp(np.minimum(x, 0)))
+
+rng = np.random.default_rng(0)
+T, dk = 6, 4
+Q, K, V = (rng.standard_normal((T, dk))
+           for _ in range(3))
+fQ, fK = phi(Q), phi(K)
+
+A = fQ @ fK.T                # (T, T) table
+quad = (A / A.sum(1, keepdims=True)) @ V
+S = fK.T @ V                 # (dk, dk)
+z = fK.sum(0)                # (dk,)
+lin = (fQ @ S) / (fQ @ z)[:, None]
+print("same numbers:", np.allclose(quad, lin))
+
+S = np.zeros((dk, dk))
+z = np.zeros(dk)
+out = []
+for t in range(T):           # one token at a time
+    S += np.outer(fK[t], V[t])
+    z += fK[t]
+    out.append(fQ[t] @ S / (fQ[t] @ z))
+M = np.tril(A)               # causal table
+masked = (M / M.sum(1, keepdims=True)) @ V
+print("causal matches:", np.allclose(out, masked))
+print("state:", S.size + z.size, "numbers")
+`} />
+
+**What is lost.**
+
+- **The softmax weights.** The exponential of the softmax cannot be written exactly as a product of two finite feature vectors (the paper notes that its feature map would be infinite-dimensional). So $\phi$ gives a different model, not an approximation with a known small error. The paper reports performance similar to vanilla transformers on its tasks; whether that holds for another task or size has to be tested, and this lesson makes no claim about it.
+- **Sharp focus.** Take $\mathbf{q}=(2,2,2,2)$ and eight keys: one equal to $\mathbf{q}$, seven equal to $-\mathbf{q}$. Softmax with the $\sqrt{d_k}=2$ scaling gives the matching key weight $0.9999992$. With $\phi=\mathrm{elu}+1$ the scores are $36$ for the match and $1.62$ for each other key, so its weight is $36/(36+7\cdot1.62)=0.760$. Larger vectors sharpen it (about $0.975$ for $(4,4,4,4)$), but $\phi$ grows only linearly for positive inputs while the exponential grows much faster.
+- **Memory of the past is compressed.** All of the past is squeezed into a $(d_k,d_v)$ matrix, so details of a long text are mixed together: the same trade as an RNN’s fixed-size hidden state, the bottleneck that attention was invented to repair (P6.12).
+
+**Related ideas, named only.** *Performer* (Choromanski et al., 2020) keeps the form $\phi(\mathbf{Q})(\phi(\mathbf{K})^\top\mathbf{V})$ with random features for $\phi$, so that the softmax attention matrix is estimated without bias or nearly so, in the paper’s words. *Linformer* (Wang et al., 2020) notes that the table is approximately low rank and projects the keys and values from length $T$ to a smaller length $k$, for $O(Tk)$ work; the projections have the length built in. *Reformer* (Kitaev et al., 2020) hashes similar queries and keys together, which the linear-attention paper cites as $O(N\log N)$. State-space models have the same fixed-state flavour (P10.C7).
+
+## A mask alone saves nothing
+
+A window of 512 keys is a mask with most cells blocked. Does passing it to the standard kernel make the code faster? No: a kernel given a mask as a $(T,T)$ table still reads the table and visits every cell. The saving exists only if the kernel **skips the blocked blocks**, as P7.8 and P7.12 said that some kernels can. The block below times three calls on the laptop GPU used for this lesson, with 16-bit numbers and $(1,12,T,64)$ tensors: PyTorch’s fused attention with `is_causal=True`; the same call given the window as a boolean mask; and `flex_attention`, which takes a rule for the window and skips fully blocked tiles. The two window calls agree to $5\times10^{-4}$.
+
+```python
+import torch
+import torch.nn.functional as F
+from torch.nn.attention import (
+    flex_attention as X)
+from torch.utils import benchmark as B
+
+W, dev = 512, "cuda"
+flex = torch.compile(X.flex_attention)
+sdpa = F.scaled_dot_product_attention
+
+def local(b, h, i, j):  # allowed
+    return (j <= i) & (j > i - W)
+
+def ms(fn):
+    fn()                # warm-up
+    g = {"fn": fn}
+    t = B.Timer("fn()", globals=g)
+    return t.timeit(5).mean * 1e3
+
+print("(1,12,T,64) fp16, ms per call")
+print("   T  causal   mask   flex")
+for T in (2048, 4096, 8192, 16384):
+    q, k, v = (torch.randn(
+        1, 12, T, 64, device=dev,
+        dtype=torch.float16)
+        for _ in range(3))
+    i = torch.arange(T, device=dev)
+    m = local(0, 0, i[:, None],
+              i[None])
+    bm = X.create_block_mask(
+        local, None, None, T, T,
+        device=dev)
+    a = ms(lambda: sdpa(
+        q, k, v, is_causal=True))
+    b2 = ms(lambda: sdpa(
+        q, k, v, attn_mask=m))
+    c = ms(lambda: flex(
+        q, k, v, block_mask=bm))
+    print(f"{T:>5}{a:>8.2f}"
+          f"{b2:>7.2f}{c:>7.2f}")
+
+d = sdpa(q, k, v, attn_mask=m) - flex(
+    q, k, v, block_mask=bm)
+print("max diff mask vs flex:",
+      f"{d.abs().max().item():.4f}")
+```
+
+```text
+(1,12,T,64) fp16, ms per call
+   T  causal   mask   flex
+ 2048    0.51   1.60   0.29
+ 4096    1.83   5.39   0.60
+ 8192    6.86  20.10   1.07
+16384   23.74  89.54   2.24
+max diff mask vs flex: 0.0005
+```
+
+This is one run on one machine with PyTorch 2.9.1, so read the pattern and not the digits. The time of the masked call grows about 3.4 to 4.5 times for each doubling of $T$ (it is quadratic) and is *more* than the plain causal call, because it also reads the mask. The `flex_attention` call grows about 1.8 to 2.1 times per doubling (it is about linear), because the tiles outside the window are never visited, and at $T=16{,}384$ it takes less than a tenth of the causal call. The window by mask costs as much as dense attention, and more; only the kernel that skips blocks turns the pattern into a saving. (`create_block_mask` builds a dense table first in this PyTorch version, and ran out of memory at $T=32{,}768$ on this 4 GB card, so the sweep stops at 16,384.)
+
+## Choosing a pattern
+
+Two cautions. First, these are different models: switching a model trained with full attention to a window, without training, changes its outputs, so the variant has to be trained with, as Longformer was from a RoBERTa checkpoint. Second, the best variant depends on the task, the length and the hardware, and at ordinary lengths full attention with a fast kernel (P10.C4) is often the simpler choice. P10.C6 and P10.C7 return to long inputs and fixed-state alternatives.
+
+## Three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+**A reading room.** A library lets everybody ask everybody: $T^2$ conversations. A *window* says: talk only to the five people at your table; news still crosses the room, one table per layer. A *global token* is a person who walks between tables, and *linear attention* is a notice board where everyone pins a summary and each person reads the board.
+
+**Where it breaks.** The window and strided patterns decide *in advance* who may talk to whom; the model cannot look at a far-away token it has no path to. The notice board has fixed room however many people write on it.
+
+</Tab>
+<Tab name="Math">
+
+**Cells and work.** Causal window of $w$ keys: $n_{\text{cells}}=wT-\tfrac12w(w-1)$ for $T\ge w$. Pair FLOPs of a block: $4\,n_{\text{cells}}\,d$ (2 FLOPs per multiply-add; $d=hd_k$).
+
+**Reach.** Layer $\ell$ output at $i$ depends on layer $\ell-1$ outputs at the keys $\mathcal{A}_i$. With the table as a boolean matrix $\mathbf{A}$, the tokens that query $i$ depends on after $L$ layers are the non-zero entries of row $i$ of $\mathbf{A}^L$ (boolean product). For a causal window: $\max(0,\,i-L(w-1))\le j\le i$.
+
+</Tab>
+<Tab name="Code">
+
+Tensors are $(N,h,T,d_k)$. A window as a boolean mask (`True` = allowed) is accepted by the fused call, but it still computes the whole table; a block mask with `flex_attention` can skip blocks (the block above):
+
+```python
+i = torch.arange(T)[:, None]
+j = torch.arange(T)[None, :]
+allowed = (j <= i) & (j > i - W)
+out = F.scaled_dot_product_attention(
+    q, k, v, attn_mask=allowed)
+```
+
+</Tab>
+</Depth>
+
+## Try it
+
+Three more NumPy cells in the browser. The first builds the masks for $T=16$ and counts their cells, with `X` marking the computed cells of the window.
+
+<CodeRunner client:visible title="Build the masks and count cells" code={`
+import numpy as np
+
+T = 16
+i = np.arange(T)[:, None]   # query (row)
+j = np.arange(T)[None, :]   # key (column)
+causal = j <= i
+
+full = causal
+window = causal & (j > i - 4)         # w=4
+dil = causal & ((i - j) % 2 == 0) & (i - j < 8)
+l = 4                                  # stride
+strided = causal & ((i - j <= l) | ((i - j) % l == 0))
+fixed = causal & ((j // l == i // l) | (j % l == l - 1))
+glob = window | (causal & (j < 1))     # 1 global key
+
+print("cells computed, T=16 (causal)")
+for name, m in [("full", full), ("window w=4", window),
+                ("dilated", dil), ("strided l=4", strided),
+                ("fixed l=4", fixed), ("global+window", glob)]:
+    print(f"{name:<14}{m.sum():>4} of {T*T}")
+
+print("window w=4 (X = computed):")
+for row in window:
+    print("".join("X" if v else "." for v in row))
+`} />
+
+The second composes a pattern with itself by boolean matrix products and follows the last token (index 15).
+
+<CodeRunner client:visible title="Reach after L layers" code={`
+import numpy as np
+
+T = 16
+i = np.arange(T)[:, None]
+j = np.arange(T)[None, :]
+causal = j <= i
+masks = {
+    "window w=4": causal & (j > i - 4),
+    "dilated": causal & ((i - j) % 2 == 0) & (i - j < 8),
+    "strided l=4": causal & ((i - j <= 4) | ((i - j) % 4 == 0)),
+}
+
+def reach(A, layers):
+    R = np.eye(T, dtype=int)
+    for _ in range(layers):
+        R = ((R @ A.astype(int)) > 0).astype(int)
+    return R.astype(bool)
+
+q = T - 1                       # the last token
+print("tokens the last token can use,")
+print("after 1, 2, 3, 4 layers:")
+for name, A in masks.items():
+    n = [int(reach(A, L)[q].sum()) for L in (1, 2, 3, 4)]
+    print(f"{name:<12}", n)
+
+A = masks["window w=4"]
+for L in range(1, 7):
+    if reach(A, L)[q, 0]:
+        print("window reaches token 0 after", L, "layers")
+        break
+`} />
+
+The third times the two groupings of linear attention for growing $T$ and prints the ratio of the work (exact) and of the measured times. Timings change between machines and runs, so only the trend means anything, and the smallest sizes are dominated by overhead.
+
+<CodeRunner client:visible title="Time the two groupings" code={`
+import time
+import numpy as np
+
+rng = np.random.default_rng(0)
+dk = 64
+print("T     work ratio  time ratio")
+for T in (512, 1024, 2048, 4096):
+    fQ, fK, V = (rng.random((T, dk))
+                 .astype(np.float32)
+                 for _ in range(3))
+    t = []
+    for g in (0, 1):
+        b = 1e9
+        for _ in range(5):
+            t0 = time.perf_counter()
+            if g == 0:
+                (fQ @ fK.T) @ V  # table
+            else:
+                fQ @ (fK.T @ V)  # (dk, dk)
+            b = min(b, time.perf_counter() - t0)
+        t.append(b)
+    print(f"{T:<6}{T // dk:>8}x{t[0] / t[1]:>10.0f}x")
+`} />
+
+**Challenge.** In the first cell, change the fixed pattern to keep the last *two* positions of every block ($c=2$, that is $j\bmod l\ge l-2$). How many cells does it compute? <Answer>$88$ of $256$, against $64$ with $c=1$.</Answer>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that **sparse and linear attention are just faster ways to compute the same attention**, like FlashAttention. They are not. FlashAttention (P7.12) computes the full softmax over all pairs, in a different order. A window, a stride or a feature map change the weights themselves, so the new model has to be trained with its pattern. A mask alone is not even faster unless the kernel skips blocked blocks.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A model was trained with full causal attention. Without retraining, someone changes its attention to a window of 256 keys, using the same weights. For the token at position 1,000, what happens to its output?',
+    options: ['It changes, because dropped far keys lose their weights and all the others are renormalised', 'It stays the same, because a faster kernel computes the same function in a different order', 'It stays the same, because keys that are more than 256 tokens back always get weights near 0', 'It changes only for the first 256 positions, because later positions already see a window'],
+    answer: 0,
+    explain: 'Dropping cells removes their weights from the softmax, and the others have to add up to 1, so the output of that token changes unless the dropped weights were exactly zero. Computing the same function faster is what FlashAttention does, not a window. Far keys can matter: whether their weights are small depends on the model and the token, and nothing guarantees it. Positions up to 256 are the ones whose rows do not change, since their whole prefix fits in the window.'
+  },
+  {
+    q: 'A causal model uses a window of 100 keys (the token and the 99 before it) in every layer. At least how many layers are needed so that the token at position 1,000 can draw on position 1?',
+    options: ['11 layers, because each layer moves the news up to 99 positions back', '10 layers, because 1,000 divided by the window of 100 gives 10', '1 layer, because attention can connect any two positions directly', '100 layers, because information moves one position per layer in a window'],
+    answer: 0,
+    explain: 'Each layer adds 99 positions of reach, so $L$ layers reach back $99L$ positions and 999 positions back needs $99L\\ge999$, that is $L=11$ ($10$ layers reach only $990$). Dividing by $w$ forgets that the token itself is in the window, so each layer adds $w-1$. One layer is the case of full attention, not of a window. Information moves up to $w-1$ positions per layer, not one.'
+  },
+  {
+    q: 'A head has $d_k=128$ and 8 heads ($d_{\\text{model}}=1024$). Linear attention regroups the product as $\\phi(\\mathbf{Q})(\\phi(\\mathbf{K})^\\top\\mathbf{V})$. From about what length $T$ does this grouping need fewer multiplications than building the $(T,T)$ table?',
+    options: ['Above 128 tokens, because the work ratio of the two groupings is $T/d_k$', 'Above 6,144 tokens, because the pair work passes the rest of the block at $6d_{\\text{model}}$', 'Above 16,384 tokens, because the regrouped product costs $T\\,d_k^2$ against $T^2$', 'At any length, because the regrouped product is linear in $T$'],
+    answer: 0,
+    explain: 'The table grouping costs about $4T^2d_k$ per head and the regrouped one $4Td_k^2$, so the ratio is $T/d_k$ and they are equal at $T=d_k=128$. The length $6d_{\\text{model}}$ compares the pair work with the other layers of the block, which is another question. Comparing $T d_k^2$ with $T^2$ drops the factor $d_k$ from the table grouping; the case $T>d_k^2$ is the paper’s condition for a degree-2 polynomial kernel, not for $\\phi=\\mathrm{elu}+1$. Being linear does not make it cheaper at every length: for short texts the $d_k^2$ per token is larger than $T$.'
+  },
+  {
+    q: 'A bidirectional model with a window of 5 keys per query also has one global token that reads and is read by all 100 tokens. At least how many layers until the last token can use information from the first token?',
+    options: ['2 layers, because the news goes into the global token first and then out', '1 layer, because the global token reads every token, the first one included', '20 layers, because a window of 5 over 100 tokens needs $100/5$ layers', '99 layers, because information still has to pass through every position one by one'],
+    answer: 0,
+    explain: 'In layer 1 the global token reads the first token, and in layer 2 the last token reads the global token, so two layers join them. One layer is not enough: in layer 1 the last token reads the global token before that token has read the first token. A window alone would need about $100/5$ layers, but the global token gives a shortcut. Passing through every position is the worst case of a window of 2 keys, not what a global token allows.'
+  }
+]} />
+
+## Exercises
+
+1. A causal window of $w=1{,}024$ keys on $T=8{,}192$ tokens: how many cells does it compute, and what share of the full causal table is that? <Answer>$wT-\tfrac12w(w-1)=1024\cdot8192-\tfrac12\cdot1024\cdot1023=8{,}388{,}608-523{,}776=7{,}864{,}832$ cells. The full causal table has $8192\cdot8193/2=33{,}558{,}528$, so the window has $23.4\%$ of it.</Answer>
+2. A model has $d_{\text{model}}=1{,}024$ and $h=16$ heads, so $d_k=64$. At $T=16{,}384$, how many FLOPs do the pair products of full non-causal attention take per block, how many does linear attention take, and what is the ratio? <Answer>Full: $4T^2d=4\cdot16384^2\cdot1024\approx1.10\times10^{12}$. Linear: $4Td_kd=4\cdot16384\cdot64\cdot1024\approx4.29\times10^9$. The ratio is $T/d_k=256$.</Answer>
+3. A causal dilated window has 3 keys spaced 2 apart (the token and the tokens 2 and 4 positions back). After two layers, which distances back can a token reach? <Answer>Sums of two offsets from $\{0,2,4\}$: $0,2,4,6,8$. Only even distances; the odd distances are never reached, however many layers are stacked.</Answer>
+4. How large is the keys-and-values cache of one sequence for a model with $L=12$ blocks and $d_{\text{model}}=768$ in 16-bit numbers (all heads kept, the $2LTd\,b$ of P7.12) at $T=4{,}096$, how large is a rolling cache that keeps only the last $W=512$ tokens, and how large is the running state of causal linear attention for the same model ($d_k=d_v=64$, 12 heads, one matrix and one vector per head and layer)? <Answer>Full: $2\cdot12\cdot4096\cdot768\cdot2=150{,}994{,}944$ bytes, about $151$ MB. Rolling: $2\cdot12\cdot512\cdot768\cdot2=18{,}874{,}368$ bytes, about $18.9$ MB, eight times smaller. Linear state: $12\cdot12\cdot(64\cdot64+64)\cdot2=1{,}198{,}080$ bytes, about $1.2$ MB, about $126$ times smaller than the full cache, and the same at every length.</Answer>
+
+**Next:** P7.14 changes how positions are encoded (RoPE and ALiBi). In Part 10, P10.C2 explains the key-value cache and the rolling buffer, P10.C4 FlashAttention, P10.C6 long context and P10.C7 state-space models and other fixed-state alternatives.
