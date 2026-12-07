@@ -6,7 +6,7 @@
   import { fmt, clamp } from '../kit/math';
   import { placeLabels, tickRects } from '../linear-algebra/labels';
   import AugmentPix from '../neural-networks/AugmentPix.svelte';
-  import { MODEL, DIGIT_COLORS, decode, nearestCode, lineBetween, parseDigits, mseBetween, classAnchor, classMedian, VIEW } from './autoencoderDigitsFns';
+  import { MODEL, DIGIT_COLORS, decode, nearestCode, lineBetween, parseDigits, mseBetween, classAnchor, classMedian, neighbourAgreement, LABEL_INK, VIEW } from './autoencoderDigitsFns';
 
   const BASE: string = (import.meta as any).env?.BASE_URL ?? '/';
   const DATA_URL = `${BASE.replace(/\/?$/, '/')}data/digits-8x8.txt`;
@@ -35,6 +35,7 @@
   const nearImg = $derived(images ? images[near.index] : null);
   const nearLabel = $derived(labels[near.index]);
   const empty = $derived(near.dist > MODEL.gapDistance);
+  const mixed = $derived(neighbourAgreement(probe) < 5 / 7);
   const diff = $derived(nearImg ? mseBetween(decoded, nearImg) : null);
   const strip = $derived(A && B ? lineBetween(A, B, 7).map((z) => ({ z, px: decode(z) })) : null);
   // For comparison: blend the two real digits whose codes are nearest to A and B, pixel by pixel.
@@ -91,7 +92,7 @@
           label={`The code plane with ${codes.length} digits as coloured dots. The probe is at ${zText(probe)}. ${status}`}>
           {#snippet children(s)}
             {@const lab = placeLabels(
-              medians.map((m, c) => ({ text: String(c), x: s.sx(m[0]), y: s.sy(m[1]), ang: Math.atan2(s.sy(m[1]) - s.sy(-2), s.sx(m[0]) - s.sx(5)), size: 16 })),
+              medians.map((m, c) => ({ text: String(c), x: s.sx(m[0]), y: s.sy(m[1]), ang: Math.atan2(s.sy(m[1]) - s.sy(-2), s.sx(m[0]) - s.sx(5)), size: 20 })),
               s, [...tickRects(s, VIEW.x, VIEW.y), ...[A, B].flatMap((p) => (p ? [{ l: s.sx(p[0]) - 11, r: s.sx(p[0]) + 11, t: s.sy(p[1]) - 11, b: s.sy(p[1]) + 11 }] : []))])}
             <g>
               {#each codes as c, i (i)}
@@ -101,8 +102,9 @@
             </g>
             {#each lab as l, c (c)}
               {@const m = medians[c]}
-              <line x1={s.sx(m[0])} y1={s.sy(m[1])} x2={l.x} y2={l.y - 5} class="leader" stroke={DIGIT_COLORS[c]} />
-              <text class="cls" x={l.x} y={l.y} text-anchor="middle" fill={DIGIT_COLORS[c]}>{c}</text>
+              <line x1={s.sx(m[0])} y1={s.sy(m[1])} x2={l.x} y2={l.y - 7} class="leader" stroke={DIGIT_COLORS[c]} />
+              <circle cx={l.x} cy={l.y - 7} r="10" fill={DIGIT_COLORS[c]} class="disc" />
+              <text class="cls" x={l.x} y={l.y - 1.5} text-anchor="middle" fill={LABEL_INK[c]}>{c}</text>
             {/each}
             {#if A && B}
               <line x1={s.sx(A[0])} y1={s.sy(A[1])} x2={s.sx(B[0])} y2={s.sy(B[1])} class="path" />
@@ -152,6 +154,7 @@
       </div>
       <p class="read" data-testid="ae-z"><b>z</b> = {zText(probe)}</p>
       <p class="status" data-testid="ae-status" aria-live="polite" class:empty>{status}</p>
+      {#if mixed}<p class="read small" data-testid="ae-mixed">Several digits overlap here, so the nearest digit says little.</p>{/if}
       {#if diff !== null}<p class="read small" data-testid="ae-diff">The two pictures differ by a mean squared error of {fmt(diff)} per pixel.</p>{/if}
       {#if loadState === 'error'}<p class="read small">The 118 KB digit file could not be loaded, so the real digit is not shown. The decoder still works.</p>{/if}
     </div>
@@ -197,7 +200,8 @@
   @media (min-width: 44rem) { .layout { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); align-items: start; } }
   .plane { outline: none; border-radius: 6px; max-width: 520px; margin: 0 auto; }
   .plane:focus-visible { box-shadow: 0 0 0 3px var(--accent); }
-  .cls { font-weight: 800; font-size: 16px; paint-order: stroke; stroke: var(--bg-elev); stroke-width: 4px; }
+  .cls { font-weight: 800; font-size: 14px; }
+  .disc { stroke: var(--bg-elev); stroke-width: 1.5; }
   .leader { stroke-width: 1.25; opacity: 0.7; }
   .cross { stroke: var(--text); stroke-width: 1; stroke-dasharray: 3 3; opacity: 0.6; }
   .probe { fill: none; stroke: var(--text); stroke-width: 3; paint-order: stroke; }

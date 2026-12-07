@@ -88,3 +88,15 @@ export function classMedian(c: number, m: Model = MODEL): [number, number] {
 }
 
 export const VIEW = { x: [-11, 19] as [number, number], y: [-23, 16] as [number, number] };
+
+/** Share of the most common digit among the 7 codes nearest to z (1 means all seven agree). */
+export function neighbourAgreement(z: number[], m: Model = MODEL): number {
+  const d = m.codes.map((c, i) => ({ i, d: (c[0] - z[0]) ** 2 + (c[1] - z[1]) ** 2 }));
+  d.sort((a, b) => a.d - b.d);
+  const count: Record<number, number> = {};
+  for (const { i } of d.slice(0, 7)) count[m.labels[i]] = (count[m.labels[i]] ?? 0) + 1;
+  return Math.max(...Object.values(count)) / 7;
+}
+
+/** Colour of the digit written on a label disc: black on the light colours, white on the dark ones. */
+export const LABEL_INK = ['#fff', '#000', '#fff', '#fff', '#fff', '#fff', '#000', '#fff', '#000', '#000'];

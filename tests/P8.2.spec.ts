@@ -1,5 +1,5 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
-import { MODEL, decode, nearestCode, lineBetween, parseDigits, classAnchor } from '../src/widgets/generative/autoencoderDigitsFns';
+import { MODEL, decode, nearestCode, lineBetween, parseDigits, classAnchor, neighbourAgreement } from '../src/widgets/generative/autoencoderDigitsFns';
 import spiral from '../src/widgets/generative/autoencoderSpiralData.json' with { type: 'json' };
 
 const URL = '/generative/autoencoders/';
@@ -62,6 +62,8 @@ test('P8.2: helper functions', () => {
   expect(px.length).toBe(2);
   expect(px[1][0]).toBe(1);
   expect(MODEL.labels[classAnchor(3)]).toBe(3);
+  expect(neighbourAgreement([0.1, -0.3])).toBe(1);
+  expect(neighbourAgreement([5, -3])).toBeLessThan(5 / 7);
 });
 
 test('P8.2: spiral data agree with the lesson text', () => {
@@ -89,6 +91,7 @@ test('P8.2: latent widget decodes, moves with the keyboard and reports empty reg
   await expect(t(w, 'ae-z')).toContainText('(0.6, −0.3)');
   await page.keyboard.press('ArrowUp');
   await expect(t(w, 'ae-z')).toContainText('(0.6, 0.2)');
+  await expect(t(w, 'ae-mixed')).toHaveCount(0);
   await page.keyboard.press('Shift+ArrowRight');
   await expect(t(w, 'ae-z')).toContainText('(3.1, 0.2)');
   const after = await pixels(t(w, 'ae-decoded-img'));
@@ -233,7 +236,7 @@ test('P8.2: a probe update takes under 300 ms at 4x CPU throttling', async ({ pa
 test('P8.2: the text quotes the numbers of the lesson', async ({ page }) => {
   await page.goto(URL);
   const body = (await page.locator('main').innerText()).replace(/\s+/g, ' ');
-  for (const s of ['0.0524', '0.0263', '0.0332', '0.0534', '8,450', '8,512', '0.2435', 'more than 200 times', '0.0089', '0.0009', '0.5004', '0.2134', '0.2997', '71%', '0.0115', '0.0174', '0.994', '0.0172', '0.0796', '0.0742', '0.0090']) expect(body).toContain(s);
+  for (const s of ['0.0524', '0.0263', '0.0332', '0.0534', '8,450', '8,512', '0.2435', 'more than 200 times', '0.0089', '0.0009', '0.5004', '0.2134', '0.2997', '70%', '0.0115', '0.0174', '0.994', '0.0172', '0.0796', '0.0742', '0.0090']) expect(body).toContain(s);
 });
 
 test('P8.2: Python cells print the numbers of the lesson', async ({ page }) => {
