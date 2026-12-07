@@ -61,6 +61,7 @@ test('P8.5: the Wasserstein widget (sliders, readouts, flat JS)', async ({ page 
   await theta.fill('0');
   await expect(t(w, 'ws-js')).toHaveText('0');
   await expect(t(w, 'ws-note')).toContainText('coincide');
+  await expect(t(w, 'ws-w1slope')).toHaveText('—');
   await theta.fill('2');
   await sigma.fill('1');
   await expect(t(w, 'ws-js')).toHaveText('0.337');
@@ -70,6 +71,35 @@ test('P8.5: the Wasserstein widget (sliders, readouts, flat JS)', async ({ page 
   await page.keyboard.press('ArrowRight');
   await expect(t(w, 'ws-w1')).toHaveText('2.1');
   expect(errors).toEqual([]);
+});
+
+test('P8.5: nothing is clipped at the largest shift on a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto(URL);
+  const w = page.locator('[data-testid="ws-widget"]');
+  await ready(w);
+  const theta = w.locator('input[type="range"]').first();
+  const sigma = w.locator('input[type="range"]').nth(1);
+  for (const [th, sg] of [['6', '0.5'], ['6', '1.2'], ['0.1', '0.3']]) {
+    await theta.fill(th);
+    await sigma.fill(sg);
+    await expect(t(w, 'ws-js')).toBeVisible();
+    const bad = await page.evaluate(() => {
+      const out: string[] = [];
+      for (const svg of Array.from(document.querySelectorAll('[data-testid="ws-widget"] svg'))) {
+        const r = svg.getBoundingClientRect();
+        for (const el of Array.from(svg.querySelectorAll('text, circle.mark'))) {
+          const b = el.getBoundingClientRect();
+          if (b.left < r.left - 1 || b.right > r.right + 1 || b.top < r.top - 1 || b.bottom > r.bottom + 1) out.push((el.textContent || el.getAttribute('class') || '').slice(0, 20));
+        }
+      }
+      return out;
+    });
+    expect(bad).toEqual([]);
+  }
+  await theta.fill('6');
+  await sigma.fill('1.2');
+  await expect(t(w, 'ws-note')).not.toContainText('Slide θ to the right');
 });
 
 test('P8.5: variant cards', async ({ page }) => {
