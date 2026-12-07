@@ -58,9 +58,9 @@
         <text class="t-sub t-bold" x="58" y={y + 50}>{d.tText}</text>
         <!-- token strip -->
         {#each [0, 1, 2] as k (k)}
-          <rect class="tok" x={158 + k * 17} y={y + 20} width="13" height="16" rx="2" />
+          <rect class="tok" x={168 + k * 16} y={y + 20} width="12" height="16" rx="2" />
         {/each}
-        <text class="t-sub" x="212" y={y + 33}>…</text>
+        <text class="t-sub" x="216" y={y + 33}>…</text>
         <line class="arrow" x1="240" y1={y + LANE_H / 2} x2="257" y2={y + LANE_H / 2} />
       </g>
     {/each}
@@ -79,7 +79,7 @@
       <div class="item"><dt>{item.label}</dt><dd>{item.text}</dd></div>
     {/each}
   </dl>
-  <p class="widget-hint">The numbers come from the papers named in the lesson. The video setting (32 frames, 2×16×16 tubes) is an example, not a paper’s own.</p>
+  <p class="widget-hint">The numbers come from the papers named in the lesson. The video count leaves out the optional class token.</p>
 </div>
 
 <style>

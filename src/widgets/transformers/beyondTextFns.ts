@@ -50,7 +50,7 @@ export const DOMAINS: Domain[] = [
     tText: 'T = 3,136',
     card: [
       { label: 'One token', text: 'one tubelet, a block of 2 frames of 16×16 pixels: 2·16·16·3 = 1,536 numbers.' },
-      { label: 'T', text: '16·14·14 = 3,136 for 32 frames of 224×224 (an example setting).' },
+      { label: 'T', text: '16·14·14 = 3,136 for 32 frames of 224×224 (ViViT-B/16x2), without the optional class token.' },
       { label: 'Width', text: 'model width 768 in ViViT-B.' },
       { label: 'Position', text: 'a learned position embedding added to every token.' },
       { label: 'Mask', text: 'none in the plain model: every tube sees every tube.' },
@@ -79,7 +79,7 @@ export const DOMAINS: Domain[] = [
     card: [
       { label: 'One token', text: 'a window of 16 steps of one channel, mapped by one linear layer.' },
       { label: 'T', text: '64 for 512 steps with patch length 16 and stride 8 (PatchTST), per channel.' },
-      { label: 'Width', text: 'a free choice of the designer; this lesson gives no value.' },
+      { label: 'Width', text: 'not given in the paper’s text used here.' },
       { label: 'Position', text: 'a learnable table added to every patch.' },
       { label: 'Mask', text: 'none in the encoder: every window sees every window.' },
       { label: 'Objective', text: 'forecast the next steps with a linear head; a self-supervised variant rebuilds hidden patches.' },
@@ -93,8 +93,8 @@ export const DOMAINS: Domain[] = [
     card: [
       { label: 'One token', text: 'one amino acid from a 20-letter alphabet, looked up in an embedding table (P4.21).' },
       { label: 'T', text: 'about the length n of the protein, plus a few special tokens such as the mask token: about 300 for a 300-residue protein.' },
-      { label: 'Width', text: 'ESM-1b has 33 layers and about 650 million parameters; this lesson gives no width.' },
-      { label: 'Position', text: 'one of the position methods of P7.6 and P7.14; this lesson does not say which one each ESM model uses.' },
+      { label: 'Width', text: 'ESM-1b has 33 layers and about 650 million parameters; the width is not given in the paper’s text used here.' },
+      { label: 'Position', text: 'not given in the paper’s text used here (the options are in P7.6 and P7.14).' },
       { label: 'Mask', text: 'none: every residue sees every residue, as in BERT (P7.10).' },
       { label: 'Objective', text: 'fill in hidden amino acids (masked language modelling).' },
     ],
