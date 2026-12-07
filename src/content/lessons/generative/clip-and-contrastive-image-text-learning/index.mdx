@@ -1,0 +1,465 @@
+---
+id: P8.13
+title: CLIP and contrastive image-text learning
+description: How one model learns to put pictures and sentences in the same list of numbers. Two encoders, a cosine-similarity matrix per batch, a learned temperature and a symmetric cross-entropy loss, worked by hand on a 3 by 3 example. Then zero-shot classification from prompts, what the CLIP paper reports and where it fails, and where CLIP is used. A tiny CLIP trained on 8 by 8 digits runs in the page as a zero-shot classifier you can draw on.
+minutes: 40
+difficulty: 2
+prerequisites: [P5.16, P1.B3, P1.E3]
+whyItMatters:
+  summary: "A model that puts an image and the sentence that describes it close together lets you classify, search and condition on plain text, without training a new model for each list of classes."
+  uses:
+    - text: "Open-vocabulary detectors score each box against text queries in an image-text embedding space, so a new class is added by writing a new string."
+      lesson: P5.14
+    - text: "Stable Diffusion version 1 reads the prompt through a frozen CLIP text encoder, and DALL·E 2 conditions its decoder on a CLIP image embedding."
+      lesson: P8.11
+    - text: "Scores built on CLIP embeddings, such as CLIPScore, are used to judge whether a generated picture matches its prompt."
+      lesson: P8.15
+objectives:
+  - "Compute by hand the symmetric image-text contrastive loss of a small similarity matrix, and say what each row and each column asks"
+  - "Explain what the temperature (logit scale) does to the softmax and the loss, and why a larger batch gives more negatives"
+  - "Turn class names into a zero-shot classifier with prompts, and explain templates and ensembling"
+  - "Say what the CLIP paper reports for zero-shot ImageNet, robustness and failures, and name where CLIP is used"
+summary:
+  - "**CLIP** trains an **image encoder** and a **text encoder** so that an image and its own caption get a high cosine similarity and every other pairing in the batch a low one."
+  - "For a batch of $N$ pairs, the $N\\times N$ cosine matrix is multiplied by a learned scale $1/\\tau$. Each row is a softmax over the captions, each column a softmax over the images, and the loss averages the two cross-entropies: InfoNCE in both directions, as in P5.16."
+  - "A bigger batch means more negatives per positive, and the InfoNCE bound on mutual information cannot exceed $\\log N$. The paper starts at $\\tau=0.07$, learns it, and clips the scale at $100$."
+  - "**Zero-shot classification:** encode a prompt such as “A photo of a {label}.” for each class and give the image the class with the highest cosine. The text embeddings are the weights of a classifier nobody trained on that task. Averaging many prompts helps."
+  - "Radford and others (2021) trained on $400$ million image-text pairs and report $76.2\\%$ zero-shot ImageNet accuracy, matching the original ResNet-50, with a smaller drop under distribution shift, and weak spots such as counting and handwritten digits ($88\\%$ on MNIST)."
+  - "CLIP scores a pair, it does not generate. Its encoders serve retrieval, open-vocabulary detection, the text input of Stable Diffusion version 1 and CLIP-based scores."
+reviewed: 2026-12-07
+---
+import ClipZeroShot from '../../../../widgets/generative/ClipZeroShot.svelte';
+import MlpDataRunner from '../../../../widgets/neural-networks/MlpDataRunner.svelte';
+
+A classifier trained on ten animal classes has never heard the word “dog”: it only has ten output numbers. CLIP changes this. It learns from pictures **and the text that came with them**, so a class can be a sentence you write when you use the model. The training is the contrastive loss of P5.16 with one change: the two things that belong together are an image and a caption.
+
+## The idea: two encoders, one space
+
+CLIP has two networks (Radford and others, 2021, Section 2.4): an **image encoder** (a ResNet or a Vision Transformer, P5.15) and a **text encoder** (a transformer, P7.9). Each output is multiplied by a learned matrix (a linear projection) so that both have the same length, and then **normalised** to length 1. An image and a caption are now two points on the same sphere, the **shared embedding space**, and their dot product is their cosine similarity (P1.B3): $1$ when they point the same way, $0$ when perpendicular.
+
+Training uses pairs found on the internet: an image and the text next to it. For a real pair the cosine should be high, and for an image with some other picture’s caption it should be low.
+
+## A batch, a matrix and a loss: worked by hand
+
+Take a batch of $N=3$ pairs. Encode all six items and compute every image-caption cosine. The result is a $3\times3$ **similarity matrix**: row $i$ is image $i$, column $j$ is caption $j$. Suppose it is (made-up numbers, easy to compute with)
+
+$$
+\mathbf{C}=\begin{pmatrix}0.8&0.3&0.1\\0.4&0.5&0.2\\0.0&0.6&0.7\end{pmatrix}.
+$$
+
+The real pairs are the **diagonal**. The other $N^2-N=6$ cells are wrong pairings, the **negatives**. We want the diagonal to beat the rest of its row and of its column.
+
+Cosines only range from $-1$ to $1$, too narrow for a sharp softmax, so divide by a **temperature** $\tau$ as in P5.16. Take $\tau=0.2$, a scale $1/\tau=5$. The scores are
+
+$$
+5\mathbf{C}=\begin{pmatrix}4&1.5&0.5\\2&2.5&1\\0&3&3.5\end{pmatrix}.
+$$
+
+**Rows: which caption belongs to this image?** Softmax (P3.A8) of each row gives $(0.899,\,0.074,\,0.027)$, $(0.331,\,0.547,\,0.122)$ and $(0.018,\,0.371,\,0.611)$. The cross-entropy (P1.E3) of the right caption is $-\ln0.899=0.106$, then $-\ln0.547=0.604$ and $-\ln0.611=0.493$. The mean is $0.401$.
+
+**Columns: which image belongs to this caption?** Softmax of each column gives $(0.867,\,0.117,\,0.016)$, $(0.122,\,0.331,\,0.547)$ and $(0.044,\,0.073,\,0.883)$. The losses are $0.143$, $1.104$ and $0.124$, mean $0.457$. **Caption $2$ gives its own image only $0.331$, because image $3$ scores $0.6$ against it.**
+
+The **symmetric loss** is the average of the two directions: $\mathcal{L}=\tfrac12(0.401+0.457)=0.429$.
+
+Two things to notice. First, the two directions are different questions: image $2$ would pick its own caption (the diagonal is the largest in row $2$), but caption $2$ would pick image $3$. Having both terms asks for both to work. Second, if all nine cosines were equal, every softmax would be uniform and the loss would be $\ln3=1.099$. A batch of $N$ pairs starts near $\ln N$ and the loss falls as the diagonal wins.
+
+<MlpDataRunner client:visible title="The 3 by 3 loss, then three scales" expected={`row softmax:
+[[0.899 0.074 0.027]
+ [0.331 0.547 0.122]
+ [0.018 0.371 0.611]]
+image losses: [0.106 0.604 0.493]
+text losses:  [0.143 1.104 0.124]
+loss: 0.429
+
+s=1  rows 0.864 cols 0.864 L 0.864
+s=5  rows 0.401 cols 0.457 L 0.429
+s=20 rows 0.085 cols 0.710 L 0.398
+ln 3 = 1.099
+ln 8 = 2.079
+ln 32768 = 10.397`} code={`import numpy as np
+
+def softmax(z, axis):
+    e = np.exp(z - z.max(axis=axis, keepdims=True))
+    return e / e.sum(axis=axis, keepdims=True)
+
+def clip_loss(cos, scale):
+    """Symmetric loss of an n x n matrix of cosines (row i = image i, column j = text j)."""
+    logits = cos * scale
+    p_rows = softmax(logits, axis=1)    # image i: which text?
+    p_cols = softmax(logits, axis=0)    # text j: which image?
+    loss_img = -np.log(np.diag(p_rows))
+    loss_txt = -np.log(np.diag(p_cols))
+    return loss_img, loss_txt, (loss_img.mean() + loss_txt.mean()) / 2
+
+S = np.array([[0.8, 0.3, 0.1],
+              [0.4, 0.5, 0.2],
+              [0.0, 0.6, 0.7]])
+li, lt, loss = clip_loss(S, 5)
+print("row softmax:")
+print(np.round(softmax(S * 5, 1), 3))
+print("image losses:", np.round(li, 3))
+print("text losses: ", np.round(lt, 3))
+print("loss:", round(loss, 3))
+
+print()
+for scale in [1, 5, 20]:
+    li, lt, loss = clip_loss(S, scale)
+    print(f"s={scale:<2d} rows {li.mean():.3f}"
+          f" cols {lt.mean():.3f} L {loss:.3f}")
+for n in [3, 8, 32768]:
+    print(f"ln {n} = {np.log(n):.3f}")`} />
+
+### The loss in symbols
+
+For a batch of $N$ pairs, let $\mathbf{u}_i$ be the normalised image embedding and $\mathbf{v}_j$ the normalised text embedding, so the cosine is $\mathbf{u}_i\cdot\mathbf{v}_j$. The image-to-text loss is the cross-entropy of a softmax over the $N$ captions:
+
+$$
+\ell^{\text{img}}_i=-\log\frac{e^{\,\mathbf{u}_i\cdot\mathbf{v}_i/\tau}}{\sum_{j=1}^{N}e^{\,\mathbf{u}_i\cdot\mathbf{v}_j/\tau}}.
+$$
+
+The text-to-image loss is the same with a softmax over the $N$ images:
+
+$$
+\ell^{\text{txt}}_j=-\log\frac{e^{\,\mathbf{u}_j\cdot\mathbf{v}_j/\tau}}{\sum_{i=1}^{N}e^{\,\mathbf{u}_i\cdot\mathbf{v}_j/\tau}}.
+$$
+
+The batch loss is $\mathcal{L}=\frac12\big(\frac1N\sum_i\ell^{\text{img}}_i+\frac1N\sum_j\ell^{\text{txt}}_j\big)$. This is the **InfoNCE** loss of P5.16 applied in both directions. The difference from SimCLR is only the positive pair: an image and its caption instead of two views of one image, which needs two encoders instead of one. Radford and others trace the batch construction to the N-pair loss (Sohn, 2016) and InfoNCE (van den Oord and others, 2018).
+
+### What the temperature does
+
+The scale $1/\tau$ sets how sharp the softmax is. The cell above printed the same $\mathbf{C}$ at three scales:
+
+- **Scale 1:** the scores differ by at most $1$, so every softmax stays spread out. The loss $0.864$ is not far below the guessing value $\ln3=1.099$, although the diagonal is the largest entry in every row.
+- **Scale 5:** loss $0.429$, the worked example.
+- **Scale 20:** the rows get very sure ($0.085$), but column $2$ is now sure of the **wrong** image and its loss grows to $2.13$, so the column mean is $0.710$. A sharp softmax rewards a clear right answer and punishes a clear wrong one.
+
+CLIP does not choose this number by hand. $t=\ln(1/\tau)$ is a parameter trained with the weights, so the scale is $e^{t}$ (Figure 3, below). The paper starts it at the equivalent of $\tau=0.07$, a scale of $14.3$, and **clips the scale at $100$**, which they found necessary to prevent training instability (Section 2.5). The tiny model below ends at a scale of $19.3$ ($\tau\approx0.052$).
+
+### Batch size, negatives and the $\log N$ bound
+
+In a batch of $N$ pairs every image has $N-1$ wrong captions to be told apart from, and every caption $N-1$ wrong images. A bigger batch means more negatives and a harder task. CLIP used a very large batch of **$32{,}768$** (Section 2.5); the paper says the similarity calculation was sharded across GPUs, each computing only the part it needs for its local batch.
+
+P1.E5 previewed one more fact: the paper that introduced InfoNCE shows that, under its assumptions, $\log N$ minus the loss is a lower bound on the mutual information between the two things in a pair. The loss cannot go below $0$, so the bound cannot exceed $\log N$: a batch of $8$ cannot certify more than $\ln8=2.08$ nats, and $N=32{,}768$ allows $\ln32768=10.40$. This explains why negatives matter; it does not measure what CLIP knows. The derivation and its conditions are in P1.E5, and the CLIP paper does not use the bound.
+
+<GoDeeper title="Why the tiny model below uses one digit of each class per batch">
+
+Captions such as “a seven” are the same for every seven. If two sevens were in one batch, the second picture would count as a “wrong” pairing for the first caption although the caption describes it perfectly, and the loss would push apart things that mean the same. The tiny model avoids this by drawing one digit of each of the ten classes per batch. Real web captions are rarely identical, so a batch of $32{,}768$ has few such pairs, though duplicates and near-duplicates (“a photo of a dog”) do occur. The loss assumes that exactly one caption in the batch is right.
+
+</GoDeeper>
+
+## The recipe in the paper
+
+Figure 3 of Radford and others is NumPy-like pseudocode for the core of CLIP. Here it is, with comments shortened and long lines wrapped:
+
+```text
+# image_encoder - ResNet or ViT
+# text_encoder  - CBOW or
+#                 Text Transformer
+# I[n, h, w, c] - minibatch of images
+# T[n, l]       - minibatch of texts
+# W_i[d_i, d_e] - projection of image
+# W_t[d_t, d_e] - projection of text
+# t             - learned temperature
+
+I_f = image_encoder(I)  # [n, d_i]
+T_f = text_encoder(T)   # [n, d_t]
+
+I_e = l2_normalize(
+    np.dot(I_f, W_i), axis=1)
+T_e = l2_normalize(
+    np.dot(T_f, W_t), axis=1)
+
+logits = np.dot(
+    I_e, T_e.T) * np.exp(t)
+
+labels = np.arange(n)
+loss_i = cross_entropy_loss(
+    logits, labels, axis=0)
+loss_t = cross_entropy_loss(
+    logits, labels, axis=1)
+loss = (loss_i + loss_t) / 2
+```
+
+Read it against the worked example. `logits` is $\mathbf{C}$ times the scale $e^{t}$. `labels = np.arange(n)` says the right answer for item $k$ is $k$, the diagonal. The two `cross_entropy_loss` calls normalise along the two axes (down the columns for `axis=0`, along the rows for `axis=1`), and the loss is their average. The function name is a placeholder in the paper. A PyTorch version is in the Code tab.
+
+**What the paper trained** (Section 2):
+
+- **Data (2.2).** $400$ million (image, text) pairs from publicly available sources on the internet, found by searching for text that contains one of $500{,}000$ queries and keeping up to $20{,}000$ pairs per query. They call it **WIT** (WebImageText). Its total word count is similar to WebText, the data set of GPT-2.
+- **Encoders (2.4).** Five ResNets and three Vision Transformers for images. The text encoder is a transformer with $63$ million parameters, $12$ layers and width $512$, reading byte-pair tokens (vocabulary $49{,}152$, at most $76$ tokens). The vector at the end-of-text token, projected linearly, is the text embedding.
+- **Training (2.5).** Only a random square crop as augmentation. $32$ epochs, batch $32{,}768$. The largest ResNet took $18$ days on $592$ V100 GPUs and the largest Vision Transformer $12$ days on $256$ V100 GPUs. The model the paper calls “CLIP” is ViT-L/14 with one more epoch at $336$ pixels.
+
+### Why contrastive, and not predict the caption?
+
+The authors’ first attempt, like the VirTex method, trained an image network and a text transformer together to **predict the words of the caption**. Section 2.3 reports that it scaled badly: a $63$-million-parameter transformer language model, which already used twice the compute of its ResNet-50 image encoder, learned to recognise ImageNet classes **three times slower** than a baseline that predicts a bag-of-words encoding of the same text. Swapping to the contrastive objective gave a **further $4\times$** gain in the rate of zero-shot transfer to ImageNet (their Figure 2). Their reasoning: predicting the exact words is hard, since the text next to an image varies so much, while choosing which whole text goes with which image is easier. This is evidence from one setup, not a law.
+
+## Zero-shot classification
+
+After training, CLIP can classify with **no further training**. To sort pictures into dog, cat and car:
+
+1. Write one **prompt** per class: “A photo of a dog.”, “A photo of a cat.”, “A photo of a car.” Encode them: three normalised vectors.
+2. Encode the image and compute its cosine with each class vector.
+3. Choose the highest cosine. A softmax at the learned scale turns the cosines into percentages.
+
+The class vectors form a **linear classifier** (P3.A8) whose weights the text encoder wrote. Figure 1 of the paper says the learned text encoder “synthesizes a zero-shot linear classifier by embedding the names or descriptions of the target dataset’s classes”. The vectors are computed once. “Zero-shot” means that no example image of the task was used to fit this classifier. It does not mean the model never saw such pictures during pre-training.
+
+### Prompts matter
+
+A bare class name is a poor query: in the training data the text is rarely a single word, and a word like “boxer” could mean a dog or an athlete without context (Section 3.1.4). They found the template **“A photo of a \{label\}.”** a good default, worth $1.3\%$ on ImageNet over the bare label. Other templates help on some data sets, such as “A photo of a \{label\}, a type of pet.” for pets.
+
+**Ensembling.** Embed each class name in many templates (“A photo of a big \{label\}”, “A photo of a small \{label\}”), **average the text embeddings** of the templates for each class and normalise. The paper does this “over the embedding space instead of probability space”, so one set of class vectors is cached and the cost per image equals that of one prompt. On ImageNet they ensemble $80$ templates, for a further $3.5\%$ over the single default prompt: together, prompt engineering and ensembling add almost $5\%$.
+
+### What it achieved
+
+- **ImageNet, zero-shot.** The best CLIP model reaches **$76.2\%$** top-1 and matches the original ResNet-50 **without using any of its $1.28$ million labelled training images** (Section 3.1.3, Table 1). The earlier zero-shot method they compare with had $11.5\%$. On $27$ data sets it beats a linear classifier fitted on ResNet-50 features on $16$ (their Figure 5).
+- **Distribution shift (Section 3.3).** ImageNet models lose accuracy on other test sets with the same kinds of objects in other conditions. Zero-shot CLIP shrinks this gap by up to $75\%$. At the same $76.2\%$ on ImageNet, a ResNet-101 and zero-shot CLIP score $2.7\%$ and $77.1\%$ on ImageNet-A, and $37.7\%$ and $88.9\%$ on ImageNet-R (their Figure 13).
+
+### Where it fails
+
+Section 6 collects the limits, all reported by the authors:
+
+- **Fine-grained classes** such as car models, flower species and aircraft variants.
+- **Abstract and novel tasks**: counting objects, or the distance to the nearest car, where CLIP can be near random.
+- **Handwritten digits.** CLIP reaches **$88\%$** on MNIST, and a logistic regression on raw pixels does better. The authors found almost no MNIST-like images in the pre-training data, and conclude that CLIP does not remove the brittleness of deep networks.
+- **A closed menu.** CLIP can only choose among the concepts you list. It cannot write a new caption.
+
+The paper also studies social biases (Section 7). P8.16 returns to bias and other harms of generative media.
+
+## Try it: a tiny CLIP you can draw on
+
+Real CLIP weights are far too large for a web page, so this widget uses a **CLIP trained for this lesson**, on the $8\times8$ digits (UCI, Alpaydin and Kaynak, CC BY 4.0) with the split of P8.3: $1{,}437$ training digits and $360$ held out. It is the same recipe at toy scale.
+
+- **Image encoder:** $64$ pixels, $32$ hidden units with ReLU, then $16$ numbers, normalised ($2{,}608$ numbers).
+- **Text encoder:** $29$ words (a, an, the, of, digit, number, photo, image, handwritten, “zero” to “nine”, “0” to “9”), each with a learned vector of $16$ numbers. The vectors of a prompt are averaged, then a linear map and normalisation follow ($736$ numbers). It ignores word order, which a real text transformer does not.
+- **Training:** six caption templates, such as “a handwritten seven” and “the digit 3”; $3{,}000$ steps of the symmetric loss with batches of $10$ (one digit per class) and the temperature learned from $\tau=0.07$, ending at a scale of $19.3$.
+
+On the $360$ held-out digits, which the encoders never saw, the classifier built from the six templates is right for **$353$ of $360$ ($98.1\%$)**. Every class word occurred in the training captions, so this model can only name the ten digits it was taught.
+
+<Figure caption="A tiny CLIP trained for this lesson on the 8 by 8 digits (3,344 numbers). Zero-shot view: a held-out or drawn digit, ten editable class prompts, cosines and softmax. Training-batch view: eight image-caption pairs, their 8 by 8 similarity matrix and the loss. Computed in your browser.">
+<ClipZeroShot client:visible />
+</Figure>
+
+Things to try:
+
+1. **Templates and unknown words.** The six template buttons score $353$, $353$, $351$, $353$, $352$ and $347$ of $360$ on the held-out digits, and the ensemble $353$: here it only ties the best template (the paper’s gain of almost $5\%$ was on ImageNet). Type “a big seven”: “big” is not in the vocabulary, so it is flagged and ignored.
+2. **Swap the prompts.** Make the prompt of class $3$ say “eight” and that of class $8$ say “three”. The digit $3$ pictures are now picked as class $8$, whose prompt says “three”. The model knows no class numbers, only words.
+3. **Draw a digit.** Choose “Draw one” and paint with a finger or mouse, or use the arrow keys and space bar. Drawn digits differ from the data the model saw, so expect some wrong answers: the MNIST lesson of Section 6 at small scale. Move the scale slider: the cosines stay, the percentages change, the ranking never does.
+4. **Training batch.** Open that view. The outlined diagonal holds the real pairs; switch between cosine, row softmax (image picks a caption) and column softmax (caption picks an image). Averaged over $200$ random batches (a check outside the page), the loss is about $0.05$ at the learned scale, $1.4$ at a scale of $1$ and $0.22$ at $100$: too sharp a scale makes the few wrong picks costly, as in the worked example.
+
+<GoDeeper title="Train a smaller CLIP yourself in NumPy">
+
+The cell trains an even smaller model from scratch: one linear image encoder to $8$ numbers and a table with one vector for each of the one-word captions “zero” to “nine”. It uses the loss of the worked example with its gradient written out by hand, keeps a learned scale clipped at $100$ as in the paper, and reaches $96.4\%$ on the held-out digits. Run the first cell of this page first, because the code uses its `softmax`. The time depends on your device.
+
+<MlpDataRunner client:visible title="Train a smaller CLIP in NumPy" expected={`seconds: 0.2
+logit scale: 22.2
+held-out zero-shot accuracy: 0.964`} code={`import numpy as np, time
+rows = open("digits-8x8.txt").read().split()
+y = np.array([int(r[0]) for r in rows])
+X = np.array([[int(c, 17) for c in r[1:]] for r in rows]) / 16
+idx = np.random.default_rng(0).permutation(len(X))
+tr, te = idx[:1437], idx[1437:]            # the split of P8.3 and P8.7
+
+def unit(z):
+    return z / np.linalg.norm(z, axis=1, keepdims=True)
+
+rng = np.random.default_rng(1)
+Wi = rng.normal(0, 0.1, (64, 8))            # image encoder: one linear map
+E = rng.normal(0, 0.5, (10, 8))             # text encoder: one vector per caption word "zero".."nine"
+t = np.log(1 / 0.07)                        # log of the logit scale, as in the paper
+
+def step(xb, lab, Wi, E, t, lr=0.05):
+    zi, zt = xb @ Wi, E[lab]                # lab: the caption of each image
+    Ie, Te = unit(zi), unit(zt)
+    s = np.exp(t)
+    L = s * Ie @ Te.T
+    n = len(lab)
+    Pr, Pc = softmax(L, 1), softmax(L, 0)
+    eye = np.eye(n)
+    dL = ((Pr - eye) + (Pc - eye)) / (2 * n)   # gradient of the symmetric loss w.r.t. the logits
+    dIe, dTe = s * dL @ Te, s * dL.T @ Ie
+    dt = (dL * L).sum()                        # d loss / d t, because L = exp(t) * cosine
+    gi = (dIe - Ie * (Ie * dIe).sum(1, keepdims=True)) / np.linalg.norm(zi, axis=1, keepdims=True)
+    gt = (dTe - Te * (Te * dTe).sum(1, keepdims=True)) / np.linalg.norm(zt, axis=1, keepdims=True)
+    gE = np.zeros_like(E); np.add.at(gE, lab, gt)
+    return Wi - lr * xb.T @ gi, E - lr * gE, min(t - lr * dt, np.log(100))
+
+t0 = time.time()
+by_class = [tr[y[tr] == c] for c in range(10)]
+for it in range(1500):
+    pick = np.array([rng.choice(by_class[c]) for c in range(10)])   # one digit of each class
+    Wi, E, t = step(X[pick], y[pick], Wi, E, t)
+
+pred = (unit(X[te] @ Wi) @ unit(E).T).argmax(1)
+print("seconds:", round(time.time() - t0, 1))
+print("logit scale:", round(float(np.exp(t)), 1))
+print("held-out zero-shot accuracy:", round(float((pred == y[te]).mean()), 3))`} />
+
+</GoDeeper>
+
+## What CLIP is used for
+
+- **Zero-shot classification and retrieval.** Classification is above. For retrieval, encode a library of pictures once and a text query finds the pictures with the highest cosine, or the reverse: a picture finds the best captions. Normalised vectors make this a matrix product. P10.E4 returns to semantic search.
+- **Open-vocabulary detection.** The detectors of P5.14 compare each box’s embedding with text embeddings from an image-text model of this kind, so a new class is a new string.
+- **Stable Diffusion version 1.** Its model card says it uses a fixed, pretrained text encoder, CLIP ViT-L/14, so the text vectors that the denoiser reads by cross-attention (P8.10) come from CLIP’s text side. P8.11 builds the pipeline.
+- **DALL·E 2.** As in P8.10, its decoder is conditioned on a CLIP image embedding, and a prior produces an image embedding from the caption (Ramesh and others, 2022). Both depend on the shared space.
+- **Scoring generated images.** CLIP-based scores use the cosine between an image and a prompt embedding to judge whether a picture matches its text (P8.15).
+- **Open reproductions and successors.** OpenCLIP and the LAION data sets let others train CLIP-style models in public (LAION-5B, Schuhmann and others, 2022: $5.85$ billion CLIP-filtered pairs; scaling study: Cherti and others, 2022). **SigLIP** (Zhai and others, 2023) replaces the softmax over the batch with a sigmoid loss on each pair, which they report allows larger batches and works better at small ones. Check each model’s licence before use.
+
+## Depth
+
+<Depth>
+<Tab name="Intuition">
+
+**A seating plan.** Put $N$ guests and their $N$ name cards in a room, shuffled. For each guest, find the card with their name (the row question). For each card, find its guest (the column question). A match that is clear in one direction but not the other is still an error, so the loss asks both.
+
+Where it breaks: a picture may have a dozen good captions, and “a dog” fits many pictures, yet the loss treats every other pair in the batch as wrong.
+
+</Tab>
+<Tab name="Math">
+
+Normalised embeddings $\mathbf{u}_i=f(\mathbf{x}_i)/\lVert f(\mathbf{x}_i)\rVert$ and $\mathbf{v}_j=g(\mathbf{y}_j)/\lVert g(\mathbf{y}_j)\rVert$ (after the linear projections). Logits $z_{ij}=\mathbf{u}_i\cdot\mathbf{v}_j/\tau$ with $\tau=e^{-t}$.
+
+$$
+\begin{aligned}
+\ell^{\text{img}}_i&=-z_{ii}+\log\textstyle\sum_{j}e^{z_{ij}},\\
+\ell^{\text{txt}}_j&=-z_{jj}+\log\textstyle\sum_{i}e^{z_{ij}},\\
+\mathcal{L}&=\tfrac1{2N}\textstyle\sum_{i}\ell^{\text{img}}_i+\tfrac1{2N}\sum_{j}\ell^{\text{txt}}_j.
+\end{aligned}
+$$
+
+Gradient on a logit: $\dfrac{\partial\mathcal{L}}{\partial z_{ij}}=\dfrac{(p^{\text{row}}_{ij}-\delta_{ij})+(p^{\text{col}}_{ij}-\delta_{ij})}{2N}$, with $p^{\text{row}}$ the row softmax, $p^{\text{col}}$ the column softmax and $\delta_{ij}=1$ on the diagonal. It is zero only when both softmaxes put all their probability on the diagonal. With all logits equal the loss is $\ln N$.
+
+Zero-shot rule: $\hat c=\arg\max_k\ \mathbf{u}\cdot\mathbf{w}_k$, with $\mathbf{w}_k=g(\text{prompt}_k)/\lVert g(\text{prompt}_k)\rVert$. Ensemble: $\mathbf{w}_k=\mathrm{normalise}\big(\frac1M\sum_m\mathbf{w}_{k,m}\big)$ over $M$ templates.
+
+Image batches are $(N,C,H,W)$ in PyTorch (the paper’s pseudocode lists $h,w,c$); text batches are $(N,L)$ token ids.
+
+</Tab>
+<Tab name="Code">
+
+The loss of the worked example in PyTorch (2.9.1 on the machine used for this lesson), with the learned scale of the paper. `F.cross_entropy` applies softmax and the log itself.
+
+```python
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+S = torch.tensor([
+    [0.8, 0.3, 0.1],
+    [0.4, 0.5, 0.2],
+    [0.0, 0.6, 0.7]])
+logit_scale = nn.Parameter(
+    torch.tensor(
+        math.log(1 / 0.07)))
+sc = logit_scale.exp()
+sc = sc.clamp(max=100)
+r = lambda v: round(v.item(), 3)
+print("start scale:",
+      round(sc.item(), 2))
+
+ce = F.cross_entropy
+y = torch.arange(3)    # diagonal
+logits = S * 5         # scale 5
+loss_i = ce(logits, y)    # rows
+loss_t = ce(logits.T, y)  # cols
+loss = (loss_i + loss_t) / 2
+print("rows:", r(loss_i))
+print("cols:", r(loss_t))
+print("loss:", r(loss))
+
+# the gradient reaches the scale
+sc = logit_scale.exp()
+sc = sc.clamp(max=100)
+logits = S * sc
+loss = (ce(logits, y)
+        + ce(logits.T, y)) / 2
+loss.backward()
+print("d loss / d t:",
+      r(logit_scale.grad))
+```
+
+```text
+start scale: 14.29
+rows: 0.401
+cols: 0.457
+loss: 0.429
+d loss / d t: 0.08
+```
+
+The first three results match the NumPy cell. The last says that at the starting scale $14.29$ a slightly larger $t$ (a sharper softmax) would raise this loss a little, so training would lower the scale for this batch. In the tiny model the scale rose from $14.3$ to $19.3$ during training.
+
+</Tab>
+</Depth>
+
+## Where to look
+
+- Radford and others, *Learning Transferable Visual Models From Natural Language Supervision*, ICML 2021: [arXiv 2103.00020](https://arxiv.org/abs/2103.00020). Sections 2.3, 3.1.4 and 6 and Figure 3 are used here.
+- InfoNCE: van den Oord and others, 2018, [arXiv 1807.03748](https://arxiv.org/abs/1807.03748). SigLIP: Zhai and others, 2023, [arXiv 2303.15343](https://arxiv.org/abs/2303.15343).
+
+## Common mistakes
+
+<Misconception>
+It is easy to think that **CLIP makes pictures or writes captions**. It does neither: it scores how well an image and a text fit. The generators of Part 8 use its encoders as a part, but another model does the generating.
+</Misconception>
+
+<Misconception>
+It is tempting to read “zero-shot” as “the model has never met these classes”. It means that **no example of the task was used to train the classifier**. The class names were still part of the web text CLIP learned from, and where such data was missing, as with handwritten digits, the paper’s accuracy was only $88\%$. The tiny model above is the same: every digit word occurred in its training captions.
+</Misconception>
+
+<Misconception>
+The percentages next to the classes look like **the chance that the answer is right**. They are a softmax of cosines at a scale chosen by training, so they depend on that scale. In the widget one held-out picture gives its best class about $100\%$ at the learned scale and about $21\%$ at a scale of $1$, with the same ranking. Treat them as a ranking aid, not as calibrated probabilities.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A batch holds $5$ image-caption pairs. How does the CLIP loss treat the $5\\times5$ similarity matrix?',
+    options: [
+      'The $5$ diagonal cells are the positives and the other $20$ are negatives, because each image has one true caption',
+      'The $5$ diagonal cells are the positives and the other cells are ignored, because only matching pairs carry information about similarity',
+      'The $10$ cells just above and below the diagonal are the positives, because an image resembles the captions next to its own',
+      'All $25$ cells are positives with different weights, because every caption describes each picture a little'
+    ],
+    answer: 0,
+    explain: 'Each row and each column has exactly one right answer on the diagonal, and the loss is a cross-entropy against the whole row and the whole column, so all $N^2-N=20$ other cells act as negatives. Ignoring the off-diagonal cells would remove the push-apart part, and every embedding could be made the same. Neighbouring cells have no special meaning, since the batch order is random. Treating all cells as positives would remove the contrast between right and wrong pairs.'
+  },
+  {
+    q: 'At test time a zero-shot classifier gets images of birds and a list of $50$ species names. What does the text encoder contribute?',
+    options: [
+      'One vector per species prompt, used as the weights of a linear classifier, because the image is scored against each by cosine',
+      'A new bird classifier trained on the prompts, because the prompts are the only labels available when the images arrive at test time',
+      'A caption for each image, compared with the species names, because the text encoder is a language model that writes text',
+      'A change to the image encoder’s weights so that it fits birds, because the prompt names the task'
+    ],
+    answer: 0,
+    explain: 'The prompts are embedded once, and the image is given the species with the highest cosine, so the text embeddings act as classifier weights without any training on birds. The text encoder only turns a string into a vector. It does not write captions and does not change the image encoder, and no gradient step happens at test time.'
+  },
+  {
+    q: 'A prompt ensemble for each class uses $80$ templates. How does CLIP combine them?',
+    options: [
+      'It averages the template embeddings and normalises the result, because one cached vector per class is enough',
+      'It averages the softmax probabilities of $80$ classifiers, because probabilities from different prompts can be added up',
+      'It keeps the template with the largest cosine to the image, because the best-fitting prompt is the most reliable one',
+      'It concatenates the $80$ embeddings into one vector, because each template adds its own information'
+    ],
+    answer: 0,
+    explain: 'The paper builds the ensemble in embedding space, which gives one vector per class that can be computed once, so the cost per image equals that of a single prompt. Averaging probabilities would need all $80$ classifiers on every image. Taking the best-matching template per image would pick whatever prompt happens to fit that picture, which favours chance. Concatenating makes vectors that no longer live in the shared space.'
+  },
+  {
+    q: 'Why does the batch size matter for the InfoNCE-style loss that trains CLIP?',
+    options: [
+      'Each pair meets $N-1$ negatives, so a larger batch makes matching harder and the bound on mutual information can go higher',
+      'Each pair meets $N-1$ negatives, so a larger batch makes every step cheaper because fewer updates are needed for each image',
+      'Each pair meets only its own caption, so a larger batch changes how many pairs are averaged, not what is learned',
+      'Each pair meets $N-1$ positives, so a larger batch gives the encoders more correct matches to copy in each step'
+    ],
+    answer: 0,
+    explain: 'The loss is a choice among $N$ candidates, so the ceiling of the bound on mutual information is $\\ln N$ and a larger batch is a harder test with more negatives. A bigger batch costs more compute per step, not less. Every other pair in the batch is a wrong match, so there are $N-1$ negatives and one positive per row, not the other way round, and the extra candidates do change what is learned.'
+  }
+]} />
+
+## Exercises
+
+1. Two images and two captions have the cosine matrix $\begin{pmatrix}0.6&0.2\\0.1&0.5\end{pmatrix}$. With a logit scale of $10$, compute the image-to-text loss, the text-to-image loss and the symmetric loss. <Answer>The logits are $\begin{pmatrix}6&2\\1&5\end{pmatrix}$. Row $1$: $p=e^6/(e^6+e^2)=0.982$, loss $0.018$. Row $2$: $p=e^5/(e^1+e^5)=0.982$, loss $0.018$. Columns: column $1$ has $e^6/(e^6+e^1)=0.993$, loss $0.007$, column $2$ has $e^5/(e^2+e^5)=0.953$, loss $0.049$. Rows mean $0.018$, columns mean $0.028$, symmetric loss $0.023$.</Answer>
+2. A zero-shot classifier has the prompts “a photo of a dog” and “a photo of a cat”. An image has cosine $0.31$ with the dog prompt and $0.27$ with the cat prompt, and the learned scale is $100$. What does the softmax give, and what does it give at scale $1$? Does the predicted class change? <Answer>At scale $100$ the logits are $31$ and $27$, a gap of $4$, so the dog probability is $1/(1+e^{-4})=0.982$. At scale $1$ the gap is $0.04$ and the probability is $1/(1+e^{-0.04})=0.510$. The predicted class is dog in both cases, because the scale does not change the ranking.</Answer>
+3. In the widget, type “the digit 7” for class $7$ and “seven” for class $1$, and look at the picks on a few held-out sevens. Describe what happens and why. <Answer>Both prompts now name the same digit, so two classes compete for each seven. With the template “a handwritten \{w\}” for the other classes, $14$ of the $27$ held-out sevens are picked as class $7$ and $13$ as class $1$, and none of the $37$ held-out ones is picked as class $1$ (its prompt now says seven). The model has no notion of “class $1$”, only the text, so every class needs a prompt that describes only that class.</Answer>
