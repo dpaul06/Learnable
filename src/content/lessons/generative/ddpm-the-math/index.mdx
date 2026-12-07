@@ -1,0 +1,753 @@
+---
+id: P8.8
+title: "DDPM: the math"
+description: "Derive the denoising diffusion probabilistic model of Ho, Jain and Abbeel (2020). The forward process in closed form, the reverse step and the forward posterior, the training loss as an evidence lower bound made of Gaussian KL divergences, why predicting the noise is the same as predicting the mean, the simplified loss that is used in practice, and the two algorithms. Run both on a two-dimensional point cloud in your browser."
+minutes: 45
+difficulty: 3
+prerequisites: [P8.7, P8.3, P1.E4, P1.D7, P1.D11]
+whyItMatters:
+  summary: "A diffusion model turns image generation into one simple regression problem: given a noisy input and its step number, predict the noise. This lesson shows where that loss comes from (a bound on the likelihood) and how the network is used to sample."
+  uses:
+    - text: "Faster samplers such as DDIM reuse a network trained with this loss and take far fewer than the 1000 steps used here."
+      lesson: P8.9
+    - text: "Guidance changes the noise prediction used at each sampling step, so that the picture follows a text prompt."
+      lesson: P8.10
+    - text: "Latent diffusion trains the same noise-prediction loss on the codes of an autoencoder, so each network pass is cheaper."
+      lesson: P8.11
+objectives:
+  - "Write the forward process, explain the factor $\\sqrt{1-\\beta_t}$ and derive $q(\\mathbf{x}_t\\mid\\mathbf{x}_0)$ in closed form"
+  - "Derive the forward posterior $q(\\mathbf{x}_{t-1}\\mid\\mathbf{x}_t,\\mathbf{x}_0)$ and explain why training conditions on $\\mathbf{x}_0$"
+  - "Read the training loss as an ELBO made of Gaussian KL terms, and derive the noise-prediction form and the simplified loss from it"
+  - "Run Algorithm 1 (training) and Algorithm 2 (sampling) on numbers and explain what the fresh noise in each step is for"
+summary:
+  - "The forward process is $\\mathbf{x}_t=\\sqrt{1-\\beta_t}\\,\\mathbf{x}_{t-1}+\\sqrt{\\beta_t}\\,\\boldsymbol\\epsilon_t$. With $\\bar\\alpha_t=\\prod_{s\\le t}(1-\\beta_s)$, any step is one jump: $\\mathbf{x}_t=\\sqrt{\\bar\\alpha_t}\\,\\mathbf{x}_0+\\sqrt{1-\\bar\\alpha_t}\\,\\boldsymbol\\epsilon$. With the linear schedule $\\bar\\alpha_T\\approx4\\times10^{-5}$."
+  - "The negative ELBO is $L_T+\\sum_{t>1}L_{t-1}+L_0$. Each $L_{t-1}$ is a KL divergence between two Gaussians, and $L_T$ has no parameters."
+  - "Writing the mean with the noise turns each KL into a weighted squared error on the noise. Dropping the weights gives $L_{\\text{simple}}$: better samples in the paper, a looser likelihood bound."
+  - "Sampling starts from $\\mathcal{N}(\\mathbf{0},\\mathbf{I})$ and takes $T$ steps, each with one network pass and fresh noise (none in the last step)."
+reviewed: 2026-12-07
+---
+import DdpmPointCloud from '../../../../widgets/generative/DdpmPointCloud.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+P8.7 gave the picture: add noise in many small steps until only noise is left, then train a network that takes a noisy input and the step number and predicts the noise. This lesson supplies the equations, following “Denoising Diffusion Probabilistic Models” by Ho, Jain and Abbeel (NeurIPS 2020; the equation numbers below are the paper’s). How exactly is the noise added? What is the reverse step? Why is the loss a bound on the likelihood, and why does it become “predict the noise”? A point cloud that diffuses and is denoised comes at the end.
+
+**Symbols.** $\mathbf{x}_0$ is a clean data point and $\mathbf{x}_t$ the same point after $t$ noising steps, $t=1,\dots,T$. Each $\mathbf{x}_t$ has the shape of the data (for images $(N,C,H,W)$ in PyTorch) and every operation acts on each entry separately. $\beta_t$ are the noise sizes, $\alpha_t=1-\beta_t$ and $\bar\alpha_t=\alpha_1\alpha_2\cdots\alpha_t$ (“alpha bar”). The noise is $\boldsymbol\epsilon\sim\mathcal{N}(\mathbf{0},\mathbf{I})$ and $\boldsymbol\epsilon_{\boldsymbol\theta}(\mathbf{x}_t,t)$ is the network.
+
+## The forward process: noise in small steps
+
+Each step shrinks the current image a little and adds fresh Gaussian noise. The paper’s Eq. 2 says
+
+$$
+q(\mathbf{x}_t\mid\mathbf{x}_{t-1})=\mathcal{N}\bigl(\sqrt{1-\beta_t}\,\mathbf{x}_{t-1},\ \beta_t\mathbf{I}\bigr).
+$$
+
+By the recipe $x=\mu+\sigma z$ of P1.D7, this is the same as
+
+$$
+\begin{aligned}
+\mathbf{x}_t&=\sqrt{\alpha_t}\,\mathbf{x}_{t-1}\\
+&\quad+\sqrt{\beta_t}\,\boldsymbol\epsilon_t,
+\end{aligned}
+$$
+
+with $\boldsymbol\epsilon_t\sim\mathcal{N}(\mathbf{0},\mathbf{I})$.
+
+This is a **Markov chain**: the next state depends only on the current one. The numbers $\beta_1,\dots,\beta_T$ are the **noise schedule**. The paper fixes $T=1000$ and a linear schedule from $\beta_1=10^{-4}$ to $\beta_T=0.02$ (Section 4), and so does this lesson.
+
+**Why the shrink factor $\sqrt{1-\beta_t}$?** Take an entry with variance $1$ and independent noise. After one step its variance is $\alpha_t\cdot1+\beta_t=1$ (a scale factor $c$ multiplies a variance by $c^2$, and variances of independent terms add, P1.D4). The variance stays at $1$ however many steps are taken, so the network always sees inputs of the same size. Without the factor, each step would add $\beta_t$ to the variance, and after $T$ steps it would be $1+\sum_t\beta_t=1+10.05=11.05$. The paper’s Appendix C gives this reason too.
+
+## Jumping to any step: the closed form
+
+Simulating $t$ steps to make one training example would be slow. Fortunately the whole chain collapses into one Gaussian, which is Eq. 4:
+
+$$
+q(\mathbf{x}_t\mid\mathbf{x}_0)=\mathcal{N}\bigl(\sqrt{\bar\alpha_t}\,\mathbf{x}_0,\ (1-\bar\alpha_t)\mathbf{I}\bigr).
+$$
+
+**Two steps by hand.** Use two made-up noise sizes, $\beta_1=0.1$ and $\beta_2=0.2$, so $\alpha_1=0.9$, $\alpha_2=0.8$ and $\bar\alpha_2=0.72$. Insert the first step into the second:
+
+$$
+\begin{aligned}
+x_2&=\sqrt{0.8}\,\bigl(\sqrt{0.9}\,x_0+\sqrt{0.1}\,\epsilon_1\bigr)\\
+&\quad+\sqrt{0.2}\,\epsilon_2\\
+&=\sqrt{0.72}\,x_0\\
+&\quad+\bigl(\sqrt{0.08}\,\epsilon_1+\sqrt{0.2}\,\epsilon_2\bigr).
+\end{aligned}
+$$
+
+The bracket is a sum of two independent Gaussians with mean $0$. Such a sum is Gaussian and its variances add: $0.08+0.2=0.28=1-0.72$. So $x_2=\sqrt{0.72}\,x_0+\sqrt{0.28}\,\epsilon$ for a single $\epsilon\sim\mathcal{N}(0,1)$, which is Eq. 4 at $t=2$.
+
+**The general case (induction).** Suppose $\mathbf{x}_{t-1}=\sqrt{\bar\alpha_{t-1}}\,\mathbf{x}_0+\sqrt{1-\bar\alpha_{t-1}}\,\boldsymbol\epsilon'$. One more step multiplies this by $\sqrt{\alpha_t}$ and adds $\sqrt{\beta_t}\,\boldsymbol\epsilon_t$. The signal part becomes $\sqrt{\alpha_t\bar\alpha_{t-1}}=\sqrt{\bar\alpha_t}$. The noise parts add in variance: $\alpha_t(1-\bar\alpha_{t-1})+\beta_t=\alpha_t-\bar\alpha_t+1-\alpha_t=1-\bar\alpha_t$. That is Eq. 4 at step $t$.
+
+In the form used for training, with a single noise draw $\boldsymbol\epsilon\sim\mathcal{N}(\mathbf{0},\mathbf{I})$,
+
+$$
+\mathbf{x}_t=\sqrt{\bar\alpha_t}\,\mathbf{x}_0+\sqrt{1-\bar\alpha_t}\,\boldsymbol\epsilon.
+$$
+
+The weight on the data falls and the weight on the noise rises as $t$ grows. For the linear schedule:
+
+| $t$ | $\bar\alpha_t$ | $\sqrt{\bar\alpha_t}$ | $\sqrt{1-\bar\alpha_t}$ |
+|---|---|---|---|
+| 1 | $0.9999$ | $0.9999$ | $0.0100$ |
+| 100 | $0.8970$ | $0.9471$ | $0.3209$ |
+| 250 | $0.5241$ | $0.7239$ | $0.6899$ |
+| 500 | $0.0786$ | $0.2803$ | $0.9599$ |
+| 750 | $0.0034$ | $0.0579$ | $0.9983$ |
+| 1000 | $4.04\times10^{-5}$ | $0.0064$ | $1.0000$ |
+
+At $t=T$ only $0.64\%$ of the original is left, so $\mathbf{x}_T$ is almost exactly $\mathcal{N}(\mathbf{0},\mathbf{I})$. This lets sampling start from plain noise. The KL divergence from $q(\mathbf{x}_T\mid\mathbf{x}_0)$ to $\mathcal{N}(\mathbf{0},\mathbf{I})$ is $2.0\times10^{-5}$ nats for an entry of size $1$ (the Gaussian KL of P1.E4), and the paper reports about $10^{-5}$ bits per dimension on its image data (Section 4).
+
+<GoDeeper title="Check the closed form and the shrink factor by simulation">
+
+<CodeRunner client:visible title="The closed form against 1000 small steps" code={`
+import numpy as np
+rng = np.random.default_rng(0)
+T = 1000
+beta = np.linspace(1e-4, 0.02, T)         # beta_1 ... beta_T
+alpha = 1 - beta
+abar = np.cumprod(alpha)                  # abar_t = alpha_1 * ... * alpha_t
+print("abar_T = %.2e" % abar[-1])
+
+n = 10000
+x = np.full(n, 0.8)                       # every sample starts at x0 = 0.8
+u = rng.normal(size=n)                    # unit-variance data
+v = u.copy()                              # same data, noised WITHOUT the sqrt(alpha) shrink
+print("small steps (closed form)")
+for t in range(1, T + 1):
+    x = np.sqrt(alpha[t-1]) * x + np.sqrt(beta[t-1]) * rng.normal(size=n)
+    u = np.sqrt(alpha[t-1]) * u + np.sqrt(beta[t-1]) * rng.normal(size=n)
+    v = v + np.sqrt(beta[t-1]) * rng.normal(size=n)
+    if t in (10, 100, 1000):
+        a = abar[t-1]
+        print(f"t={t}: mean {x.mean():.3f} ({np.sqrt(a)*0.8:.3f})")
+        print(f"      var  {x.var():.3f} ({1-a:.3f})")
+        print(f"      unit: {u.var():.2f}, no shrink {v.var():.2f}")
+`} />
+
+The measured mean and variance of the samples after $t$ small steps agree with the formula (the values in brackets), up to sampling error. The “unit” line shows the shrink factor at work: data with variance $1$ stays at about $1$ with it, and without it (second number) the variance grows to about $11$.
+
+</GoDeeper>
+
+## The reverse step
+
+Now go backwards. The model needs a rule for $\mathbf{x}_{t-1}$ given $\mathbf{x}_t$. Bayes’ rule (P1.D6) says the true reverse step is $q(\mathbf{x}_{t-1}\mid\mathbf{x}_t)\propto q(\mathbf{x}_t\mid\mathbf{x}_{t-1})\,q(\mathbf{x}_{t-1})$. The second factor is the distribution of noisy *data* at step $t-1$, and that depends on the unknown data distribution, which is exactly what we want to learn. So the paper models the reverse step directly (Eq. 1), starting from the noise $p(\mathbf{x}_T)=\mathcal{N}(\mathbf{0},\mathbf{I})$:
+
+$$
+p_{\boldsymbol\theta}(\mathbf{x}_{t-1}\mid\mathbf{x}_t)=\mathcal{N}\bigl(\boldsymbol\mu_{\boldsymbol\theta}(\mathbf{x}_t,t),\ \sigma_t^2\mathbf{I}\bigr).
+$$
+
+A Gaussian is reasonable because the forward steps are small: both directions then have the same functional form (paper, Section 2). The mean comes from a network; $\sigma_t^2$ is a fixed number, $\beta_t$ or $\tilde\beta_t$ (below).
+
+**The forward posterior.** Training needs a target for each reverse step. Here is the key trick: **if we also know $\mathbf{x}_0$, the true reverse step is a Gaussian we can write down.** By Bayes’ rule and the Markov property,
+
+$$
+\begin{aligned}
+q(\mathbf{x}_{t-1}\mid\mathbf{x}_t,\mathbf{x}_0)&\propto q(\mathbf{x}_t\mid\mathbf{x}_{t-1})\\
+&\quad\times q(\mathbf{x}_{t-1}\mid\mathbf{x}_0).
+\end{aligned}
+$$
+
+Both factors are Gaussians in $\mathbf{x}_{t-1}$, and a product of Gaussians in the same variable is a Gaussian whose **precision** (one over the variance) is the sum of the precisions and whose mean is the precision-weighted average of the means (P1.D11). The first factor, as a function of $\mathbf{x}_{t-1}$, is centred at $\mathbf{x}_t/\sqrt{\alpha_t}$ with variance $\beta_t/\alpha_t$ (precision $\alpha_t/\beta_t$). The second is Eq. 4 at step $t-1$, with precision $1/(1-\bar\alpha_{t-1})$. The total precision is
+
+$$
+\begin{aligned}
+&\frac{\alpha_t}{\beta_t}+\frac1{1-\bar\alpha_{t-1}}\\
+&=\frac{\alpha_t(1-\bar\alpha_{t-1})+\beta_t}{\beta_t(1-\bar\alpha_{t-1})}\\
+&=\frac{1-\bar\alpha_t}{\beta_t(1-\bar\alpha_{t-1})}.
+\end{aligned}
+$$
+
+Its inverse is the variance and the weighted average is the mean. So $q(\mathbf{x}_{t-1}\mid\mathbf{x}_t,\mathbf{x}_0)=\mathcal{N}(\tilde{\boldsymbol\mu}_t,\tilde\beta_t\mathbf{I})$ (Eq. 6), with (Eq. 7)
+
+$$
+\begin{aligned}
+\tilde{\boldsymbol\mu}_t&=\frac{\sqrt{\bar\alpha_{t-1}}\,\beta_t}{1-\bar\alpha_t}\,\mathbf{x}_0\\
+&\quad+\frac{\sqrt{\alpha_t}\,(1-\bar\alpha_{t-1})}{1-\bar\alpha_t}\,\mathbf{x}_t,\\
+\tilde\beta_t&=\frac{1-\bar\alpha_{t-1}}{1-\bar\alpha_t}\,\beta_t.
+\end{aligned}
+$$
+
+With the two made-up steps ($\beta_1=0.1$, $\beta_2=0.2$) the last step has $\tilde{\boldsymbol\mu}_2=0.6776\,x_0+0.3194\,x_2$ and $\tilde\beta_2=0.0714$. For $x_0=1$ and $x_2=0.5$ the mean is $0.8374$. The variance $\tilde\beta_t$ is never larger than $\beta_t$: knowing $\mathbf{x}_0$ removes some of the uncertainty about where the previous state was.
+
+<GoDeeper title="Check the posterior by brute force">
+
+<CodeRunner client:visible title="The forward posterior, checked by Bayes on a grid" code={`
+import numpy as np
+
+def check(beta_t, abar_prev, x0, xt):
+    alpha_t = 1 - beta_t
+    abar_t = alpha_t * abar_prev
+    g = np.linspace(-6, 6, 400001)         # grid of values of x_{t-1}
+    # Bayes: q(x_{t-1} | x_t, x0) is proportional to
+    #        q(x_t | x_{t-1}) * q(x_{t-1} | x0)
+    la = -(xt - np.sqrt(alpha_t) * g)**2 / (2 * beta_t)
+    lb = -(g - np.sqrt(abar_prev) * x0)**2 / (2 * (1 - abar_prev))
+    w = np.exp(la + lb - (la + lb).max())
+    w /= w.sum()
+    mean = (w * g).sum()
+    var = (w * (g - mean)**2).sum()
+    # Eq. 7
+    c0 = np.sqrt(abar_prev) * beta_t / (1 - abar_t)
+    c1 = np.sqrt(alpha_t) * (1 - abar_prev) / (1 - abar_t)
+    mu_t = c0 * x0 + c1 * xt
+    var_t = beta_t * (1 - abar_prev) / (1 - abar_t)
+    # the same mean written with the noise eps
+    eps = (xt - np.sqrt(abar_t) * x0) / np.sqrt(1 - abar_t)
+    mu_e = (xt - beta_t / np.sqrt(1 - abar_t) * eps) / np.sqrt(alpha_t)
+    print(f"grid mean {mean:.4f}  Eq.7 {mu_t:.4f}")
+    print(f"eps form  {mu_e:.4f}")
+    print(f"grid var  {var:.5f}  Eq.7 {var_t:.5f}")
+
+print("toy steps: beta 0.1 then 0.2")
+check(0.2, 0.9, 1.0, 0.5)
+beta = np.linspace(1e-4, 0.02, 1000)
+abar = np.cumprod(1 - beta)
+print("real schedule, t = 500")
+check(beta[499], abar[498], 0.6, 0.64815)
+`} />
+
+The grid multiplies the two densities point by point. Its mean and variance match Eq. 7 for the toy steps and for step 500. The “eps form” line is the same mean written with the noise (used below).
+
+</GoDeeper>
+
+## The training loss is an ELBO
+
+P8.3 derived the evidence lower bound for a model with hidden variables: a model $p_{\boldsymbol\theta}(\mathbf{x},\mathbf{z})$, an approximate posterior $q(\mathbf{z}\mid\mathbf{x})$ and the bound $\ln p(\mathbf{x})\ge\mathrm{ELBO}$, with a gap equal to the KL divergence from $q$ to the true posterior. A diffusion model fits this pattern exactly:
+
+- the hidden variables are the noisy images $\mathbf{x}_1,\dots,\mathbf{x}_T$ (the same size as the data);
+- the “encoder” is the forward process $q(\mathbf{x}_{1:T}\mid\mathbf{x}_0)$, and it has **no parameters**: the schedule is fixed;
+- the “decoder” is the reverse process $p_{\boldsymbol\theta}(\mathbf{x}_{0:T})=p(\mathbf{x}_T)\prod_tp_{\boldsymbol\theta}(\mathbf{x}_{t-1}\mid\mathbf{x}_t)$.
+
+The same Jensen argument as in P8.3 gives a bound on the negative log-likelihood (Eq. 3):
+
+$$
+\begin{aligned}
+\mathbb{E}\bigl[-\ln p_{\boldsymbol\theta}(\mathbf{x}_0)\bigr]&\le L,\\
+L&:=\mathbb{E}_q\Bigl[\\
+&\quad-\ln\frac{p_{\boldsymbol\theta}(\mathbf{x}_{0:T})}{q(\mathbf{x}_{1:T}\mid\mathbf{x}_0)}\Bigr].
+\end{aligned}
+$$
+
+Training minimizes $L$, which is the negative ELBO averaged over the data. As written, $L$ could only be estimated by sampling whole noise paths, with a lot of variance. The paper rewrites it (Eq. 5, with the algebra in its Appendix A and in the box below) as
+
+$$
+\begin{aligned}
+L&=L_T+\sum_{t=2}^{T}L_{t-1}+L_0,\\
+L_T&=\mathrm{KL}\bigl(q(\mathbf{x}_T\mid\mathbf{x}_0)\,\|\,p(\mathbf{x}_T)\bigr),\\
+L_{t-1}&=\mathrm{KL}\bigl(q(\mathbf{x}_{t-1}\mid\mathbf{x}_t,\mathbf{x}_0)\\
+&\qquad\|\,p_{\boldsymbol\theta}(\mathbf{x}_{t-1}\mid\mathbf{x}_t)\bigr),\\
+L_0&=-\ln p_{\boldsymbol\theta}(\mathbf{x}_0\mid\mathbf{x}_1)
+\end{aligned}
+$$
+
+Each term has a meaning.
+
+- **$L_T$** compares the end of the forward process with $\mathcal{N}(\mathbf{0},\mathbf{I})$. Neither side has a trainable parameter, so $L_T$ is a constant and can be dropped from training (Section 3.1). It is also tiny, as seen above.
+- **$L_{t-1}$** compares the model’s reverse step with the true reverse step *given $\mathbf{x}_0$*. This is why the forward posterior matters: it is the target.
+- **$L_0$** is the last step, from $\mathbf{x}_1$ to the data. For images the paper uses a discrete decoder for the pixel values (Eq. 13, Section 3.3); the next sections use only the Gaussian terms.
+
+<KeyIdea>
+Every term of the diffusion loss except $L_0$ compares two Gaussians, so it has a closed form with no sampling: it is the Gaussian KL of P1.E4. The loss is an ELBO whose “latent variables” are the noisy images, whose “encoder” is fixed, and whose gap to the log-likelihood closes only through the reverse process.
+</KeyIdea>
+
+<GoDeeper title="From the bound to the three-term form">
+
+Write $q(\mathbf{x}_{1:T}\mid\mathbf{x}_0)=\prod_{t\ge1}q(\mathbf{x}_t\mid\mathbf{x}_{t-1})$ and split off the first reverse step:
+
+$$
+\begin{aligned}
+L=\mathbb{E}_q\Bigl[&-\ln p(\mathbf{x}_T)\\
+&-\sum_{t>1}\ln\frac{p_{\boldsymbol\theta}(\mathbf{x}_{t-1}\mid\mathbf{x}_t)}{q(\mathbf{x}_t\mid\mathbf{x}_{t-1})}\\
+&-\ln\frac{p_{\boldsymbol\theta}(\mathbf{x}_0\mid\mathbf{x}_1)}{q(\mathbf{x}_1\mid\mathbf{x}_0)}\Bigr].
+\end{aligned}
+$$
+
+For $t>1$ Bayes’ rule and the Markov property give (bold type dropped in this one display, to fit the page)
+
+$$
+\begin{aligned}
+q(x_t\mid x_{t-1})&=q(x_t\mid x_{t-1},x_0)\\
+&=\frac{q(x_{t-1}\mid x_t,x_0)}{q(x_{t-1}\mid x_0)}\\
+&\quad\times q(x_t\mid x_0).
+\end{aligned}
+$$
+
+Substitute this into the sum. The factors $q(\mathbf{x}_{t-1}\mid\mathbf{x}_0)/q(\mathbf{x}_t\mid\mathbf{x}_0)$ telescope when multiplied over $t=2,\dots,T$, leaving $q(\mathbf{x}_1\mid\mathbf{x}_0)/q(\mathbf{x}_T\mid\mathbf{x}_0)$. The leftover $q(\mathbf{x}_1\mid\mathbf{x}_0)$ cancels the one in the last term, and what remains is
+
+$$
+\begin{aligned}
+L=\mathbb{E}_q\Bigl[&-\ln\frac{p(\mathbf{x}_T)}{q(\mathbf{x}_T\mid\mathbf{x}_0)}\\
+&-\sum_{t>1}\ln\frac{p_{\boldsymbol\theta}(\mathbf{x}_{t-1}\mid\mathbf{x}_t)}{q(\mathbf{x}_{t-1}\mid\mathbf{x}_t,\mathbf{x}_0)}\\
+&-\ln p_{\boldsymbol\theta}(\mathbf{x}_0\mid\mathbf{x}_1)\Bigr].
+\end{aligned}
+$$
+
+Each average of a log-ratio under $q$ is a KL divergence, which gives $L_T+\sum_{t>1}L_{t-1}+L_0$. The paper’s Appendix A has the same steps (Eqs. 17 to 22).
+
+</GoDeeper>
+
+## Each term is a Gaussian KL
+
+Take one term, $L_{t-1}$. Both distributions are Gaussians with a diagonal covariance and the same shape: the true step has mean $\tilde{\boldsymbol\mu}_t$ and variance $\tilde\beta_t$, the model has mean $\boldsymbol\mu_{\boldsymbol\theta}$ and variance $\sigma_t^2$. Apply the one-dimensional formula of P1.E4 to each of the $D$ entries and add them (entries are independent, so their KLs add, as in P8.3):
+
+$$
+\begin{aligned}
+\mathrm{KL}=\sum_{i=1}^{D}\Bigl[&\ln\frac{\sigma_t}{\sqrt{\tilde\beta_t}}\\
+&+\frac{\tilde\beta_t+(\tilde\mu_i-\mu_{\theta,i})^2}{2\sigma_t^2}-\frac12\Bigr].
+\end{aligned}
+$$
+
+Only the squared difference of the means involves $\boldsymbol\theta$. Collecting the rest into a constant $C$ gives Eq. 8:
+
+$$
+\begin{aligned}
+L_{t-1}=\mathbb{E}\Bigl[&\frac1{2\sigma_t^2}\\
+&\times\bigl\lVert\tilde{\boldsymbol\mu}_t-\boldsymbol\mu_{\boldsymbol\theta}\bigr\rVert^2\Bigr]+C.
+\end{aligned}
+$$
+
+So the loss for one step is a squared error between the true reverse mean and the network’s mean. A worked case with the two made-up steps, one entry, $x_0=1$ and the noise $\epsilon=0.5$: Eq. 4 gives $x_2=\sqrt{0.72}+\sqrt{0.28}\cdot0.5=1.1131$. The true reverse step is $\mathcal{N}(1.0332,\,0.0714)$ (Eq. 7). Suppose the model gives the mean $1.1177$ (a made-up network output) and uses $\sigma_2^2=\beta_2=0.2$. Then the KL is $0.2112$ nats, and it splits into $\frac{(1.0332-1.1177)^2}{2\cdot0.2}=0.0178$ for the means plus $C=0.1934$ for the variances. The box below checks it by code.
+
+<GoDeeper title="Check one term of the bound by code">
+
+<CodeRunner client:visible title="One term of the bound, three ways, and the weights" code={`
+import numpy as np
+
+def kl(m1, s1, m2, s2):
+    """KL( N(m1, s1^2) || N(m2, s2^2) ) in nats, one coordinate (P1.E4)."""
+    return np.log(s2 / s1) + (s1**2 + (m1 - m2)**2) / (2 * s2**2) - 0.5
+
+# a two-step toy: beta_1 = 0.1, beta_2 = 0.2, one coordinate
+b1, b2 = 0.1, 0.2
+a1, a2 = 1 - b1, 1 - b2
+ab1, ab2 = a1, a1 * a2                          # 0.9 and 0.72
+x0, eps = 1.0, 0.5
+x2 = np.sqrt(ab2) * x0 + np.sqrt(1 - ab2) * eps   # Eq. 4
+eps_net = 0.3                                   # a pretend network output
+
+# posterior q(x_1 | x_2, x0)  (Eq. 6, 7)
+mu_q = np.sqrt(ab1) * b2 / (1 - ab2) * x0 + np.sqrt(a2) * (1 - ab1) / (1 - ab2) * x2
+var_q = b2 * (1 - ab1) / (1 - ab2)
+# model p(x_1 | x_2) with sigma^2 = beta_2  (Eq. 1, 11)
+mu_p = (x2 - b2 / np.sqrt(1 - ab2) * eps_net) / np.sqrt(a2)
+var_p = b2
+
+print(f"x2 = {x2:.4f}")
+print(f"posterior mean {mu_q:.4f}, var {var_q:.4f}")
+print(f"model mean     {mu_p:.4f}, var {var_p:.4f}")
+print(f"KL formula: {kl(mu_q, np.sqrt(var_q), mu_p, np.sqrt(var_p)):.5f}")
+C = 0.5 * np.log(var_p / var_q) + var_q / (2 * var_p) - 0.5
+print(f"Eq. 8:  {(mu_q - mu_p)**2 / (2 * var_p) + C:.5f}")
+w = b2**2 / (2 * var_p * a2 * (1 - ab2))
+print(f"Eq. 12: {w * (eps - eps_net)**2 + C:.5f}")
+print(f"C = {C:.4f}, w = {w:.4f}")
+
+# the weight of L_simple against the bound, real schedule
+T = 1000
+beta = np.linspace(1e-4, 0.02, T)
+abar = np.cumprod(1 - beta)
+print("w_t = beta_t / (2 alpha_t (1 - abar_t))")
+for t in (2, 10, 100, 500, 1000):
+    wt = beta[t-1] / (2 * (1 - beta[t-1]) * (1 - abar[t-1]))
+    print(f"t={t:4d}: w_t {wt:.4f}, 1/w_t {1/wt:6.1f}")
+print("L_T, x0=1: %.1e nats" % kl(np.sqrt(abar[-1]), np.sqrt(1 - abar[-1]), 0, 1))
+`} />
+
+The KL from the Gaussian formula, Eq. 8 and Eq. 12 agree to five decimals, and the weights printed at the end are those of the table in “The simplified loss”.
+
+</GoDeeper>
+
+**The variance of the reverse step.** The paper sets $\sigma_t^2$ to an untrained constant, either $\beta_t$ or $\tilde\beta_t$, and reports that “both had similar results” (Section 3.2; the first is optimal for $\mathbf{x}_0\sim\mathcal{N}(\mathbf{0},\mathbf{I})$, the second for a single fixed $\mathbf{x}_0$). With the linear schedule they are almost equal for most $t$ ($\beta_{500}=0.01004$ and $\tilde\beta_{500}=0.01003$). The paper also tried learning the variance and found that it led to unstable training and poorer samples (Section 4.2, Table 2).
+
+## From “predict the mean” to “predict the noise”
+
+The direct choice is a network that outputs $\boldsymbol\mu_{\boldsymbol\theta}$ and is trained to match $\tilde{\boldsymbol\mu}_t$. The paper’s clever step is to rewrite the target in terms of the noise. Eq. 4 can be solved for the clean image, $\mathbf{x}_0=\bigl(\mathbf{x}_t-\sqrt{1-\bar\alpha_t}\,\boldsymbol\epsilon\bigr)/\sqrt{\bar\alpha_t}$. Put this into Eq. 7. The weight of $\mathbf{x}_t$ becomes
+
+$$
+\begin{aligned}
+&\frac{\beta_t}{\sqrt{\alpha_t}(1-\bar\alpha_t)}\\
+&\quad+\frac{\sqrt{\alpha_t}(1-\bar\alpha_{t-1})}{1-\bar\alpha_t}\\
+&=\frac{\beta_t+\alpha_t(1-\bar\alpha_{t-1})}{\sqrt{\alpha_t}(1-\bar\alpha_t)}\\
+&=\frac1{\sqrt{\alpha_t}}
+\end{aligned}
+$$
+
+(using $\sqrt{\bar\alpha_{t-1}}/\sqrt{\bar\alpha_t}=1/\sqrt{\alpha_t}$ and $\beta_t+\alpha_t-\bar\alpha_t=1-\bar\alpha_t$), and the weight of $\boldsymbol\epsilon$ is $-\frac{\beta_t}{\sqrt{\alpha_t}\sqrt{1-\bar\alpha_t}}$. In short, the true reverse mean is
+
+$$
+\begin{aligned}
+\tilde{\boldsymbol\mu}_t=\frac1{\sqrt{\alpha_t}}\Bigl(&\mathbf{x}_t\\
+&-\frac{\beta_t}{\sqrt{1-\bar\alpha_t}}\,\boldsymbol\epsilon\Bigr).
+\end{aligned}
+$$
+
+Everything in this expression is known except $\boldsymbol\epsilon$, which cannot be read off $\mathbf{x}_t$ without knowing $\mathbf{x}_0$. So let a network $\boldsymbol\epsilon_{\boldsymbol\theta}(\mathbf{x}_t,t)$ **predict the noise**, and plug the prediction into the same formula (Eq. 11):
+
+$$
+\begin{aligned}
+\boldsymbol\mu_{\boldsymbol\theta}(\mathbf{x}_t,t)=\frac1{\sqrt{\alpha_t}}\Bigl(&\\
+&\mathbf{x}_t-\frac{\beta_t}{\sqrt{1-\bar\alpha_t}}\,\boldsymbol\epsilon_{\boldsymbol\theta}\Bigr).
+\end{aligned}
+$$
+
+The difference of the two means is now
+
+$$
+\tilde{\boldsymbol\mu}_t-\boldsymbol\mu_{\boldsymbol\theta}=\frac{\beta_t}{\sqrt{\alpha_t}\sqrt{1-\bar\alpha_t}}\bigl(\boldsymbol\epsilon_{\boldsymbol\theta}-\boldsymbol\epsilon\bigr),
+$$
+
+and Eq. 8 becomes Eq. 12, with $\mathbf{x}_t=\sqrt{\bar\alpha_t}\,\mathbf{x}_0+\sqrt{1-\bar\alpha_t}\,\boldsymbol\epsilon$:
+
+$$
+\begin{aligned}
+L_{t-1}-C&=\mathbb{E}\Bigl[w_t\,\bigl\lVert\boldsymbol\epsilon-\boldsymbol\epsilon_{\boldsymbol\theta}(\mathbf{x}_t,t)\bigr\rVert^2\Bigr],\\
+w_t&=\frac{\beta_t^2}{2\sigma_t^2\alpha_t(1-\bar\alpha_t)},
+\end{aligned}
+$$
+
+Check with the worked case: $\epsilon-\epsilon_\theta=0.5-0.3=0.2$ gives the squared error $0.04$, the weight is $w=0.4464$, and $0.4464\times0.04=0.0179$, the same $0.0178$ as before up to rounding.
+
+**Other targets.** Given $\mathbf{x}_t$ and $t$, predicting the mean, the noise or the clean image are linked by formulas. The clean-image estimate is $\hat{\mathbf{x}}_0=\bigl(\mathbf{x}_t-\sqrt{1-\bar\alpha_t}\,\boldsymbol\epsilon_{\boldsymbol\theta}\bigr)/\sqrt{\bar\alpha_t}$, which the paper uses as its Eq. 15. Practical samplers often clip $\hat{\mathbf{x}}_0$ to the data range and put the clipped value into $\tilde{\boldsymbol\mu}_t$ (Eq. 7): the authors’ released code has a `clip_denoised` option that does this, which Algorithm 2 does not show. The paper tried predicting $\mathbf{x}_0$ early on and found worse sample quality (Section 3.2), and compares the mean and the noise in Table 2 (Section 4.2). In P8.9 you will see that $-\boldsymbol\epsilon/\sqrt{1-\bar\alpha_t}$ is the gradient of $\ln q(\mathbf{x}_t\mid\mathbf{x}_0)$ with respect to $\mathbf{x}_t$, the “score”; the paper links the noise loss to denoising score matching (Section 3.2).
+
+## The simplified loss
+
+The weight $w_t$ in Eq. 12 comes straight from the bound. The paper found it better to drop it. The loss used in practice is Eq. 14, with $t$ drawn uniformly from $1,\dots,T$, $\boldsymbol\epsilon\sim\mathcal{N}(\mathbf{0},\mathbf{I})$ and $\mathbf{x}_t=\sqrt{\bar\alpha_t}\,\mathbf{x}_0+\sqrt{1-\bar\alpha_t}\,\boldsymbol\epsilon$:
+
+$$
+\begin{aligned}
+L_{\text{simple}}(\boldsymbol\theta)=\mathbb{E}\Bigl[&\bigl\lVert\boldsymbol\epsilon\\
+&-\boldsymbol\epsilon_{\boldsymbol\theta}(\mathbf{x}_t,t)\bigr\rVert^2\Bigr].
+\end{aligned}
+$$
+
+For $t>1$ this is Eq. 12 without its weight. For $t=1$ it stands in for $L_0$ (Section 3.4). So it is a *weighted* variational bound, no longer the exact one. This is the “simplified form” that P1.E4 mentions: the bound is a sum of Gaussian KL terms, and the loss used in practice is this simplified version of it. How different are the weights? With $\sigma_t^2=\beta_t$, the weight is $w_t=\beta_t/\bigl(2\alpha_t(1-\bar\alpha_t)\bigr)$:
+
+| $t$ | $w_t$ | $1/w_t$ |
+|---|---|---|
+| 2 | $0.2727$ | $3.7$ |
+| 10 | $0.0737$ | $13.6$ |
+| 100 | $0.0101$ | $99.2$ |
+| 500 | $0.0055$ | $181.7$ |
+| 1000 | $0.0102$ | $98.0$ |
+
+The last column says how much more the simplified loss counts a step, compared with the bound, than it counts step 2. Step 500, for example, counts about 50 times more than step 2. The paper’s reasoning (Section 3.4) is that the simplified loss down-weights the terms for small $t$, which train the network to remove very small amounts of noise, “so that the network can focus on more difficult denoising tasks at larger $t$”.
+
+What does this buy and cost? On unconditional CIFAR-10 the paper reports, for the noise-prediction network (Table 2, fixed isotropic variance), an Inception score of $7.67$ and an FID of $13.51$ when trained on the true bound, against $9.46$ and $3.17$ with $L_{\text{simple}}$ (FID is a distance between sets of images, lower is better; P8.15 explains it). The likelihood moves the other way: Table 1 lists a negative log-likelihood of at most $3.70$ bits per dimension for the first and $3.75$ for the second, and Section 4.1 says that training on the true bound “yields better codelengths” while the simplified objective “yields the best sample quality”. The simplified loss trades a looser bound for better samples.
+
+## Training and sampling
+
+Here are the paper’s two algorithms, in plain text.
+
+```text
+Algorithm 1: training
+repeat
+  x0 ~ data
+  t ~ Uniform{1, ..., T}
+  eps ~ N(0, I)
+  xt = sqrt(abar_t) * x0
+       + sqrt(1 - abar_t) * eps
+  step down the gradient of
+    || eps - eps_theta(xt, t) ||^2
+until converged
+```
+
+```text
+Algorithm 2: sampling
+x_T ~ N(0, I)
+for t = T, ..., 1:
+  z ~ N(0, I) if t > 1, else z = 0
+  x_{t-1} = (x_t - beta_t
+      / sqrt(1 - abar_t)
+      * eps_theta(x_t, t))
+      / sqrt(alpha_t) + sigma_t * z
+return x_0
+```
+
+**Algorithm 1 on numbers.** One entry, $x_0=0.6$, the step $t=500$, so $\bar\alpha_{500}=0.0786$, $\sqrt{\bar\alpha_{500}}=0.2803$ and $\sqrt{1-\bar\alpha_{500}}=0.9599$. Draw $\epsilon=0.5$. Then $x_t=0.2803\cdot0.6+0.9599\cdot0.5=0.6482$. Suppose the network answers $\epsilon_\theta=0.35$. The loss for this example is $(0.5-0.35)^2=0.0225$, and the gradient step lowers it. In the clean-image estimate this error is amplified: $\hat x_0=(0.6482-0.9599\cdot0.35)/0.2803=1.1136$, an error of $0.51$ in $x_0$ from an error of $0.15$ in $\epsilon$, a factor of $0.9599/0.2803=3.4$. 
+
+**Algorithm 2 on numbers.** Take the same step, $x_t=0.6482$, and $\beta_{500}=0.01004$, $\alpha_{500}=0.98996$. The network answers $\epsilon_\theta=0.35$. The correction is $\beta_t/\sqrt{1-\bar\alpha_t}\cdot\epsilon_\theta=0.01046\cdot0.35=0.00366$, so $x_t-0.00366=0.6445$, and dividing by $\sqrt{\alpha_t}=0.99497$ gives the mean $0.6478$. Now add fresh noise: $\sigma_t=\sqrt{\beta_t}=0.1002$, and with $z=-0.4$ the term is $-0.0401$. The result is $x_{t-1}=0.6077$. One step moves the value only a little, so many small steps are needed.
+
+**Why add noise $z$?** The model is a *distribution* $\mathcal{N}(\boldsymbol\mu_\theta,\sigma_t^2\mathbf{I})$, and sampling from it means adding noise to the mean. If $z$ is left out, the chain follows the mean at every step and loses the variety that the noise carried. The widget below shows this, and so does the Python cell. In the last step, $t=1$, the paper sets $z=0$ and shows the mean without noise, because the result is the final picture (Section 3.3).
+
+<CodeRunner client:visible title="Algorithms 1 and 2 on a two-peak toy, with the exact predictor" code={`
+import numpy as np
+rng = np.random.default_rng(0)
+T = 1000
+beta = np.linspace(1e-4, 0.02, T)
+alpha = 1 - beta
+abar = np.cumprod(alpha)
+
+# data: two narrow peaks, 30% at -1 and 70% at +1
+pi = np.array([0.3, 0.7])
+m = np.array([-1.0, 1.0])
+s = np.array([0.1, 0.1])
+
+def draw_data(n):
+    k = rng.choice(2, size=n, p=pi)
+    return rng.normal(m[k], s[k])
+
+def eps_exact(x, t):
+    """E[eps | x_t] for this mixture (no training)."""
+    a = abar[t-1]
+    var_k = a * s**2 + (1 - a)            # variance of x_t inside peak k
+    mean_k = np.sqrt(a) * m
+    lp = np.log(pi) - 0.5*np.log(var_k) - (x[:, None] - mean_k)**2 / (2*var_k)
+    r = np.exp(lp - lp.max(1, keepdims=True))
+    r /= r.sum(1, keepdims=True)          # which peak? (Bayes)
+    x0_k = m + np.sqrt(a) * s**2 / var_k * (x[:, None] - mean_k)
+    x0_hat = (r * x0_k).sum(1)            # E[x0 | x_t]
+    return (x - np.sqrt(a) * x0_hat) / np.sqrt(1 - a)
+
+# Algorithm 1: the loss L_simple at fixed t, two predictors
+print("loss at t: guess 0 | exact")
+for t in (10, 100, 500, 1000):
+    x0 = draw_data(20000)
+    e = rng.normal(size=20000)
+    xt = np.sqrt(abar[t-1]) * x0 + np.sqrt(1 - abar[t-1]) * e
+    print(f"t={t:4d}: {np.mean(e**2):.3f} | "
+          f"{np.mean((e - eps_exact(xt, t))**2):.3f}")
+
+# Algorithm 2: sampling
+def sample(n, noise=True, tilde=False):
+    x = rng.normal(size=n)                # x_T ~ N(0, 1)
+    for t in range(T, 0, -1):
+        eh = eps_exact(x, t)
+        mean = (x - beta[t-1] / np.sqrt(1 - abar[t-1]) * eh) / np.sqrt(alpha[t-1])
+        if t > 1 and noise:
+            s2 = beta[t-1]
+            if tilde:
+                s2 = beta[t-1] * (1 - abar[t-2]) / (1 - abar[t-1])
+            mean = mean + np.sqrt(s2) * rng.normal(size=n)
+        x = mean
+    return x
+
+def show(x):
+    for name, part in (("left", x[x < 0]), ("right", x[x >= 0])):
+        if len(part):
+            print(f"  {name} {len(part)/len(x):.2f} at {part.mean():.2f} sd {part.std():.2f}")
+        else:
+            print(f"  {name} 0.00")
+
+for name, kw in [("fresh noise, var=beta", {}),
+                 ("fresh noise, var=beta~", {"tilde": True}),
+                 ("no fresh noise", {"noise": False})]:
+    print(name)
+    show(sample(2000, **kw))
+`} />
+
+At step $1000$ the exact predictor has no error, because $\mathbf{x}_T$ is almost pure noise and the noise is simply $\mathbf{x}_T$ itself. At small $t$ the noise is hard to separate from the width of the peaks, so the exact predictor improves only a little on the guess “$0$” (about $0.84$ against $1.0$ at $t=10$). With fresh noise the samples fall back into the two peaks, at about the right weights ($30\%$ and $70\%$) and the right width (standard deviation $0.1$), with either choice of $\sigma_t^2$. Without it, every sample ends in the heavier peak.
+
+**What is the network?** For images, $\boldsymbol\epsilon_{\boldsymbol\theta}$ takes a noisy image and outputs an image-sized prediction. The paper uses a U-Net (P5.13) with self-attention at one resolution, and gives the step $t$ to every block through the sinusoidal embedding of P7.6 (Section 4, Appendix B). The CIFAR-10 model has 35.7 million parameters.
+
+**The cost.** Sampling is sequential, so one sample takes $T=1000$ network passes. The paper chose $T$ to match earlier work (Section 4) and reports 17 seconds to sample 256 CIFAR-10 images on a TPU v3-8 (Appendix B). Cutting the sampling steps is the subject of P8.9.
+
+## See it: a point cloud diffusing and being denoised
+
+The widget uses 200 points on a two-moons shape and has two views. **Forward** runs the real chain of Eq. 2 and shows it at step $t$; the noise size measured on the points follows $\sqrt{1-\bar\alpha_t}$. **Reverse** runs Algorithm 2 on 240 particles that start as $\mathcal{N}(\mathbf{0},\mathbf{I})$, with either the **exact** noise predictor, $\mathbb{E}[\boldsymbol\epsilon\mid\mathbf{x}_t]$ for the 200 points computed in closed form with no training (see the box below), or a small **trained network** (3 hidden layers of 64 units, 9218 numbers, trained with $L_{\text{simple}}$ on the same 200 points for 20,000 steps, about 35 seconds on a CPU; script `scripts/p8-8-ddpm-toy.py`).
+
+To keep each update fast the toy uses $T=100$ steps instead of 1000, with the linear schedule stretched to match: $\beta_t$ from $0.001$ to $0.2$, so that $\bar\alpha_T=2.0\times10^{-5}$ is as small as before. The data are the lesson’s own synthetic points, generated by the script with a fixed seed.
+
+<Figure caption="Forward and reverse diffusion on a two-dimensional toy. Forward: the 200 points at step t, six followed points with paths (pink), and readouts. Reverse: Algorithm 2 on 240 particles with a choice of noise predictor and of fresh noise; training points are grey rings. The dashed circle has radius 2.">
+  <DdpmPointCloud client:visible />
+</Figure>
+
+What to look for:
+
+1. **Forward.** Slide $t$ from $0$ to $100$. The moons blur, at about $t=50$ ($\bar\alpha=0.074$) the shape is hard to see, and at the end only a round cloud is left. The mean of a squared coordinate stays within $0.07$ of the data’s $0.975$: the cloud does not blow up (the factor $\sqrt{1-\beta_t}$).
+2. **Exact predictor.** Press Play. The cloud tightens onto the moons and ends on the 200 training points, at an average distance of $0.016$ from the nearest one (seed 1; training points are $0.062$ from their nearest neighbour). The exact predictor is optimal for these 200 points, so all it can do is reproduce them.
+3. **Trained network.** Reset, choose the network and press Play. The particles lie on the moons but between the training points, at an average distance of $0.064$. On 1000 other samples, $98.6\%$ were within $0.15$ of a fresh draw from the shape that made the training points.
+4. **Fresh noise off.** The cloud shrinks to a point, with a spread of $0.05$ (exact) or $0.02$ (network) instead of about $1$, as in the Python cell above.
+
+<GoDeeper title="Why the best predictor memorizes the training set">
+
+Minimizing the squared error of Eq. 14 at a fixed $t$ gives, for each $\mathbf{x}_t$, the average of $\boldsymbol\epsilon$ given $\mathbf{x}_t$: the mean is the best single guess for a squared error (P1.D4). Since $\mathbf{x}_t=\sqrt{\bar\alpha_t}\,\mathbf{x}_0+\sqrt{1-\bar\alpha_t}\,\boldsymbol\epsilon$ is linear in $\boldsymbol\epsilon$, this is
+
+$$
+\mathbb{E}[\boldsymbol\epsilon\mid\mathbf{x}_t]=\frac{\mathbf{x}_t-\sqrt{\bar\alpha_t}\,\mathbb{E}[\mathbf{x}_0\mid\mathbf{x}_t]}{\sqrt{1-\bar\alpha_t}}.
+$$
+
+ For a training set of $N$ points the posterior over which point $\mathbf{x}_0$ was used is, by Bayes’ rule with the Gaussian of Eq. 4, a softmax: the weight of point $\mathbf{x}^{(i)}$ is proportional to
+
+$$
+\exp\Bigl(-\frac{\lVert\mathbf{x}_t-\sqrt{\bar\alpha_t}\,\mathbf{x}^{(i)}\rVert^2}{2(1-\bar\alpha_t)}\Bigr).
+$$
+
+That is what the exact predictor computes. A network that reached this optimum would send the sampler to the training points, as in the exact mode. The small network of the widget does not reach it (it has 9218 numbers for 200 points), which is why its samples fall between the points. How close real image models come to this optimum is a separate question that this toy does not answer.
+
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Think of the forward process as a recipe that is easy to follow and hard to reverse: stir in a pinch of noise, a thousand times. Eq. 4 skips the stirring. Reversing one pinch is easy once you know the original, and the forward posterior says how. Training teaches a network to make the same guess *without* the original: given the mixture and $t$, estimate the noise in it. The picture breaks at large $t$, where the network can recover only a blurry guess of the image.
+
+</Tab>
+<Tab name="Math">
+
+All the formulas in one place, with the paper’s equation numbers.
+
+Eq. 2, the forward step: $q(\mathbf{x}_t\mid\mathbf{x}_{t-1})=\mathcal{N}\bigl(\sqrt{\alpha_t}\,\mathbf{x}_{t-1},\beta_t\mathbf{I}\bigr)$.
+
+Eq. 4, the jump to step $t$:
+$$
+\mathbf{x}_t=\sqrt{\bar\alpha_t}\,\mathbf{x}_0+\sqrt{1-\bar\alpha_t}\,\boldsymbol\epsilon.
+$$
+
+Eq. 7, the variance of the true reverse step:
+$$
+\tilde\beta_t=\frac{1-\bar\alpha_{t-1}}{1-\bar\alpha_t}\,\beta_t.
+$$
+
+Eq. 11, the model mean:
+$$
+\boldsymbol\mu_{\boldsymbol\theta}=\frac1{\sqrt{\alpha_t}}\Bigl(\mathbf{x}_t-\frac{\beta_t}{\sqrt{1-\bar\alpha_t}}\,\boldsymbol\epsilon_{\boldsymbol\theta}\Bigr).
+$$
+
+Eq. 14, the simplified loss:
+$$
+L_{\text{simple}}=\mathbb{E}\bigl\lVert\boldsymbol\epsilon-\boldsymbol\epsilon_{\boldsymbol\theta}(\mathbf{x}_t,t)\bigr\rVert^2.
+$$
+
+The bound is $L=L_T+\sum_{t>1}L_{t-1}+L_0$ (Eq. 5), each $L_{t-1}$ a Gaussian KL, equal to $\mathbb{E}\bigl[w_t\lVert\boldsymbol\epsilon-\boldsymbol\epsilon_{\boldsymbol\theta}\rVert^2\bigr]+C$ with $w_t=\beta_t^2/(2\sigma_t^2\alpha_t(1-\bar\alpha_t))$ (Eq. 12). The two algorithms are the ones above.
+
+</Tab>
+<Tab name="Code">
+
+Algorithms 1 and 2 in PyTorch, for $1\times8\times8$ images and a small stand-in network (the real model is a U-Net; P5.13). The last lines check that Eq. 11 with the true noise equals Eq. 7. PyTorch is not available in the browser, so this block is shown with its real output from a local run with PyTorch 2.9.1. The loop in `sample` is $T=1000$ network passes.
+
+```python
+import torch, torch.nn as nn
+
+T = 1000
+beta = torch.linspace(
+    1e-4, 0.02, T)
+alpha = 1 - beta
+abar = alpha.cumprod(0)
+rn = torch.randn_like
+
+class EpsNet(nn.Module):
+    # stand-in for a U-Net
+    def __init__(self, h=128):
+        super().__init__()
+        self.f = nn.Sequential(
+            nn.Linear(65, h),
+            nn.SiLU(),
+            nn.Linear(h, h),
+            nn.SiLU(),
+            nn.Linear(h, 64))
+    def forward(self, x, t):
+        u = t[:, None] / T
+        h = x.flatten(1)
+        z = torch.cat([h, u], 1)
+        y = self.f(z)
+        return y.view_as(x)
+
+torch.manual_seed(0)
+net = EpsNet()
+
+def train_loss(x0):   # Alg. 1
+    n = len(x0)       # (N,1,8,8)
+    t = torch.randint(0, T, (n,))
+    e = rn(x0)
+    a = abar[t].view(n, 1, 1, 1)
+    xt = a.sqrt() * x0
+    xt = xt + (1 - a).sqrt() * e
+    err = e - net(xt, t)
+    return (err**2).mean()
+
+@torch.no_grad()
+def sample(n):        # Alg. 2
+    x = torch.randn(n, 1, 8, 8)
+    for i in reversed(range(T)):
+        t = torch.full((n,), i)
+        d = (1 - abar[i]).sqrt()
+        k = beta[i] / d
+        x = x - k * net(x, t)
+        x = x / alpha[i].sqrt()
+        if i > 0:     # no z last
+            s = beta[i].sqrt()
+            x = x + s * rn(x)
+    return x
+
+x0 = torch.rand(16, 1, 8, 8)
+loss = train_loss(x0).item()
+print("loss at start:",
+      round(loss, 3))
+print("samples:",
+      tuple(sample(4).shape))
+
+# with the TRUE eps, the mean of
+# Eq. 11 equals the mean of Eq. 7
+t = 499               # step 500
+x0 = torch.randn(3, 1, 8, 8)
+e = rn(x0)
+a, ap = abar[t], abar[t - 1]
+b, al = beta[t], alpha[t]
+q = 1 - a
+xt = a.sqrt() * x0 + q.sqrt() * e
+m11 = xt - b / q.sqrt() * e
+m11 = m11 / al.sqrt()
+c0 = ap.sqrt() * b / q
+c1 = al.sqrt() * (1 - ap) / q
+m7 = c0 * x0 + c1 * xt
+err = (m11 - m7).abs().max()
+ok = bool(err < 1e-5)
+print("Eq. 11 = Eq. 7:", ok)
+```
+
+```text
+loss at start: 0.981
+samples: (4, 1, 8, 8)
+Eq. 11 = Eq. 7: True
+```
+
+Indices here start at $0$, so the code’s `t = 499` is the paper’s step 500. The loss at the start is near $1$ because an untrained network outputs about $0$ and $\mathbb{E}\lVert\boldsymbol\epsilon\rVert^2$ per entry is $1$.
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that the network predicts the noise added in the *last* step, $\boldsymbol\epsilon_t$. It predicts the single $\boldsymbol\epsilon$ in $\mathbf{x}_t=\sqrt{\bar\alpha_t}\,\mathbf{x}_0+\sqrt{1-\bar\alpha_t}\,\boldsymbol\epsilon$, the whole noise in $\mathbf{x}_t$. That is why one pass also gives an estimate $\hat{\mathbf{x}}_0$, and why training can start at any $t$ without running the chain.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'Suppose each forward step were $\\mathbf{x}_t=\\mathbf{x}_{t-1}+\\sqrt{\\beta_t}\\,\\boldsymbol\\epsilon_t$, with no shrink factor, and the data start with variance $1$. What happens to the variance?',
+    options: ['It keeps growing towards $1+\\sum_t\\beta_t$, as each step adds variance', 'It stays at $1$, because zero-mean noise cannot change the spread of the entries at all', 'It falls towards $0$, because each step adds only a tiny $\\beta_t$ that averages out over many steps', 'It settles at $1-\\bar\\alpha_t$, because that is the variance of the closed form'],
+    answer: 0,
+    explain: 'Variances of independent terms add, and without the shrink factor nothing takes variance away. Zero-mean noise leaves the mean alone but not the variance, and independent noise does not average out across steps. The value $1-\\bar\\alpha_t$ belongs to the process with the shrink, and is only its noise part.',
+  },
+  {
+    q: 'At some step $\\bar\\alpha_t=0.25$. What is the distribution of $\\mathbf{x}_t$ given $\\mathbf{x}_0$?',
+    options: ['Mean $0.5\\,\\mathbf{x}_0$, variance $0.75$, because data scale by $\\sqrt{\\bar\\alpha_t}$ and noise variance is $1-\\bar\\alpha_t$', 'Mean $0.25\\,\\mathbf{x}_0$, variance $0.75$, because data are scaled by $\\bar\\alpha_t$ and noise variance is $1-\\bar\\alpha_t$', 'Mean $0.5\\,\\mathbf{x}_0$, variance $0.25$, because data are scaled by $\\sqrt{\\bar\\alpha_t}$ and noise variance is $\\bar\\alpha_t$', 'Mean $0.5\\,\\mathbf{x}_0$, variance $0.87$, because the noise is scaled by $\\sqrt{1-\\bar\\alpha_t}$, which is its variance'],
+    answer: 0,
+    explain: 'Eq. 4 gives mean $\\sqrt{\\bar\\alpha_t}\\,\\mathbf{x}_0=0.5\\,\\mathbf{x}_0$ and variance $1-\\bar\\alpha_t=0.75$. Using $\\bar\\alpha_t$ for the mean forgets the square root, a variance of $0.25$ swaps the signal and noise shares, and $0.87$ is the standard deviation, not the variance.',
+  },
+  {
+    q: 'Why does $L_T=\\mathrm{KL}\\bigl(q(\\mathbf{x}_T\\mid\\mathbf{x}_0)\\,\\|\\,p(\\mathbf{x}_T)\\bigr)$ give the network nothing to learn?',
+    options: ['Neither side has a trainable parameter: the forward process and the prior are both fixed', 'It is exactly zero, because the forward process ends at the same Gaussian for every start', 'The network is never run at step $T$, so its weights cannot change the value of this term', 'It cancels against $L_0$ in the sum, so the two end terms drop out of the loss together'],
+    answer: 0,
+    explain: 'The term depends only on the fixed schedule and the fixed prior, so it is a constant. It is tiny but not exactly zero, because $\\bar\\alpha_T$ is small, not zero. The network is run at step $T$ (for $L_{T-1}$), and $L_0$ is a separate reconstruction term that does not cancel it.',
+  },
+  {
+    q: 'How does $L_{\\text{simple}}$ relate to the variational bound for the noise-prediction network?',
+    options: ['It drops the weight $w_t$, so noisier steps count relatively more and it is no longer the exact bound', 'It keeps every weight and drops only the constant $C$, so it still equals the bound up to a constant', 'It multiplies the bound by a weight that grows with $t$, so it is a larger version of the same bound', 'It uses the mean $\\tilde{\\boldsymbol\\mu}_t$ as its target instead of the noise, so it is the bound in another form'],
+    answer: 0,
+    explain: 'Eq. 12 has the weight $w_t$ in front of the squared noise error and Eq. 14 has none, so the weights differ by factors of about $50$ between small and large $t$. Dropping only $C$ would keep the bound, nothing is multiplied onto it, and a noise target is exactly what $L_{\\text{simple}}$ uses.',
+  },
+]} />
+
+## Exercises
+
+1. At a step with $\bar\alpha_t=0.64$ the noisy value is $x_t=1.0$ and the network predicts $\epsilon_\theta=0.5$. What clean value does it imply? <Answer>$\hat x_0=(x_t-\sqrt{1-\bar\alpha_t}\,\epsilon_\theta)/\sqrt{\bar\alpha_t}=(1.0-0.6\cdot0.5)/0.8=0.875$.</Answer>
+2. A schedule has the constant $\beta_t=0.01$. After how many steps does $\bar\alpha_t$ first fall below $0.5$? <Answer>$\bar\alpha_t=0.99^t$, and $0.99^{68}=0.505$ but $0.99^{69}=0.4998$, so after $69$ steps ($t=\ln0.5/\ln0.99\approx68.97$).</Answer>
+3. At $t=1000$ the factor $\sqrt{\bar\alpha_t}$ is $0.0064$. What should a good $\epsilon_\theta(\mathbf{x}_t,t)$ output there, roughly, and why is that step cheap to learn? <Answer>About $\mathbf{x}_t$ itself: $\mathbf{x}_t=0.0064\,\mathbf{x}_0+0.99998\,\boldsymbol\epsilon\approx\boldsymbol\epsilon$, so the noise is almost the whole input. The two-peak toy has this property too: its exact predictor has a loss of $0.000$ at $t=1000$.</Answer>
+
+**Next:** P8.9 looks at the same trained network as an estimate of the score and as a drift in a continuous-time process, and uses that to sample with far fewer steps. P8.10 adds conditioning and guidance, P8.11 moves the whole process into the latent space of an autoencoder, and P8.12 replaces the U-Net and changes the regression target.
