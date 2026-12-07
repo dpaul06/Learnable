@@ -1,0 +1,466 @@
+---
+id: P8.6
+title: Autoregressive image models and flows
+description: "Two families of image models that keep a likelihood you can compute. An autoregressive model writes an image as a product of one-pixel predictions and draws pixels one at a time (PixelCNN and its masked convolutions). A normalizing flow bends simple noise into data with invertible layers and scores data with the change of variables formula. Watch a small autoregressive model draw a digit pixel by pixel, and a small flow bend noise into two moons."
+minutes: 45
+difficulty: 3
+prerequisites: [P8.1, P1.D5, P1.D10, P1.E1, P1.B8, P1.B9, P1.C7, P7.8]
+whyItMatters:
+  summary: "An exact likelihood lets you score data directly, in bits, and these two families show the two ways to keep it: predict one piece at a time, or use a map that can be undone. Both ideas return in later generative models."
+  uses:
+    - text: "The training loss of a GPT is the same chain-rule log-likelihood that a PixelCNN uses, with tokens in place of pixels."
+      lesson: P7.11
+    - text: "Flow matching builds a map from noise to data, and a flow is the older, invertible version of that picture."
+      lesson: P8.12
+    - text: "A model with an exact likelihood can be scored on held-out images in bits per dimension, a number that P8.15, on how generative models are evaluated, puts next to sample-based scores."
+      lesson: P8.15
+objectives:
+  - "Write an image's probability as a product of one-pixel conditionals and turn it into bits per dimension"
+  - "Say why a masked network scores an image in one pass but draws it one pixel at a time"
+  - "Use the change of variables formula and compute the log-determinant of an affine coupling layer"
+  - "Compare autoregressive models, flows, VAEs and GANs by likelihood, sampling and latent code"
+summary:
+  - "The chain rule gives $p(\\mathbf{x})=\\prod_i p(x_i\\mid x_{<i})$ for pixels in reading order, so the log-likelihood is a sum of per-pixel terms. $-\\log_2 p(\\mathbf{x})/D$ is the **bits per dimension**."
+  - "A PixelCNN masks its convolutions (mask A in the first layer, mask B after) so one pass gives every conditional. Scoring is parallel, but drawing needs one pass per value: 3,072 for a $32\\times32$ colour image."
+  - "The original PixelCNN has a blind spot to the upper right; the Gated PixelCNN removes it. PixelRNN, PixelCNN++ and Image GPT are other autoregressive image models."
+  - "A flow is an invertible map $\\mathbf{f}$ from data to noise with $p_X(\\mathbf{x})=p_Z(\\mathbf{f}(\\mathbf{x}))\\,|\\det\\mathbf{J}|$. Chained steps add their log-determinants, and a general determinant costs about $n^3$, so layers have triangular Jacobians."
+  - "An **affine coupling layer** has a closed-form inverse and log-determinant $\\sum s$. A flow samples in one pass and has an exact likelihood, but its code is as large as the data."
+reviewed: 2026-12-07
+---
+import AutoregressivePixels from '../../../../widgets/generative/AutoregressivePixels.svelte';
+import FlowCouplingStages from '../../../../widgets/generative/FlowCouplingStages.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+A VAE (P8.3) gives only a lower bound on how likely an image is, and a GAN (P8.4) gives no likelihood at all. This lesson is about two families that keep a likelihood you can compute. One writes an image as a sequence and predicts it **one pixel at a time**. The other is a recipe that **bends simple noise into an image** with steps that can be undone. Each has a price, and seeing the price is the point of the lesson.
+
+## Part A. One pixel at a time
+
+### The chain rule for pixels
+
+Put the pixels of an image in reading order: row by row, left to right, as in the widget below. Call them $x_1,x_2,\dots,x_n$ (reading order is a choice; the chain rule holds in any order). The chain rule of probability (P1.D5) holds for any joint distribution with no assumption at all:
+
+$$
+p(\mathbf{x})=\prod_{i=1}^{n}p(x_i\mid x_{<i}),
+$$
+
+where $x_{<i}$ means all the pixels before pixel $i$ (the rows above it and the pixels to its left). A language model uses the same factorization for text (P8.1, P7.11), with tokens in place of pixels. The logarithm turns the product into a sum, so the **log-likelihood of an image is a sum of one log-probability per pixel**.
+
+Here is a tiny case, a $2\times2$ image of light and dark pixels. Number the pixels $1$ to $4$ in reading order and use this invented rule: the first pixel is dark with probability $0.5$, and every later pixel is dark with probability $0.15+0.7\,m$, where $m$ is the share of dark pixels so far. Pixels tend to look like their predecessors. For the all-dark image:
+
+| Pixel | Context | $p(\text{dark}\mid\text{context})$ | Cost $-\log_2$ (bits) |
+|---|---|---|---|
+| 1 | nothing | $0.5$ | $1.000$ |
+| 2 | dark | $0.85$ | $0.234$ |
+| 3 | dark, dark | $0.85$ | $0.234$ |
+| 4 | dark, dark, dark | $0.85$ | $0.234$ |
+
+The image has probability $0.5\times0.85^3=0.3071$, which is $1.703$ bits. The alternating image dark, light, dark, light gets $0.5\times0.15\times0.5\times0.3833=0.0144$, which is $6.120$ bits: the same rule finds it much less likely. The probabilities of all $16$ images add up to $1$, so this is a proper distribution (the first code cell checks it).
+
+A cost in bits is the surprise of P1.E1, $-\log_2$ of a probability. Models of images are usually reported in **bits per dimension**, the total cost divided by the number $D$ of numbers in the image:
+
+$$
+\text{bits per dimension}=-\frac{\log_2 p(\mathbf{x})}{D}.
+$$
+
+The all-dark image costs $1.703/4=0.426$ bits per pixel, the alternating one $1.530$. A model that gives every pixel probability $\tfrac12$ costs exactly $1$ bit per pixel, so a lower number means the model has learned something. With $256$ levels per value the uniform model costs $\log_2256=8$ bits per dimension.
+
+A table cannot hold the conditionals: pixel $64$ of an $8\times8$ black-and-white image has $2^{63}\approx9.2\times10^{18}$ possible contexts (P8.1 made the same point for $28\times28$ images). So one neural network with shared weights outputs all of them. The question is how to make it see only the past.
+
+### Masks: showing the network only the past
+
+A network that reads the whole image could copy pixel $i$ to its output $i$ and score perfectly while learning nothing. The fix is to **cut connections** so that output $i$ depends only on pixels $1,\dots,i-1$, the idea of the causal mask of attention (P7.8), applied to the weights.
+
+The small model in the widget below is a **MADE**, a masked autoencoder for distribution estimation (Germain et al., ICML 2015), and its rule is a numbering. Input pixel $d$ gets the number $d$, and hidden unit $k$ gets a number $m(k)$ from $1$ to $63$. Hidden unit $k$ may read input $d$ only if $m(k)\ge d$, and output $d$ may read hidden unit $k$ only if $d>m(k)$. Then output $d$ depends only on pixels before $d$ (MADE paper, Eq. 8 and 9). Pixel $1$ has no context, so its output is one learned number.
+
+For images, the PixelCNN of van den Oord, Kalchbrenner and Kavukcuoglu (ICML 2016, in the paper that also introduced PixelRNN) uses **masked convolutions**. A normal $3\times3$ convolution at a pixel reads the $3\times3$ block around it. The mask zeroes every kernel weight that points at a later pixel. **Mask A**, in the first layer only, also hides the centre, the pixel itself. **Mask B**, in every later layer, allows the centre. For one colour channel (a $1$ keeps the weight, a $0$ removes it):
+
+$$
+\begin{aligned}
+\text{A}&=\begin{pmatrix}1&1&1\\1&0&0\\0&0&0\end{pmatrix}\\
+\text{B}&=\begin{pmatrix}1&1&1\\1&1&0\\0&0&0\end{pmatrix}
+\end{aligned}
+$$
+
+Mask A keeps $4$ of the $9$ weights and mask B keeps $5$. The first layer must hide the centre because there it is the very pixel to be predicted. In a later layer the centre holds a feature that was computed from earlier pixels only, so reading it leaks nothing. For colour images the masks also order the three values of a pixel: red is predicted from the earlier pixels, green from those and red, blue from those and both. Each value gets a **softmax over its $256$ levels**, one probability per level (PixelRNN paper, Sections 2.2 and 3.4), which can have several peaks.
+
+<Misconception>
+It is tempting to think that a PixelCNN that scores a whole image in one pass can also draw one in one pass. Scoring has the true pixels, so every prediction is computed at once. Drawing has none yet: each pixel needs the ones before it, so it is a loop.
+</Misconception>
+
+### The price: one pass per pixel
+
+Training is **teacher forcing** (P6.5, P7.11): the network reads the true image and every pixel learns to predict itself from its past, all at once. Drawing is the loop of the widget below: run the network, draw the next pixel, write it into the image, run again. An $8\times8$ black-and-white image takes $64$ passes. A $32\times32$ colour image takes $32\times32\times3=3{,}072$ passes if each colour value is a step, and each pass outputs $3{,}072\times256=786{,}432$ probabilities, of which only $256$ are used. If a pass took $10$ ms (an invented round number), one image would take $3{,}072\times0.01=30.7$ s. PixelCNN++ (Salimans et al., 2017) uses $1{,}024$ steps by making each whole pixel one step, and replaces the softmax with a mixture of discretized logistic distributions.
+
+### The blind spot, and the families around it
+
+Stack one mask A and five mask B layers of $3\times3$ and ask which earlier pixels can reach the pixel $X$ (computed with NumPy; `#` can, `.` is an earlier pixel that cannot):
+
+```text
+# # # # # # # # #
+# # # # # # # # #
+# # # # # # # # #
+# # # # # # # # .
+# # # # # # # . .
+# # # # # # . . .
+# # # # X
+```
+
+A triangle of the past at the upper right is never seen. Van den Oord and co-authors called it the **blind spot** and removed it in the **Gated PixelCNN** (NeurIPS 2016) with a vertical stack that sees all rows above and a horizontal stack that sees the row so far, combined after every layer. That paper also replaced the ReLU with a gate, $\tanh(\cdot)\odot\sigma(\cdot)$, and added conditioning on a label. PixelRNN, the other model of the first paper, uses LSTM layers that scan the image by rows or diagonals. **Image GPT** (Chen et al., ICML 2020) drops the 2-D structure: a Transformer (Part 7) predicts the pixels of a flattened image as a sequence.
+
+### See it: pixels drawn one at a time
+
+The widget runs a small autoregressive model trained for this lesson on scikit-learn's $8\times8$ digits (a copy of the test part of the UCI data set “Optical Recognition of Handwritten Digits”, created by E. Alpaydin and C. Kaynak, licensed CC BY 4.0), made black and white: a pixel is dark when its grey level is at least $8$ of $16$. The network is a masked $64\to126\to64$ MADE with ReLU units and $8{,}254$ numbers, weights and biases (the numbers $m(k)$ are spread evenly over $1,\dots,63$), trained on $1{,}437$ digits with Adam for $150$ epochs. The other $360$ digits are held out. A few training settings were compared on those held-out digits before this one was fixed, so the held-out scores below are slightly optimistic. Each output is the probability that its pixel is dark.
+
+<Figure caption="A small autoregressive model draws a digit one pixel at a time. The bars show its probability for the next pixel, and the total counts the bits of the pixels drawn. The lower part scores a real held-out digit and a scrambled copy.">
+  <AutoregressivePixels client:visible />
+</Figure>
+
+What to look for:
+
+1. **The model reads only the past.** Press *Step* and watch the thin blue edge grow behind the thick frame. The bars depend on what has been drawn. A new *Seed* gives a different picture from the same model.
+2. **Surprise is cheap where the model is sure.** The edges of these digits are almost always light, so a light pixel there costs a small fraction of a bit. Given a light first pixel, the model gives the second pixel a chance of only $0.0024$ of being dark, so a dark one there would cost $8.7$ bits.
+3. **Complete a digit.** Set *Rows copied* to $3$ and press *Finish*. The model starts from the top three rows of a real digit and draws the rest.
+4. **Real beats scrambled.** Both lower pictures have the same dark pixels, but the scrambled one costs far more. On the $360$ held-out digits the model needs $25.3$ bits per image ($0.40$ per pixel), against $36.4$ bits ($0.57$ per pixel) for a model that treats every pixel as independent and $64$ bits for the uniform model. Scrambled copies cost about $135$ bits on average, because the model is confident about structure that is not there.
+
+The samples are stroke-like but not always clean digits. The model is small, and a good score in bits does not guarantee good-looking samples (P8.15).
+
+## Part B. Normalizing flows
+
+### Change of variables
+
+A flow makes a density from a map. Let noise $z$ have a known density $p_Z$ (the **base density**), and let an invertible function give data $x=g(z)$. Probability is conserved when an interval is stretched. If $f=g^{-1}$ takes data back to noise, a small interval near $x$ and its image near $f(x)$ hold the same probability, so the density of $x$ is the noise density times the stretch factor $|f'(x)|$ (P1.C7):
+
+$$
+p_X(x)=p_Z\bigl(f(x)\bigr)\,\bigl|f'(x)\bigr|.
+$$
+
+Two examples. If $x$ is uniform on $[0,1]$ and $f(x)=2x$, the image is uniform on $[0,2]$ with density $\tfrac12$, and $p_X=\tfrac12\cdot2=1$, as it must be (the one-dimensional version of the unit square in P1.B8, where $\mathbf{z}=2\mathbf{x}$ had determinant $4$ and density $\tfrac14$). A curved one: let $z$ be standard normal and $x=e^{z}$, so $f(x)=\ln x$ and $f'(x)=1/x$. At $x=2$ the noise density at $\ln2=0.693$ is $0.3137$, so $p_X(2)=0.3137\times\tfrac12=0.1569$. Without the factor $1/x$ the density would not integrate to $1$.
+
+In $n$ dimensions the stretch factor is the absolute determinant of the Jacobian (P1.B8, P1.C7):
+
+$$
+\begin{aligned}
+p_X(\mathbf{x})&=p_Z\bigl(\mathbf{f}(\mathbf{x})\bigr)\,\bigl|\det\mathbf{J}_{\mathbf{f}}\bigr|,\\
+\ln p_X(\mathbf{x})&=\ln p_Z\bigl(\mathbf{f}(\mathbf{x})\bigr)+\ln\bigl|\det\mathbf{J}_{\mathbf{f}}\bigr|.
+\end{aligned}
+$$
+
+A **normalizing flow** (NICE, Dinh, Krueger and Bengio, 2014; RealNVP, Dinh, Sohl-Dickstein and Bengio, ICLR 2017) builds $\mathbf{f}$ as a chain of $K$ simple invertible steps, $\mathbf{f}=\mathbf{f}_K\circ\dots\circ\mathbf{f}_1$. The determinant of a product is the product of determinants (P1.B8), so the log-determinants **add**:
+
+$$
+\ln p_X(\mathbf{x})=\ln p_Z(\mathbf{z})+\sum_{k=1}^{K}\ln\bigl|\det\mathbf{J}_{\mathbf{f}_k}\bigr|,
+$$
+
+where $\mathbf{z}=\mathbf{f}(\mathbf{x})$. Training maximizes this over the data (P1.D10). To **generate**, draw $\mathbf{z}$ from a standard Gaussian and apply the inverse steps, $\mathbf{x}=\mathbf{f}_1^{-1}(\dots\mathbf{f}_K^{-1}(\mathbf{z}))$: one pass, not a loop.
+
+### What a step must be
+
+Each step must be **invertible** (P1.B9), so a ReLU layer, which maps every negative number to $0$, cannot be a step by itself. And its **Jacobian determinant must be cheap**. The Jacobian of a map from $n$ numbers to $n$ numbers has $n^2$ entries and a general determinant costs about $n^3$ operations. For a $32\times32$ colour image, $n=3{,}072$ gives $9{,}437{,}184$ entries and about $2.9\times10^{10}$ operations, per layer and per image. The way out is a triangular matrix, whose determinant is the product of its diagonal (P1.B8).
+
+### The affine coupling layer
+
+The layer of RealNVP (Eq. 4 and 5) has a triangular Jacobian by design. Split the input, $\mathbf{x}=(\mathbf{x}_a,\mathbf{x}_b)$. Keep the first part, and scale and shift the second with numbers that **any network** computes from the first:
+
+$$
+\begin{aligned}
+\mathbf{y}_a&=\mathbf{x}_a,\\
+\mathbf{y}_b&=\mathbf{x}_b\odot e^{s(\mathbf{x}_a)}+t(\mathbf{x}_a).
+\end{aligned}
+$$
+
+Here $s$ (the log-scale) and $t$ (the shift) are networks and $\odot$ is the element-wise product. Take $\mathbf{x}=(0.5,\,1.0)$, $s(a)=0.4a$ and $t(a)=1-a$. Then $s=0.2$, $t=0.5$, $y_b=1.0\times e^{0.2}+0.5=1.7214$ and $\mathbf{y}=(0.5,\,1.7214)$.
+
+- **The inverse is closed-form.** $\mathbf{x}_a=\mathbf{y}_a$ and $\mathbf{x}_b=(\mathbf{y}_b-t(\mathbf{y}_a))\odot e^{-s(\mathbf{y}_a)}$. Here $(1.7214-0.5)\,e^{-0.2}=1.0$. The networks $s$ and $t$ are only run forward, never inverted, so they can be as deep as we like.
+- **The determinant is a sum.** The Jacobian is block triangular: the identity in the top-left block and $\mathrm{diag}(e^{s(\mathbf{x}_a)})$ in the bottom-right one. So $\ln|\det\mathbf{J}|=\sum_j s_j(\mathbf{x}_a)$, which is $0.2$ here (the box below shows why; the third code cell does the same check on a random layer).
+- **Likelihood and sampling are both one pass.** With a standard Gaussian base, $\ln p(\mathbf{x})=\ln\mathcal{N}(\mathbf{y};\mathbf{0},\mathbf{I})+0.2=-3.4445+0.2=-3.2445$.
+
+One layer leaves $\mathbf{x}_a$ unchanged, so a flow **alternates** which half is kept and stacks many layers (RealNVP, Section 3.5). For images RealNVP picks the halves with checkerboard patterns and with halves of the channels (Section 3.4). **NICE** uses only a shift, $\mathbf{y}_b=\mathbf{x}_b+t(\mathbf{x}_a)$, whose determinant is exactly $1$. **Glow** (Kingma and Dhariwal, 2018) adds learned invertible $1\times1$ convolutions, which mix channels and generalize fixed permutations.
+
+<GoDeeper title="Why the coupling Jacobian is block triangular">
+
+Write $\mathbf{J}=\partial\mathbf{y}/\partial\mathbf{x}$ in blocks. Since $\mathbf{y}_a=\mathbf{x}_a$, $\partial\mathbf{y}_a/\partial\mathbf{x}_a$ is the identity and $\partial\mathbf{y}_a/\partial\mathbf{x}_b$ is $0$. The block $\partial\mathbf{y}_b/\partial\mathbf{x}_b$ is $\mathrm{diag}(e^{s(\mathbf{x}_a)})$, because entry $j$ of $\mathbf{y}_b$ uses entry $j$ of $\mathbf{x}_b$ only. The last block, $\partial\mathbf{y}_b/\partial\mathbf{x}_a$, is complicated because it holds the derivatives of the networks $s$ and $t$, but it sits below the diagonal blocks. The determinant of a block-triangular matrix is the product of the determinants of its diagonal blocks, so that block never enters, and $s$ and $t$ can be arbitrary networks.
+
+</GoDeeper>
+
+### What a flow costs
+
+- **No bottleneck.** The map is invertible, so the code $\mathbf{z}$ has exactly as many numbers as the image, $3{,}072$ for a $32\times32$ colour image. Unlike the small code of a VAE (P8.3), it does not compress.
+- **Constrained layers.** Every step must be invertible with a cheap determinant, which limits the architectures.
+- **Continuous data.** A density needs continuous numbers, but pixels are integers, and a continuous model could put a tall spike on each integer value and reach an arbitrarily high likelihood. The usual remedy is **dequantization**: add uniform noise between $0$ and $1$ to every integer pixel value and score the noisy image. Theis, van den Oord and Bethge (ICLR 2016) showed that the log-likelihood of the noisy data is a lower bound on that of a discrete model, so bits per dimension measured this way are an upper bound on the discrete value.
+
+<GoDeeper title="Why uniform noise gives a bound">
+
+Let $x$ be an integer image with probability $P(x)$, let $\mathbf{u}$ be uniform on $[0,1)^D$, and let $q$ be the model density of $x+\mathbf{u}$. The expected log-likelihood on noisy data is $\sum_xP(x)\int\log q(x+\mathbf{u})\,d\mathbf{u}$. By Jensen's inequality (the logarithm is concave) this is at most $\sum_xP(x)\log Q(x)$ with $Q(x)=\int q(x+\mathbf{u})\,d\mathbf{u}$, a proper probability mass function on the integer images (Theis et al., 2016, Eq. 3 to 6).
+
+</GoDeeper>
+
+### See it: a flow bending noise into two moons
+
+This flow was trained for the lesson on $2{,}000$ points of the two-moons data set (two noisy half-circles, scaled to mean $0$ and spread $1$ on each axis), with a standard Gaussian as the base density. It has $K=6$ affine coupling layers (alternately keeping the first and the second coordinate), each with $s$ and $t$ from one network $1\to16\to16\to2$, $2{,}028$ numbers (weights and biases) in all. Stage $0$ is noise and stage $6$ is the model of the data; between them the plot shows the noise after the last $k$ inverse layers.
+
+<Figure caption="A normalizing flow with six coupling layers turns Gaussian noise into two moons. The slider chooses how many inverse layers have been applied. Brighter blue means higher density at that stage, computed by the change of variables formula, and the probe reads out its logarithm as the log of the base density (the Gaussian) plus the log-determinants of the layers on the way.">
+  <FlowCouplingStages client:visible />
+</Figure>
+
+What to look for:
+
+1. **Bent, not cut.** Move the slider from $0$ to $6$. Circles and squares (the left and right halves of the noise) travel together, and neighbours stay neighbours, because every layer is invertible.
+2. **The density follows the points.** At stage $6$ the shading is dark along the two moons. It is not estimated from the points: it is the Gaussian density corrected by the log-determinants.
+3. **Add up the terms.** At stage $6$, put the probe on a moon and read the line under the plot: the Gaussian log-density of the mapped point plus the six log-scales. Move the probe away from the moons and the log-density falls.
+
+## How the families compare
+
+Three properties separate the families met so far (diffusion models, P8.7 and later, come next).
+
+- **Autoregressive model.** Exact likelihood. Sampling needs one network pass per step ($1{,}024$ with whole pixels as steps). No latent code: the randomness is in the draws.
+- **Normalizing flow.** Exact likelihood (for pixels, the exact quantity is the dequantized density, a bound on the discrete likelihood). Sampling is one pass through the inverse. Every layer must be invertible.
+- **VAE (P8.3).** A lower bound on the likelihood (the ELBO), not the exact number. Sampling is one pass through the decoder. The latent code is usually smaller than the image (2 numbers in the widget of P8.3), and an encoder maps images to it.
+- **GAN (P8.4).** No likelihood. Sampling is one pass through the generator. The input is noise, and there is no encoder.
+
+No family wins on every row. On CIFAR-10 the papers report, in bits per dimension (lower is better): uniform $8.00$, PixelCNN $3.14$, the best PixelRNN, the Diagonal BiLSTM, $3.00$ (PixelRNN paper, Table 5), a RealNVP $3.49$ (RealNVP paper, Table 1), and PixelCNN++ $2.92$ (its Table 1). The PixelRNN and PixelCNN numbers score discrete pixels, while RealNVP's is a dequantized bound (after a logit transform). They come from different years and model sizes, so they show the scale of the numbers, not a clean ranking of the families.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A PixelCNN is a painter who works left to right and top to bottom and never looks ahead, stating the odds of each colour before each stroke. A flow is a ball of clay, a round blob of noise, kneaded by steps that can each be undone: where it is stretched thin the density drops, where it is squeezed the density rises. The picture breaks where real clay can be torn, while a flow may only stretch and squeeze.
+
+</Tab>
+<Tab name="Math">
+
+Autoregressive: $\ln p(\mathbf{x})=\sum_{i=1}^{n}\ln p(x_i\mid x_{<i})$, trained by minimizing the average of $-\ln p(\mathbf{x})$, in bits per dimension if divided by $D\ln2$. With mask matrices $\mathbf{M}$ on the weights (MADE): $\mathbf{h}=\mathrm{ReLU}\bigl((\mathbf{W}\odot\mathbf{M}^{W})\mathbf{x}+\mathbf{b}\bigr)$, $\hat{\mathbf{p}}=\sigma\bigl((\mathbf{V}\odot\mathbf{M}^{V})\mathbf{h}+\mathbf{c}\bigr)$, with $M^{W}_{kd}=[m(k)\ge d]$ and $M^{V}_{dk}=[d>m(k)]$.
+
+Flow: $\ln p_X(\mathbf{x})=\ln p_Z(\mathbf{f}(\mathbf{x}))+\sum_k\ln|\det\mathbf{J}_{\mathbf{f}_k}|$, and for the affine coupling layer $\ln|\det\mathbf{J}|=\sum_js_j(\mathbf{x}_a)$. For image tensors of shape $(N,C,H,W)$ in PyTorch, the dimension is $D=C\cdot H\cdot W$.
+
+</Tab>
+<Tab name="Code">
+
+Both ideas in PyTorch, shown with the real output of a local run (PyTorch 2.9.1), since PyTorch does not run in the browser. First, masks A and B on convolutions, and a check that changing a pixel never changes the output at or before it in reading order. (The paper zeroes the weights after each update; this block only checks the forward pass.)
+
+```python
+import torch, torch.nn as nn
+
+def mask_(conv, kind):
+  w = conv.weight
+  c = w.shape[-1] // 2
+  b = int(kind == "B")
+  with torch.no_grad():
+    w[:, :, c, c + b:] = 0
+    w[:, :, c + 1:] = 0
+
+torch.manual_seed(0)
+C = nn.Conv2d
+c1 = C(1, 8, 3, padding=1)
+c2 = C(8, 8, 3, padding=1)
+c3 = C(8, 1, 1)
+mask_(c1, "A")
+mask_(c2, "B")
+net = nn.Sequential(
+  c1, nn.ReLU(),
+  c2, nn.ReLU(), c3)
+
+a = c1.weight[0, 0]
+b = c2.weight[0, 0]
+print((a != 0).int().tolist())
+print((b != 0).int().tolist())
+
+x = torch.rand(1, 1, 8, 8)
+x2 = x.clone()
+x2[0, 0, 4, 3:] += 1.0
+e = net(x2) - net(x)
+d = e.abs()[0, 0]
+print(d[:4].max().item())
+print(d[4, :4].max().item())
+print(d[4, 4:].max().item() > 0)
+```
+
+```text
+[[1, 1, 1], [1, 0, 0], [0, 0, 0]]
+[[1, 1, 1], [1, 1, 0], [0, 0, 0]]
+0.0
+0.0
+True
+```
+
+Second, an affine coupling layer with its inverse, its log-determinant, and a check against the Jacobian that autograd computes.
+
+```python
+import torch, torch.nn as nn
+AF = torch.autograd.functional
+
+class Coupling(nn.Module):
+  def __init__(self, D=4):
+    super().__init__()
+    self.d = D // 2
+    self.net = nn.Sequential(
+      nn.Linear(self.d, 16),
+      nn.Tanh(),
+      nn.Linear(16, 2 * self.d))
+  def st(self, xa):
+    o = self.net(xa)
+    s, t = o.chunk(2, -1)
+    return torch.tanh(s), t
+  def forward(self, x):
+    d = self.d
+    xa, xb = x[:, :d], x[:, d:]
+    s, t = self.st(xa)
+    yb = xb * s.exp() + t
+    y = torch.cat([xa, yb], 1)
+    return y, s.sum(1)
+  def inverse(self, y):
+    d = self.d
+    ya, yb = y[:, :d], y[:, d:]
+    s, t = self.st(ya)
+    xb = (yb - t) * (-s).exp()
+    return torch.cat([ya, xb], 1)
+
+torch.manual_seed(0)
+f = Coupling()
+x = torch.randn(1, 4)
+y, ld = f(x)
+r = f.inverse(y) - x
+print(r.abs().max() < 1e-6)
+
+g = lambda v: f(v[None])[0][0]
+J = AF.jacobian(g, x[0])
+sl = torch.linalg.slogdet
+print(ld.item())
+print(sl(J)[1].item())
+
+N = torch.distributions.Normal
+lp = N(0., 1.).log_prob(y)
+tot = lp.sum(1) + ld
+print(tot.item())
+```
+
+```text
+tensor(True)
+-0.3237377107143402
+-0.3237377107143402
+-4.897639274597168
+```
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+Three NumPy cells: the chain rule on the toy image, the change of variables against a histogram, and a coupling layer (inverse, and log-determinant against a numerical Jacobian).
+
+<CodeRunner client:visible title="The chain rule for a 2 by 2 image" code={`
+import numpy as np, itertools
+
+def p_dark(context):
+    # 0.5 with no context, else 0.15 + 0.7 * (share of dark)
+    return 0.5 if len(context) == 0 else 0.15 + 0.7 * np.mean(context)
+
+def image_prob(x):
+    prob = 1.0
+    for i, v in enumerate(x):
+        q = p_dark(x[:i])
+        prob *= q if v == 1 else 1 - q
+    return prob
+
+for x in ([1, 1, 1, 1], [1, 0, 1, 0]):
+    p = image_prob(x)
+    print(x, "p =", round(p, 4), " bits =", round(-np.log2(p), 3),
+          " per pixel =", round(-np.log2(p) / 4, 3))
+
+total = sum(image_prob(list(x)) for x in itertools.product([0, 1], repeat=4))
+print("sum over all 16 images:", round(total, 10))
+`} />
+
+<CodeRunner client:visible title="Change of variables in one dimension" code={`
+import numpy as np
+rng = np.random.default_rng(0)
+
+z = rng.normal(size=1_000_000)
+x = np.exp(z)                  # x = exp(z), so f(x) = ln x
+
+edges = np.linspace(0.1, 6, 60)
+counts, _ = np.histogram(x, bins=edges)
+centres = (edges[:-1] + edges[1:]) / 2
+density = counts / (len(x) * np.diff(edges))
+
+def p_z(u):
+    return np.exp(-0.5 * u ** 2) / np.sqrt(2 * np.pi)
+
+with_det = p_z(np.log(centres)) / centres   # p_Z(f(x)) |f'(x)|
+no_det = p_z(np.log(centres))               # factor forgotten
+print("max error with 1/x:   ", np.abs(density - with_det).max().round(4))
+print("max error without it: ", np.abs(density - no_det).max().round(4))
+print("p_X(2) =", round(float(p_z(np.log(2.0)) / 2.0), 4))
+`} />
+
+<CodeRunner client:visible title="An affine coupling layer: inverse and log-determinant" code={`
+import numpy as np
+rng = np.random.default_rng(1)
+D, d = 4, 2                    # keep the first d, change the rest
+W1, W2 = rng.normal(0, 0.5, (8, d)), rng.normal(0, 0.5, (2 * (D - d), 8))
+
+def st(xa):
+    # small network: log-scale s and shift t
+    o = W2 @ np.tanh(W1 @ xa)
+    return np.tanh(o[:D - d]), o[D - d:]
+
+def forward(x):
+    xa, xb = x[:d], x[d:]
+    s, t = st(xa)
+    return np.concatenate([xa, xb * np.exp(s) + t]), s.sum()   # y, log|det J|
+
+def inverse(y):
+    ya, yb = y[:d], y[d:]
+    s, t = st(ya)
+    return np.concatenate([ya, (yb - t) * np.exp(-s)])
+
+x = rng.normal(size=D)
+y, logdet = forward(x)
+print("inverse recovers x:", np.allclose(inverse(y), x))
+
+eps = 1e-6                     # numerical Jacobian
+J = np.stack([(forward(x + eps * e)[0] - forward(x - eps * e)[0]) / (2 * eps)
+              for e in np.eye(D)], axis=1)
+sign, ld_num = np.linalg.slogdet(J)
+print("sum of log-scales:   ", round(float(logdet), 6))
+print("ln|det| of numerical J:", round(float(ld_num), 6))
+print("Jacobian is block-triangular:", np.allclose(J[:d, d:], 0))
+`} />
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A $2\\times2$ black-and-white image has the conditional probabilities $0.5$, $0.8$, $0.5$ and $0.25$ for its four pixels as they actually are. What does the model charge for the image?',
+    options: ['About $0.05$ bits, because the probability of the whole image is the product of the four numbers', 'About $4.32$ bits, because each pixel costs $-\\log_2$ of its probability, and the costs add up', 'About $3.00$ bits, because the cost is the natural logarithm of $0.05$ with the sign dropped', 'About $1.08$ bits, because the cost of an image is the cost of its average pixel in the model itself'],
+    answer: 1,
+    explain: 'The probability of the image is $0.5\\times0.8\\times0.5\\times0.25=0.05$, and its cost is $-\\log_2 0.05=4.32$ bits, which is $1+0.32+1+2$. The number $0.05$ is a probability, not a cost in bits. The value $3.00$ uses the natural logarithm, which gives nats, and a cost in bits uses $\\log_2$. The value $1.08$ is the cost per pixel, $4.32/4$, and not the cost of the image.',
+  },
+  {
+    q: 'In a PixelCNN the first convolution uses mask A and the later ones use mask B. Why does the first layer have to hide the centre of its kernel?',
+    options: ['The centre is the pixel to be predicted, so reading it leaks the answer, while later features hold only earlier pixels', 'The centre pixel is noisy, so hiding it makes the first layer more robust, while later features are cleaner and safe to read', 'The centre is already covered by the pixel to its left, so reading it twice would double count that pixel in the sum', 'The centre weight is always the largest, so hiding it forces the first layer to learn from neighbours, not to copy'],
+    answer: 0,
+    explain: 'The output at a pixel must not depend on that pixel. In the first layer the centre of the kernel is the input pixel itself, so it must be hidden. In a later layer the centre holds a feature that was computed from earlier pixels only, so reading it leaks nothing. Noise is not the reason, the left neighbour is a different pixel, and the centre weight is not special: a layer is free to give it any size.',
+  },
+  {
+    q: 'An affine coupling layer keeps $\\mathbf{x}_a$ and computes $\\mathbf{y}_b=\\mathbf{x}_b\\odot e^{s(\\mathbf{x}_a)}+t(\\mathbf{x}_a)$. What is $\\ln|\\det\\mathbf{J}|$ of this layer?',
+    options: ['The log-determinant of the Jacobian of the network $s$, because that Jacobian forms a block of the layer\'s Jacobian', 'The sum of the entries of $s(\\mathbf{x}_a)$, because the Jacobian is block triangular with scales $e^{s}$', 'The sum of the entries of $t(\\mathbf{x}_a)$, because $t$ fills the diagonal blocks of the Jacobian of the layer', 'Zero, because the Jacobian is triangular with ones on its diagonal, as for a layer that only shifts'],
+    answer: 1,
+    explain: 'The block $\\partial\\mathbf{y}_a/\\partial\\mathbf{x}_a$ is the identity, $\\partial\\mathbf{y}_b/\\partial\\mathbf{x}_b$ is diagonal with entries $e^{s_j}$, and the block above the diagonal is zero, so the determinant is $\\prod_je^{s_j}$. The derivatives of the networks $s$ and $t$ sit in an off-diagonal block and do not enter. The derivatives of $s$ are not a diagonal block, and with the scale $e^{s}$ on the diagonal the determinant is not $1$, so the answer is not zero.',
+  },
+  {
+    q: 'Compared with the code $\\mathbf{z}$ of a VAE, what is true of the code of a normalizing flow for $32\\times32$ colour images?',
+    options: ['It has fewer numbers than the image, because the noise it starts from is simpler than the data it makes', 'It has as many numbers as the image, because an invertible map between spaces cannot squeeze the data', 'It has more numbers than the image, because each layer adds some extra latent numbers to the code', 'It has as many numbers as a VAE code, because both of them start from a standard Gaussian noise'],
+    answer: 1,
+    explain: 'An invertible map between two spaces needs both to have the same dimension, so the code has $3{,}072$ numbers, with no compression. Shrinking the data to a small code is what a VAE encoder does, not a flow. Layers do not add numbers. A standard Gaussian base does not fix the size of the code: its dimension is the size of the image.',
+  },
+]} />
+
+## Exercises
+
+1. For the toy model of the lesson, what does the image dark, dark, light, light (reading order) cost in bits, and how many bits per pixel is that? <Answer>The conditionals are: pixel $1$ dark, $0.5$; pixel $2$ dark given dark, $0.85$; pixel $3$ light given two dark, $1-0.85=0.15$; pixel $4$ light given dark, dark, light, whose share of dark is $2/3$, so dark has probability $0.15+0.7\cdot\tfrac23=0.6167$ and light $0.3833$. The product is $0.5\times0.85\times0.15\times0.3833=0.0244$, which is $5.355$ bits, or $1.339$ bits per pixel. It costs more than the all-dark image ($0.426$ per pixel), because it breaks the "same as before" habit of the model.</Answer>
+2. A noise variable $z$ is standard normal, and the data are $x=2z+1$. What is the density of $x$ at $x=1$? <Answer>Here $f(x)=(x-1)/2$ and $f'(x)=\tfrac12$. At $x=1$, $f=0$ and $p_Z(0)=0.3989$, so $p_X(1)=0.3989\times\tfrac12=0.1995$. The data are a Gaussian with standard deviation $2$, whose peak is $1/(2\sqrt{2\pi})=0.1995$, as it should be: spreading the same probability over twice the length halves the density.</Answer>
+3. A PixelCNN models $16\times16$ colour images with $3$ values per pixel, each a step. How many network passes does drawing one image need, how many passes does scoring one image need, and how many probabilities does one pass output with a $256$-way softmax per value? <Answer>Drawing: $16\times16\times3=768$ passes. Scoring: $1$ pass, because the true image supplies every context at once. Each pass outputs $768\times256=196{,}608$ probabilities, of which only the $256$ for the next value are used when drawing.</Answer>
+4. A coupling layer has $s(a)=0.4a$ and $t(a)=1-a$, and the input is $\mathbf{x}=(1.0,\,2.0)$, where the first number is kept. Find $\mathbf{y}$ and $\ln|\det\mathbf{J}|$, then invert to check. <Answer>$s=0.4$ and $t=0$, so $y_b=2\,e^{0.4}+0=2.9836$ and $\mathbf{y}=(1.0,\,2.9836)$. The log-determinant is $s=0.4$. The inverse gives $(2.9836-0)\,e^{-0.4}=2.0$, which recovers the input.</Answer>
+
+**Next:** P8.7 starts diffusion, the family behind most current image generators. It also builds a chain of steps from data to noise, and learns to run it backwards. P8.8 shows the diffusion training loss is an ELBO like the VAE's, and P8.12 returns to flows through flow matching.
