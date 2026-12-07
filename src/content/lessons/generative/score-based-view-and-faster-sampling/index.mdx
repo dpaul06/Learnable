@@ -1,0 +1,575 @@
+---
+id: P8.9
+title: Score-based view and faster sampling
+description: "A diffusion network that predicts noise is secretly estimating the score, the arrow that points towards higher density. Learn what the score is, how Langevin dynamics and annealed noise levels sample with it, how the reverse SDE and the probability flow ODE give the same distribution at every noise level, and how DDIM reuses the same trained network with 20 times fewer steps. A widget draws the exact score field of known 2-D data and runs the samplers."
+minutes: 45
+difficulty: 3
+prerequisites: [P8.8, P1.C5, P1.D7, P3.C2]
+whyItMatters:
+  summary: "The score is the vector field that a diffusion network estimates at every noise level. That view shows why the sampler can be changed after training: tens of network calls instead of a thousand."
+  uses:
+    - text: "Classifier guidance steers samples towards a class by adding the gradient of a classifier's log-probability to the score."
+      lesson: P8.10
+    - text: "Stable Diffusion-style systems sample with about 50 steps of a DDIM-type sampler instead of 1000, because every network call is expensive."
+      lesson: P8.11
+objectives:
+  - "Define and compute the score of a Gaussian and of a Gaussian mixture, and say why it needs no normalizing constant"
+  - "Show that noise prediction is score estimation, and say why Langevin sampling needs several noise levels"
+  - "State the forward SDE, reverse-time SDE and probability flow ODE, and what DDPM is in this language"
+  - "Write the DDIM update, say why the same network works, and what the paper reports about steps and quality"
+summary:
+  - "The score $\\nabla_{\\mathbf{x}}\\ln p(\\mathbf{x})$ points towards higher density and needs no normalizing constant. A mixture's score is the average of the component scores weighted by the responsibilities."
+  - "Denoising score matching regresses onto the kernel score $-\\boldsymbol\\epsilon/\\sqrt{1-\\bar\\alpha_t}$, so $\\mathbf{s}_{\\boldsymbol\\theta}=-\\boldsymbol\\epsilon_{\\boldsymbol\\theta}/\\sqrt{1-\\bar\\alpha_t}$ and $L_{\\text{simple}}$ is that loss weighted by $1-\\bar\\alpha_t$."
+  - "Langevin dynamics samples with the score alone, but ignores the weights of separated modes, so noise levels are annealed from large to small."
+  - "DDPM discretizes the variance-preserving SDE. The reverse-time SDE needs the score; the probability flow ODE has the same marginals without noise."
+  - "DDIM ($\\eta=0$) is deterministic and reuses the same trained network on fewer noise levels, because the DDPM loss depends only on the marginals."
+reviewed: 2026-12-07
+---
+import ScoreFieldExplorer from '../../../../widgets/generative/ScoreFieldExplorer.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+P8.7 and P8.8 trained a network $\boldsymbol\epsilon_{\boldsymbol\theta}(\mathbf{x}_t,t)$ to predict the noise added to a clean example $\mathbf{x}_0$. The setting in one paragraph (derived in P8.8): the noise levels $\beta_t$ rise linearly from $10^{-4}$ to $0.02$ over $T=1000$ steps (Ho et al., 2020). With $\alpha_t=1-\beta_t$ and $\bar\alpha_t=\prod_{s\le t}\alpha_s$, a noisy example is $\mathbf{x}_t=\sqrt{\bar\alpha_t}\,\mathbf{x}_0+\sqrt{1-\bar\alpha_t}\,\boldsymbol\epsilon$ with $\boldsymbol\epsilon\sim\mathcal{N}(\mathbf{0},\mathbf{I})$. The loss is $L_{\text{simple}}=\mathbb{E}\lVert\boldsymbol\epsilon-\boldsymbol\epsilon_{\boldsymbol\theta}\rVert^2$, and Algorithm 2 of Ho et al. samples with all $T=1000$ steps, one network call each.
+
+Two questions remain: what is the network estimating, and does sampling need 1000 calls? The answers are the **score** and **DDIM**.
+
+## The score: an arrow towards higher density
+
+The **score** of a density $p(\mathbf{x})$ is the gradient of its logarithm with respect to the data point (gradient: P1.C5):
+
+$$
+\mathbf{s}(\mathbf{x})=\nabla_{\mathbf{x}}\ln p(\mathbf{x}).
+$$
+
+At every point it is a vector of the same shape as $\mathbf{x}$, pointing the way in which the log-density rises fastest. It answers “which way should I move to reach a more probable place?” Over all points it is a *vector field*: one arrow per point.
+
+**One dimension.** For $\mathcal{N}(\mu,\sigma^2)$, $\ln p(x)=-\frac{(x-\mu)^2}{2\sigma^2}-\ln(\sigma\sqrt{2\pi})$, so $s(x)=-(x-\mu)/\sigma^2$. For the standard normal $s(x)=-x$: at $x=2$ the score is $-2$ (move left) and at $x=-1$ it is $+1$ (move right). A narrower bell has steeper arrows: with $\mu=0$ and $\sigma=0.5$ the score at $x=1$ is $-4$. A round 2-D Gaussian $\mathcal{N}(\boldsymbol\mu,\sigma^2\mathbf{I})$ has $\mathbf{s}(\mathbf{x})=(\boldsymbol\mu-\mathbf{x})/\sigma^2$, an arrow straight to the centre (P1.D7).
+
+### The normalizing constant disappears
+
+Many models give a density only up to a constant, $p=\tilde p/Z$, where $Z=\int\tilde p\,d\mathbf{x}$ is hard to compute for a neural network (the difficulty of P8.3). But $\ln p=\ln\tilde p-\ln Z$, and $Z$ does not depend on $\mathbf{x}$, so $\nabla_{\mathbf{x}}\ln p=\nabla_{\mathbf{x}}\ln\tilde p$. Example: for $\tilde p(x)=e^{-(x-3)^2/8}$ the score at $x=1$ is $-(x-3)/4=0.5$, and $Z$ was never needed.
+
+### A mixture of Gaussians, by hand
+
+Take $p=\tfrac12\mathcal{N}((-2,0),\mathbf{I})+\tfrac12\mathcal{N}((2,0),\mathbf{I})$. With $\nabla p_k=p_k\nabla\ln p_k$ for each component,
+
+$$
+\begin{aligned}
+\mathbf{s}(\mathbf{x})&=\frac{\sum_k w_k\nabla p_k}{p}\\
+&=\sum_k r_k(\mathbf{x})\,\nabla\ln p_k(\mathbf{x}),
+\end{aligned}
+$$
+
+with **responsibilities** $r_k=w_kp_k(\mathbf{x})/p(\mathbf{x})$, the probability that component $k$ made $\mathbf{x}$ (as in EM, P3.C2). The score of a mixture is the responsibility-weighted average of the component scores. For round components, $\nabla\ln p_k=(\boldsymbol\mu_k-\mathbf{x})/\sigma^2$.
+
+At $\mathbf{x}=(0.5,1)$ the squared distances to the centres $(2,0)$ and $(-2,0)$ are $3.25$ and $7.25$. So $r_{\text{right}}=1/(1+e^{-(7.25-3.25)/2})=0.8808$ and $r_{\text{left}}=0.1192$, and
+
+$$
+\begin{aligned}
+\mathbf{s}&=0.1192\,(-2.5,\,-1)\\
+&\quad+0.8808\,(1.5,\,-1)\\
+&=(1.0232,\,-1).
+\end{aligned}
+$$
+
+The arrow points mostly to the nearer centre, with a small pull from the other. Halfway between them, at $(0,1)$, the horizontal pulls cancel and the score is $(0,-1)$. So the score is a smooth blend, not a pointer to the nearest mode.
+
+## Learning the score from samples
+
+For real data we have samples, not $p$. **Score matching** (Hyvärinen, 2005) fits $\mathbf{s}_{\boldsymbol\theta}$ by minimizing $\frac12\mathbb{E}\lVert\mathbf{s}_{\boldsymbol\theta}-\nabla\ln p_{\text{data}}\rVert^2$. Partial integration turns this, up to a constant, into $\mathbb{E}[\operatorname{tr}(\nabla_{\mathbf{x}}\mathbf{s}_{\boldsymbol\theta})+\frac12\lVert\mathbf{s}_{\boldsymbol\theta}\rVert^2]$ (Eq. 1 of Song and Ermon, 2019), which needs only samples but is costly for large networks.
+
+**Denoising score matching** (Vincent, 2011) avoids that. Perturb each data point with noise whose score is known and regress onto it. Here the kernel is $q(\mathbf{x}_t\mid\mathbf{x}_0)=\mathcal{N}(\sqrt{\bar\alpha_t}\,\mathbf{x}_0,(1-\bar\alpha_t)\mathbf{I})$, so by the Gaussian formula
+
+$$
+\begin{aligned}
+\nabla_{\mathbf{x}_t}\ln q&=-\frac{\mathbf{x}_t-\sqrt{\bar\alpha_t}\,\mathbf{x}_0}{1-\bar\alpha_t}\\
+&=-\frac{\boldsymbol\epsilon}{\sqrt{1-\bar\alpha_t}}.
+\end{aligned}
+$$
+
+The score of the kernel points from $\mathbf{x}_t$ back towards the kernel’s centre $\sqrt{\bar\alpha_t}\,\mathbf{x}_0$: *opposite* to the added noise, divided by $\sqrt{1-\bar\alpha_t}$. Check at $t=250$, where $\bar\alpha_t=0.5241$, $\sqrt{\bar\alpha_t}=0.7239$, $\sqrt{1-\bar\alpha_t}=0.6899$. With $\mathbf{x}_0=(2,0)$ and $\boldsymbol\epsilon=(0.5,-1)$ we get $\mathbf{x}_t=(1.7928,-0.6899)$, a kernel score of $(-0.7248,\,1.4496)$, and $-\boldsymbol\epsilon/0.6899$ is the same vector. It points towards $\sqrt{\bar\alpha_t}\,\mathbf{x}_0=(1.448,0)$.
+
+The network sees only $\mathbf{x}_t$, not $\mathbf{x}_0$. Squared-error regression returns the *average* target over all clean points that could have produced $\mathbf{x}_t$, and that average is the score of the noised data:
+
+$$
+\begin{aligned}
+\mathbf{s}^*(\mathbf{x}_t,t)&=\mathbb{E}[\nabla\ln q\mid\mathbf{x}_t]\\
+&=\nabla\ln p_t(\mathbf{x}_t),
+\end{aligned}
+$$
+
+where $p_t$ is the density of $\mathbf{x}_t$ when $\mathbf{x}_0$ comes from the data.
+
+<GoDeeper title="Why the average of the noising scores is the score of the noised data">
+
+Write $p_t(\mathbf{x})=\int p_{\text{data}}(\mathbf{x}_0)\,q(\mathbf{x}\mid\mathbf{x}_0)\,d\mathbf{x}_0$ and use $\nabla q=q\,\nabla\ln q$:
+
+$$
+\begin{aligned}
+\nabla p_t(\mathbf{x})=\int&p_{\text{data}}(\mathbf{x}_0)\,q(\mathbf{x}\mid\mathbf{x}_0)\\
+&\cdot\nabla\ln q(\mathbf{x}\mid\mathbf{x}_0)\,d\mathbf{x}_0.
+\end{aligned}
+$$
+
+Divide by $p_t(\mathbf{x})$. By Bayes (P1.D6), $p_{\text{data}}(\mathbf{x}_0)\,q(\mathbf{x}\mid\mathbf{x}_0)/p_t(\mathbf{x})$ is the density of $\mathbf{x}_0$ given $\mathbf{x}_t=\mathbf{x}$, so the right side is an average over it and the left side is $\nabla\ln p_t(\mathbf{x})$. This identity is behind Vincent’s (2011) result that the two objectives differ only by a constant. The minimizer is this conditional mean only if the network can represent it (the usual “enough capacity” assumption).
+
+</GoDeeper>
+
+### Predicting the noise is estimating the score
+
+Put $\mathbf{s}_{\boldsymbol\theta}=-\boldsymbol\epsilon_{\boldsymbol\theta}/\sqrt{1-\bar\alpha_t}$ into the squared error and multiply by $1-\bar\alpha_t$:
+
+$$
+\begin{aligned}
+(1-\bar\alpha_t)\Bigl\lVert\mathbf{s}_{\boldsymbol\theta}&+\frac{\boldsymbol\epsilon}{\sqrt{1-\bar\alpha_t}}\Bigr\rVert^2\\
+&=\lVert\boldsymbol\epsilon_{\boldsymbol\theta}-\boldsymbol\epsilon\rVert^2.
+\end{aligned}
+$$
+
+So $L_{\text{simple}}$ is denoising score matching with weight $1-\bar\alpha_t$ at level $t$. Song et al. (2021, Eq. 3 and Section 3.3) write it this way, with the usual weight $\lambda\propto1/\mathbb{E}\lVert\nabla\ln q\rVert^2$, which is proportional to $1-\bar\alpha_t$. Ho et al. (2020, Section 3.2) had noted that their objective “resembles denoising score matching over multiple noise scales”.
+
+<KeyIdea>
+The noise prediction is the score of the noised data, rescaled and with its sign flipped:
+
+$\mathbf{s}_{\boldsymbol\theta}=-\boldsymbol\epsilon_{\boldsymbol\theta}/\sqrt{1-\bar\alpha_t}$, so $\boldsymbol\epsilon_{\boldsymbol\theta}=-\sqrt{1-\bar\alpha_t}\,\mathbf{s}_{\boldsymbol\theta}$.
+
+The noise was added in direction $\boldsymbol\epsilon$ and the score points back.
+</KeyIdea>
+
+## Langevin dynamics: sampling with a score
+
+Given the score, how do we sample? Following the arrows, $\mathbf{x}\leftarrow\mathbf{x}+\frac\delta2\mathbf{s}(\mathbf{x})$, is gradient ascent on $\ln p$: every point slides to the nearest peak and stays there. **Langevin dynamics** adds fresh noise each step:
+
+$$
+\begin{aligned}
+\mathbf{x}\leftarrow\mathbf{x}&+\frac{\delta}{2}\,\nabla_{\mathbf{x}}\ln p(\mathbf{x})\\
+&+\sqrt{\delta}\,\mathbf{z},\quad\mathbf{z}\sim\mathcal{N}(\mathbf{0},\mathbf{I}).
+\end{aligned}
+$$
+
+This is Eq. 4 of Song and Ermon (2019), with their step size $\epsilon$ written $\delta$ here, because $\epsilon$ is the noise and $\eta$ belongs to DDIM. The result follows $p$ as $\delta\to0$ and the number of steps grows (under regularity conditions, as they state). On $\mathcal{N}(0,1)$ the update is $x\leftarrow(1-\frac\delta2)x+\sqrt\delta\,z$. With $\delta=0.1$, $x=2$, $z=0.5$ the drift is $-0.1$, the noise is $+0.158$, and the new point is $2.058$.
+
+<GoDeeper title="Where one-dimensional Langevin settles">
+
+For $p=\mathcal{N}(0,1)$ the update is $x\leftarrow(1-\frac\delta2)x+\sqrt\delta\,z$, and its variance settles where $v=(1-\frac\delta2)^2v+\delta$, that is $v=1/(1-\delta/4)$. For $\delta=0.1$ this is $1.0256$, a little above $1$; simulating 200,000 points gives $1.0257$. The error shrinks with $\delta$.
+
+</GoDeeper>
+
+Song and Ermon (2019) describe two problems with real data.
+
+- **Low-density regions** (their Section 3.2.1). Few training samples fall there, so learned scores are poor there. A sampler started from noise begins in such regions (our observation, not a claim of the paper).
+- **Mode weights** (their Section 3.2.2). Where one component dominates, $\nabla\ln(w_kp_k)=\nabla\ln p_k$: the weight drops out of the score. If two modes are separated by an almost empty gap, the arrows say nothing about their masses, and Langevin takes very long to hop the gap.
+
+Their remedy: add Gaussian noise of several sizes, learn one **noise-conditional score network** $\mathbf{s}_{\boldsymbol\theta}(\mathbf{x},\sigma)$ for all of them (NCSN), and sample with **annealed Langevin dynamics**: Langevin at the largest noise level first, then at smaller ones, each starting from the previous result with a step size proportional to $\sigma^2$ (their Algorithm 1). At large noise the gap is filled in, so the arrows are informative everywhere and the proportions come out right.
+
+DDPM is the same idea with a thousand levels and one step each. With $\mathbf{s}_{\boldsymbol\theta}=-\boldsymbol\epsilon_{\boldsymbol\theta}/\sqrt{1-\bar\alpha_t}$, Algorithm 2 (with $\sigma_t^2=\beta_t$) is Eq. 4 of Song et al. (2021):
+
+$$
+\begin{aligned}
+\mathbf{x}_{t-1}=\frac{1}{\sqrt{1-\beta_t}}&\bigl(\mathbf{x}_t+\beta_t\,\mathbf{s}_{\boldsymbol\theta}\bigr)\\
+&+\sqrt{\beta_t}\,\mathbf{z}.
+\end{aligned}
+$$
+
+
+
+## See it: the score field and four samplers
+
+<Figure caption="The exact score field of known 2-D data at a chosen noise level (orange arrows), the density there (grey), and 300 samples started from the same noise by Langevin, annealed Langevin, the DDPM sampler or DDIM, with 12 trajectories. The probe shows the score and the exact noise prediction. Lite Mode: use Step and Finish.">
+  <ScoreFieldExplorer client:visible />
+</Figure>
+
+This widget uses the **exact** score of a known mixture of Gaussians (24 for the moons, 2 for the blobs), not a trained network. The noised density $p_t$ of a mixture is another mixture: each centre becomes $\sqrt{\bar\alpha_t}\,\boldsymbol\mu_k$ and each variance $\bar\alpha_t\sigma^2+1-\bar\alpha_t$, so the score has the closed form above. A trained network would add errors, above all in low-density regions.
+
+1. **Every noise level.** Move the slider $t$ from $0$ to $1000$. At $t=0$ the arrows point sharply at the moons. At $t=1000$, where $\bar\alpha_t=4\cdot10^{-5}$, every arrow points at the origin, like the score $-\mathbf{x}$ of a standard normal.
+2. **Score and noise.** Drag the probe: its two readouts differ by exactly the factor $-\sqrt{1-\bar\alpha_t}$.
+3. **DDIM.** Keep DDIM with $S=50$, press Step a few times, then Finish. The cloud turns into the moons, and the arrows follow the sampler’s level. Try $S=5$ too.
+4. **The weight problem.** Choose the blobs, Langevin and $t=0$, then Finish (seed 1): about 45% of the samples end in the right blob, against 20% in the data. Annealed Langevin gives about 29%, DDPM with $S=1000$ and DDIM with $S=50$ about 18% to 19%.
+
+## The SDE view
+
+Take the DDPM forward step, $\mathbf{x}_i=\sqrt{1-\beta_i}\,\mathbf{x}_{i-1}+\sqrt{\beta_i}\,\mathbf{z}_{i-1}$ (Eq. 10 of Song et al., 2021), and let the steps become infinitely many and small. The limit is a **stochastic differential equation** (SDE), a differential equation with random kicks. For a process $\mathbf{x}(t)$ in continuous time $t$ (from $0$ to $1$ for DDPM, where step $t$ of the 1000 sits at time $t/1000$), Song et al. (Section 3.1, Eq. 5) write
+
+$$
+d\mathbf{x}=\mathbf{f}(\mathbf{x},t)\,dt+g(t)\,d\mathbf{w}.
+$$
+
+$\mathbf{f}$ is the **drift**, a deterministic push; $g(t)$ is the **diffusion coefficient**, the noise strength; $\mathbf{w}$ is Brownian motion, the continuous version of adding independent Gaussian noise (its increment over $dt$ has variance $dt$). For small $\beta$, $\sqrt{1-\beta}\approx1-\beta/2$, so each step shrinks $\mathbf{x}$ a little and adds noise of variance $\beta$. With time rescaled to $[0,1]$ (the values $1000\,\beta_t$ run from $0.1$ to $20$, their Appendix B and C), the limit is Eq. 11:
+
+$$
+d\mathbf{x}=-\tfrac12\beta(t)\,\mathbf{x}\,dt+\sqrt{\beta(t)}\,d\mathbf{w}.
+$$
+
+This is the **variance-preserving (VP) SDE**: unit-variance data keeps unit variance. DDPM is a discretization of it.
+
+**Reversing it.** Anderson (1982) showed that the reverse of a diffusion process is also a diffusion process, running backwards. Eq. 6 of Song et al. states it (stated here, not proved):
+
+$$
+\begin{aligned}
+d\mathbf{x}=\bigl[\mathbf{f}&-g(t)^2\,\nabla_{\mathbf{x}}\ln p_t(\mathbf{x})\bigr]dt\\
+&+g(t)\,d\bar{\mathbf{w}},
+\end{aligned}
+$$
+
+where $\bar{\mathbf{w}}$ is Brownian motion with time flowing from $1$ to $0$ and $dt$ is a negative step. Everything is known from the forward process except the score of $p_t$, so a trained score network is all that is needed. For the VP SDE, $\mathbf{f}=-\frac12\beta\mathbf{x}$ and $g^2=\beta$. Song et al. call ancestral sampling “one special discretization” of the reverse VP SDE (their Section 4.1): first-order agreement with the DDPM update above.
+
+**The probability flow ODE.** Song et al. (Section 4.3, Eq. 13; derivation in their Appendix D.1) also show that every diffusion process has a *deterministic* partner with the same marginal densities $p_t$ at every time:
+
+$$
+d\mathbf{x}=\Bigl[\mathbf{f}-\tfrac12g(t)^2\,\nabla_{\mathbf{x}}\ln p_t(\mathbf{x})\Bigr]dt.
+$$
+
+It is the reverse SDE without the noise term and with the score term halved. “Same marginals” (with the exact score) means: start many points from the prior and run the SDE or the ODE, and the cloud at each time has the same distribution. It does not mean one point follows the same path: under the SDE the path is jagged and random, under the ODE it is smooth and fixed by the starting point. An ODE runs in both directions, so it maps data to noise and back, and Song et al. use it to compute exact likelihoods with the change-of-variables formula (the idea of P8.6).
+
+## DDIM: the same network, fewer steps
+
+Song, Meng and Ermon (ICLR 2021) reached a deterministic sampler from the discrete side. Their paper writes $\alpha_t$ for what we call $\bar\alpha_t$; below everything uses our $\bar\alpha_t$.
+
+**The key observation** (their Section 3). The DDPM loss depends on the forward process only through its marginals $q(\mathbf{x}_t\mid\mathbf{x}_0)$, not on how consecutive steps are linked. Many forward processes share those marginals, including non-Markovian ones (Eq. 6 and 7), and their Theorem 1 shows that the objective of each equals the DDPM-type loss with some weights, plus a constant. So a network trained with $L_{\text{simple}}$ is already right for the whole family, and the sampler can be chosen afterwards. (Strictly, the theorem needs $\sigma>0$, so $\eta=0$ is the small-$\sigma$ limit, as the paper’s footnote notes, and it assumes a separate network per $t$.)
+
+**The update.** To go from level $t$ to a lower level $t'<t$ (in DDPM $t'=t-1$), call the network once, $\boldsymbol\epsilon=\boldsymbol\epsilon_{\boldsymbol\theta}(\mathbf{x}_t,t)$, and:
+
+1. Predict the clean example, $\hat{\mathbf{x}}_0=(\mathbf{x}_t-\sqrt{1-\bar\alpha_t}\,\boldsymbol\epsilon)/\sqrt{\bar\alpha_t}$ (their Eq. 9): the forward formula solved for $\mathbf{x}_0$.
+2. Re-noise it to level $t'$ (their Eq. 12, and Appendix C.1 for gaps larger than one step):
+
+$$
+\begin{aligned}
+\mathbf{x}_{t'}=\sqrt{\bar\alpha_{t'}}\,&\hat{\mathbf{x}}_0\\
+&+\sqrt{1-\bar\alpha_{t'}-\sigma^2}\;\boldsymbol\epsilon\\
+&+\sigma\,\mathbf{z},
+\end{aligned}
+$$
+
+with $\sigma=\eta\sqrt{\frac{1-\bar\alpha_{t'}}{1-\bar\alpha_t}}\sqrt{1-\frac{\bar\alpha_t}{\bar\alpha_{t'}}}$ (their Eq. 16). With $\eta=1$ and $t'=t-1$ this is the DDPM sampler, with variance $\tilde\beta_t=\frac{1-\bar\alpha_{t-1}}{1-\bar\alpha_t}\beta_t$, one of the two choices of Ho et al. (Section 3.2). With $\eta=0$ the noise vanishes and we get **DDIM**, a *denoising diffusion implicit model*:
+
+$$
+\mathbf{x}_{t'}=\sqrt{\bar\alpha_{t'}}\,\hat{\mathbf{x}}_0+\sqrt{1-\bar\alpha_{t'}}\;\boldsymbol\epsilon_{\boldsymbol\theta}(\mathbf{x}_t,t).
+$$
+
+Take the clean example the network guesses and the noise direction it found, and mix them in the proportions of the lower level: “the same noise, less of it”. After the start there is no randomness, so the same $\mathbf{x}_T$ always gives the same $\mathbf{x}_0$.
+
+**A worked step.** Let the data be the single number $2$, so the exact prediction is $\epsilon=(x_t-\sqrt{\bar\alpha_t}\cdot2)/\sqrt{1-\bar\alpha_t}$. Go from $t=500$ ($\sqrt{\bar\alpha}=0.2803$, $\sqrt{1-\bar\alpha}=0.9599$) to $t'=250$ ($\sqrt{\bar\alpha_{t'}}=0.7239$, $\sqrt{1-\bar\alpha_{t'}}=0.6899$) from $x_{500}=1$. Then $\epsilon=0.4577$, $\hat x_0=2$, and
+
+$$
+\begin{aligned}
+x_{250}&=0.7239\cdot2\\
+&\quad+0.6899\cdot0.4577\\
+&=1.7636.
+\end{aligned}
+$$
+
+For one-point data the guess never changes, so DDIM lands exactly on $2$. For real data it changes as noise is removed.
+
+**Skipping steps** (their Section 4.2). Choose levels $0=\tau_0<\tau_1<\dots<\tau_S=T$ and apply the update with $t=\tau_i$, $t'=\tau_{i-1}$; training is unchanged. The widget and the third Python cell use evenly spaced, rounded levels, for $S=50$ $1000,980,\dots,20,0$: 50 network calls instead of 1000.
+
+**What the paper reports** (their Section 5.1 and Table 1; FID, P8.15, is lower for better samples). For a CIFAR-10 model (32×32 images) with $T=1000$:
+
+| Steps $S$ | $\eta=0$ (DDIM) | $\eta=1$ |
+|---|---|---|
+| 10 | 13.36 | 41.07 |
+| 20 | 6.84 | 18.36 |
+| 50 | 4.67 | 8.01 |
+| 100 | 4.16 | 5.78 |
+| 1000 | 4.04 | 4.73 |
+
+The authors write that DDIM reaches quality comparable to 1000 steps within 20 to 100 steps, a 10 to 50 times speed-up. At $S=1000$ the DDPM variant with larger noise ($\hat\sigma$, used by Ho et al. for CIFAR-10) reaches 3.17, slightly better than DDIM: DDIM wins when steps are few. For CIFAR-10 the paper chose the levels $\tau_i$ with quadratic spacing (its Appendix D.2), unlike the even spacing used here, and the values belong to its models and data.
+
+**Where it fits.** The DDIM step is an Euler step of an ODE (their Section 4.3, Eq. 13 and 14), and their Proposition 1 shows that this ODE, in the rescaled variable $\mathbf{x}/\sqrt{\bar\alpha_t}$, is the probability flow ODE of the variance-exploding SDE (the continuous version of the noise of NCSN, Eq. 9 of Song et al.). So DDIM is the same ODE solved with Euler steps, but in a different variable from the Euler step one would take on the probability flow ODE of Song et al. (the DDIM paper’s Eq. 15), so with few steps the two samplers differ. With the exact score, DDPM, the reverse SDE and DDIM are three samplers for one score field.
+
+Later work went further, named here only. **DPM-Solver** (Lu et al., 2022) is a higher-order ODE solver that reports good samples in 10 to 20 network evaluations. **Progressive distillation** (Salimans and Ho, 2022) distils a trained deterministic sampler into a model with half the steps, and repeats. **Consistency models** (Song, Dhariwal, Chen and Sutskever, 2023) map noise directly to data, allowing one-step generation.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Picture the log-density as a hilly landscape and the score as a compass that points uphill. Langevin dynamics is a hiker with unsteady feet: each step goes uphill plus a random stumble, which keeps the hiker spread over the high ground. DDIM is a road you know: you need not stop at every kilometre post.
+
+At a high noise level the data is shrunk by $\sqrt{\bar\alpha_t}$ and blurred by noise, and the score is that of the resulting density, so each level has its own landscape. The picture breaks there: a hill is not a density.
+
+</Tab>
+<Tab name="Math">
+
+Using $\boldsymbol\epsilon=-\sqrt{1-\bar\alpha_t}\;\mathbf{s}$, the predicted clean example is
+
+$$
+\hat{\mathbf{x}}_0=\frac{\mathbf{x}_t+(1-\bar\alpha_t)\,\mathbf{s}_{\boldsymbol\theta}}{\sqrt{\bar\alpha_t}},
+$$
+
+the conditional mean $\mathbb{E}[\mathbf{x}_0\mid\mathbf{x}_t]$ when $\mathbf{s}_{\boldsymbol\theta}$ is the true score (known as Tweedie’s formula). The $\eta=0$ step becomes
+
+$$
+\begin{aligned}
+\mathbf{x}_{t'}=\sqrt{\bar\alpha_{t'}}\,&\hat{\mathbf{x}}_0\\
+&-\sqrt{1-\bar\alpha_{t'}}\\
+&\quad\cdot\sqrt{1-\bar\alpha_t}\;\mathbf{s}_{\boldsymbol\theta}.
+\end{aligned}
+$$
+
+For $\eta=1$ and $t'=t-1$ the coefficients of $\mathbf{x}_t$ and $\hat{\mathbf{x}}_0$ equal those of the DDPM posterior mean of P8.8, and $\sigma^2=\tilde\beta_t$ (checked numerically at $t=300$). Image tensors have shape $(N,C,H,W)$ in PyTorch, and the score has the same shape.
+
+</Tab>
+<Tab name="Code">
+
+PyTorch turns a noise network into a score and takes DDIM steps. PyTorch is not available in the browser, so this block is shown with its real output from a local run with PyTorch 2.9.1. The “network” is the exact noise predictor for data equal to $2$, so the answer is known.
+
+```python
+import torch
+T = 1000
+beta = torch.linspace(
+    1e-4, 0.02, T)
+ab = torch.cat([torch.ones(1),
+    (1 - beta).cumprod(0)])
+
+# exact noise predictor, data = 2
+def eps_net(x, t):
+    sg = (1 - ab[t]).sqrt()
+    a = ab[t].sqrt()
+    return (x - a * 2) / sg
+
+# s = -eps / sigma
+def score(x, t):
+    sg = (1 - ab[t]).sqrt()
+    return -eps_net(x, t) / sg
+
+def ddim(x, S):
+    k = torch.arange(S + 1)
+    taus = (k * T / S).round()
+    taus = taus.long()
+    for i in range(S, 0, -1):
+        t = taus[i]
+        s = taus[i - 1]
+        e = eps_net(x, t)
+        sg = (1 - ab[t]).sqrt()
+        a = ab[t].sqrt()
+        x0 = (x - sg * e) / a
+        sg2 = (1 - ab[s]).sqrt()
+        x = ab[s].sqrt() * x0
+        x = x + sg2 * e
+    return x
+
+torch.manual_seed(0)
+# shape (N, C, H, W)
+x = torch.randn(4, 1, 8, 8)
+sc = score(x, 500)
+print("score:", tuple(sc.shape))
+for S in (5, 50):
+    out = ddim(x, S)
+    sd = out.std().item()
+    sd = f"{sd:.0e}"
+    m = out.mean().item()
+    print(S, "calls:", m, sd)
+```
+
+```text
+score: (4, 1, 8, 8)
+5 calls: 2.0 7e-09
+50 calls: 2.0 0e+00
+```
+
+Every pixel lands on $2$ after 5 calls as after 50 (the spread is at most about $10^{-8}$, float32 rounding), because for one-point data the exact guess never changes.
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+Three NumPy cells run in the browser.
+
+<CodeRunner client:visible title="The score of a mixture: formula against finite differences" code={`
+import numpy as np
+
+mu = np.array([[-2.0, 0.0], [2.0, 0.0]])
+w = np.array([0.5, 0.5])
+s = 1.0
+
+def log_p(x):
+    d2 = ((x - mu)**2).sum(axis=1)
+    a = w * np.exp(-d2 / (2 * s**2)) / (2 * np.pi * s**2)
+    return np.log(a.sum())
+
+def score(x):
+    d2 = ((x - mu)**2).sum(axis=1)
+    a = w * np.exp(-d2 / (2 * s**2))
+    r = a / a.sum()
+    return (r[:, None] * (mu - x)).sum(axis=0) / s**2, r
+
+h = 1e-5
+for x in ([0.5, 1.0], [0.0, 1.0], [-1.0, 1.0]):
+    x = np.array(x)
+    sc, r = score(x)
+    fd = [(log_p(x + h * e) - log_p(x - h * e)) / (2 * h)
+          for e in np.eye(2)]
+    print("x =", x, " r_right =", round(r[1], 4))
+    print("  formula :", sc.round(4))
+    print("  finite  :", np.round(fd, 4))
+`} />
+
+The first output matches the hand calculation above.
+
+<CodeRunner client:visible title="Langevin and annealed Langevin on an 80:20 mixture" code={`
+import numpy as np
+rng = np.random.default_rng(0)
+
+# noise schedule of the lesson: abar[t], t = 0..1000
+beta = np.linspace(1e-4, 0.02, 1000)
+abar = np.concatenate([[1.0], np.cumprod(1 - beta)])
+
+# 80:20 mixture of two round blobs, far apart
+mu = np.array([[-1.8, 0.0], [1.8, 0.0]])
+w = np.array([0.8, 0.2])
+s = 0.4
+
+def score(x, t):
+    ab = abar[t]
+    v = ab * s**2 + 1 - ab          # variance at noise level t
+    c = np.sqrt(ab) * mu            # centres at noise level t
+    d2 = ((x[:, None, :] - c)**2).sum(-1)
+    a = np.log(w) - d2 / (2 * v)
+    r = np.exp(a - a.max(1, keepdims=True))
+    r /= r.sum(1, keepdims=True)
+    return (r[:, :, None] * (c - x[:, None, :])).sum(1) / v
+
+def langevin(x, t, delta, steps):
+    for _ in range(steps):
+        z = rng.standard_normal(x.shape)
+        x = x + delta / 2 * score(x, t) + np.sqrt(delta) * z
+    return x
+
+n = 2000
+start = rng.standard_normal((n, 2))
+plain = langevin(start, 0, 0.03, 300)
+
+x = start
+for r in np.linspace(np.sqrt(1000), 0, 20):
+    t = int(round(r**2))
+    delta = 0.1 * max(1 - abar[t], 0.0025)
+    x = langevin(x, t, delta, 15)
+annealed = x
+
+comp = rng.random(200000) < 0.2
+true = rng.normal(0, s, (200000, 2))
+true[:, 0] += np.where(comp, 1.8, -1.8)
+
+edges = np.arange(-3.2, 3.3, 0.8)
+def hist(p):
+    return np.histogram(p[:, 0], edges)[0] / len(p)
+print("share in right blob (data 0.20)")
+print("  plain Langevin:", round((plain[:, 0] > 0).mean(), 3))
+print("  annealed      :", round((x[:, 0] > 0).mean(), 3))
+print("bin centre  true plain anneal")
+for c, a, b, d in zip(edges[:-1] + 0.4, hist(true),
+                      hist(plain), hist(annealed)):
+    print(f"{c:9.1f}  {a:5.3f} {b:5.3f} {d:5.3f}")
+`} />
+
+Plain Langevin puts about 46% of the samples in the right blob (data: 20%). Annealed Langevin is closer (about 28%), not exact. **Challenge:** change the 15 steps per level to 60 and then 150 (shares of about $0.21$ and $0.20$ in this run).
+
+<CodeRunner client:visible title="DDPM with 1000 steps against DDIM with 50" code={`
+import numpy as np
+from math import erf, sqrt
+
+T = 1000
+beta = np.linspace(1e-4, 0.02, T)
+alpha = 1 - beta
+abar = np.concatenate([[1.0], np.cumprod(alpha)])  # abar[0] = 1
+
+# data: two peaks, 30% at -1.5 and 70% at +1.5, spread 0.3
+mus = np.array([-1.5, 1.5]); sd = 0.3; w = np.array([0.3, 0.7])
+
+def eps_exact(x, t):
+    """exact noise predictor = -sqrt(1-abar_t) * score of p_t"""
+    ab = abar[t]
+    m = np.sqrt(ab) * mus
+    v = ab * sd**2 + 1 - ab
+    lp = np.log(w) - (x[:, None] - m)**2 / (2 * v)
+    r = np.exp(lp - lp.max(1, keepdims=True))
+    r /= r.sum(1, keepdims=True)
+    score = (r * (m - x[:, None])).sum(1) / v
+    return -np.sqrt(1 - ab) * score
+
+def sample(xT, S, eta, rng):
+    """eta=0: DDIM. eta=1: DDPM sampler with
+    variance beta_tilde_t (not beta_t)."""
+    taus = np.round(np.linspace(0, T, S + 1)).astype(int)
+    x, calls = xT.copy(), 0
+    for i in range(S, 0, -1):
+        t, s_ = taus[i], taus[i - 1]
+        e = eps_exact(x, t); calls += 1
+        a, ap = abar[t], abar[s_]
+        x0 = (x - np.sqrt(1 - a) * e) / np.sqrt(a)   # predicted x_0
+        sg = eta * np.sqrt((1 - ap) / (1 - a)) * np.sqrt(1 - a / ap)
+        x = np.sqrt(ap) * x0 + np.sqrt(1 - ap - sg**2) * e
+        x = x + sg * rng.standard_normal(x.shape)
+    return x, calls
+
+# exact mass of 24 bins, to compare histograms
+edges = np.linspace(-3, 3, 25)
+def cdf(v):
+    return sum(wk * 0.5 * (1 + erf((v - m) / (sd * sqrt(2))))
+               for wk, m in zip(w, mus))
+true = np.diff([cdf(v) for v in edges])
+
+rng = np.random.default_rng(0)
+xT = rng.standard_normal(4000)
+ref, _ = sample(xT, 1000, 0.0, rng)       # DDIM with 1000 steps
+print("method  steps  right  peak-sd  TV")
+for name, S, eta in [("DDPM", 1000, 1.0), ("DDIM", 50, 0.0),
+                     ("DDIM", 10, 0.0), ("DDPM", 10, 1.0)]:
+    x, calls = sample(xT, S, eta, np.random.default_rng(1))
+    h = np.histogram(x, edges)[0] / len(x)
+    tv = 0.5 * np.abs(h - true).sum()
+    print(f"{name}  {calls:5d}  {(x > 0).mean():.3f}  "
+          f"{x[x > 0].std():.3f}   {tv:.3f}")
+x50, _ = sample(xT, 50, 0.0, rng)
+print("same x_T, DDIM 50 vs 1000 steps:")
+print("  mean |difference|", round(np.abs(x50 - ref).mean(), 3))
+`} />
+
+“TV” is the total variation distance between the sample histogram and the exact bin masses (0 is perfect); with 4000 samples an exact sampler gives about $0.02$ (over 200 draws, $0.021\pm0.005$). DDPM with 1000 steps ($0.028$) and DDIM with 50 ($0.030$) are a little above that, with the right weights, and DDIM used one twentieth of the calls. The DDIM-50 peak spread, $0.286$ against the true $0.30$, is slightly narrow, a coarse-integration effect that grows at 10 steps ($0.26$ and $0.24$, TV $0.155$ and $0.180$). From the same $\mathbf{x}_T$, DDIM with 50 steps ends on average $0.024$ from DDIM with 1000: the same map, integrated more coarsely.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that the score is the gradient of the likelihood with respect to the model parameters, as in training. Statistics also uses the word for that, but here the gradient is taken with respect to the data point $\mathbf{x}$, with the density fixed.
+</Misconception>
+
+<Misconception>
+It is tempting to think that a deterministic sampler such as DDIM must give less varied results because it has no noise. All its randomness sits in the starting point $\mathbf{x}_T$, and different starting points give different samples.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A trained network gives $\\boldsymbol\\epsilon_{\\boldsymbol\\theta}(\\mathbf{x}_t,t)=(0.6,-0.3)$ at a level where $\\sqrt{1-\\bar\\alpha_t}=0.6$. Which score estimate follows?',
+    options: ['$(-1,\\,0.5)$, because $\\mathbf{s}=-\\boldsymbol\\epsilon_{\\boldsymbol\\theta}/\\sqrt{1-\\bar\\alpha_t}$ and the score points the opposite way', '$(1,\\,-0.5)$, because the score is $\\boldsymbol\\epsilon_{\\boldsymbol\\theta}/\\sqrt{1-\\bar\\alpha_t}$ and points where the noise points', '$(-0.36,\\,0.18)$, because the score is $-\\sqrt{1-\\bar\\alpha_t}\\,\\boldsymbol\\epsilon_{\\boldsymbol\\theta}$ and shrinks as the noise level falls', '$(-1.67,\\,0.83)$, because the score is $-\\boldsymbol\\epsilon_{\\boldsymbol\\theta}/(1-\\bar\\alpha_t)$ and uses the variance of the noise'],
+    answer: 0,
+    explain: 'Noise was added in direction $\\boldsymbol\\epsilon$, so the score points the other way, and it is divided by the standard deviation $\\sqrt{1-\\bar\\alpha_t}=0.6$. Keeping the sign gives $(1,-0.5)$, multiplying by $0.6$ instead of dividing gives $(-0.36,0.18)$, and dividing by the variance $0.36$ gives $(-1.67,0.83)$.',
+  },
+  {
+    q: 'Why does annealed Langevin dynamics, with several noise levels, sample the relative weights of separated modes better than plain Langevin at the data\'s own noise level?',
+    options: ['A large noise level fills the gap between the modes, so the arrows carry the weights, and later levels keep them intact', 'Each level has a larger step size, so a sample can jump across the gap between the modes before the noise is lowered again', 'The score at each level is easier to compute exactly, so the sampler no longer needs any trained network at all to run', 'The added noise makes the normalizing constant computable, so the weights can be read off from it directly at the end'],
+    answer: 0,
+    explain: 'Where one mode dominates, the score does not contain its weight, so only a noise level that fills the gap makes the weights visible; Section 3.2.2 of Song and Ermon explains this. The step size actually shrinks with the noise level, the annealing needs a score at each level whether it is exact or learned, and the normalizing constant is not needed by Langevin dynamics at all.',
+  },
+  {
+    q: 'You have a network trained with the DDPM loss for $T=1000$ noise levels. What is needed to sample with DDIM in 50 steps?',
+    options: ['Only a new sampling loop calling the same network at 50 of the levels, because the loss depends only on the marginals', 'A new network trained with only 50 noise levels, because a network knows just the levels it was trained on and no others', 'A fine-tuning stage with $\\eta=0$, because the deterministic update changes what the network has to predict for each input', 'A different network that outputs the score, because a noise predictor cannot be used in a deterministic update step'],
+    answer: 0,
+    explain: 'The DDIM paper shows that the DDPM loss depends on the forward process only through the marginals $q(\\mathbf{x}_t\\mid\\mathbf{x}_0)$, which DDIM keeps, so the same trained $\\boldsymbol\\epsilon_{\\boldsymbol\\theta}$ is correct for any sub-sequence of levels. The network was trained on all 1000 levels, so it knows each of the 50 it is asked about. With $\\eta=0$ it still predicts the noise, and the noise prediction is the score up to a known factor, so no second network is needed.',
+  },
+  {
+    q: 'The reverse-time SDE and the probability flow ODE use the same score. Which statement about their samples is right?',
+    options: ['At every time the cloud of points has the same distribution under both, although each point follows its own path', 'A single point follows the same path under both, because the two equations contain the same score term and start together', 'The ODE samples collapse onto the modes, because without noise there is nothing to keep them spread out', 'They agree only at the final time, because the noise of the SDE cancels on average only at the very end, at time zero'],
+    answer: 0,
+    explain: 'Song et al. show that the two processes share the marginal densities $p_t$ at every time. The ODE does not collapse, since all its randomness is in the starting point and the drift is built to keep the right spread, and the paths differ because the SDE has noise and the ODE does not. The marginals agree at every $t$, not only at the end.',
+  },
+]} />
+
+## Exercises
+
+1. A 2-D Gaussian has mean $(1,2)$ and covariance $4\mathbf{I}$. What is its score at $(3,-2)$? <Answer>$(\boldsymbol\mu-\mathbf{x})/\sigma^2=((1,2)-(3,-2))/4=(-0.5,\,1)$.</Answer>
+2. One DDIM step ($\eta=0$) from $t=500$ to $t'=250$ with $x_t=0.5$ and $\epsilon_{\boldsymbol\theta}=-0.2$, using $\sqrt{\bar\alpha_t}=0.2803$, $\sqrt{1-\bar\alpha_t}=0.9599$, $\sqrt{\bar\alpha_{t'}}=0.7239$ and $\sqrt{1-\bar\alpha_{t'}}=0.6899$. <Answer>$\hat x_0=(0.5+0.9599\cdot0.2)/0.2803=2.468$, so $x_{t'}=0.7239\cdot2.468+0.6899\cdot(-0.2)=1.649$.</Answer>
+3. Langevin on $\mathcal{N}(0,1)$ with $\delta=0.2$ settles at which variance? <Answer>$1/(1-\delta/4)=1/0.95=1.0526$.</Answer>
+
+**Next:** P8.10 adds conditioning: how a text prompt steers the score, with classifier guidance and classifier-free guidance. P8.11 moves the process into the latent space of an autoencoder, and P8.12 replaces the noising process by straighter paths with flow matching.
