@@ -102,7 +102,7 @@
 
   <div class="stage">
     {@render grid(img, pos, null, `Image so far: ${pos} of 64 pixels known. The next pixel is ${pos < 64 ? rc(pos) : 'none, the image is complete'}.`, 'main')}
-    <p class="widget-hint">Filled: dark pixel. Empty: light pixel. Dotted grey: not drawn yet. Thin blue edge: the context, every earlier pixel. Thick blue frame: the current pixel.</p>
+    <p class="widget-hint">Filled (ink): dark pixel; in dark mode the ink is drawn white. Empty: light pixel. Dotted grey: not drawn yet. Thin blue edge: the context, every earlier pixel. Thick blue frame: the current pixel.</p>
   </div>
 
   <div class="btns">
@@ -135,7 +135,7 @@
     <figure>{@render grid(scr, -1, scrBits, `The same pixels in a scrambled order, with a dot on each pixel whose size is the surprise of that pixel in bits. Total ${f1(scrTot)} bits.`)}
       <figcaption>Scrambled<br /><b data-testid="arp-scrbits">{f1(scrTot)} bits</b> ({f2(scrTot / 64)} per pixel)<br /><span class="muted">pixels on their own: {f1(indScr)}</span></figcaption></figure>
   </div>
-  <p class="widget-hint">Pink dot: the surprise of that pixel given the pixels before it (bigger dot, more bits). "Pixels on their own": the same picture scored with every pixel independent. The seed also sets the shuffle.</p>
+  <p class="widget-hint">Pink dot: the surprise of that pixel given the pixels before it (bigger dot, more bits; the dot stops growing at 3 bits). "Pixels on their own": the same picture scored with every pixel independent. The seed also sets the shuffle.</p>
 </div>
 
 <style>

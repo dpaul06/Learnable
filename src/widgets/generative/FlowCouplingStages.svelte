@@ -74,7 +74,7 @@
       </g>
     {/snippet}
   </Plot>
-  <p class="widget-hint">Shading: density at this stage. Circles and squares: noise draws with a negative or non-negative first coordinate. Rings: 300 training points. Drag the probe, or focus it and use the arrow keys.</p>
+  <p class="widget-hint">Brighter blue: higher density at this stage (scaled to the stage's peak). Circles and squares: noise draws with a negative or non-negative first coordinate. Rings: 300 training points, which match the density only at stage 6. Drag the probe, or focus it and use the arrow keys.</p>
 
   <div class="tsl">
     <label for="fcs-stage"><span>Stage: {caption}</span><output for="fcs-stage" data-testid="fcs-stage-out">{stage} of {K}</output></label>
