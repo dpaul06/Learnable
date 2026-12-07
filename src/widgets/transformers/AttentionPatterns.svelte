@@ -37,7 +37,7 @@
   const STRIP = 11;
   const GAP = 3;
   const H = $derived(TOP + side + 8 + 4 * (STRIP + GAP) + 2);
-  const tick = (i: number) => i === 0 || (i + 1) % 4 === 0;
+  const tick = (i: number) => i % 4 === 0 || i === T - 1;
 
   function setT(n: number) {
     T = n;
@@ -88,7 +88,7 @@
 
   <div class="ap-sliders">
     {#if usesParam(pattern, 'w')}
-      <Slider label={causal ? 'Window w (keys per query)' : 'Window w (odd: w keys)'} bind:value={w} min={1} max={T} step={1} digits={0} />
+      <Slider label={causal ? 'Window w (keys per query)' : 'Window w (w + 1 keys if w is even)'} bind:value={w} min={1} max={T} step={1} digits={0} />
     {/if}
     {#if usesParam(pattern, 's')}
       <Slider label="Gap between keys" bind:value={s} min={1} max={6} step={1} digits={0} />
@@ -100,7 +100,7 @@
       <Slider label="Global tokens g" bind:value={g} min={0} max={4} step={1} digits={0} />
     {/if}
     {#if usesParam(pattern, 'r')}
-      <Slider label="Random keys r" bind:value={r} min={0} max={6} step={1} digits={0} />
+      <Slider label="Random keys, up to r" bind:value={r} min={0} max={6} step={1} digits={0} />
       <Slider label="Seed" bind:value={seed} min={0} max={99} step={1} digits={0} />
     {/if}
     <Slider label="Layers to follow" bind:value={layers} min={1} max={4} step={1} digits={0} />
@@ -108,7 +108,7 @@
 
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div class="ap-board" role="group" tabindex="0" aria-label={`${sizeLabel} pattern, ${T} by ${T}. Rows are queries, columns are keys. Arrow keys move the selected query.`} onkeydown={onKey} data-testid="ap-board">
-    <svg class="ap-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Table of allowed cells. Hatched cells are blocked. Query ${q + 1} is selected.`} onpointerdown={onPointer}>
+    <svg class="ap-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Table of allowed cells. Hatched cells are blocked. Query ${q} is selected.`} onpointerdown={onPointer}>
       <defs>
         <pattern id="ap-hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
           <rect width="5" height="5" class="ap-hbg" />
@@ -119,7 +119,7 @@
       <text class="ap-ax" x={LEFT + 2} y="10">key →</text>
       {#each idx as i (i)}
         {#if tick(i)}
-          <text class="ap-tk" class:on={i === q} x={LEFT - 4} y={TOP + cell * i + cell / 2 + 3} text-anchor="end">{i + 1}</text>
+          <text class="ap-tk" class:on={i === q} x={LEFT - 4} y={TOP + cell * i + cell / 2 + 3} text-anchor="end">{i}</text>
         {/if}
         {#each A[i] as ok, j (j)}
           {#if ok}
@@ -131,7 +131,7 @@
       {/each}
       {#each idx as j (j)}
         {#if tick(j)}
-          <text class="ap-tk" x={LEFT + cell * j + cell / 2} y={TOP + side + 8} text-anchor="middle" dy="0">{j + 1}</text>
+          <text class="ap-tk" x={LEFT + cell * j + cell / 2} y={TOP + side + 8} text-anchor="middle" dy="0">{j}</text>
         {/if}
       {/each}
       <rect x={LEFT - 0.5} y={TOP + cell * q - 0.5} width={side + 1} height={cell + 1} class="ap-sel" />
@@ -154,9 +154,12 @@
 
   <p class="ap-status" data-testid="ap-status" aria-live="polite">
     <b>{cells} of {T * T} cells computed</b> ({((100 * cells) / (T * T)).toFixed(0)}% of the square). The full {causal ? 'causal ' : ''}table has {full}, so this pattern computes <b>{((100 * cells) / full).toFixed(0)}%</b> of it.
-    Query {q + 1} reads {own} keys in one layer; after {layers} layer{layers === 1 ? '' : 's'} it can draw on <b>{counts[layers - 1]} of {T}</b> tokens.
+    Query {q} reads {own} keys in one layer; after {layers} layer{layers === 1 ? '' : 's'} it can draw on <b>{counts[layers - 1]} of {T}</b> tokens.
   </p>
-  <p class="ap-note">Hatched cells are blocked: that query does not read that key. The lower strips show, for the selected query (outlined), the tokens its output can depend on after 1, 2, … layers, computed by composing the pattern layer by layer. A hatched strip cell is a token it cannot reach. Click or tap a row, or use the arrow keys.</p>
+  <p class="ap-note">Hatched cells are blocked: that query does not read that key. The lower strips show, for the selected query (outlined), the tokens its output can depend on after 1, 2, … layers, computed by composing the pattern layer by layer. A hatched strip cell is a token it cannot reach. Positions are numbered from 0, as in the code cells. Click or tap a row, or use the arrow keys.</p>
+  {#if pattern === 'strided' || pattern === 'fixed'}
+    <p class="ap-note">Strided and Fixed draw the union of the two parts of the Sparse Transformer pattern (a merged head). The fixed pattern uses one summary position per block.</p>
+  {/if}
 </div>
 
 <style>

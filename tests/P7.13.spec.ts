@@ -39,6 +39,18 @@ test('P7.13: the patterns give the numbers of the lesson', () => {
   const nc = allowedMatrix('window', { ...base, causal: false, w: 5 });
   expect(rowCount(nc, 8)).toBe(5);
   expect(rowCount(nc, 0)).toBe(3);
+  // even w, non-causal: w + 1 keys (the widget label says so)
+  expect(rowCount(allowedMatrix('window', { ...base, causal: false, w: 4 }), 8)).toBe(5);
+  // quiz 4: window of 5, T = 100, global token at 50: 2 layers; the window alone needs 50
+  const T100 = 100;
+  const win5 = Array.from({ length: T100 }, (_, i) => Array.from({ length: T100 }, (_, j) => Math.abs(i - j) <= 2));
+  const withG = win5.map((r, i) => r.map((v, j) => v || i === 50 || j === 50));
+  const first = (A: boolean[][]) => reachByLayer(A, 99, 60).findIndex((r) => r[0]) + 1;
+  expect(first(withG)).toBe(2);
+  expect(first(win5)).toBe(50);
+  // exercise 2: window 5 with 2 global tokens (first two positions) on 100 tokens
+  expect(countCells(win5)).toBe(494);
+  expect(countCells(allowedMatrix('global', { ...base, T: 100, causal: false, w: 5, g: 2 }))).toBe(880);
   // every row has its own cell (never an empty row), for every pattern and both causal settings
   for (const p of ['full', 'window', 'dilated', 'strided', 'fixed', 'global', 'bigbird'] as Pattern[]) {
     for (const causal of [true, false]) {
@@ -104,6 +116,7 @@ test('P7.13: the widget counts cells and follows a query, by mouse and keyboard'
   await expect(w).toHaveAttribute('data-full', '136');
   await expect(w).toHaveAttribute('data-reach', '4,7,10,13');
   await expect(t(w, 'ap-status')).toContainText('58 of 256 cells');
+  await expect(t(w, 'ap-status')).toContainText('Query 15 reads 4 keys');
   await expect(t(w, 'ap-status')).toContainText('10 of 16');
   // hatched cells are blocked cells
   await expect(t(w, 'ap-cell-0-5')).toHaveAttribute('data-blocked', 'true');
