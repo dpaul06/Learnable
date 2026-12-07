@@ -1,0 +1,396 @@
+---
+id: P7.14
+title: "Modern positional methods: RoPE and ALiBi"
+description: "P7.6 added a position vector to every token before the first layer. Two later methods put the position into the attention score instead, so that it depends on how far apart two tokens are. RoPE turns each pair of entries of the query and the key by an angle proportional to the position, which makes the dot product depend on the offset only, worked by hand with a clock of different speeds and a widget of rotating arrows. ALiBi subtracts a penalty proportional to the distance, with a different slope for each head. What each method promises beyond the length seen in training, and what it does not."
+minutes: 40
+difficulty: 3
+prerequisites: [P7.6, P7.8, P1.B10]
+whyItMatters:
+  summary: "RoPE and ALiBi build the distance between two tokens into the attention score itself, so that no position vectors are added at the bottom of the network and no table of positions runs out."
+  uses:
+    - text: "Some widely used open language models, such as LLaMA, rotate their queries and keys with RoPE in every layer, which is part of the modern decoder block."
+      lesson: P10.C1
+    - text: "A rotated key depends only on its own position, so a cached key stays valid when new tokens arrive."
+      lesson: P10.C2
+    - text: "Methods that stretch a RoPE model to longer texts work by changing the rotation angles."
+      lesson: P10.C6
+objectives:
+  - "Show with numbers that turning a query and a key by angles proportional to their positions makes their dot product depend on the offset only"
+  - "Compute the RoPE angle and wavelength of pair $i$, and turn a vector of $d_k=4$ by hand"
+  - "Build the ALiBi bias of each head, add it to the scores before the softmax, and say how fast a key’s weight falls with distance"
+  - "Say what RoPE and ALiBi do and do not promise beyond the training length"
+summary:
+  - "A position vector added at the bottom (P7.6) reaches the score only through $\\mathbf{W}_Q$ and $\\mathbf{W}_K$, and a learned table has no row past $T_{\\max}$. **Relative** methods put the offset $n-m$ into the score itself."
+  - "**RoPE** splits each query and key into $d_k/2$ pairs and turns pair $i$ at position $m$ by the angle $m\\theta_i$, with $\\theta_i=10000^{-2i/d_k}$. Rotations add their angles, so $\\mathbf{q}_m\\cdot\\mathbf{k}_n$ depends on $n-m$ only. It acts on $\\mathbf{Q}$ and $\\mathbf{K}$ (not $\\mathbf{V}$) after the projections, in every layer, with no parameters."
+  - "In code RoPE is elementwise: with $a$ and $b$ the even and odd columns, the turned columns are $a\\odot\\cos-b\\odot\\sin$ and $a\\odot\\sin+b\\odot\\cos$, from a $(T,d_k/2)$ table and no matrix. Rotations keep lengths (P1.B10), so only angles change."
+  - "**ALiBi** adds $-s_h\\,(m-n)$ to the score of a causal query $m$ and key $n$, with fixed slopes $s_h$ that form a geometric sequence ($\\tfrac12,\\tfrac14,\\dots,\\tfrac1{256}$ for 8 heads). A key’s weight is multiplied by $e^{-s_h}$ for each position of distance: a soft window (P7.13)."
+  - "Neither method guarantees good results beyond the trained length: RoPE’s slowest pairs can reach angles never seen in training, and ALiBi’s paper reports its best results at about twice the training length in its setting. Stretching methods are in P10.C6."
+reviewed: 2026-12-07
+---
+import RopeRotationExplorer from '../../../../widgets/transformers/RopeRotationExplorer.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+P7.6 added a position vector to each token vector before the first layer, and left two things open. First, attention scores the *projected* sums $(\mathbf{x}+\mathbf{p})\mathbf{W}_Q$ and $(\mathbf{x}+\mathbf{p})\mathbf{W}_K$, so although $\mathbf{p}_s\cdot\mathbf{p}_t$ depends on the distance only, the score is not guaranteed to. Second, a learned table has a fixed number of rows: the small GPT of P7.11 has 64, and a window of 65 tokens has no row for the last one (its loop crops the context).
+
+This lesson asks a more direct question. Can we build the score of a query at position $m$ and a key at position $n$ so that it depends on the **offset** $n-m$ by construction, with no position vector added to the input? Two methods do it in different ways: **RoPE** turns the query and the key by angles that grow with position, and **ALiBi** subtracts a penalty that grows with the distance.
+
+<KeyIdea>
+Put the position into the **score**, not into the input. RoPE rotates $\mathbf{q}$ and $\mathbf{k}$ so that their dot product sees only the offset $n-m$. ALiBi adds $-(\text{slope})\times(\text{distance})$ to the score before the softmax. Both add no position vectors and, in their usual form, no parameters.
+</KeyIdea>
+
+## The idea: relative position
+
+A **relative** position method makes the score between two tokens depend on how far apart they are, not on where each one stands. The idea is older than the two methods below. Shaw, Uszkoreit and Vaswani (2018) learned a vector for each distance between two positions (distances beyond a clipping distance share one vector) and used it inside attention; on WMT 2014 translation they report 1.3 BLEU (English to German) and 0.3 BLEU (English to French) more than absolute position representations. The T5 model (Raffel et al., 2020) simplified this to one number per range of offsets, added to the score, with a separate set for each head.
+
+Notation, as in P7.3 and P7.8: $\mathbf{Q}$ and $\mathbf{K}$ are $(T,d_k)$, one row per token (in a batch $(N,h,T,d_k)$), positions are $0,1,2,\dots$, and the query of the token at position $m$ meets the key of the token at position $n$ in the score $\mathbf{q}\cdot\mathbf{k}$. Masks are added to the scores before the softmax.
+
+## RoPE in two dimensions
+
+P1.B10 promised this one. Take $\mathbf{q}=(1,2)$ and $\mathbf{k}=(3,1)$, and turn the query by $20^\circ$ for each position it stands from the start and the key likewise. The query at position $m$ is turned by the angle $\alpha=m\cdot20^\circ$ and the key at position $n$ by $\beta=n\cdot20^\circ$. Let $\mathbf{R}(\alpha)$ be the $2\times2$ rotation by $\alpha$ (P1.B5). The score of the turned vectors, for four pairs of positions:
+
+| Query at $m$ | Key at $n$ | Offset $n-m$ | Score |
+|---|---|---|---|
+| 2 | 5 | 3 | $6.830$ |
+| 7 | 10 | 3 | $6.830$ |
+| 0 | 3 | 3 | $6.830$ |
+| 2 | 6 | 4 | $5.792$ |
+
+The first three pairs stand at different places but have the same offset, and they give the same score. The reason is two facts from P1.B10: $\mathbf{R}(\alpha)^\top=\mathbf{R}(-\alpha)$, and two rotations add their angles. Then
+
+$$
+\begin{aligned}
+&(\mathbf{R}(\alpha)\mathbf{q})\cdot(\mathbf{R}(\beta)\mathbf{k})\\
+&=\mathbf{q}^\top\mathbf{R}(\alpha)^\top\mathbf{R}(\beta)\,\mathbf{k}\\
+&=\mathbf{q}^\top\mathbf{R}(\beta-\alpha)\,\mathbf{k}.
+\end{aligned}
+$$
+
+Only $\beta-\alpha=(n-m)\cdot20^\circ$ is left. For offset 3 that is $60^\circ$: $\mathbf{R}(60^\circ)\mathbf{k}=(0.634,\,3.098)$, and its dot product with $\mathbf{q}$ is $0.634+2\cdot3.098=6.830$. In this lesson a single query or key is written as a column vector in the rotation formulas (as in P1.B10); in code, each one is a row of $\mathbf{Q}$ or $\mathbf{K}$.
+
+Two more facts. A rotation is orthogonal, so it keeps the length of $\mathbf{q}$ and of $\mathbf{k}$ (P1.B10): only the directions change. And nothing is learned: the angle per position, $20^\circ$ here, is chosen in advance.
+
+## RoPE for a whole vector: a clock with many hands
+
+A real query has $d_k$ entries (for example 64), not two. **Rotary position embedding** (RoPE; Su et al., 2021, the RoFormer paper) cuts the vector into $d_k/2$ **pairs** of neighbouring entries, $(q_0,q_1)$, $(q_2,q_3)$, and so on, and turns each pair like the 2-D example, but with a different angle per position for each pair. Pair $i$ at position $m$ is turned by
+
+$$
+\begin{aligned}
+&m\,\theta_i,\qquad \theta_i=\frac{1}{10000^{\,2i/d_k}},\\
+&i=0,1,\dots,\tfrac{d_k}{2}-1 .
+\end{aligned}
+$$
+
+The paper counts $i$ from 1 and writes $10000^{-2(i-1)/d}$ (Section 3.2.2), which gives the same list of angles. These are the frequencies $\omega_i$ of the sinusoidal encoding of P7.6, with $d_k$ in place of $d_{\text{model}}$ and the base 10,000 of the same paper. P7.6’s picture applies: each pair is a hand of a clock, and the hands have different speeds. For $d_k=64$:
+
+- **Pair 0, the fastest.** $\theta_0=1$ radian ($57.3^\circ$) per position, so one full turn takes $2\pi\approx6.28$ positions.
+- **Pair 31, the slowest.** $\theta_{31}=0.000133$ radian per position: one full turn takes about $47{,}117$ positions.
+- **In between.** The wavelength of each pair is $10000^{2/64}=1.3335$ times that of the pair before it. Pair 16 has $\theta=0.01$ and a wavelength of $628.3$ positions.
+
+Because every pair obeys the 2-D rule, the score of the whole vector is the sum over pairs:
+
+$$
+\begin{aligned}
+\mathbf{q}_m\cdot\mathbf{k}_n=&\sum_{i=0}^{d_k/2-1}\mathbf{q}^{(i)\top}\\
+&\qquad\times\mathbf{R}\big((n-m)\theta_i\big)\,\mathbf{k}^{(i)},
+\end{aligned}
+$$
+
+where $\mathbf{q}^{(i)}$ and $\mathbf{k}^{(i)}$ are pair $i$ of the query and the key *before* turning, and $\mathbf{q}_m$, $\mathbf{k}_n$ are the turned vectors. Every term depends on $m$ and $n$ only through $n-m$, so the sum does too. Put the $d_k/2$ small rotations on the diagonal of one $d_k\times d_k$ matrix $\mathbf{R}_m$ and the statement is $\mathbf{q}_m^\top\mathbf{k}_n=(\mathbf{R}_m\mathbf{q})^\top(\mathbf{R}_n\mathbf{k})=\mathbf{q}^\top\mathbf{R}_{n-m}\mathbf{k}$ (Su et al., Eq. 16).
+
+### Where RoPE is applied
+
+- **After the projections, to $\mathbf{Q}$ and $\mathbf{K}$ only.** After the projections and the split into heads (P7.5), row $t$ of $\mathbf{Q}$ and of $\mathbf{K}$ is turned by the angles of position $t$. $\mathbf{V}$ is left alone, since only the score needs the offset.
+- **In every layer, in every head.** Nothing is added to the input. The position is put into the scores again in each layer.
+- **Before the division by $\sqrt{d_k}$ and the mask.** The rest of the attention of P7.3, P7.4 and P7.8 is unchanged.
+- **No parameters.** The angles come from a formula. The only choice is the base (10,000 in the paper).
+
+## A worked example with $d_k=4$
+
+Two pairs, so $\theta_0=1$ and $\theta_1=10000^{-2/4}=0.01$. Take the query $\mathbf{q}=(1,2,3,1)$ and the key $\mathbf{k}=(2,1,1,2)$ before turning. Pair 0 of the query is $(1,2)$, pair 1 is $(3,1)$. Turning $(a,b)$ by the angle $\phi$ gives $(a\cos\phi-b\sin\phi,\ a\sin\phi+b\cos\phi)$. The query at position 3 turns pair 0 by $3$ radians and pair 1 by $0.03$ radian; the key at position 5 turns them by $5$ and $0.05$.
+
+- **Query at position 3:** pair 0 is $(-1.272,\,-1.839)$, pair 1 is $(2.969,\,1.090)$.
+- **Key at position 5:** pair 0 is $(1.526,\,-1.634)$, pair 1 is $(0.899,\,2.047)$.
+- **Dot products:** $1.063$ for pair 0 and $4.899$ for pair 1.
+
+The score is $1.063+4.899=5.962$. Now move both tokens 7 places along, to positions 10 and 12: the offset is still 2. The turned query is $(0.249,\,-2.222)$ and $(2.885,\,1.295)$, the turned key is $(2.224,\,-0.229)$ and $(0.753,\,2.105)$, all different numbers, but the dot products are again $1.063$ and $4.899$, and the score is $5.962$. For positions 3 and 6, offset 3, the pairs give $-3.537$ and $4.848$, so the score is $1.311$. (Without turning, $\mathbf{q}\cdot\mathbf{k}=9$, also the score at offset 0.)
+
+## See it turn
+
+<Figure caption="The two methods of this lesson. RoPE view: one pair of a query and a key, turned by their positions (blue solid arrow, round tip: query; pink dashed arrow, square tip: key; grey dotted: before turning), and the score of all 8 pairs against the offset n − m. ALiBi view: the bias table of one head. The vectors are seeded random numbers; nothing is trained.">
+<RopeRotationExplorer client:visible />
+</Figure>
+
+Try it. Set $m=3$ and $n=5$ and press the **+10** move-both button a few times (near the end of the slider the step is smaller; the status line shows the step taken): the arrows spin round, but the offset stays $2$ and the score does not change (difference $0.000000$). Move only the key slider by one and the circle moves to another point of the curve. Pick pair 7, the slowest of the eight (a full turn takes about 19,869 positions): its arrows hardly move over 63 positions. The blue curve is the sum of 8 cosine waves, from the fast pair 0 to the near-constant slow ones.
+
+## RoPE without a matrix
+
+A $d_k\times d_k$ matrix full of zeros would be wasteful. The turn of one pair is $(a,b)\mapsto(a\cos\phi-b\sin\phi,\ a\sin\phi+b\cos\phi)$, so the whole vector needs only elementwise products. Build the table of angles once for the positions $0,\dots,T-1$, shape $(T,d_k/2)$, and then, in the array of one head,
+
+$$
+\begin{aligned}
+\text{out}_{\text{even}}&=a\odot\cos-b\odot\sin,\\
+\text{out}_{\text{odd}}&=a\odot\sin+b\odot\cos,
+\end{aligned}
+$$
+
+where $a$ and $b$ are the even and the odd columns of $\mathbf{Q}$ (or $\mathbf{K}$), each $(T,d_k/2)$, and $\odot$ is the elementwise product. The paper calls this a “computational efficient realization” (Section 3.4.2, Eq. 34). The tables depend only on the positions, so they are computed once and reused for every sequence, head and layer. The cost is $O(T\,d_k)$ per head, small next to the $T^2$ scores (P7.12).
+
+## What the paper says about distance: decay
+
+Su et al. (Section 3.3) also claim a “long-term decay”: with $\theta_i=10000^{-2i/d}$, “the inner-product will decay when the relative position increase”. Their argument (Section 3.4.3) bounds the size of the score by a constant times the average of $|S_j|$, where $S_j$ is a sum of the complex numbers $e^{\mathrm{i}(m-n)\theta_i}$; Figure 2 shows that this average shrinks as the distance grows. It is a bound on how large the score can be, not a promise that a given score shrinks: the widget’s curve, for one fixed $\mathbf{q}$ and $\mathbf{k}$, goes up and down.
+
+## Who uses RoPE
+
+The LLaMA paper (Touvron et al., 2023) removes the absolute position embeddings and adds rotary embeddings “at each layer of the network”. GPT-NeoX-20B (Black et al., 2022) uses rotary embeddings instead of learned absolute ones, and rotates only the first 25% of the embedding dimensions (see the box below). This lesson names only those two papers and makes no claim about models whose designs are not published.
+
+One more consequence, which P10.C2 uses: the key at position $n$ is turned by the angle of $n$ alone, never by the position of the query. A key turned once stays correct when later queries arrive, as long as its position index does not change, so a saved (cached) key does not need to be turned again.
+
+<GoDeeper title="Pairing layouts, partial rotation and the base">
+
+The paper pairs neighbouring entries, $(0,1)$, $(2,3)$ and so on (its Eq. 15), and so does this lesson. The `rotate_half` function of the Hugging Face LLaMA code (`transformers` 4.57.6, read on the machine used for this lesson) splits a head into a first and a second half and pairs entry $j$ with entry $j+d_k/2$. The rotation of each pair is the same, but the pairing differs, so weights trained for one layout give wrong scores in the other unless the columns of the query and key projections are permuted in the same way. GPT-NeoX-20B applies the rotation only to the first 25% of the embedding dimensions (its configuration lists a rotary percentage of $0.25$); the other entries carry no position. The base is a free choice: the paper takes $10000$ from the sinusoids of Vaswani et al. and gives no reason. With base $100$ and $d_k=64$ the slowest pair would have a wavelength of about $544$ positions instead of $47{,}117$.
+
+</GoDeeper>
+
+## ALiBi: subtract the distance
+
+ALiBi (Attention with Linear Biases; Press, Smith and Lewis, 2022, “Train Short, Test Long”) goes the other way. It adds **no position information to the inputs at any point** and does not rotate or change $\mathbf{q}$ or $\mathbf{k}$. It adds position information to their score, in every layer. The bias is the one change: after the dot product, a fixed bias is added to the score (Section 3). For the causal query at position $m$ and a key at position $n\le m$,
+
+$$
+\text{score}_{mn}=\frac{\mathbf{q}_m\cdot\mathbf{k}_n}{\sqrt{d_k}}\;-\;s_h\,(m-n),
+$$
+
+and then the causal mask (P7.8) and the softmax as usual. The slope $s_h>0$ is **fixed before training, not learned**, and it is different for each head $h$. The bias is zero for the token itself ($m=n$) and becomes more negative the further back the key is. (The paper’s formula omits the $\sqrt{d_k}$ scaling and notes that the bias is not multiplied by it, so it is added after the division, as here.)
+
+**The slopes.** For $n_h$ heads the paper uses the geometric sequence that starts at $2^{-8/n_h}$ and has the same number as its ratio. For 8 heads that is $\tfrac12,\tfrac14,\tfrac18,\dots,\tfrac1{256}$. For the 4 heads of the table below it is $2^{-2}=\tfrac14$, then $\tfrac1{16}$, $\tfrac1{64}$ and $\tfrac1{256}$. The authors report that slopes between 0 and 1 worked best, that trainable slopes did not extrapolate well, and that one set worked on several text types and model sizes. This is their finding, not a derivation.
+
+The bias for a key $t$ positions back is $-s_h\,t$. For the 4 heads and distances $t=0$ to $5$:
+
+- **$s=\tfrac14$:** $0$, $-0.25$, $-0.5$, $-0.75$, $-1$, $-1.25$.
+- **$s=\tfrac1{16}$:** $0$, $-0.0625$, $-0.125$, $-0.1875$, $-0.25$, $-0.3125$.
+- **$s=\tfrac1{64}$:** $0$, $-0.0156$, $-0.0313$, $-0.0469$, $-0.0625$, $-0.0781$.
+- **$s=\tfrac1{256}$:** $0$, $-0.0039$, $-0.0078$, $-0.0117$, $-0.0156$, $-0.0195$.
+
+Row $m$ of the $(T,T)$ table holds $-s_h(m-n)$ in column $n\le m$. Each head has its own table, so the biases form an $(h,T,T)$ tensor that is added to the $(N,h,T,T)$ scores. The widget’s ALiBi button draws one head’s table.
+
+**A soft window.** Adding $-s_ht$ to a score multiplies its exponential, and so its weight before the rows are renormalised, by $e^{-s_ht}$. With equal raw scores each extra position of distance multiplies a key’s weight by $e^{-s_h}$: $0.78$ for $s=\tfrac14$, $0.94$ for $s=\tfrac1{16}$ and $0.996$ for $s=\tfrac1{256}$. The weight halves every $\ln2/s_h$ positions: every $2.8$ for $s=\tfrac14$, every $177$ for $s=\tfrac1{256}$. So a head with a large slope looks mostly at the last few tokens and one with a small slope hardly discriminates by distance over short texts. This is the recency bias that the paper names. It is the **soft** version of the sliding window of P7.13: a window cuts off keys beyond $w$, ALiBi makes them gradually cheaper, and a key with a high enough raw score still wins (Exercise 4).
+
+## What happens beyond the trained length
+
+The reason for relative methods is texts longer than the training texts. Be careful with what each one promises.
+
+- **A learned table** has no row past $T_{\max}$ (P7.6, P7.11).
+- **RoPE** and **ALiBi** have no table: both are computed from the offset, so nothing fails at a long position. That a number can be computed does not say the model uses it well. For RoPE, look at the slow pairs: for $d_k=64$, 11 of the 32 pairs have wavelengths above $2{,}048$ positions, so a model trained on texts of at most 2,048 tokens has seen only part of a turn of each. At position 8,000, 8 of those 11 (pairs 23 and 25 to 31) stand at an angle outside the range they showed in training. The other three (wavelengths $2{,}650$, $3{,}533$ and $6{,}283$) have wrapped back into angles already seen, as the fast pairs do early on. The slowest pair is outside its trained range at every position from 2,048 up to $47{,}117$, so the combination of all 32 angles is new there. This is a reason for caution, not a proof of failure: whether a model degrades has to be tested.
+- **What ALiBi’s authors report.** A 1.3 billion parameter model trained on texts of 1,024 tokens and tested on 2,048 matched the perplexity of a sinusoidal model trained on 2,048, training 11% faster with 11% less memory. In their setting performance peaks at about twice the training length and stays strong at 10,000 tokens. That is not a hard limit: in Section 4.1 (WikiText-103) a model trained on 512 tokens had perplexity $19.73$ at length 512 and $18.40$ at length 3,072. In their setup the sinusoidal method extrapolated very weakly and rotary embeddings improved on it, but not enough.
+- **Stretching methods** rescale RoPE’s angles so that a model trained on shorter texts works on longer ones: position interpolation, NTK-aware scaling and YaRN are examples. P10.C6 treats them; they are only named here.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+**Clock hands.** Each pair is a hand on its own clock, and the hands run at different speeds. A token at position $m$ turns every hand of its query clock to the place of position $m$, and a token at position $n$ does the same on its key clock. The score depends on how far apart the two hands are, and moving both tokens by the same number of steps keeps that gap.
+
+**Where it breaks.** One fast hand returns to the same place after $2\pi$ positions, so alone it cannot tell position 3 from position 9.3; the slow hands settle that. And the model still learns $\mathbf{q}$ and $\mathbf{k}$ (what each token looks for and offers): rotation only decides how the offset changes the match.
+
+**ALiBi** is a toll per step: each step back from the query costs a little, and each head charges its own price per step. Where it breaks: a toll that is too high hides far tokens, and one that is too low barely matters.
+
+</Tab>
+<Tab name="Math">
+
+**RoPE.** For $d_k$ even, let $\mathbf{R}_m=\operatorname{diag}\big(\mathbf{R}(m\theta_0),\dots,\mathbf{R}(m\theta_{d_k/2-1})\big)$, with $\theta_i=10000^{-2i/d_k}$. It is orthogonal, so $\mathbf{R}_m^\top\mathbf{R}_n=\mathbf{R}_{n-m}$ and $\lVert\mathbf{R}_m\mathbf{q}\rVert=\lVert\mathbf{q}\rVert$. Score: $(\mathbf{R}_m\mathbf{q})^\top(\mathbf{R}_n\mathbf{k})=\mathbf{q}^\top\mathbf{R}_{n-m}\mathbf{k}$.
+
+**Complex form.** Write pair $i$ as the complex numbers $z_q=q_{2i}+\mathrm{i}\,q_{2i+1}$ and $z_k$ likewise. Turning by $\phi$ is multiplication by $e^{\mathrm{i}\phi}$, and the pair’s dot product is $\operatorname{Re}(\overline{z_q}\,z_k\,e^{\mathrm{i}(n-m)\theta_i})=|z_q||z_k|\cos\big((n-m)\theta_i+\varphi\big)$, where $\varphi$ is the angle from $z_q$ to $z_k$ before turning. So the score is a sum of $d_k/2$ cosine waves in the offset, with angular frequencies $\theta_i$ and fixed amplitudes and phases, which is what the plot shows.
+
+**Shapes.** $\mathbf{Q},\mathbf{K}$: $(N,h,T,d_k)$. Tables $\cos,\sin$: $(T,d_k/2)$ (they broadcast over $N$ and $h$). Even columns $a$, odd columns $b$, each $(N,h,T,d_k/2)$. Parameters added: $0$. The learned table of P7.11 ($T\cdot d=64\cdot48=3{,}072$ numbers) is not needed.
+
+**ALiBi.** Score $=\mathbf{q}_m\cdot\mathbf{k}_n/\sqrt{d_k}-s_h(m-n)$ for $n\le m$; $s_h=2^{-8h/n_h}$ for $h=1,\dots,n_h$. With equal raw scores the weights are proportional to $e^{-s_h(m-n)}$, a geometric sequence in the distance. Bias tensor $(h,T,T)$, parameters added: $0$.
+
+</Tab>
+<Tab name="Code">
+
+RoPE in the attention class of P7.11 (PyTorch 2.9.1, run on the machine used for this lesson; $d_{\text{model}}=48$, $h=4$ heads of $d_k=12$, $T_{\max}=64$, layout $(N,h,T,d_k)$). It is two new lines in `forward`, after the split into heads. `rope_tables(T, d_k)` gives the cos and sin tables $(T,d_k/2)$, which `__init__` stores as buffers, and `rope(x, cos, sin)` turns the pairs of $x$ with the formulas of cell 1 below. The model’s position table is dropped:
+
+```python
+# q, k, v: (N, h, T, dk)
+c = self.cos[:T]
+s = self.sin[:T]
+q = rope(q, c, s)  # new
+k = rope(k, c, s)  # new
+a = q @ k.transpose(-2, -1)
+```
+
+Running the whole class (dropout left out) on a batch of shape $(2,10,48)$ returns shape $(2,10,48)$, and the layer has $9{,}408$ numbers: $48\cdot144+144$ for the joint projection to $\mathbf{q}$, $\mathbf{k}$, $\mathbf{v}$ and $48\cdot48+48$ for $\mathbf{W}_O$. That is the same count as without RoPE: the rotation adds no parameters, and the tables are buffers, not parameters.
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The first cell turns a $d_k=4$ query and key with the elementwise formula, on $(T,d_k)$ arrays, and checks the worked example and every shift. The second puts P7.6’s added sinusoid beside RoPE: the same word at every position, the same projection matrices, $d_{\text{model}}=d_k=8$.
+
+<CodeRunner client:visible title="RoPE with cos and sin" code={`
+import numpy as np
+
+def rope(X, base=10000.0):
+    T, d = X.shape                      # (T, d_k)
+    theta = base ** (-2 * np.arange(d // 2) / d)
+    ang = np.arange(T)[:, None] * theta  # (T, d/2)
+    cos, sin = np.cos(ang), np.sin(ang)
+    out = np.empty_like(X)
+    a, b = X[:, 0::2], X[:, 1::2]        # the pairs
+    out[:, 0::2] = a * cos - b * sin
+    out[:, 1::2] = a * sin + b * cos
+    return out
+
+q = np.array([1.0, 2.0, 3.0, 1.0])
+k = np.array([2.0, 1.0, 1.0, 2.0])
+Q = rope(np.tile(q, (16, 1)))   # q at positions 0..15
+K = rope(np.tile(k, (16, 1)))
+S = Q @ K.T                     # S[m, n] = q_m . k_n
+
+print(f"(3,5):  {S[3, 5]:.3f}")
+print(f"(10,12): {S[10, 12]:.3f}")
+print(f"(3,6):  {S[3, 6]:.3f}")
+
+gap = 0.0
+for m in range(16):
+    for n in range(16):
+        for s in range(16 - max(m, n)):
+            gap = max(gap, abs(S[m, n] - S[m + s, n + s]))
+print("every shift equal:", gap < 1e-9)
+
+print("lengths:", np.linalg.norm(q).round(3),
+      np.linalg.norm(Q[9]).round(3))
+
+d = 64
+theta = 10000.0 ** (-2 * np.arange(d // 2) / d)
+wl = 2 * np.pi / theta
+print(f"wavelengths: {wl[0]:.1f} {wl[31]:.1f}")
+`} />
+
+It prints $5.962$ for $(3,5)$ and $(10,12)$ and $1.311$ for $(3,6)$, then `True` (equal after any shift inside the 16 positions), the length $3.873$ before and after turning, and the wavelengths $6.3$ and $47117.2$ for $d_k=64$. 
+
+<CodeRunner client:visible title="Added position against RoPE" code={`
+import numpy as np
+
+def encoding(T, d, base=10000.0):       # P7.6
+    pos = np.arange(T)[:, None]
+    i = np.arange(d // 2)[None, :]
+    angle = pos / base ** (2 * i / d)
+    P = np.zeros((T, d))
+    P[:, 0::2] = np.sin(angle)
+    P[:, 1::2] = np.cos(angle)
+    return P
+
+def rope(X, base=10000.0):
+    T, d = X.shape
+    theta = base ** (-2 * np.arange(d // 2) / d)
+    ang = np.arange(T)[:, None] * theta
+    out = np.empty_like(X)
+    a, b = X[:, 0::2], X[:, 1::2]
+    out[:, 0::2] = a * np.cos(ang) - b * np.sin(ang)
+    out[:, 1::2] = a * np.sin(ang) + b * np.cos(ang)
+    return out
+
+T, d = 16, 8
+x = np.array([1, -1, 0.5, 2, -0.5, 1, 0, 1.5])
+X = np.tile(x, (T, 1))          # the same word everywhere
+u = np.arange(64.0).reshape(8, 8)
+WQ, WK = np.cos(u) / 2, np.sin(u) / 2
+
+# P7.6: add the position, then project
+P = encoding(T, d)
+S1 = ((X + P) @ WQ) @ ((X + P) @ WK).T
+# RoPE: project, then rotate
+S2 = rope(X @ WQ) @ rope(X @ WK).T
+
+print("added sinusoid, offset 2:")
+print(f"{S1[2, 4]:.3f} {S1[9, 11]:.3f}")
+print("RoPE, offset 2:")
+print(f"{S2[2, 4]:.3f} {S2[9, 11]:.3f}")
+`} />
+
+The two scores at offset 2 are $-12.470$ and $-8.455$ with the sinusoid added, and $-2.818$ twice with RoPE. The matrices are arbitrary fixed numbers, so this shows that invariance is not automatic for added positions, not that a trained model fails to use the offset.
+
+The third cell builds the ALiBi biases for 4 heads at $T=6$, adds them with the causal mask before the softmax, and prints the weights of the last query.
+
+<CodeRunner client:visible title="ALiBi biases before the softmax" code={`
+import numpy as np
+
+T = 6
+slopes = [2 ** (-8 / 4 * (h + 1)) for h in range(4)]
+print("slopes:", slopes)
+
+i = np.arange(T)[:, None]       # query m
+j = np.arange(T)[None, :]       # key n
+dist = i - j
+mask = np.where(dist >= 0, 0.0, -np.inf)   # causal
+
+def softmax(S):
+    E = np.exp(S - S.max(axis=1, keepdims=True))
+    return E / E.sum(axis=1, keepdims=True)
+
+for m in slopes:
+    bias = -m * dist                        # (T, T)
+    S = np.zeros((T, T)) + bias + mask      # raw scores all 0
+    print(m, softmax(S)[-1].round(3))
+
+`} />
+
+It prints the slopes, then the weights of the last query for each head with all raw scores equal: for $s=\tfrac14$ they run from $0.082$ (the first key, 5 back) to $0.285$ (the token itself), and for $s=\tfrac1{256}$ they are almost flat, $0.165$ to $0.168$.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that RoPE, like the position vectors of P7.6, is something added to the token vectors. It **turns** the query and the key after the projections and leaves the token vectors alone: nothing about a position is stored in them, so a token that moves keeps its vector and only the angles of its $\mathbf{q}$ and $\mathbf{k}$ change.
+</Misconception>
+
+<Misconception>
+It is tempting to think that ALiBi forbids a head from looking at far-away tokens, like the sliding window of P7.13. The penalty is a number added to the score, not a cut: the weight of a key $t$ positions back is multiplied by $e^{-s_ht}$, so a far key with a high enough raw score can still get a large weight. The slope is fixed, so the model cannot switch the penalty off; it can only change the raw scores to beat it.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A model uses RoPE. After the projections, the query and the key are the same vectors at every place. In one text the query is at position 20 and the key at position 27; in another text they are at 41 and 48. How do the two scores compare?',
+    options: ['They are equal, because the angle between the turned vectors depends on the gap of 7 only', 'They differ, because later positions turn the vectors by larger angles and the scores follow', 'They are equal, but only if the model saw texts of 48 tokens in training, since rotation needs seen angles', 'They differ, because the score then depends on the sum of the positions, 47 against 89'],
+    answer: 0,
+    explain: 'Both pairs have the offset 7. Turning the query by $m\\theta$ and the key by $n\\theta$ leaves the angle $(n-m)\\theta$ between them in each pair, so the dot product is the same for the two texts. A larger angle for each vector does not change the angle between them, and no sum of positions appears in the score. Whether the model works well at those positions is a different question, and the equality itself is a fact of the arithmetic.',
+  },
+  {
+    q: 'At which point of an attention layer does RoPE act?',
+    options: ['On the rows of the query and key matrices after the projections, and not on the values', 'On the token vectors before the first layer, as a position vector that is added to each one', 'On the value matrix, so that each weighted average carries the position of its tokens', 'On the softmax weights, once the scores have been turned into probabilities'],
+    answer: 0,
+    explain: 'RoPE turns the rows of $\\mathbf{Q}$ and $\\mathbf{K}$, row $t$ by the angles of position $t$, in every layer. Nothing is added to the input, which is what P7.6’s position vectors do. The values stay as they are, since only the score has to see the offset, and the softmax weights come after the scores, so a change there would not tell tokens apart by position.',
+  },
+  {
+    q: 'A head of an ALiBi model has the slope $\\tfrac18$. In a causal row, the query at position 9 reads the key at position 4. What is added to the raw score before the softmax?',
+    options: ['$-0.5$, since the slope times the position of the key is $\\tfrac18\\cdot4$', '$-0.625$, since the slope times the distance of 5 is subtracted', '$-1.125$, since the slope times the position of the query is $\\tfrac18\\cdot9$', '$-0.125$, since one slope is subtracted for any key that is not the token itself'],
+    answer: 1,
+    explain: 'The bias is $-s_h(m-n)=-\\tfrac18\\cdot(9-4)=-0.625$: the slope times the distance. The position of the key alone or of the query alone is not the distance, and the penalty grows with each step back, so it is not a single slope for every earlier key.',
+  },
+  {
+    q: 'An ALiBi model has 8 heads. Which head spreads its attention most evenly over a long stretch of earlier tokens, when the raw scores are equal?',
+    options: ['The head with the largest slope, since a larger number means a larger reach over the text', 'The head with the smallest slope, since its penalty grows most slowly with the distance', 'All heads equally, since the bias has the same linear form in each of them', 'The head with the largest slope, since its bias is the biggest and so it adds most to far keys'],
+    answer: 1,
+    explain: 'The bias is negative and grows in size with the slope, so a large slope punishes distance quickly and the head stays close to the recent tokens. The smallest slope, $\\tfrac1{256}$, makes the weights almost flat over short stretches. The form of the bias is the same, but the slopes differ, and that is the point of giving each head its own. A large slope does not add to far keys: it subtracts more from them.',
+  },
+  {
+    q: 'A team trains a RoPE model on texts of at most 2,048 tokens and then runs it on texts of 8,000. Which statement does this lesson support?',
+    options: ['Nothing can change, because every offset has a defined rotation and no table runs out', 'The model stops with an error at the first position past 2,048, as a learned position table does', 'Some slow pairs reach untrained angles, so quality may drop and has to be tested', 'Quality is kept, because RoPE adds no parameters that could fail to generalise'],
+    answer: 2,
+    explain: 'RoPE can be computed at any position, so no error occurs and the lookup problem of a learned table is gone. But a pair whose wavelength is far above 2,048 has turned only a small part of a circle by then, so at 8,000 it can stand at an angle it never trained on (a pair that has wrapped round returns to angles it has seen). That may or may not hurt a given model; it has to be measured. Having no parameters does not guarantee that a model works at lengths it never trained on.',
+  }
+]} />
+
+## Exercises
+
+1. For $d_k=64$ and base 10,000, which pair $i$ has the angle $\theta_i=0.01$ per position, and what is its wavelength? <Answer>$\theta_i=10000^{-2i/64}=10^{-i/8}$. This equals $10^{-2}$ for $i=16$. The wavelength is $2\pi/0.01\approx628.3$ positions.</Answer>
+2. A single pair has $\mathbf{q}=(1,0)$ and $\mathbf{k}=(0,1)$, and a turn of $90^\circ$ per position. Find the score for the query at position 4 and the key at position 5, and again for the query at 10 and the key at 13. <Answer>The score is $\mathbf{q}^\top\mathbf{R}((n-m)\cdot90^\circ)\mathbf{k}=-\sin((n-m)\cdot90^\circ)$, since $\mathbf{R}(\phi)(0,1)=(-\sin\phi,\cos\phi)$. For offset 1 it is $-1$. For offset 3 it is $-\sin270^\circ=+1$. The positions themselves do not matter, only the offsets.</Answer>
+3. An ALiBi model has 8 heads. What is the slope of the fourth head, and what is added to the score of a key 6 positions back? <Answer>The slopes are $2^{-h}$ for $h=1,\dots,8$, so the fourth is $\tfrac1{16}$. The bias is $-\tfrac1{16}\cdot6=-0.375$.</Answer>
+4. With the slope $\tfrac14$ and equal raw scores, what is the weight of a key 4 positions back relative to the weight of the token itself? By how much must its raw score be higher to make the two weights equal? <Answer>The relative weight is $e^{-0.25\cdot4}=e^{-1}\approx0.368$. A raw score higher by $1$ cancels the penalty $0.25\cdot4=1$ and makes the weights equal.</Answer>
+5. A model with $d_k=64$ is trained on texts of at most 1,000 tokens. How many of its 32 pairs have a wavelength above 1,000 positions, and why does that matter for longer texts? <Answer>Pairs 18 to 31, that is 14 pairs (pair 17 has a wavelength of $837.9$ and pair 18 of $1117.3$). These pairs have turned less than one full circle by position 1,000, so at longer positions they can reach angles outside the trained range (a pair that wraps round returns to angles it has seen, so this holds for the slowest pairs); this may hurt, and it has to be tested.</Answer>
+6. The small GPT of P7.11 has $63{,}552$ numbers, among them the position table of $T=64$ rows and $d=48$. How many numbers would a version with RoPE and no table have? <Answer>The table holds $64\cdot48=3{,}072$ numbers and RoPE has no parameters, so $63{,}552-3{,}072=60{,}480$.</Answer>
+
+**Next:** P7.15 takes transformers beyond text (images, time series and more). In Part 10, P10.C1 collects RoPE and the other changes of a modern decoder block, P10.C2 explains the key-value cache that rotated keys make cheap to keep, and P10.C6 covers methods that stretch RoPE models to longer contexts.
