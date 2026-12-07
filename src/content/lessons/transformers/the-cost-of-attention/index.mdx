@@ -20,7 +20,7 @@ objectives:
   - "Count the FLOPs of one block part by part ($8Td^2$ for the four projections, $2T^2d$ for each of the two pair products, $16Td^2$ for the feed-forward part) and find the length $T=6\\,d_{\\text{model}}$ where the pair work overtakes the rest"
   - "Compute the memory of the $(N,h,T,T)$ table of scores in 16-bit and 32-bit numbers, say which tables a plain implementation keeps for the backward pass, and compare them with the weights"
   - "Say what writing text without a cache costs (the pair work grows like $n^3$ in the length $n$ of the text) and what a cache and FlashAttention change and do not change"
-  - "Use the widget to find the length at which a given shape stops fitting in 4, 16 or 80 GB"
+  - "Use the widget to find the length at which the memory a shape needs passes 4, 16 or 80 GB"
 summary:
   - "Per block and per sequence, in FLOPs with 2 per multiply-add: the projections cost $8Td^2$, the feed-forward part $16Td^2$ (together $24Td^2$, linear in $T$), and the two pair products $4T^2d$. They are equal at $T=6\\,d_{\\text{model}}$, and the share of the pair part is $T/(T+6d_{\\text{model}})$."
   - "The scores of all heads are an $(N,h,T,T)$ table: $N\\,h\\,T^2\\,b$ bytes for $b$ bytes per number. Doubling $T$ makes it four times larger. At $T=32{,}768$ and $h=12$ one layer's table is $25.8$ GB in 16-bit numbers."
@@ -35,7 +35,7 @@ import CodeRunner from '../../../../components/CodeRunner.svelte';
 Give a model an input four times longer and its table of attention scores becomes sixteen times larger. With one head of one layer, $4{,}096$ tokens make $4{,}096^2=16{,}777{,}216$ scores: about 34 MB in 16-bit numbers. At $32{,}768$ tokens it is about 2.1 GB, for that one head (the numbers of P1.G4). A model has $h$ heads in each of $L$ layers. This lesson counts what attention costs in arithmetic and in memory, and names what is done about it.
 
 <KeyIdea>
-Attention does one piece of work for **every pair** of tokens, $T^2$ pairs. Everything else in a block works on each token alone, so it grows in proportion to $T$. Below the length $T=6\,d_{\text{model}}$ the per-token work is the larger part of the arithmetic; above it the pairs are. The $(N,h,T,T)$ table of scores is the first thing to run out of memory.
+Attention does one piece of work for **every pair** of tokens, $T^2$ pairs. Everything else in a block works on each token alone, so it grows in proportion to $T$. Below the length $T=6\,d_{\text{model}}$ the per-token work is the larger part of the arithmetic; above it the pairs are. The $(N,h,T,T)$ table of scores is the first thing to run out of memory in a plain implementation.
 </KeyIdea>
 
 ## Counting the work in one block
@@ -152,9 +152,9 @@ float32 p=0.0: 4.0
 float32 p=0.1: 9.0
 ```
 
-This ran with PyTorch 2.9.1 on the laptop GPU used for this lesson (an NVIDIA GeForce RTX 3050 Ti Laptop GPU, 4 GB). Without dropout, one table per layer is kept: the output of the softmax, $b$ bytes per entry. The scaled and the masked scores are not kept, because dividing by a constant and adding a mask need no stored values for their gradients. With dropout on, three tensors are kept: the softmax output ($b$ bytes), the yes-or-no pattern of the dropout (1 byte per entry) and the dropped copy that goes into the product with $\mathbf{V}$ ($b$ bytes). That is $2b+1$ bytes, $5$ in 16-bit and $9$ in 32-bit numbers. These counts are for this plain code; a fused kernel keeps something else (below).
+This ran with PyTorch 2.9.1 on the laptop GPU used for this lesson (an NVIDIA GeForce RTX 3050 Ti Laptop GPU, 4 GB). Without dropout, one table per layer is kept: the output of the softmax, $b$ bytes per entry. The scaled and the masked scores are not kept, because dividing by a constant and adding a mask need no stored values for their gradients. With dropout on, three tensors are kept: the softmax output ($b$ bytes), the yes-or-no pattern of the dropout (1 byte per entry) and the dropped copy that goes into the product with $\mathbf{V}$ ($b$ bytes). That is $2b+1$ bytes, $5$ in 16-bit and $9$ in 32-bit numbers. These counts are for this plain code on a CUDA GPU (the yes-or-no pattern takes 1 byte per entry there; a CPU run measured by the reviewer of this lesson used 4). A fused kernel keeps no $T\times T$ table, as the measurement below shows (P10.C4).
 
-Every layer keeps its own, so $L$ layers keep $L\,N\,h\,T^2$ entries of that many bytes. The rest of a block keeps activations that grow only with $T$: in a plain pre-LN block, measured the same way, **16 numbers for each entry of the $(N,T,d)$ table** (plus 2 bytes with dropout; the Go-deeper box below lists them). In 16-bit numbers without dropout the kept tables are then $2hT^2$ bytes per layer and the other kept activations $32\,T\,d$ bytes. They are equal at
+Every layer keeps its own, so $L$ layers keep $L\,N\,h\,T^2$ entries of that many bytes. The rest of a block keeps activations that grow only with $T$: in a plain pre-LN block, measured the same way, **16 numbers for each entry of the $(N,T,d)$ table** (plus 2 bytes with dropout, on a CUDA GPU; the Go-deeper box below lists them). In 16-bit numbers without dropout the kept tables are then $2hT^2$ bytes per layer and the other kept activations $32\,T\,d$ bytes. They are equal at
 
 $$
 T=16\,d_k=\frac{16\,d}{h},
@@ -164,7 +164,7 @@ which is $1{,}024$ for $d_k=64$.
 
 <GoDeeper title="Where the 16 numbers per token and width come from">
 
-A pre-LN block (P7.7) keeps, for the backward pass, one table of shape $(N,T,d)$ unless noted: the input of the first LayerNorm (1), its output, which the $\mathbf{Q}\mathbf{K}\mathbf{V}$ projection needs (1), the three projected tables $\mathbf{Q}$, $\mathbf{K}$, $\mathbf{V}$ (3), the joined output of the heads that $\mathbf{W}_O$ needs (1), the input of the second LayerNorm (1), its output (1), the input of the GELU, four times as wide (4), and its output, which the second feed-forward layer needs, also four times as wide (4). That is $1+1+3+1+1+1+4+4=16$. Measuring a plain block of this kind in PyTorch (the same hooks as above) gave $16.0$ numbers for $d=768$ with $N=1$, and $16.0$ again for $N=2$, $d=256$ and 8 heads, in 16-bit numbers (a few hundredths more come from small per-token LayerNorm statistics), and the dropout masks of the two residual branches add $2$ bytes per entry. The weights themselves are not counted: they exist whether or not a backward pass follows.
+A pre-LN block (P7.7) keeps, for the backward pass, one table of shape $(N,T,d)$ unless noted: the input of the first LayerNorm (1), its output, which the $\mathbf{Q}\mathbf{K}\mathbf{V}$ projection needs (1), the three projected tables $\mathbf{Q}$, $\mathbf{K}$, $\mathbf{V}$ (3), the joined output of the heads that $\mathbf{W}_O$ needs (1), the input of the second LayerNorm (1), its output (1), the input of the GELU, four times as wide (4), and its output, which the second feed-forward layer needs, also four times as wide (4). That is $1+1+3+1+1+1+4+4=16$. Measuring a plain block of this kind in PyTorch (the same hooks as above) gave $16.0$ numbers for $d=768$ with $N=1$, and $16.0$ again for $N=2$, $d=256$ and 8 heads, in 16-bit numbers (a few hundredths more come from small per-token LayerNorm statistics), and the dropout masks of the two residual branches add $2$ bytes per entry on a CUDA GPU. The weights themselves are not counted: they exist whether or not a backward pass follows.
 
 </GoDeeper>
 
@@ -180,15 +180,15 @@ For $h=12$ heads and $N=1$ this is exactly $T=d$: for $d=768$, beyond $768$ toke
 
 ## The widget: length against memory and FLOPs
 
-<Figure caption="Pick a shape and a length T from 128 to 131,072 tokens. Top: memory of one training step on a log scale (each tick is 1000 times the one before), with dashed lines at 4, 16 and 80 GB and chips that say whether weights plus kept values fit; at least this much is needed, since gradients and optimiser numbers are not counted. Bottom: FLOPs of one forward pass, the part linear in T (solid blue line) and the pair part (dashed pink line), equal at T = 6 times the model width d. Public sizes, formulas of this page, nothing trained.">
+<Figure caption="Pick a shape and a length T from 128 to 131,072 tokens. Top: weights plus the values kept for the backward pass, on a log scale (each tick is 1000 times the one before), with dashed lines at 4, 16 and 80 GB and chips that say whether this lower bound is under or over each size (gradients and optimiser numbers are not counted, so under does not mean that a training step fits). Bottom: FLOPs of one forward pass, the part linear in T (solid blue line) and the pair part (dashed pink line), equal at T = 6 times the model width d. Public sizes, formulas of this page, nothing trained.">
 <CostOfAttention client:visible />
 </Figure>
 
-Try it. Start with **GPT-2 small shape**, $N=1$ and 16-bit numbers. At $T=2{,}048$ the whole step needs about $2.0$ GB and fits in 4 GB. At $T=4{,}096$ the tables kept in all 12 layers take $4.83$ GB: it no longer fits in 4 GB but fits in 16. At $T=8{,}192$, the tables take $19.3$ GB, and a 16 GB card is too small. At $32{,}768$ they are $309$ GB, and not even 80 GB is enough, while the FLOP chart shows the pair part at 88% of the total. Then turn dropout on: the bars of the tables grow from $b$ to $2b+1$ bytes per entry. Choose **P7.11's GPT**, $N=64$ and $T=128$ and see one layer's table, $16.8$ MB, beat the weights of both blocks, $0.22$ MB.
+Try it. Start with **GPT-2 small shape**, $N=1$ and 16-bit numbers, and slide $T$ upward: watch which bar passes the dashed lines first, and where the share of the pair part crosses 50%. Turn dropout on and see the bars of the tables grow. Then choose **P7.11's GPT**, set $N$ to 64 and $T$ to 128, and compare one layer's table with the weights. The chips say only whether a lower bound is under or over 4, 16 and 80 GB.
 
 ## Writing text: the same work again and again
 
-P7.11 wrote text by repeating one loop: run the model on the text so far, take the last row, draw a token, append it. Each new token reruns every position, so the pass for the $t$-th token costs the full $24td^2$ FLOPs of linear work and $4t^2d$ of pair work per block. Writing $n$ tokens from a start of one token, with no memory between passes, takes
+P7.11 wrote text by repeating one loop: run the model on the text so far, take the last row, draw a token, append it. Each new token reruns every position, so the pass for the $t$-th token costs the full $24td^2$ FLOPs of linear work and $4t^2d$ of pair work per block. Writing $n$ tokens from a start of one token, with no memory between passes and a context of at least $n$ positions (P7.11 crops to 64, so its cost per token stops growing), takes
 
 - the linear part: $\sum_{t=1}^{n}24td^2=12\,n(n+1)\,d^2$ FLOPs, which grows like $n^2$;
 - the pair part: $\sum_{t=1}^{n}4t^2d=\tfrac23\,n(n+1)(2n+1)\,d$ FLOPs, about $\tfrac43n^3d$, which grows like $n^3$.
@@ -199,9 +199,9 @@ The price is memory. The cache keeps one key and one value vector of $d$ numbers
 
 ## Time is not the same as FLOPs
 
-A graphics card also has to move numbers between its large, slower memory and the small, fast memory next to the arithmetic units. A step that does little arithmetic per number it moves is limited by the moving, not by the FLOPs (the roofline view of P10.B8). The plain code above is such a case: the product writes a table of $h\,T^2$ numbers, the scaling, the masking and the softmax each read it and write another, and the last product reads it. Run one by one, that is eight passes over a table much larger than the fast memory.
+A graphics card also has to move numbers between its large, slower memory and the small, fast memory next to the arithmetic units. A step that does little arithmetic per number it moves is limited by the moving, not by the FLOPs (the roofline view of P10.B8). The plain code above is such a case: the product writes a table of $h\,T^2$ numbers, the scaling, the masking and the softmax each read it and write another (the mask is a second table that is read too), and the last product reads it. Run one by one, that is about eight passes over a table much larger than the fast memory.
 
-**FlashAttention** (Dao, Fu, Ermon, Rudra and Ré, 2022) computes the *same, exact* attention but arranges the work in tiles. It loads a block of queries and a block of keys and values into the fast memory, does the scores, the softmax and the product there, and moves on, so the $T\times T$ table is never written out in full. Fewer reads and writes of the large memory make it faster, and the memory it needs grows with $T$ instead of $T^2$. The number of pair FLOPs is still quadratic: the idea is to move less, not to compute less. On the machine used here, the time of one fused causal call grew by a factor between $3.3$ and $4.2$ for each doubling of $T$ from $2{,}048$ to $32{,}768$ ($0.51$, $2.17$, $7.12$, $24.7$ and $100$ ms), which is how a quadratic count behaves. P10.C4 teaches how the softmax can be computed in tiles. The cell below measures the peak memory above the inputs of one attention layer, forward and backward: $N=1$, 12 heads of width 64, 16-bit numbers, causal. `plain` is the code above (no dropout) and `fused` is PyTorch's `F.scaled_dot_product_attention`, which picks a fused kernel itself.
+**FlashAttention** (Dao, Fu, Ermon, Rudra and Ré, 2022) computes the *same, exact* attention but arranges the work in tiles. It loads a block of queries and a block of keys and values into the fast memory, does the scores, the softmax and the product there, and moves on, so the $T\times T$ table is never written out in full. Fewer reads and writes of the large memory make it faster, and the memory it needs grows with $T$ instead of $T^2$. The number of pair FLOPs is still quadratic: the idea is to move less, not to compute less. On the machine used here, the time of one fused causal call grew by a factor roughly $3.3$ to $4.3$ for each doubling of $T$ from $2{,}048$ to $32{,}768$ ($0.51$, $2.17$, $7.12$, $24.7$ and $100$ ms), which is how a quadratic count behaves. P10.C4 teaches how the softmax can be computed in tiles. The cell below measures the peak memory above the inputs of one attention layer, forward and backward: $N=1$, 12 heads of width 64, 16-bit numbers, causal. `plain` is the code above (no dropout) and `fused` is PyTorch's `F.scaled_dot_product_attention`, which picks a fused kernel itself.
 
 ```python
 import math, torch
@@ -281,24 +281,16 @@ Read the pattern, not the digits (one run on one machine). From $T=512$ on, the 
 
 **A party where everybody shakes hands with everybody.** Ten guests make $45$ handshakes, twenty guests make $190$: twice the guests, about four times the handshakes. The greeting each guest gets at the door is one per guest, so it only doubles. The handshakes are the pair part, $T^2$; the greeting is the per-token part, $T$. With few guests the greetings take most of the evening; with many, the handshakes do.
 
-**Where it breaks.** A handshake is mutual, but attention is not: the score of token $i$ for $j$ (a query against a key) differs from the score of $j$ for $i$, so there are $T^2$ ordered pairs, not $T(T-1)/2$. And in a decoder the mask removes the pairs that look forward, so only about half of them are used, even though the plain code computes them all.
+**Where it breaks.** Attention is not mutual: $i$ scoring $j$ differs from $j$ scoring $i$, so there are $T^2$ ordered pairs. In a decoder the mask hides the pairs that look forward, though the plain code computes them.
 
 </Tab>
 <Tab name="Math">
 
-**FLOPs of a block.** With 2 FLOPs per multiply-add: four projections $4\cdot2Td^2=8Td^2$; $\mathbf{Q}\mathbf{K}^\top$ per head $2T^2d_k$, over $h$ heads $2T^2d$; weights times values $2T^2d$; feed-forward $2\cdot2T\cdot d\cdot4d=16Td^2$. Total
-$$
-\begin{aligned}
-&24Td^2+4T^2d,\\
-&\text{share of the pairs}=\frac{T}{T+6d},\\
-&\text{equal at }T=6d.
-\end{aligned}
-$$
-$L$ blocks and $N$ sequences multiply this by $LN$. The backward pass costs about twice the forward pass in FLOPs (P1.G4), so the shape of the count is the same.
+**FLOPs of a block.** The counts and the share $T/(T+6d)$ are derived above; $L$ blocks and $N$ sequences multiply them by $LN$, and the backward pass costs about twice the forward pass in FLOPs (P1.G4).
 
-**Memory.** Table $=N\,h\,T^2\,b$ bytes. Kept per layer, plain: $N\,h\,T^2\,e$ with $e=b$ without dropout and $e=2b+1$ with it, plus about $16\,N\,T\,d\,b$ for the rest (plus $2NTd$ with dropout). Weights $12d^2L\,b$. Equal tables and weights: $L N h T^2 e=12d^2Lb$ gives $T=d\sqrt{12b/(Nhe)}$, which for $e=b$ is $d\sqrt{12/(Nh)}$. Equal tables and the rest (no dropout): $hT^2=16Td$, so $T=16d/h$.
+**Memory.** Table $=N\,h\,T^2\,b$ bytes. Kept per layer, plain: $N\,h\,T^2\,e$ with $e=b$ without dropout and $e=2b+1$ with it, plus about $16\,N\,T\,d\,b$ for the rest (plus $2NTd$ with dropout, on a CUDA GPU). Weights $12d^2L\,b$. Equal tables and weights: $L N h T^2 e=12d^2Lb$ gives $T=d\sqrt{12b/(Nhe)}$, which for $e=b$ is $d\sqrt{12/(Nh)}$. Equal tables and the rest (no dropout): $hT^2=16Td$, so $T=16d/h$.
 
-**Writing $n$ tokens.** Pass $t$ reads a text of $t$ tokens. Without a cache, linear work $\sum_{t\le n}24td^2=12n(n+1)d^2\sim n^2$ and pair work $\sum_{t\le n}4t^2d=\tfrac23n(n+1)(2n+1)d\sim\tfrac43n^3d$. With a cache, linear $24d^2$ per pass, $24nd^2\sim n$ in all, and pair $4td$ per pass, $2n(n+1)d\sim n^2$ in all. The cache needs $2LTdb$ bytes per sequence. The number of table entries per head over the run is $\sum t^2=n(n+1)(2n+1)/6$ without the cache and $\sum t=n(n+1)/2$ with it, a ratio $(2n+1)/3$.
+**Writing $n$ tokens.** The table entries per head over the run are $\sum t^2=n(n+1)(2n+1)/6$ without the cache and $\sum t=n(n+1)/2$ with it, a ratio $(2n+1)/3$.
 
 </Tab>
 <Tab name="Code">
@@ -387,12 +379,12 @@ for T in (4, 8, 100, 1000, 100000):
     print(f"T={T}: {m/T**2:.1%} of the scores")
 `} />
 
-**Challenge.** In the first cell change $d$ to $2{,}048$ and see at which of the three lengths the pair part first exceeds half.
+**Challenge.** In the first cell change $d$ to $2{,}048$. At which of the three lengths does the pair part exceed half? <Answer>Only at $T=32{,}768$, where the share is $72.7\%$; at $1{,}024$ it is $7.7\%$ and at $4{,}096$ it is $25.0\%$ (the formula $T/(T+6d)$ with $6d=12{,}288$).</Answer>
 
 ## Common mistakes
 
 <Misconception>
-It is tempting to think that **attention is the expensive part of a transformer, at any length**. The pair work is the part that grows with $T^2$, but the linear layers do $24Td^2$ FLOPs per block, and for $T$ below $6\,d_{\text{model}}$ they are the larger part: at the $197$ tokens of a ViT-Base image the pairs are only 4% of the arithmetic. The pairs become the larger part only past $6d_{\text{model}}$ tokens (4,608 for $d_{\text{model}}=768$), and the memory of the tables passes the weights earlier than that if the batch is large.
+It is tempting to think that **attention is the expensive part of a transformer, at any length**. The linear layers cost $24Td^2$ FLOPs per block, so below $T=6\,d_{\text{model}}$ they are the larger part and the pairs only take over beyond it. In memory the tables can pass the weights earlier, when the batch is large.
 </Misconception>
 
 ## Quiz
@@ -400,21 +392,21 @@ It is tempting to think that **attention is the expensive part of a transformer,
 <Quiz questions={[
   {
     q: 'A block has $d_{\\text{model}}=2{,}048$ and a feed-forward width of $4d_{\\text{model}}$. Counting only the matrix products, at about how many tokens does the work of the pair part ($\\mathbf{Q}\\mathbf{K}^\\top$ and weights times values) equal the work of the per-token layers?',
-    options: ['At $12{,}288$ tokens, because the layers cost $24Td^2$ and the pairs $4T^2d$, which meet at $T=6d$', 'At $2{,}048$ tokens, because the pair work equals the layer work when $T=d$', 'At $8{,}192$ tokens, because the feed-forward layer is four times wider than the model', 'At $24{,}576$ tokens, because the layers cost $12d^2$ multiply-adds per token against $T\\,d$ for the pairs'],
+    options: ['At $12{,}288$ tokens, because the two meet at $T=6d$', 'At $2{,}048$ tokens, because they meet at $T=d$', 'At $8{,}192$ tokens, because the feed-forward is 4 times wider', 'At $24{,}576$ tokens, because the layers cost $12d^2$ per token'],
     answer: 0,
     explain: 'The per-token layers (four projections and the feed-forward part) cost $24Td^2$ FLOPs and the two pair products $4T^2d$, so they are equal at $T=6d=12{,}288$. The meeting point at $T=d$ is the comparison with a recurrent layer in Table 1 of P7.1, which has smaller constants. The factor 4 of the feed-forward width is already inside the $24$, so it does not give $4d$. With $12d^2$ multiply-adds per token for the layers, the pair work is $2Td$ multiply-adds per token (one $Td$ for each of the two products), not $Td$, and equating them gives $6d$ again.'
   },
   {
     q: 'A model is trained with a plain implementation that keeps the softmax output of every layer for the backward pass. The input grows from 2,000 to 8,000 tokens and nothing else changes. By about what factor does the memory of the kept $(N,h,T,T)$ tables change?',
-    options: ['About 16 times, because each table has one entry for each pair of tokens', 'About 4 times, because the length grows by 4 and so does everything', 'About 8 times, because a causal mask removes half of the entries of each table', 'It stays the same, because the weights do not depend on the length of the input'],
+    options: ['About 16 times, because each table has one entry for each pair of tokens', 'About 4 times, because the length grows by 4 and so does everything', 'About 8 times, because a causal mask removes half of the entries of each table', 'About 4 times, because each new token adds one row to the table'],
     answer: 0,
-    explain: 'The table has $N\\,h\\,T^2$ entries, so four times as many tokens make $4^2=16$ times as many entries. Four times is the growth of the parts of a block that work on one token at a time, not of the table. The plain code computes and keeps the whole table whatever the mask hides, so the halving does not apply to what is stored. The weights are indeed the same, but the kept tables are activations, which depend on the length.'
+    explain: 'The table has $N\\,h\\,T^2$ entries, so four times as many tokens make $4^2=16$ times as many entries. Four times is the growth of the parts of a block that work on one token at a time, not of the table, which gets a new row and a new column for each new token. The plain code computes and keeps the whole table whatever the mask hides, so the halving does not apply to what is stored. The weights do not depend on the length, but the kept tables are activations, which do.'
   },
   {
     q: 'A model writes $n$ tokens, one at a time. For each new token it passes the whole text so far through every block again, with no cache. How does the total work of the pair part ($\\mathbf{Q}\\mathbf{K}^\\top$ and weights times values) grow with $n$?',
-    options: ['Like $n^3$, because pass $t$ costs about $t^2$ and these add up to about $n^3/3$', 'Like $n^2$, because there are $n$ passes and each one looks at about $n$ tokens', 'Like $n$, because each pass adds just one new token to the text', 'Like $n^2$, while the linear layers grow like $n^3$, because they are applied to every pair'],
+    options: ['Like $n^3$, because the passes cost about $t^2$ each and add up to $n^3/3$', 'Like $n^2$, because there are $n$ passes and each one looks at about $n$ tokens', 'Like $n$, because each pass adds just one new token to the text', 'Like $n^2$, because one pass costs $n^2$ and the earlier passes are cheaper'],
     answer: 0,
-    explain: 'Pass $t$ builds a table of $t^2$ entries per head, and $\\sum_{t\\le n}t^2$ is about $n^3/3$. Counting $n$ passes of size $n$ forgets that each pass is itself quadratic. Growth like $n$ is what the pair work would be per pass with a cache, not without one. The linear layers cost $t$ per pass, so they add up to $n^2$ in all, and they are not applied to pairs.'
+    explain: 'Pass $t$ builds a table of $t^2$ entries per head, and $\\sum_{t\\le n}t^2$ is about $n^3/3$. Counting $n$ passes of size $n$ forgets that each pass is itself quadratic. Growth like $n$ is what the pair work would be per pass with a cache, not without one. Taking only the last pass, of size $n^2$, as the cost ignores that the $n$ passes add up to about $n^3/3$.'
   },
   {
     q: 'A team swaps plain attention for a fused kernel of the FlashAttention kind. Which statement describes the change?',
@@ -426,7 +418,7 @@ It is tempting to think that **attention is the expensive part of a transformer,
 
 ## Exercises
 
-1. A block has $d_{\text{model}}=512$ and reads $T=2{,}048$ tokens. How many FLOPs do the per-token layers and the two pair products cost, and what is the share of the pair part? <Answer>The layers: $24\cdot2048\cdot512^2=12{,}884{,}901{,}888$. The pairs: $4\cdot2048^2\cdot512=8{,}589{,}934{,}592$. The share is $2048/(2048+6\cdot512)=0.40$, 40%, which also equals $8.59/(12.88+8.59)$.</Answer>
+1. A model has $d_{\text{model}}=1{,}024$, $h=16$ heads and $L=24$ blocks. With a plain implementation, 16-bit numbers, no dropout and $N=1$, how many bytes do the kept $T\times T$ tables of all layers take at $T=8{,}192$? <Answer>$L\,N\,h\,T^2\,b=24\cdot16\cdot8192^2\cdot2=51{,}539{,}607{,}552$ bytes, about $51.5$ GB.</Answer>
 2. A model has $d_{\text{model}}=1{,}024$ and $h=8$ heads, and trains with a batch of $N=2$. At about how many tokens do the tables kept for one layer equal the weight matrices of that layer? How large is one layer's table in 16-bit numbers at that length? <Answer>$T=d\sqrt{12/(Nh)}=1024\sqrt{12/16}\approx887$. The table has $2\cdot8\cdot887^2\approx12.6$ million entries, $25$ MB at 2 bytes. The weights of a layer are $12\cdot1024^2=12{,}582{,}912$ numbers, also about 12.6 million.</Answer>
 3. A model writes $n=200$ tokens from a start of one token, with no cache. How many positions are passed through the blocks in all, and how many table entries per head are computed? How many with a cache? <Answer>Without a cache: $\sum t=200\cdot201/2=20{,}100$ positions and $\sum t^2=200\cdot201\cdot401/6=2{,}686{,}700$ entries. With a cache: $200$ positions and $\sum t=20{,}100$ entries.</Answer>
 4. How large is the key-value cache of one sequence of $T=4{,}096$ tokens for a model with $L=24$ blocks and $d_{\text{model}}=1{,}024$, in 16-bit numbers and with all heads kept? <Answer>$2LTd\,b=2\cdot24\cdot4096\cdot1024\cdot2=402{,}653{,}184$ bytes, about $403$ MB.</Answer>

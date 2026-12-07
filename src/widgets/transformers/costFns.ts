@@ -54,10 +54,10 @@ export const weightBytes = (c: Cfg) => weightNumbers(c) * c.b;
 export const oneTableEntries = (c: Cfg) => c.N * c.h * c.T * c.T; // (N, h, T, T)
 export const oneTableBytes = (c: Cfg) => oneTableEntries(c) * c.b;
 // Saved for the backward pass in a plain PyTorch block (measured in the lesson):
-// without dropout the softmax output (b bytes per entry); with dropout also the 1-byte mask and the dropped copy (2b + 1).
+// without dropout the softmax output (b bytes per entry); with dropout also the 1-byte mask (CUDA GPU) and the dropped copy (2b + 1).
 export const bytesPerTableEntrySaved = (c: Cfg) => (c.dropout ? 2 * c.b + 1 : c.b);
 export const savedTableBytes = (c: Cfg) => c.L * oneTableEntries(c) * bytesPerTableEntrySaved(c);
-// Everything else saved per block: 16 numbers per (token, d_model) entry, plus two 1-byte dropout masks with dropout.
+// Everything else saved per block: 16 numbers per (token, d_model) entry, plus two 1-byte dropout masks with dropout. (1 byte per mask entry on a CUDA GPU; a CPU run measured 4.)
 export const savedOtherBytes = (c: Cfg) => c.L * c.N * c.T * c.d * (c.dropout ? 16 * c.b + 2 : 16 * c.b);
 export const savedBytes = (c: Cfg) => savedTableBytes(c) + savedOtherBytes(c);
 export const totalBytes = (c: Cfg) => weightBytes(c) + savedBytes(c);

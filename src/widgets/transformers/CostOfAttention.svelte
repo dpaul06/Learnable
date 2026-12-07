@@ -2,7 +2,7 @@
   // P7.12 signature widget: the cost of attention against the sequence length T. Pure formulas (costFns.ts), no model.
   // Memory (log-scale bars) of the weights, one layer's (N, h, T, T) score table, the tables a plain implementation keeps
   // for the backward pass, and the other kept activations; FLOPs of the linear part (24 T d^2 per block) and the pair part
-  // (4 T^2 d per block) with the crossover T = 6 d marked; and whether the training step fits in 4, 16 and 80 GB.
+  // (4 T^2 d per block) with the crossover T = 6 d marked; and whether that lower bound is under or over 4, 16 and 80 GB.
   import {
     T_STOPS, PRESETS, D_OPTIONS, L_OPTIONS, N_OPTIONS, headOptions, GPU_GB, fits,
     flopsLinear, flopsPairs, pairShare, crossoverT, weightBytes, oneTableBytes, savedTableBytes, savedOtherBytes, totalBytes,
@@ -141,8 +141,8 @@
     </div></div>
   </div>
 
-  <h4 class="coa-h">Memory of one training step (log scale)</h4>
-  <svg viewBox={`0 0 ${W} ${MEM_H}`} class="coa-svg" role="img" aria-label={`Bars, on a log scale: ${rows.map((r) => `${r.name} ${fmtBytes(r.bytes)}`).join('; ')}.`} data-testid="coa-mem">
+  <h4 class="coa-h">Weights + kept values: a lower bound for one training step (log scale)</h4>
+  <svg viewBox={`0 0 ${W} ${MEM_H}`} class="coa-svg" role="img" aria-label={`Bars of weights and kept values, on a log scale: ${rows.map((r) => `${r.name} ${fmtBytes(r.bytes)}`).join('; ')}.`} data-testid="coa-mem">
     {#each GPU_GB as g (g)}
       <line x1={gx(g * 1e9)} x2={gx(g * 1e9)} y1={TOP - 4} y2={TOP + rows.length * ROW} class="coa-gpu" />
       <text x={gx(g * 1e9)} y={11} text-anchor="middle" class="coa-tick">{g}</text>
@@ -160,13 +160,13 @@
   </svg>
   <p class="coa-note">Dashed lines mark 4, 16 and 80 GB. A bar's length is the logarithm of its size, so each tick on the bottom is 1000 times the one before.</p>
 
-  <ul class="coa-fit" aria-label="Does the step fit" data-testid="coa-fit">
+  <ul class="coa-fit" aria-label="Lower bound against 4, 16 and 80 GB" data-testid="coa-fit">
     {#each GPU_GB as g (g)}
       {@const ok = fits(cfg, g)}
-      <li class={ok ? 'ok' : 'no'} data-gb={g} data-fits={ok}><span class="sym" aria-hidden="true">{ok ? '✓' : '✕'}</span> {g} GB: <strong>{ok ? 'fits' : 'does not fit'}</strong></li>
+      <li class={ok ? 'ok' : 'no'} data-gb={g} data-fits={ok}><span class="sym" aria-hidden="true">{ok ? '✓' : '✕'}</span> <strong>{ok ? 'Under' : 'Over'}</strong> {g} GB</li>
     {/each}
   </ul>
-  <p class="coa-note">At least this much is needed: gradients, optimiser numbers, the output layer and the embedding table are not counted.</p>
+  <p class="coa-note">These are lower bounds: gradients, optimiser numbers, the output layer and the embedding table are not counted, so a bar under 4 GB does not mean that the step fits in 4 GB.</p>
 
   <h4 class="coa-h">FLOPs of one forward pass (log scale)</h4>
   <svg viewBox={`0 0 ${FW} ${FH}`} class="coa-svg" role="img" aria-label={`Two lines against T on log scales. Linear part ${fmtFlops(flopsLinear(cfg))}, T squared part ${fmtFlops(flopsPairs(cfg))} at T = ${fmtInt(T)}; they are equal at T = 6 times the model width = ${fmtInt(cross)}.`} data-testid="coa-flops">

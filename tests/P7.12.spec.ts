@@ -102,6 +102,8 @@ test('P7.12: the widget shows the formulas, by mouse and keyboard', async ({ pag
   await expect(t(w, 'coa-fit').locator('li')).toHaveCount(3);
   await expect(t(w, 'coa-fit').locator('[data-gb="4"]')).toHaveAttribute('data-fits', 'false');
   await expect(t(w, 'coa-fit').locator('[data-gb="16"]')).toHaveAttribute('data-fits', 'true');
+  await expect(t(w, 'coa-fit').locator('[data-gb="4"]')).toContainText('Over 4 GB');
+  await expect(t(w, 'coa-fit').locator('[data-gb="16"]')).toContainText('Under 16 GB');
   await expect(t(w, 'coa-flin')).toHaveText(fmtFlops(flopsLinear(gpt2(4096))));
   await expect(t(w, 'coa-fpair')).toHaveText(fmtFlops(flopsPairs(gpt2(4096))));
   await expect(t(w, 'coa-share')).toHaveText('47%');
