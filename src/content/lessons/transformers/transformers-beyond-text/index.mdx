@@ -1,0 +1,339 @@
+---
+id: P7.15
+title: Transformers beyond text
+description: "A transformer block asks only for a sequence of vectors and a way to tell their places apart. Every other kind of data needs a tokeniser that turns it into such a sequence. The lesson gives the recipe (cut, embed, add position, blocks, head), recaps images and extends them to video tubes, then follows audio through Whisper (spectrogram frames and a two-convolution stem), time series through PatchTST (windows as tokens), and proteins through ESM (amino acids and masked-letter training). It counts the tokens and the attention-table size of each, and says honestly where simple baselines still compete. A figure shows five signals feeding one stack of blocks."
+minutes: 40
+difficulty: 3
+prerequisites: [P7.7, P7.10, P5.15]
+whyItMatters:
+  summary: "The transformer block works on any sequence of vectors, so each new kind of data needs only a tokeniser, a choice of positions and an objective. That is how one architecture reads images, speech, sensor series and proteins."
+  uses:
+    - text: "Speech recognition models such as Whisper turn a spectrogram into a sequence of positions that a transformer encoder reads."
+      lesson: P11.2
+    - text: "Forecasting models cut a time series into windows that act as tokens, which keeps the attention table small."
+      lesson: P11.4
+    - text: "Protein language models read amino acids as tokens and learn by filling in hidden ones, and structure predictors use attention too."
+      lesson: P11.10
+    - text: "Multimodal language models turn image patches into tokens that sit in the prompt next to text."
+      lesson: P10.E7
+objectives:
+  - "Name the five steps of the recipe (cut, embed, add position, blocks, head) and say which of them change when the data is not text"
+  - "Count the tokens of a video made of tubes, of a spectrogram after a strided convolution, and of a series cut into windows"
+  - "Describe what Whisper, PatchTST and ESM feed to the transformer and what they are trained to predict, with the numbers of the papers"
+  - "Compare the attention-table size of the five kinds of input, and say why a simple baseline is still the first thing to try on a time series"
+summary:
+  - "A transformer block needs $T$ rows of width $d_{\\text{model}}$ and a way to mark places. Each kind of data adds a **tokeniser**: cut the signal into pieces, embed each piece (a lookup for symbols, a linear layer or convolution for numbers), and add a position. The blocks are the same."
+  - "**Video** (ViViT) uses tubes of $t\\times P\\times P$ pixels. 32 frames of $224\\times224$ with $2\\times16\\times16$ tubes give 3,136 tokens, and an attention table 256 times as large as one image's."
+  - "**Whisper** turns 30 seconds of 16 kHz audio into an 80-channel log-Mel spectrogram with 3,000 frames (25 ms windows, 10 ms apart), then two convolutions, the second with stride 2, give 1,500 encoder positions. Sinusoidal positions go in the encoder, and a decoder with cross-attention writes the text."
+  - "**PatchTST** cuts each channel of a series into windows of 16 steps, 8 apart: 512 steps become 64 tokens, and the attention table is 64 times smaller than with one token per step. A one-layer linear model beat older transformer forecasters in Zeng et al., so test a simple baseline first."
+  - "**Proteins** have a 20-letter alphabet. ESM-1b fills in masked amino acids, as BERT does with words (P7.10). Position, mask and objective are the three choices that differ between domains: encoders see everything, decoders only the past."
+reviewed: 2026-12-07
+---
+import EverythingIsTokens from '../../../../widgets/transformers/EverythingIsTokens.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+Look at what the transformer block of P7.7 asks for. It takes a matrix with $T$ rows and $d_{\text{model}}$ columns, and a way to know which row stands where (P7.6). It never asks whether a row came from a word. A row can be a piece of a picture, a slice of sound, a window of a sensor reading or one amino acid. This lesson shows how each of them is turned into rows, and what stays the same.
+
+Scope: the recipe, and one short section for each kind of data. ViT is P5.15, speech in depth is P11.2, forecasting in depth is P11.4, graphs are P11.1, and AlphaFold is P11.10. The rows of a text transformer come from a vocabulary and an embedding table (P6.1, P4.21).
+
+<KeyIdea>
+A transformer needs only $T$ vectors of width $d_{\text{model}}$ and their positions. **A new kind of data needs a tokeniser, not a new block**: cut the signal into pieces, embed each piece, add a position. Besides the tokeniser, only three choices change with the data: the positions, the mask and what the model is trained to predict.
+</KeyIdea>
+
+## The recipe
+
+Five steps, the same for every kind of data. Rows are tokens, as everywhere in Part 7: a sequence is $(T,d_{\text{model}})$, and a batch of $N$ sequences is $(N,T,d_{\text{model}})$.
+
+1. **Cut** the signal into pieces. In text these are word pieces, in a picture square patches, in audio short frames of time, in a series windows of steps, in a protein single amino acids.
+2. **Embed** each piece as a vector of $d_{\text{model}}$ numbers. If the pieces are symbols from a finite list (letters, word pieces), a **lookup table** does it (P4.21). If a piece is a list of real numbers (pixels, spectrogram values, measurements), one **linear layer** does it, or a convolution, which is the same thing computed on every piece at once (P5.15).
+3. **Add a position** to every row (P7.6, P7.14), because the block alone cannot tell the rows apart by place.
+4. **Run the blocks** (P7.7), with a mask if needed (P7.8). Nothing here knows what the rows mean.
+5. **Read out** with a head and train it for an objective (P7.10).
+
+Steps 1, 2, 3 and 5 are the work of a new domain. Step 4 is copied. The figure shows five signals going into one stack. Tap a kind of data to see its lane and its **token card**: what one token is, how many tokens a typical input gives ($T$), and the choices of position, mask and objective.
+
+<Figure caption="Five kinds of signal, each cut into pieces and embedded, all going into the same stack of transformer blocks. Choose a lane to highlight it and read its token card. Image: ViT-B/16 on a 224 by 224 picture. Video: an example of 32 frames with 2 by 16 by 16 tubes. Audio: Whisper, 30 seconds. Series: PatchTST, 512 steps. Protein: a chain of amino acids. The numbers come from the papers named in the text.">
+<EverythingIsTokens client:visible />
+</Figure>
+
+Two kinds of embedding appear in the cards. A letter is a symbol, so a lookup table is enough. A window of 16 measurements is not a symbol from a list, so it needs a linear layer. Both give a row of width $d_{\text{model}}$, and from there the blocks cannot tell them apart.
+
+## Images and video
+
+P5.15 has the details for images: a $224\times224$ image cut into $16\times16$ patches gives $196$ tokens of $768$ numbers each, the patch embedding is a convolution whose kernel size and stride both equal $P=16$, and the model adds a class token and a learned table of positions. Nothing in this lesson changes that.
+
+A **video** adds time. Arnab and co-authors (ViViT, 2021) tried two ways to get tokens from a clip. One takes the patches of each frame and joins them into one long sequence. The other cuts **tubelets**: small blocks of $t$ frames and $P\times P$ pixels, each linearly embedded. A tubelet embedding is a 3D convolution, with a kernel equal to its stride, just as the patch embedding is a 2D one. The paper adds a learned position embedding to every token.
+
+Take 32 frames of $224\times224$ with tubes of $2\times16\times16$. There are $32/2=16$ steps in time and $14\times14$ places in space, so $T=16\cdot196=3{,}136$ tokens, and each token holds $2\cdot16\cdot16\cdot3=1{,}536$ numbers. This is an example setting, not a setting from the paper. The attention table of one head has $3{,}136^2=9{,}834{,}496$ entries, which is $256$ times the $196^2=38{,}416$ of one image (the length is 16 times as large, so the table is $16^2$ times as large). Cutting one frame at a time would give twice the tokens and four times the table. In 16-bit numbers with 12 heads and one sequence, the formula $N\,h\,T^2\,b$ of P7.12 gives $236$ MB for the scores of one layer. The ViViT paper also tests models that attend over space and over time separately, to cut this cost.
+
+## Audio: Whisper
+
+Sound is a long list of air-pressure readings: 16,000 numbers for each second at the usual speech rate. Feeding the raw readings one by one would give 480,000 tokens for 30 seconds, too many. Speech models first turn the sound into a **spectrogram**. A short snippet of sound is split by a Fourier transform into how much of each pitch it contains. Do this for a window that slides along the clip, and you get a table with one row for each moment (a **frame**) and one column for each pitch band. The **Mel** scale spaces the bands the way hearing does, finer at low pitches, and taking the logarithm of the strength compresses the range of loudness.
+
+Whisper (Radford and co-authors, 2022) uses these numbers:
+
+- The audio is resampled to $16{,}000$ Hz and cut into **30-second** chunks.
+- An **80-channel** log-Mel spectrogram is computed on windows of **25 ms** with a stride of **10 ms**. That is $30\cdot100=3{,}000$ frames of 80 numbers.
+- The encoder starts with a **stem** of two convolution layers with filter width 3 and a GELU, and the second has **stride 2**. It halves the length: $3{,}000$ frames become $1{,}500$ **positions** of width $d_{\text{model}}$, one for each 20 ms.
+- **Sinusoidal** position embeddings (P7.6) are added, and then ordinary blocks (P7.7) follow; the paper calls them pre-activation residual blocks, with the norm before each sub-layer.
+- The model is an **encoder-decoder** (P7.9). The decoder writes text with a causal mask, attends to the 1,500 audio positions by cross-attention, and uses learned positions. Its first tokens are special tokens that say what to do: the start of the transcript, then the language, then whether to transcribe or translate, then whether to predict timestamps.
+- It was trained on $680{,}000$ hours of labelled audio from the internet, of which 117,000 hours cover 96 languages besides English and 125,000 hours are translation into English. Sizes run from Tiny (4 layers, width 384, 39 million parameters) to Large (32 layers, width 1,280, 1,550 million).
+
+Longer recordings are read in consecutive 30-second pieces. Why the stride 2? The score table is $T\times T$. With 3,000 positions it would be 4 times larger than with 1,500, so the stem halves the sequence before attention starts. The stem is the tokeniser of this domain, and it is learned together with the rest.
+
+The first cell in Try it makes a small spectrogram from two tones, so that you can see the frames and the pitch bands. How speech models are built and trained is P11.2.
+
+## Time series
+
+A **time series** is a list of measurements over time, such as the load on a power grid every hour. A forecasting model reads the past $L$ steps (the look-back window) and predicts the next ones. A series with several measured quantities, such as temperature and load, has several **channels**.
+
+The obvious tokens are single steps: $T=L$. The score table then grows with $L^2$ (P7.12), and one measurement carries little meaning alone. **PatchTST** (Nie and co-authors, ICLR 2023) cuts the series into **windows**, as a ViT cuts an image, with two differences. The windows **overlap**: the length is $P=16$ and the stride $S=8$. And each channel is a sequence of its own, so one set of weights reads every channel (**channel independence**).
+
+For a look-back of $L=512$ steps the paper's count is $T=\lfloor (L-P)/S\rfloor+2=64$ windows, because it pads the end of the series with $S$ copies of the last value. Without that padding there would be 63. Each window of 16 numbers goes through one linear layer to width $d_{\text{model}}$ and receives a learnable position. The encoder is an ordinary one, and a linear head on the flattened outputs predicts the next steps. The paper also trains it to rebuild hidden patches (a self-supervised variant, like P7.10's masked words).
+
+The effect on cost: one token per step would give $512^2=262{,}144$ table entries per head, and 64 windows give $64^2=4{,}096$, which is **64 times fewer**. The paper reports that patching lets the model look further back at the same cost.
+
+**A caution.** Zeng and co-authors (AAAI 2023, “Are Transformers Effective for Time Series Forecasting?”) tested one-layer linear models on nine real datasets. They report that these simple models outperform the earlier, more complex transformer forecasters in all cases and often by a large margin, and they argue that attention, which has no built-in order, loses some information about time. PatchTST, which came later, reports that it beats those transformers and also generally beats the linear model DLinear in its tests, especially on larger datasets. Both are results on particular benchmarks. They do not say which model wins on your data, so a simple baseline is the first model to try. P6.13 teaches the convolutional models, and P11.4 compares forecasters.
+
+## Proteins
+
+A **protein** is a chain of building blocks called amino acids, with 20 standard kinds, so it can be written as a string over a 20-letter alphabet. That is as close to text as any signal gets: each token is a letter, the embedding is a lookup table, and $T$ is about the length $n$ of the protein, plus a few special tokens such as the mask token.
+
+ESM-1b (Rives and co-authors, PNAS 2021) trains a deep transformer in the way of BERT (P7.10): a part of the amino acids is replaced by a mask token, and the model must predict them, using the letters on both sides. The paper studies training on up to 250 million sequences (86 billion amino acids), and ESM-1b has 33 layers and about 650 million parameters. The title states the finding: “Biological structure and function emerge from scaling unsupervised learning to 250 million protein sequences”. ESM-2 (Lin and co-authors, Science 2023) scales the same idea up to 15 billion parameters. No labels are needed, only the sequences.
+
+AlphaFold 2 (Jumper and co-authors, Nature 2021) also uses attention, in a block that the paper calls the Evoformer. Its inputs are not a plain sequence, so this lesson does not describe it (P11.10).
+
+## Other inputs
+
+- **Images and text together.** A vision encoder can turn an image into tokens that are placed in the prompt of a language model next to the text tokens, and P10.E7 shows how. P8.13 trains images and captions to share one embedding space.
+- **Reinforcement learning.** Decision Transformer (Chen and co-authors, 2021) writes the history of an agent as a sequence of returns, states and actions, and trains a causally masked, GPT-style transformer to predict the next action.
+- **Graphs** have no natural order, so they need a different design: P11.1.
+
+## What each domain chooses
+
+The cards in the figure list the choices. In short: **positions** are a learned table when the length is fixed (ViT, ViViT, PatchTST), sinusoidal in Whisper's encoder, and P7.14's methods in many text models. The **mask** is empty in an encoder, where every token reads every other, and causal in a decoder that writes, as in P7.8. The **objective** is the part that differs most: pick a class, write a transcript, forecast the next steps, fill in hidden letters. They are the families of P7.10 applied to new data.
+
+## The cost, side by side
+
+Cell 3 below uses the formula of P7.12, $N\,h\,T^2\,b$ bytes for the scores of one layer, with $N=1$, $h=12$ heads and 16-bit numbers ($b=2$):
+
+- Image, 197 tokens: $0.9$ MB. Protein of 300 letters: $2.2$ MB. Series, 64 windows: $0.1$ MB, against $6.3$ MB with a token for every one of the 512 steps.
+- Whisper, 1,500 positions: $54$ MB. With the 3,000 frames and no stride: $216$ MB.
+- Video, 3,136 tubes: $236$ MB. With one token for each frame's patches, 6,272 tokens: $944.1$ MB.
+
+The pair work overtakes the per-token work of the layers at $T=6\,d_{\text{model}}$ (P7.12), which is $4{,}608$ for $d_{\text{model}}=768$. Only the last case is above it. The table of scores is what grows fastest, so the tokeniser's job of keeping $T$ small is a main design decision of each domain.
+
+## Three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A tokeniser is a translator. The transformer reads one language only, a stack of rows, and each domain writes a translator into it: patches for pictures, spectrogram frames for sound, windows for series, letters for proteins. A good translator keeps the pieces meaningful and the count small. Where the picture breaks: a word translator never loses anything it needs, but a patch size or a window length is a choice that can throw away detail, for instance a pattern smaller than one patch.
+
+</Tab>
+<Tab name="Math">
+
+How many tokens? For a length $L$ cut into windows of $P$ with stride $S$ and no padding:
+
+$$
+T=\left\lfloor\frac{L-P}{S}\right\rfloor+1 .
+$$
+
+PatchTST pads $S$ copies of the last value, which gives $+2$ in place of $+1$. A 1-D convolution with filter width $k$, stride $s$ and padding $p$ turns $n$ steps into $\lfloor (n+2p-k)/s\rfloor+1$, which is $3{,}000\to3{,}000\to1{,}500$ for Whisper's stem with $k=3$, $p=1$. A spectrogram of a clip of $n$ samples with a window of $n_{\text{win}}$ and a hop of $n_{\text{hop}}$ samples has $1+\lfloor (n-n_{\text{win}})/n_{\text{hop}}\rfloor$ frames before any padding of the edges. Tubelets of $t\times P\times P$ in $F$ frames of $H\times W$ pixels give
+
+$$
+T=\frac{F}{t}\cdot\frac{H}{P}\cdot\frac{W}{P}
+$$
+
+tokens when the sizes divide evenly. Then the scores of a layer take $N\,h\,T^2\,b$ bytes. Halving $T$ divides the table by 4, which is why strides and patches matter.
+
+</Tab>
+<Tab name="Code">
+
+PyTorch (not run in the browser). Four embedders to the same $(N,T,d_{\text{model}})$ layout, with $d_{\text{model}}=768$ and a batch of $N=2$. The audio stem uses padding 1, so that the lengths are 3,000 and 1,500; the paper does not state the padding.
+
+```python
+import torch
+import torch.nn as nn
+
+d = 768
+conv = nn.Conv1d
+img = nn.Conv2d(
+    3, d, 16, stride=16)
+aud = nn.Sequential(
+    conv(80, d, 3, padding=1),
+    nn.GELU(),
+    conv(d, d, 3, stride=2,
+         padding=1),
+    nn.GELU())
+ser = nn.Linear(16, d)
+prot = nn.Embedding(25, d)
+```
+
+Output from the local run (PyTorch 2.9.1), after flattening the image grid and moving the audio channels last:
+
+```text
+image   (2, 196, 768)
+audio   (2, 1500, 768)
+series  (2, 64, 768)
+protein (2, 300, 768)
+```
+
+The vocabulary size 25 of the protein table is invented for the shape check. All four outputs can go to the same blocks.
+
+</Tab>
+</Depth>
+
+<GoDeeper title="Why not feed the raw values to the transformer?">
+
+A step of audio or of a series is one number, and a pixel is three. Attention scores a pair of tokens by a dot product of learned projections (P7.3), so a single number gives it almost nothing to compare, and the table grows with the square of the number of steps. Grouping steps into a window gives the token a shape (a short piece of a wave or of a trend) and divides the length. This is also why the pieces in the cards are windows, patches and frames, and not single values. The price is the loss of detail inside a piece, which the embedding layer has to keep by learning what matters.
+
+</GoDeeper>
+
+## Try it
+
+Three NumPy cells in the browser. The first cuts an image and a series with the same function and prints the shapes.
+
+<CodeRunner client:visible title="Cut an image and a series" code={`
+import numpy as np
+
+def cut(x, P, S):
+    """Windows of P steps, S apart, along axis 0."""
+    n = (len(x) - P) // S + 1
+    return np.stack([x[i*S : i*S + P] for i in range(n)])
+
+# image (H, W, C): 16 x 16 patches
+img = np.zeros((224, 224, 3))
+rows = cut(img, 16, 16)         # (14, 16, 224, 3)
+grid = cut(rows.transpose(2, 0, 1, 3), 16, 16)
+tokens = grid.reshape(196, -1)
+print("image   ->", tokens.shape)
+
+# series of 512 steps: windows of 16, stride 8
+x = np.sin(np.arange(512) / 10)
+print("series  ->", cut(x, 16, 8).shape)
+xp = np.concatenate([x, np.repeat(x[-1], 8)])
+print("padded  ->", cut(xp, 16, 8).shape)
+print("one step per token:", 512, "tokens")
+`} />
+
+It prints $(196, 768)$ for the image, then $(63, 16)$ for the series, $(64, 16)$ with the padding of PatchTST, and 512 tokens when each step is a token. The same idea cuts both, with a stride of 16 (no overlap) for the image and 8 for the series.
+
+The second cell is a small spectrogram. The sampling rate is 1,600 Hz, one tenth of Whisper's, and the clip lasts 3 s with a tone of 200 Hz and then one of 600 Hz. The windows (25 ms) and the hop (10 ms) are Whisper's.
+
+<CodeRunner client:visible title="A spectrogram of two tones" code={`
+import numpy as np
+
+fs = 1600                       # Hz (Whisper: 16000)
+win = int(0.025 * fs)           # 25 ms -> 40 samples
+hop = int(0.010 * fs)           # 10 ms -> 16 samples
+t = np.arange(3 * fs) / fs      # 3 s (Whisper: 30 s)
+x = np.where(t < 1.5, np.sin(2*np.pi*200*t),
+                      np.sin(2*np.pi*600*t))
+
+n = 1 + (len(x) - win) // hop
+w = np.hanning(win)
+S = np.stack([np.abs(np.fft.rfft(x[i*hop : i*hop + win] * w))
+              for i in range(n)])
+print("window, hop (samples):", win, hop)
+print("spectrogram (frames, bins):", S.shape)
+print("bin spacing (Hz):", fs / win)
+peak = S.argmax(axis=1) * fs / win
+print("peak Hz, frames 0, 80:", peak[[0, 80]])
+print("peak Hz, frames 200, 280:", peak[[200, 280]])
+print("frames per second:", round(1 / (hop / fs)))
+print("after a stride-2 conv:", n // 2)
+
+# the real numbers: 16,000 Hz, 30 s
+print(int(0.025 * 16000), int(0.010 * 16000), 30 * 16000 // 160)
+`} />
+
+It prints a spectrogram of $298\times21$: 298 frames and 21 bins, 40 Hz apart. The loudest bin is at 200 Hz for the first frames and at 600 Hz for the last. That is the whole content of the picture: a table in which the loud pitch moves. The last line gives Whisper's own sizes: windows of 400 samples, a hop of 160, and 3,000 frames for 30 s. A real model then groups the bins into Mel bands (80 in Whisper) and takes the logarithm. Here the stride-2 convolution would turn 298 frames into 149 positions.
+
+The third cell computes the table sizes of the cost section.
+
+<CodeRunner client:visible title="Attention tables of five inputs" code={`
+h, b = 12, 2                    # heads, bytes per number
+cases = [
+    ("image, class token", 197),
+    ("video, 2-frame tubes", 16 * 14 * 14),
+    ("video, one frame each", 32 * 14 * 14),
+    ("audio, stride 2", 1500),
+    ("audio, no stride", 3000),
+    ("series, patches", 64),
+    ("series, one step each", 512),
+    ("protein, 300 letters", 300),
+]
+for name, T in cases:
+    mb = h * T * T * b / 1e6
+    print(f"{name}: {T}, {mb:.1f} MB")
+print("T = 6d at d = 768:", 6 * 768)
+`} />
+
+Change $h$, $b$ or the lengths and watch the sizes. A challenge: find the number of frames at which the video table passes 1 GB.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that the 1,500 positions of Whisper's encoder are words, or that they match the text tokens one to one. They are 20 ms steps of sound after the stem. The decoder writes text tokens from a different vocabulary, and **cross-attention** (P7.9) lets each of them look at the 1,500 audio positions.
+</Misconception>
+
+<Misconception>
+It is tempting to think that a transformer is the best model for every time series because it is the best for text. In Zeng and co-authors' tests on nine datasets a one-layer linear model beat the earlier transformer forecasters, and the later PatchTST reports better results than the linear DLinear in its own tests. Neither result says which model wins on a given series, so compare against a simple baseline first.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A group wants to use the transformer block of P7.7 unchanged on seismic recordings. Which part of the work is theirs?',
+    options: ['Replacing self-attention with a convolution, because attention was designed for word vectors and fails on other rows', 'Choosing how to cut, embed and place the pieces of the signal, because the blocks only see rows of numbers', 'Rewriting the softmax for real numbers, because a recording is not made of words', 'Nothing, because the block cuts a signal into tokens itself'],
+    answer: 1,
+    explain: 'The block takes $T$ rows of width $d_{\\text{model}}$ and cannot tell where they came from, so the new work is the tokeniser (cut and embed), the position and the objective. Attention does not need word vectors: any rows will do. The softmax already accepts any real scores. The block does not cut a signal into pieces or know their order, because both of those are what the tokeniser and the position give it.',
+  },
+  {
+    q: 'A speech model takes 12 s of audio. Its spectrogram has one frame for each 10 ms, and a stem whose second convolution has stride 2 comes before the first block. How many positions does the encoder get?',
+    options: ['1,200, because each 10 ms frame becomes one position and the stem keeps the length', '600, because the stride of 2 keeps every second one of the frames', '300, because both convolutions of the stem would halve the length once more', '2,400, because each of the two convolutions doubles the length'],
+    answer: 1,
+    explain: '12 s at 10 ms is 1,200 frames, and a convolution with stride 2 keeps every second step, so there are 600 positions. Keeping 1,200 forgets the stride. Halving twice would need both convolutions to have stride 2, but only the second does, and doubling never comes from a convolution that has a stride.',
+  },
+  {
+    q: 'A series of 1,000 steps is cut into windows of 20 steps, starting every 10 steps, with no padding. How many windows (tokens) are there?',
+    options: ['100, because the 1,000 steps divided by the stride of 10 give the count', '99, because the last window must fit, which gives $(1000-20)/10+1$', '50, because 1,000 divided by the window length gives the count', '98, because the windows at both ends do not count'],
+    answer: 1,
+    explain: 'A window may start at step 0, and the final one must end by step 1,000, so there are $\\lfloor(1000-20)/10\\rfloor+1=99$ windows. Dividing by the stride alone forgets that the last windows would run past the end. Dividing by the window length is the count for windows that do not overlap. Nothing is dropped as an edge case.',
+  },
+  {
+    q: 'Why can a protein model use a plain lookup table to embed its tokens, while a series model needs a linear layer on each window?',
+    options: ['The alphabet is short and fixed, but a window holds real numbers that no table can list', 'A protein has no order to encode, so a plain table is enough, while a series needs more than that', 'A table is cheaper than a linear layer, so a window could use one too at only a small loss', 'A series model needs labels to train, so it needs an extra layer'],
+    answer: 0,
+    explain: 'A lookup has one row for each possible symbol, which works for about twenty letters. A window of 16 real numbers has infinitely many values, so the model maps it by a learned linear layer. A protein has an order and needs positions as much as any sequence. A table cannot hold every possible window, so cost is not the reason. Labels play no part in the embedding: PatchTST can be trained without them.',
+  },
+  {
+    q: 'A team trains a transformer forecaster, and a one-layer linear model scores better on their own data. What do the papers of this lesson support?',
+    options: ['The transformer must contain a bug, because attention should beat a linear map on any sequence', 'It is possible, because a simple baseline can be hard to beat, which is why it is tried first', 'Attention cannot forecast a series, because attention ignores the order of the tokens', 'The linear model has won for good, since a paper showed it on nine datasets'],
+    answer: 1,
+    explain: 'Zeng and co-authors found that simple linear models beat earlier transformer forecasters on the datasets they tested, and PatchTST reports gains over such a model on its own tests, so the winner depends on the data and the design. That is why a baseline comes first. A bug is not the only explanation. Attention with position embeddings can use order, and PatchTST forecasts with it. A result on nine datasets is not a proof for every series.',
+  }
+]} />
+
+## Exercises
+
+1. A clip of 12 frames of $160\times160$ pixels is cut into tubes of $3\times16\times16$. How many tokens are there, and how many numbers in one token (3 colour channels)? <Answer>$12/3=4$ steps in time and $10\times10=100$ places, so $T=4\cdot100=400$ tokens. Each holds $3\cdot16\cdot16\cdot3=2{,}304$ numbers.</Answer>
+2. A model takes 12 s of audio at 16,000 Hz with a hop of 160 samples. How many frames are there, how many positions after a stride-2 stem, and by what factor does the stride shrink the score table? <Answer>$12\cdot16000/160=1{,}200$ frames. The stem gives $600$ positions. The table goes from $1200^2=1{,}440{,}000$ to $600^2=360{,}000$ entries, which is $4$ times smaller.</Answer>
+3. A series of $L=720$ steps is cut into windows of $P=24$ with stride $S=12$. How many windows are there without padding, and with PatchTST's padding of $S$ copies of the last value? By what factor is the score table smaller than with one token per step (unpadded count)? <Answer>$\lfloor(720-24)/12\rfloor+1=59$ without padding and $60$ with it. The table has $59^2=3{,}481$ entries instead of $720^2=518{,}400$: about $149$ times smaller.</Answer>
+4. A protein of 1,000 amino acids goes into a model with 12 heads. How large is the score table of one layer for one sequence in 16-bit numbers? <Answer>$N\,h\,T^2\,b=1\cdot12\cdot1000^2\cdot2=24{,}000{,}000$ bytes, $24$ MB (special tokens add a little).</Answer>
+5. For $d_{\text{model}}=768$, which of the cases in the cost list are above the length $T=6\,d_{\text{model}}$ where the pair work passes the per-token work? <Answer>$6\cdot768=4{,}608$. Only the video that uses one token for every patch of each frame, $T=6{,}272$, is above it. The video with tubes, $T=3{,}136$, is below, as are all the others.</Answer>
+6. Whisper’s decoder has a causal mask and its encoder has none. Why does the encoder need none? <Answer>The whole 30-second recording is given before any text is written, so every audio position may use every other. Only the decoder writes one token at a time and must not see the ones it has not written yet (P7.8, P7.9).</Answer>
+
+## Part 7 in one page
+
+- **P7.1:** attention replaces recurrence so that any two tokens are one step apart.
+- **P7.2 to P7.5:** a token's new vector is a weighted average of value vectors, with weights from softmax of scaled query-key scores, run in several heads.
+- **P7.6 and P7.14:** positions are added to the input (sinusoidal or learned) or built into the score (RoPE, ALiBi).
+- **P7.7 to P7.9:** a block is attention, feed-forward layers, residual connections and normalisation; masks hide padding and the future; cross-attention joins an encoder and a decoder.
+- **P7.10 and P7.11:** encoder-only, decoder-only and encoder-decoder models differ in mask and objective, and a small GPT can be built from scratch.
+- **P7.12 and P7.13:** the score table grows with $T^2$, and sparse, windowed or linear attention cuts it.
+- **P7.15 (this lesson):** the same blocks read any signal that a tokeniser turns into rows.
+
+**Next:** Part 8 starts with generative models, and P8.13 trains images and captions to share one embedding space. In Part 10, P10.E7 puts image tokens in the prompt of a language model, and P11.2, P11.4 and P11.10 return to audio, time series and proteins.
