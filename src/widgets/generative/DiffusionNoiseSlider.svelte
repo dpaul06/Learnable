@@ -165,7 +165,7 @@
       <p class="widget-hint">The first eight seeds in order, none left out: this is what the model typically makes.</p>
     {/if}
   {/if}
-  <p class="widget-hint">Pictures show pixel values from −1 (white) to 1 (dark); values beyond that range are clipped for display. Network: 64 pixels and the step in, 64 noise values out, 65,152 numbers, trained on 1437 digits; it runs in your browser.</p>
+  <p class="widget-hint">Pictures show pixel values from −1 (the background colour) to 1 (the text colour); values beyond that range are clipped for display. Network: 64 pixels and the step in, 64 noise values out, 65,152 numbers, trained on 1437 digits; it runs in your browser.</p>
 </div>
 
 <style>

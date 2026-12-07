@@ -213,7 +213,7 @@ test('P8.7: Python cells print the numbers the page quotes', async ({ page }) =>
   const expected: [string, string[]][] = [
     ['Step 1: noise one digit', ['abar_T = 4.04e-05', '1000  0.006  1.000      0.01', '100 steps: 0.761 0.32 jump: 0.758 0.321']],
     ['Step 2: how hard is denoising at each level?', ['MSE of the mean digit: 0.289', '1000  0.289', '  10  0.002']],
-    ['Step 3: one jump against 1000 small steps, in 1-D', ['one jump: min -0.088 max 0.102', 'std of data and of the steps result: 2.02 2.02']],
+    ['Step 3: one jump against 1000 small steps, in 1-D', ['one jump: min -0.088 max 0.102', 'std: data 2.02  steps 2.02  quiet 1.8']],
   ];
   for (const [title, lines] of expected) {
     const cell = page.locator('.runner', { hasText: title }).first();
