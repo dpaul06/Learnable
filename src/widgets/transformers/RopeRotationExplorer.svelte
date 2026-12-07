@@ -165,7 +165,7 @@
       <circle cx={cx(off)} cy={cy(sTotal)} r="4.5" class="rr-now" data-testid="rr-now" />
     </svg>
     <p class="rr-key" aria-hidden="true"><span class="rr-kq">━ all {NPAIRS} pairs</span> <span class="rr-kk">╍ pair {pair} alone</span> <span class="rr-kn">○ now</span></p>
-    <p class="rr-note">One fixed random query and key (seeded, {DK} numbers each; nothing is trained). The circle slides along the curve when the offset changes and stays put when you move both.</p>
+    <p class="rr-note">The circle slides along the curve when the offset changes and stays put when you move both.</p>
   {:else}
     <p class="rr-cap">Head (slope <i>s</i><sub>h</sub> of the penalty), 4 heads</p>
     <div class="widget-row" role="group" aria-label="Head">

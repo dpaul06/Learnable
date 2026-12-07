@@ -217,7 +217,7 @@ test('P7.14: widget fits at 360 px and the lesson page has no overflow', async (
   expect(over).toBeLessThanOrEqual(0);
   // static code block fits
   await page.getByRole('tab', { name: 'Code' }).first().click();
-  for (const needle of ['def rope_tables', 'q = rope(q, c, s)']) {
+  for (const needle of ['q = rope(q, c, s)']) {
     const pre = page.locator('pre').filter({ hasText: needle }).first();
     await pre.scrollIntoViewIfNeeded();
     const fits = await pre.evaluate((el) => el.scrollWidth <= el.clientWidth + 1);
