@@ -1,0 +1,483 @@
+---
+id: P8.2
+title: Autoencoders
+description: A network that is trained to rebuild its own input after squeezing it through a narrow layer. The encoder, the code, the decoder and the reconstruction loss (MSE or binary cross-entropy), undercomplete and overcomplete codes, why a linear autoencoder finds the PCA subspace and a curved one can do better, a widget that decodes any point of a 2-D latent space of handwritten digits, why a plain autoencoder is not a sampler, and the variants (denoising, sparse, masked) and anomaly detection that follow.
+minutes: 40
+difficulty: 2
+prerequisites: [P4.6, P4.8, P3.C3, P1.B7, P8.1]
+whyItMatters:
+  summary: "An autoencoder squeezes its input through a narrow layer and rebuilds it, so the narrow layer becomes a compact, learned description of the data: a curved version of PCA, and a first step towards generating images."
+  uses:
+    - text: "Variational autoencoders add one rule to the latent space so that new data can be sampled."
+      lesson: P8.3
+    - text: "Stable Diffusion generates in the smaller latent space of an autoencoder."
+      lesson: P8.11
+    - text: "Reconstruction error of a network trained on normal data is an anomaly score."
+      lesson: P3.C5
+objectives:
+  - "Describe an autoencoder, choose MSE or binary cross-entropy for it, and count its parameters"
+  - "Explain why a linear autoencoder spans the PCA subspace, and show with numbers where a curved code beats a straight one and where it does not"
+  - "Read a 2-D latent space (clusters, empty regions, the path between two codes) and say why a plain autoencoder is not a generator"
+  - "Name the denoising, sparse and masked variants, and use reconstruction error as an anomaly score while knowing its blind spots"
+summary:
+  - "An autoencoder is an encoder $f$ and a decoder $g$ trained so that $g(f(\\mathbf{x}))\\approx\\mathbf{x}$, with a code of $k$ numbers, fewer than the input has. The target is the input, so no labels are needed. The loss is MSE for real values and binary cross-entropy (sigmoid output) for pixels in $[0,1]$."
+  - "Through its linear part, a bottleneck of $k$ units gives a $k$-dimensional set of outputs. If $k$ is as big as the input, nothing forces the network to learn structure."
+  - "A linear autoencoder with squared error reaches PCA's error and rebuilds inside the same plane (Baldi and Hornik, 1989), but its weights need not be the principal components."
+  - "A curved code can follow a curve: on a spiral arm, one number per point gives an error of $0.2435$ with PCA and about $0.001$ with a small autoencoder. It is not automatic: on the digits with $k=32$ the same network lost to PCA."
+  - "A plain autoencoder puts no rule on where codes go, so most of its latent plane is empty and a random code need not decode to a digit (P8.3 adds a rule). Denoising, sparse and masked variants and the anomaly score reuse the same encoder and decoder."
+reviewed: 2026-12-07
+---
+import AutoencoderSpiralFigure from '../../../../widgets/generative/AutoencoderSpiralFigure.svelte';
+import AutoencoderLatentExplorer from '../../../../widgets/generative/AutoencoderLatentExplorer.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+P3.C3 squeezed the 1,797 digits of 64 pixels each into two numbers with PCA. Rebuilding the digits from those two numbers leaves a mean squared error of $0.0524$ per pixel (pixels scaled to $[0,1]$). A small neural network with a two-number code, trained on the same digits, reaches $0.0263$ on them: half the error. Trained on 1,437 of the digits, it got $0.0332$ on the other 360, against $0.0534$ for PCA. The only difference is that the network may use a curved function of the pixels instead of a straight one.
+
+That network is an **autoencoder**. This lesson shows when it matches PCA and when it beats it, and lets you move through a two-number code and watch a decoder draw a digit for every point you touch.
+
+Scope: the plain autoencoder and its first variants. Variational autoencoders are P8.3, GANs are P8.4, and what "generative" means is P8.1.
+
+<KeyIdea>
+An autoencoder is trained to output its own input, but only after squeezing it through a **bottleneck** of $k$ numbers. The squeeze forces it to keep what it needs to rebuild the input, so the $k$ numbers become a learned, curved description of the data. The target is the input itself, so no labels are needed.
+</KeyIdea>
+
+## The idea: copy through a narrow pipe
+
+Imagine describing a handwritten digit to a friend over the phone with only two numbers. The friend must redraw the digit from them alone. The best code you can agree on beforehand is the one that makes the redrawn digits look most like the originals.
+
+An autoencoder is this game played by two networks:
+
+- The **encoder** $f$ takes the input $\mathbf{x}$ (here $d$ numbers) and outputs a **code** $\mathbf{z}=f(\mathbf{x})$ of $k$ numbers. The space of all possible codes is the **latent space** ("latent" means hidden: nobody told the network what the numbers should mean).
+- The **decoder** $g$ takes a code and outputs a **reconstruction** $\hat{\mathbf{x}}=g(\mathbf{z})$ of $d$ numbers, the same shape as the input.
+
+The layer that outputs $\mathbf{z}$ is the **bottleneck**. In a network that squeezes, $k<d$:
+
+$$
+\mathbf{x}\in\mathbb{R}^{d}
+\;\xrightarrow{\;f\;}\;
+\mathbf{z}\in\mathbb{R}^{k}
+\;\xrightarrow{\;g\;}\;
+\hat{\mathbf{x}}\in\mathbb{R}^{d}.
+$$
+
+Training minimizes the **reconstruction loss**, the difference between $\hat{\mathbf{x}}$ and $\mathbf{x}$, averaged over the training examples. The analogy breaks in one place: the two numbers are not "slant" and "thickness". The network chooses them.
+
+**A tiny example by hand.** Take images with two pixels, a bottleneck of $k=1$, and no activation functions. Let the encoder be $z=0.2\,x_1+0.4\,x_2$ and the decoder $\hat{\mathbf{x}}=(1\cdot z,\;2\cdot z)$.
+
+- $\mathbf{x}=(3,6)$ gives $z=0.2\cdot3+0.4\cdot6=3$ and $\hat{\mathbf{x}}=(3,6)$: error $0$.
+- $\mathbf{x}=(2,5)$ gives $z=2.4$ and $\hat{\mathbf{x}}=(2.4,4.8)$. The error vector is $(0.4,-0.2)$, so the squared error is $0.2$ and the mean over the two pixels is $0.1$.
+
+The decoder can only draw points on the line $x_2=2x_1$, because every output is a multiple of $(1,2)$. Images on that line are rebuilt exactly, and others land on the nearest point of it. Real autoencoders do the same with bigger numbers and curved functions: the decoder draws only a $k$-dimensional family of images, and training puts that family where the data are.
+
+### The loss: MSE or binary cross-entropy
+
+The loss compares $\hat{\mathbf{x}}$ with $\mathbf{x}$ entry by entry. Two choices cover most cases (P4.6):
+
+- **Mean squared error (MSE)**, $\frac1d\sum_i(x_i-\hat x_i)^2$, with a linear output layer, for real numbers of any size, such as standardized features (P3.A11).
+- **Binary cross-entropy (BCE)**, $-\frac1d\sum_i\big[x_i\ln\hat x_i+(1-x_i)\ln(1-\hat x_i)\big]$, with a **sigmoid** output layer, for entries between 0 and 1, such as pixel intensities: each output is "how much ink".
+
+For one pixel with $x=0.8$ and $\hat x=0.6$, the squared error is $0.04$ and the BCE is $0.592$. The BCE is smallest at $\hat x=x$, but that smallest value is not zero: for $x=0.8$ it is $0.5004$. For the digits, the lowest possible mean BCE is $0.2134$ (the average entropy of the pixels), and the network of this lesson ends at $0.2997$. So compare models by the mean squared error per pixel, not by how close the BCE is to zero.
+
+## Undercomplete and overcomplete
+
+When $k<d$ the autoencoder is **undercomplete**: the bottleneck throws information away, so the network must decide what to keep. This is P1.B7 in a network. Two linear layers $\mathbf{W}_2\mathbf{W}_1$ with an inner size $k$ have rank at most $k$, so through its linear part a bottleneck with $k$ units can only produce a $k$-dimensional set of outputs.
+
+When $k\ge d$ the autoencoder is **overcomplete**. Nothing stops it from learning the identity map, which gives zero reconstruction error and teaches nothing about the data. An overcomplete code helps only if something else limits it: noise on the input (denoising), a penalty that keeps most code entries near zero (sparse), or hidden parts of the input (masked). The variants below are such devices.
+
+## Training: backpropagation through both halves
+
+Nothing is new here. The encoder and the decoder are stacked into one network, and backpropagation (P4.8) sends gradients back through the decoder, through the code and into the encoder, in the loop of P2.7. The only unusual thing is that the target is the input. The digit autoencoder of this lesson has $8{,}450$ parameters in the encoder and $8{,}512$ in the decoder.
+
+## A linear autoencoder finds PCA's plane
+
+Remove all activation functions. The encoder is a matrix $\mathbf{E}$ with $d$ rows and $k$ columns, the decoder is a matrix $\mathbf{D}$ with $k$ rows and $d$ columns, and for a centred row vector $\mathbf{x}$ the rebuilt row is $\hat{\mathbf{x}}=\mathbf{x}\mathbf{E}\mathbf{D}$. Train with the squared error. A classic result of Baldi and Hornik (1989), restated by Baldi (2012), covers this case: the error surface has no local minima other than the global ones (the other critical points are saddles), and a global minimum rebuilds every input as its projection onto the subspace of the top $k$ principal components of P3.C3, if the covariance matrix has distinct eigenvalues.
+
+Two things in that statement are easy to miss.
+
+- **Same subspace, not the same components.** The error equals PCA's, and the rebuilt points lie in the same $k$-dimensional plane, but the columns of $\mathbf{E}$ and the rows of $\mathbf{D}$ need not be the principal components. For any invertible $k\times k$ matrix $\mathbf{G}$, the pair $\mathbf{E}\mathbf{G}$ and $\mathbf{G}^{-1}\mathbf{D}$ computes the same $\hat{\mathbf{x}}$, so gradient descent can stop at any of these pairs. The plane is fixed; the basis inside it is not.
+- **Nothing gained from the network.** A linear autoencoder rebuilds the data no better than PCA, which finds the answer in one step. The curved case is what adds something.
+
+The first cell checks this on made-up 3-D data that vary mostly in a plane (spreads $3$ and $1$, plus a little noise): PCA with $k=2$ against a linear autoencoder trained by plain gradient descent.
+
+<CodeRunner client:visible title="Try it: a linear autoencoder against PCA" code={`
+import numpy as np
+
+rng = np.random.default_rng(0)
+N = 200
+t = rng.normal(size=(N, 2)) * np.array([3.0, 1.0])   # two real directions, spreads 3 and 1
+A = np.array([[0.8, 0.5, 0.3], [-0.3, 0.6, 0.7]])     # place them in 3-D (the rows are not orthogonal)
+X = t @ A + 0.1 * rng.normal(size=(N, 3))             # plus a little noise
+X = X - X.mean(axis=0)                                # centre, as in PCA
+
+# PCA with k = 2
+_, S, Vt = np.linalg.svd(X, full_matrices=False)
+V = Vt[:2]                                            # (2, 3): the top two principal directions
+pca_err = np.mean(np.sum((X - X @ V.T @ V) ** 2, axis=1))
+
+# Linear autoencoder: code = X E, rebuild = code D, no activation, MSE, gradient descent
+E = 0.3 * rng.normal(size=(3, 2))
+D = 0.3 * rng.normal(size=(2, 3))
+lr = 0.02
+for step in range(3000):
+    Z = X @ E
+    R = Z @ D - X                                     # rebuild minus input
+    gD = Z.T @ R * (2 / N)
+    gE = X.T @ (R @ D.T) * (2 / N)
+    D -= lr * gD
+    E -= lr * gE
+ae_err = np.mean(np.sum((X @ E @ D - X) ** 2, axis=1))
+
+# Compare the planes: project onto the plane spanned by the rows of D, and onto the PCA plane
+P_ae = D.T @ np.linalg.inv(D @ D.T) @ D
+P_pca = V.T @ V
+print("error with PCA, k=2   :", round(pca_err, 4))
+print("error with linear AE  :", round(ae_err, 4))
+print("planes differ by      :", round(np.abs(P_ae - P_pca).max(), 4))
+print("decoder rows / norm   :")
+print(np.round(D / np.linalg.norm(D, axis=1, keepdims=True), 2))
+print("principal directions  :")
+print(np.round(V, 2))
+`} />
+
+Running the cell gives a squared error per point of $0.0089$ for PCA and $0.0090$ for the linear autoencoder, and the two projection matrices differ by at most $0.0009$ in any entry: the same plane. The decoder rows, scaled to length 1, are $(-0.26,-0.70,-0.66)$ and $(0.95,-0.03,-0.30)$, while the principal directions are $(-0.77,-0.53,-0.34)$ and $(0.60,-0.46,-0.65)$: different vectors in one plane, as $\mathbf{G}$ allows.
+
+<GoDeeper title="Why the minimum of the linear case is the PCA projection">
+
+For a fixed training matrix $\mathbf{X}$ (centred, $N$ rows), the linear autoencoder rebuilds $\hat{\mathbf{X}}=\mathbf{X}\mathbf{E}\mathbf{D}$, and the product $\mathbf{M}=\mathbf{E}\mathbf{D}$ is a $d\times d$ matrix of rank at most $k$. Every such $\mathbf{M}$ can be written as a product $\mathbf{E}\mathbf{D}$ of a $d\times k$ and a $k\times d$ matrix, so minimizing over $\mathbf{E}$ and $\mathbf{D}$ is the same as minimizing $\lVert\mathbf{X}-\mathbf{X}\mathbf{M}\rVert_F^2$ over matrices of rank at most $k$. Among rank-$k$ matrices of the form $\mathbf{X}\mathbf{M}$, the closest to $\mathbf{X}$ is the truncated singular value decomposition of $\mathbf{X}$ (P1.B13), which is $\mathbf{X}\mathbf{V}_k\mathbf{V}_k^\top$ with $\mathbf{V}_k$ the top $k$ right singular vectors, the principal directions. So the minimum error is the sum of the discarded squared singular values, the same number as in P3.C3 up to the factor $N-1$, and any $\mathbf{M}$ that attains it is the projection $\mathbf{V}_k\mathbf{V}_k^\top$. The factors $\mathbf{E}$ and $\mathbf{D}$ are then fixed only up to the invertible matrix $\mathbf{G}$. Baldi and Hornik's contribution is the second half: gradient descent has no spurious local minima to get stuck in.
+
+</GoDeeper>
+
+## A curved code: when one number is enough
+
+PCA with one component is the best straight line through the data. P3.C3 warned that data on a curve, such as a spiral, may need many components when one number (the position along the curve) would do. A nonlinear autoencoder can bend its set of outputs. The figure shows 300 points on a spiral arm with a little noise, made by the code cell below it: choose what to draw.
+
+<Figure caption="Three hundred made-up points on a spiral arm (blue). PCA with one component rebuilds every point on a straight line, an autoencoder with a one-number code on a curve (pink squares, joined to 30 of the points). The diamond is an odd point. Numbers come from the NumPy cell below.">
+  <AutoencoderSpiralFigure client:visible />
+</Figure>
+
+The second cell trains an autoencoder $2\to12\to1\to12\to2$ with $\tanh$, written in NumPy with the backward pass by hand (full-batch Adam, 8,000 steps, several seconds). It also prints the error of the odd point and a halfway-point comparison, both used later.
+
+<CodeRunner client:visible title="Try it: PCA against a small autoencoder on a spiral arm" code={`
+import numpy as np
+
+rng = np.random.default_rng(0)
+N = 300
+pos = rng.uniform(0, 1, N)                       # position along the curve: the one number we need
+ang = 0.5 + 4.2 * pos                            # about 240 degrees of turn
+rad = 0.5 + pos                                  # the radius grows: a spiral arm
+X = np.c_[rad * np.cos(ang), rad * np.sin(ang)] + 0.03 * rng.normal(size=(N, 2))
+mu = X.mean(axis=0)
+err = lambda P, R: np.sum((P - R) ** 2, axis=1)  # squared error per point
+
+# PCA with k = 1: the best straight line
+v = np.linalg.svd(X - mu)[2][0]
+pca = lambda P: mu + (P - mu) @ v[:, None] @ v[None, :]
+
+# Autoencoder 2 -> 12 -> 1 -> 12 -> 2 with tanh, MSE, full-batch Adam, backprop written out
+H = 12
+shapes = [(2, H), (H, 1), (1, H), (H, 2)]
+W = [rng.normal(size=s) * np.sqrt(1 / s[0]) for s in shapes]
+b = [np.zeros(s[1]) for s in shapes]
+mom = [np.zeros_like(p) for p in W + b]
+sq = [np.zeros_like(p) for p in W + b]
+
+def encode(P):
+    a1 = np.tanh(P @ W[0] + b[0])
+    return a1, a1 @ W[1] + b[1]                  # hidden values, the code z
+
+def decode(z):
+    a2 = np.tanh(z @ W[2] + b[2])
+    return a2, a2 @ W[3] + b[3]
+
+Xc = X - mu
+for step in range(1, 8001):
+    a1, z = encode(Xc)
+    a2, out = decode(z)
+    d = 2 * (out - Xc) / N                       # gradient of the mean squared error at the output
+    d2 = (d @ W[3].T) * (1 - a2 ** 2)
+    dz = d2 @ W[2].T
+    d1 = (dz @ W[1].T) * (1 - a1 ** 2)
+    grads = [Xc.T @ d1, a1.T @ dz, z.T @ d2, a2.T @ d, d1.sum(0), dz.sum(0), d2.sum(0), d.sum(0)]
+    for i, (p, g) in enumerate(zip(W + b, grads)):
+        mom[i] = 0.9 * mom[i] + 0.1 * g
+        sq[i] = 0.999 * sq[i] + 0.001 * g * g
+        p -= 0.02 * (mom[i] / (1 - 0.9 ** step)) / (np.sqrt(sq[i] / (1 - 0.999 ** step)) + 1e-8)
+
+ae = lambda P: mu + decode(encode(P - mu)[1])[1]
+print("mean squared error per point")
+print("  PCA, 1 number:", err(X, pca(X)).mean().round(4))
+print("  AE,  1 number:", err(X, ae(X)).mean().round(3))
+
+# Reconstruction error as an anomaly score: the point (0, 0) is far from the arm
+odd = np.array([[0.0, 0.0]])
+print("error at (0, 0), against the mean:")
+print("  PCA:", err(odd, pca(odd))[0].round(3), "against", err(X, pca(X)).mean().round(3))
+print("  AE: ", err(odd, ae(odd))[0].round(2), "against", err(X, ae(X)).mean().round(3))
+
+# Halfway between the two ends of the arm: in the input space, and in the code space
+a, c = X[np.argmin(pos)], X[np.argmax(pos)]
+gap = lambda p: np.sqrt(np.min(np.sum((X - p) ** 2, axis=1)))   # distance to the nearest data point
+mid_in = (a + c) / 2
+mid_code = mu + decode((encode(a - mu)[1] + encode(c - mu)[1]) / 2)[1][0]
+print("distance to the data, halfway point:")
+print("  in the input space:", gap(mid_in).round(3))
+print("  in the code space :", gap(mid_code).round(2))
+`} />
+
+Running the cell gives a mean squared error per point (summed over the 2 entries) of $0.2435$ for PCA and $0.001$ for the autoencoder (rounded), more than 200 times smaller. One number was enough because the data have one real degree of freedom, which the autoencoder follows round the curve and PCA cannot.
+
+**It is not automatic.** On the digits, the autoencoder wins at $k=2$ and $k=8$, but at $k=32$ PCA wins. These are mean squared errors per pixel on 360 digits held out of training, for the network of the Code tab below (code size changed) trained for 300 epochs on the other 1,437 digits, one run with seed 0:
+
+- $k=2$: autoencoder $0.0332$, PCA $0.0534$
+- $k=8$: autoencoder $0.0118$, PCA $0.0247$
+- $k=32$: autoencoder $0.0068$, PCA $0.0027$
+
+PCA is the exact best straight-line answer, found in one step, while a network has to be trained to that quality. Two reasons for the last line: the network was trained with BCE but is compared by MSE, PCA's own objective, and it is underfit (its error on its own training digits was $0.0051$, above PCA's $0.0027$ on unseen ones). Compare with PCA before trusting an autoencoder. A longer run might change the last line; that was not tried.
+
+<GoDeeper title="A ring needs a seam">
+
+The arm above is an open curve, so one number can label every point of it. A closed ring cannot be labelled by one continuous number without a break: if you walk once round a circle and the code changes smoothly, it must come back to its starting value, so two different points get the same code or the code jumps somewhere. Put in mathematical terms, no continuous one-to-one map from a circle to a line exists. An autoencoder made of continuous layers, with $k=1$, therefore cannot rebuild every point of a ring exactly: somewhere the code has to jump or fold back, and the error cannot be zero for all points. Two numbers (the angle's cosine and sine, say) rebuild a ring with no seam. The general point is that the code size you need depends on the shape of the data (how many directions it really varies in and how it is connected), and not only on how many directions it needs locally.
+
+</GoDeeper>
+
+## The latent space: hover to decode
+
+A trained autoencoder gives every image a position, and with $k=2$ you can see all of them. The widget is a small autoencoder trained for this lesson on the 8 by 8 digits of P4.10 and P3.C3: the network of the Code tab below (encoder $64\to64\to64\to2$, decoder $2\to64\to64\to64$, ReLU between layers, sigmoid output, BCE loss, Adam with learning rate $0.001$, batches of 64, 300 epochs, all 1,797 digits). The digits are scikit-learn's copy of the test part of the UCI "Optical Recognition of Handwritten Digits" data (created by E. Alpaydin and C. Kaynak, 1998; CC BY 4.0), the file of P4.10.
+
+Each dot is the code $\mathbf{z}=f(\mathbf{x})$ of one digit, coloured by its label (never seen by the network). The decoder $g$ runs in your browser, in TypeScript.
+
+<Figure caption="The codes of 1,797 digits (dots, coloured and labelled by digit) and a probe. Hover or drag over the plane, or focus it and use the arrow keys (Shift for bigger steps). Left: the decoder's image for the probe. Right: the real digit with the nearest code. Set A and B to compare the decoder's path between two codes with a pixel blend of two real digits. Decoder weights and codes: one 85 KB file; the 118 KB digit file is fetched to show real images.">
+  <AutoencoderLatentExplorer client:visible />
+</Figure>
+
+What to look for, and what was measured on this run:
+
+- **Clusters.** Digits with distinct shapes sit apart: among the 5 nearest codes of a 0, on average 99% are also 0s, but only 62% of those of an 8 are 8s (9: 77%, 3: 81%). Over all digits the average is 87%. The plane is a map of what the network found similar, learned from pixels alone.
+- **Empty regions.** About 70% of the plotted window is farther than $0.55$ from every code, and the status line says so. (Inside the box that just contains the codes it is about 55%.) Empty does not mean junk: there the decoder extrapolates and still draws strokes, but they get less like any real digit. For 3,000 random points, the median mean squared pixel difference between the decoded image and the closest real digit is $0.0115$ within $0.3$ of a code, $0.0174$ at distances 2 to 4, and $0.033$ beyond 4.
+- **Codes as a path.** Press 0, 6. Seven equally spaced codes from a typical 0 to a typical 6 decode to pictures that the digit classifier of P4.10 reads as 0, 0, 0, 6, 6, 6, 6: an abrupt change, not a smooth morph. For 4, 9 it reads 4, 4, 4, 4, 5, 5, 9, because the line crosses the region of 5s. This is the vector interpolation $(1-t)\mathbf{z}_A+t\,\mathbf{z}_B$ of P1.B2, done on codes instead of pixels. The bottom row, which blends real pixels, shows two faint digits on top of each other.
+
+The spiral cell made the same comparison: the halfway point between the two ends of the arm is $0.854$ from the nearest data point in the input space, but $0.03$ in the code space after decoding.
+
+### Why a plain autoencoder is not a generator
+
+It is tempting to treat the decoder as a source of new digits. There are two problems, both visible above. The autoencoder gives no rule for which codes are likely (real codes fill a few irregular patches, and most of the window is empty, as above), and where the decoder was never trained nothing checks that its output is a digit. A **variational autoencoder** (P8.3) adds a term to the loss that makes the codes fill a known distribution that can be sampled, and P8.1 explains why that is what "generative" needs.
+
+The encoder is useful anyway: it maps a **new** image to a code, which t-SNE and UMAP (P3.C4) cannot do for points they were not fitted on.
+
+## Variants
+
+Each variant keeps the encoder, the code and the decoder, and changes what is fed in or what is penalized:
+
+- **Denoising autoencoder.** Corrupt the input and ask for the clean image: the loss compares $g(f(\tilde{\mathbf{x}}))$ with the clean $\mathbf{x}$, where $\tilde{\mathbf{x}}$ is a noisy copy. Vincent et al. (2008) zeroed a random fraction of the entries and noted that other noise is possible. The network cannot just copy, so it works even when $k\ge d$. On MNIST with Gaussian noise (standard deviation $0.4$, clipped to $[0,1]$), the notebook gave a mean squared error against the clean image of $0.0796$ for the noisy images, $0.0742$ for a plain autoencoder ($k=32$) fed them, and $0.0172$ for a denoising one (one run, seed 0).
+- **Sparse autoencoder.** Add a penalty, such as the sum of the absolute values of the hidden activations, so that few hidden units are active for each input. The code can then be larger than the input.
+- **Contractive and convolutional autoencoders.** The contractive one penalizes how much the code changes when the input changes a little (named here only). For images with many pixels, the encoder is convolutional (P5.2) and the decoder uses transposed convolutions (P5.13).
+- **Masked autoencoder (MAE).** Hide most of the image patches and rebuild the hidden pixels. P5.16 covers it: the masking ratio is high, 75%, because images are redundant.
+- **Features for other tasks.** The code can feed a classifier when labels are few. Early deep networks were pretrained as stacked autoencoders (as in the 2008 denoising paper); other pretraining (P5.16, P7.10) has mostly replaced that.
+
+## Anomaly detection with the reconstruction error
+
+P3.C5 previewed this. Train an autoencoder on normal data only. A normal input lies where the decoder can draw, so $\lVert\mathbf{x}-\hat{\mathbf{x}}\rVert^2$ is small, and an unusual input has a large error: an **anomaly score**.
+
+In the spiral cell, the odd point $(0,0)$ is far from the arm. PCA with one component gives it a smaller error than the average normal point (the figure shows both), so its score cannot tell it apart. The autoencoder gives $0.43$ against $0.001$ on average: hundreds of times as much. On MNIST (the notebook), an autoencoder with $k=32$ trained on digits gave a mean error of $0.0103$ on 10,000 test digits and $0.0921$ on 10,000 Fashion-MNIST clothes images; the area under the ROC curve (P3.A9) for separating them was $0.994$ (one run).
+
+Three blind spots:
+
+- **Distance from the learned set, not rarity.** A point on the learned set is rebuilt well even if such points are rare, because the error measures distance from the set, not how often points occur. PCA's line extends forever, which is why $(4,8)$ passed in P3.C5. A curved autoencoder does not extend: on the spiral, points past the training arm (positions $1.2$, $1.5$, $2.0$; the arm covers $0$ to $1$) had errors $6.98$, $2.15$, $3.04$, against $3.88$, $3.35$, $3.95$ for PCA.
+- **A wide bottleneck rebuilds anything.** The more freedom the network has, the better it rebuilds things it never saw, and the error of anomalies falls. Choose $k$ on normal validation data.
+- **A threshold needs data.** With no labelled anomalies, use a high percentile of the errors on normal validation data (P3.A9, P3.A10).
+
+## Three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+An autoencoder is a lossy compressor that learns its own format. The encoder decides what to write down in $k$ numbers, the decoder decides how to redraw from them, and training adjusts both. What the code keeps is what the data made necessary.
+
+</Tab>
+<Tab name="Math">
+
+Encoder $\mathbf{z}=f_\phi(\mathbf{x})$, decoder $\hat{\mathbf{x}}=g_\theta(\mathbf{z})$, and the objective over $N$ training examples:
+
+$$
+\begin{aligned}
+\mathcal{L}(\phi,\theta)&=\frac1N\sum_{n=1}^{N}L_n,\\
+L_n&=\ell\big(\mathbf{x}_n,\;g_\theta(f_\phi(\mathbf{x}_n))\big).
+\end{aligned}
+$$
+
+With $\ell$ the squared error, a linear autoencoder $\hat{\mathbf{x}}=\mathbf{x}\mathbf{E}\mathbf{D}$ has its minimum at $\mathbf{E}\mathbf{D}=\mathbf{V}_k\mathbf{V}_k^\top$, and the minimal value is the sum of the discarded eigenvalues of the data's covariance matrix (P3.C3). The matrix $\mathbf{E}\mathbf{D}$ has rank at most $k$ (P1.B7), and $(\mathbf{E}\mathbf{G},\,\mathbf{G}^{-1}\mathbf{D})$ gives the same product for any invertible $\mathbf{G}$.
+
+For a denoising autoencoder, draw $\tilde{\mathbf{x}}\sim q(\tilde{\mathbf{x}}\mid\mathbf{x})$ and use
+
+$$
+\begin{aligned}
+\mathcal{L}&=\frac1N\sum_{n=1}^{N}L_n,\\
+L_n&=\mathbb{E}_{\tilde{\mathbf{x}}\sim q(\cdot\mid\mathbf{x}_n)}\\
+&\qquad\ell\big(\mathbf{x}_n,\;g(f(\tilde{\mathbf{x}}))\big).
+\end{aligned}
+$$
+
+A sparse autoencoder adds $\lambda\sum_j\lvert h_j\rvert$ for hidden activations $h_j$. The notation $f_\phi$ and $g_\theta$ follows P8.3, where $f$ becomes a distribution $q_\phi(\mathbf{z}\mid\mathbf{x})$ and $g$ becomes $p_\theta(\mathbf{x}\mid\mathbf{z})$.
+
+</Tab>
+<Tab name="Code">
+
+PyTorch (not run in the browser). The autoencoder of the widget, trained on the 8 by 8 digits file of this site. It is one run with seed 0 on a CPU; the last line is the mean squared error per pixel on the training digits, the number quoted above. Shapes follow PyTorch: a batch is $(N,64)$.
+
+```python
+import torch
+import torch.nn as nn
+
+f = open("digits-8x8.txt")
+rows = f.read().split()
+X = [[int(c, 17) for c in r[1:]]
+     for r in rows]
+X = torch.tensor(X).float() / 16
+# X: (1797, 64), values in [0, 1]
+
+def mlp(s):
+    return nn.Sequential(
+        nn.Linear(s[0], s[1]),
+        nn.ReLU(),
+        nn.Linear(s[1], s[2]),
+        nn.ReLU(),
+        nn.Linear(s[2], s[3]))
+
+def count(m):
+    n = 0
+    for p in m.parameters():
+        n += p.numel()
+    return n
+
+torch.manual_seed(0)
+enc = mlp([64, 64, 64, 2])   # f
+dec = mlp([2, 64, 64, 64])   # g
+print("parameters:", count(enc),
+      count(dec))
+
+params = list(enc.parameters())
+params += list(dec.parameters())
+Adam = torch.optim.Adam
+opt = Adam(params, 1e-3)
+loss_fn = nn.BCEWithLogitsLoss()
+
+def full_loss():
+    with torch.no_grad():
+        out = dec(enc(X))
+    return loss_fn(out, X).item()
+
+def report(epoch):
+    out = full_loss()
+    print(epoch, round(out, 4))
+
+N = len(X)
+for epoch in range(1, 301):
+    perm = torch.randperm(N)
+    for i in range(0, N, 64):
+        x = X[perm[i:i + 64]]
+        out = dec(enc(x))
+        loss = loss_fn(out, x)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    if epoch in (1, 10, 300):
+        report(epoch)
+
+with torch.no_grad():
+    out = dec(enc(X))
+x_hat = torch.sigmoid(out)
+mse = ((x_hat - X) ** 2).mean()
+print("MSE per pixel:",
+      round(mse.item(), 4))
+```
+
+Output from the local run (PyTorch 2.9.1):
+
+```text
+parameters: 8450 8512
+1 0.493
+10 0.3922
+300 0.2997
+MSE per pixel: 0.0263
+```
+
+The last layer gives **logits**; `BCEWithLogitsLoss` applies the sigmoid inside, which is numerically safer (P4.6), so the sigmoid is applied only to get pixel values. Each pair after the parameter counts is an epoch and the binary cross-entropy on all 1,797 digits; the last is the $0.2997$ of the loss section.
+
+</Tab>
+</Depth>
+
+## The notebook
+
+[Open the notebook in Colab](https://colab.research.google.com/github/dpaul06/Learnable/blob/main/notebooks/P8.2-autoencoders.ipynb) ([source on GitHub](https://github.com/dpaul06/Learnable/blob/main/notebooks/P8.2-autoencoders.ipynb)). It trains the same kind of network on MNIST (28 by 28 pixels, 60,000 training images) with $k=2$ and $k=32$, compares it with PCA, plots the 2-D latent space and a grid of decoder outputs, trains a denoising autoencoder and scores Fashion-MNIST clothes by reconstruction error. Every MNIST number on this page comes from **one run** with seed 0. On the laptop GPU used here (RTX 3050 Ti, PyTorch 2.9.1) a 10-epoch training took about 6 seconds and the whole notebook under a minute once the data was downloaded (downloads: MNIST about 12 MB, Fashion-MNIST about 30 MB). No paid service is needed.
+
+## Try it
+
+1. Move the probe to the top-right corner. What does the decoder draw, and what does the status line say? <Answer>The status line reports an empty region. The decoder still draws a stroke pattern, because nothing makes it stop. On this run it is a vertical stroke like a 1, since the nearest codes in that corner belong to 1s (bottom-right: a 2, a curly stroke).</Answer>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that the two code numbers mean something, such as $z_1$ for slant and $z_2$ for thickness. Nothing in the training asks for that. Replace $\mathbf{z}$ by any invertible function of it, such as $2\mathbf{z}$ or a rotation, and the decoder can be adjusted to undo the change and give the same images. A different seed gives a different arrangement. Nearby codes carry some information, but the axes carry no fixed meaning.
+</Misconception>
+
+<Misconception>
+It is tempting to think that a bigger bottleneck, or a lower training error, always means a better autoencoder. Even with $k<d$ a flexible network can rebuild inputs it never saw, including anomalies. Compare the error on held-out data with PCA, and look at what the code is used for.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A linear autoencoder (no activation functions) with a code of 2 numbers is trained with squared error on centred 3-D data that varies mostly in one plane. What does it learn?',
+    options: [
+      'It rebuilds points in the top two principal plane, because a rank-2 linear map fitted by squared error is that projection',
+      'Its decoder rows are exactly the first two principal components, because the squared-error minimum is a single weight matrix',
+      'It rebuilds the points on a curved surface through the data, because the squared error pulls the plane towards points off it',
+      'It rebuilds the data better than PCA with two components, because its weights are fitted by gradient descent on the data',
+    ],
+    answer: 0,
+    explain: 'With no activation functions the rebuilt points are a linear function of the input with rank at most 2, and the error is smallest for the projection onto the top-2 principal plane. The decoder rows need not be the principal components themselves, because $\\mathbf{E}\\mathbf{G}$ and $\\mathbf{G}^{-1}\\mathbf{D}$ give the same output, so the minimum is not a single weight matrix. A linear network cannot bend a plane. PCA is already the best possible linear answer, so the linear autoencoder cannot beat it, however it is fitted.',
+  },
+  {
+    q: 'Which statement is true of an autoencoder with 100 inputs and a code of 200 numbers, trained only to minimize the reconstruction error?',
+    options: [
+      'It can reach zero error without learning structure, because passing the input straight through is a solution',
+      'It learns more structure than a 10-number code would, because a larger code can store more detail about each input',
+      'It learns the same features as a 100-number code, because the reconstruction loss is the same for both sizes',
+      'It overfits less than a 10-number code, because more units spread each input over more weights',
+    ],
+    answer: 0,
+    explain: 'With $k>d$ the identity map is a perfect solution, so the error can reach zero while the network learns nothing about the data. A larger code can store more detail, but that is not more structure: it is what lets the network copy. The loss is the same for both sizes, but the solutions are not: a 100-number code has no room to copy beyond the identity, and nothing makes the two learn the same features. More units do not reduce overfitting; they add capacity.',
+  },
+  {
+    q: 'A denoising autoencoder is trained on photos. Which pair of input and target does one training step use?',
+    options: [
+      'Input: the photo with noise added. Target: the original photo, because the network must learn to undo the noise',
+      'Input: the original photo. Target: the same photo with noise added, because the decoder must learn what noise looks like',
+      'Input: the noisy photo. Target: the same noisy photo, because the network must rebuild exactly the picture it was shown',
+      'Input: the photo. Target: the photo, because noise is added only inside the code, in the latent space',
+    ],
+    answer: 0,
+    explain: 'The corruption is applied to the input only, and the loss compares the output with the clean photo, so copying the input is no longer a solution. Predicting noise from the clean photo would teach nothing useful. Rebuilding the noisy input exactly is the plain autoencoder, which can copy. Noise added to the code is a different idea, and the denoising autoencoder of Vincent et al. corrupts the input.',
+  },
+  {
+    q: 'You choose a code uniformly at random from the box that contains all the training codes of a 2-D autoencoder and decode it. What is the main problem?',
+    options: [
+      'Much of the box is far from any real code, where the decoder was never trained, because nothing placed the codes',
+      'The decoded images are blurry averages of digits, because the decoder always blends the nearest clusters together',
+      'Every decoded image is a valid digit, but of an unknown class, because the decoder was trained on digits only',
+      'Codes near the middle of the box give the best images, because the average code is the most typical digit',
+    ],
+    answer: 0,
+    explain: 'Real codes fill a few irregular patches, and the training puts no limit on where else codes may be, so a random point is often in an empty region where nothing checks the output. The images are not always blurry blends: in this lesson the decoder draws strokes that get less like any real digit with distance. Being trained on digits does not make every output a digit. The middle of the box is where several digits overlap, and its images are not the best.',
+  },
+]} />
+
+## Exercises
+
+1. An encoder has layers $784\to256\to64\to2$ with biases. How many parameters does it have? <Answer>$(784\cdot256+256)+(256\cdot64+64)+(64\cdot2+2)=200{,}960+16{,}448+130=217{,}538$.</Answer>
+2. A pixel has $x=0.8$. Compare the output $\hat x=0.6$ with the output $\hat x=0.9$ under MSE and under BCE. What output minimizes the BCE, and what is its value? <Answer>MSE: $0.04$ for $0.6$ and $0.01$ for $0.9$. BCE: $0.592$ for $0.6$ and $0.545$ for $0.9$. Both losses prefer $0.9$ to $0.6$. The BCE is smallest at $\hat x=x=0.8$, where it equals $-0.8\ln0.8-0.2\ln0.2=0.5004$: not zero, because the target is not exactly 0 or 1.</Answer>
+3. Centred 3-D data have covariance eigenvalues $4$, $1$ and $0.25$ (divided by $N-1$). What is the smallest possible total squared error over all points, divided by $N-1$ (as in P3.C3), for a linear autoencoder with $k=1$ and with $k=2$? <Answer>The minimum equals PCA's, the sum of the discarded eigenvalues: $1+0.25=1.25$ for $k=1$, and $0.25$ for $k=2$.</Answer>
+4. You have 10,000 normal readings and no labelled anomalies. Outline how to turn an autoencoder's reconstruction error into an alarm. <Answer>Train on most of the normal readings and keep the rest as a validation set. Set the threshold at a high percentile (the 99th, say) of the validation errors, which fixes the expected share of normal readings that raise a false alarm. Errors on the training set are too low for this.</Answer>
+
+**Next:** P8.3 adds the missing rule to this latent space with variational autoencoders. P8.1 and P8.4 are the neighbouring lessons on what generative models are and on GANs, P8.11 shows autoencoder compression inside Stable Diffusion, and P5.16 covers masked autoencoders for images.
