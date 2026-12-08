@@ -84,10 +84,10 @@
     <dl>
       <div><dt>Pixel colour (R, G, B)</dt><dd data-testid="ray-rgb">{rgbText}</dd></div>
       <div><dt>Sum of the weights</dt><dd data-testid="ray-wsum">{f2(r.wSum)}</dd></div>
-      <div><dt>Left over, sees black</dt><dd data-testid="ray-tend">{f2(r.tEnd)}</dd></div>
+      <div><dt>Light left at the end (black)</dt><dd data-testid="ray-tend">{f2(r.tEnd)}</dd></div>
     </dl>
   </div>
-  <p class="widget-hint">The weights and the left-over light always add to 1. A dense early sample takes most of the weight, and everything behind it fades out.</p>
+  <p class="widget-hint">The weights and the left-over light add to 1.</p>
 </div>
 
 <style>
