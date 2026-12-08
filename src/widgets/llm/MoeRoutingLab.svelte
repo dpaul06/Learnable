@@ -107,7 +107,7 @@
     <div class="st"><dt>Capacity C per expert</dt><dd data-testid="moe-cap">{r.cap} ({slots} slots)</dd></div>
     <div class="st"><dt>Dropped assignments</dt><dd data-testid="moe-dropped" class:bad={r.dropped > 0}>{r.dropped} of {T * k}</dd></div>
     <div class="st"><dt>Tokens with no expert</dt><dd data-testid="moe-droptok" class:bad={r.droppedTokens > 0}>{r.droppedTokens}</dd></div>
-    <div class="st"><dt>N · Σ f<sub>i</sub> P<sub>i</sub></dt><dd data-testid="moe-aux">{aux.toFixed(3)}</dd></div>
+    <div class="st"><dt>E · Σ f<sub>i</sub> P<sub>i</sub></dt><dd data-testid="moe-aux">{aux.toFixed(3)}</dd></div>
   </dl>
   <div class="title">Balance-loss weight α <span class="sub">(Switch used 0.01)</span></div>
   <div class="row">
@@ -146,7 +146,7 @@
   .sq.first { fill: var(--c-value); stroke: var(--c-value); }
   .sq.later { fill: color-mix(in srgb, var(--c-value) 22%, var(--bg)); stroke: var(--c-value); stroke-width: 1.2; }
   .sq.drop { fill: color-mix(in srgb, var(--c-bad) 12%, var(--bg)); stroke: var(--c-bad); stroke-width: 1.4; stroke-dasharray: 3 2; }
-  .sq.selected { stroke: var(--text); stroke-width: 2.6; stroke-dasharray: none; }
+  .sq.selected { stroke: var(--text); stroke-width: 2.6; }
   .cap { stroke: var(--text); stroke-width: 1.4; stroke-dasharray: 5 3; }
   .legend { margin: 0.3rem 0; font-size: 0.78rem; color: var(--text-muted); }
   .key { display: inline-block; min-width: 2rem; padding: 0 0.25rem; border-radius: 3px; text-align: center; font: 700 0.72rem var(--font-mono, monospace); }

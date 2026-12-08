@@ -47,7 +47,7 @@ For one token with vector $\mathbf{x}$ the layer does four things.
 3. **Weigh.** Turn the chosen scores into **gates** $g_i$, positive numbers that sum to $1$.
 4. **Combine.** The output is $\mathbf{y}=\sum_{i\in\text{chosen}}g_i\,\mathrm{FFN}_i(\mathbf{x})$. The other experts do no work for this token.
 
-Every token chooses on its own, in every layer, with a router that has its own weights in each layer.
+Every token chooses on its own, with a separate router in every layer.
 
 **Tiny numbers.** Four experts, $k=2$, logits $(2.0,\ 1.0,\ 0.5,\ -1.0)$. The two largest belong to experts 1 and 2. A softmax over those two logits gives $e^{2}/(e^{2}+e^{1})=0.731$ and $0.269$. If the two experts return $10$ and $20$ (one number each), the layer outputs $0.731\cdot10+0.269\cdot20=12.69$.
 
@@ -56,7 +56,7 @@ Every token chooses on its own, in every layer, with a router that has its own w
 - **After the top-$k$.** Shazeer et al. (2017, Equation 3) keep the top $k$ noisy logits, set the rest to $-\infty$ and apply the softmax. Mixtral writes $\mathrm{Softmax}(\mathrm{TopK}(\mathbf{x}\mathbf{W}_g))$.
 - **Before the top-$k$.** GShard (Lepikhin et al., 2020, Algorithm 1) takes the softmax over all experts, picks two and divides each by their sum. The Switch Transformer (Fedus et al., 2021) has $k=1$ and uses the softmax probability itself as the gate. ST-MoE (Zoph et al., 2022) and DeepSeekMoE (Dai et al., 2024) use the top-$k$ softmax probabilities as they are.
 
-For $k=2$ the two orders agree when the chosen probabilities are divided by their sum (the cell below checks this). Without the division the gates sum to less than $1$: $0.609+0.224=0.833$ in the tiny example. With $k=1$ a softmax over one logit is always $1$ and would hide the router from the loss, so Switch keeps the full-softmax probability as the gate.
+For any $k$ the two orders agree when the chosen probabilities are divided by their sum (the cell below checks this for $k=2$). Without the division the gates sum to less than $1$: $0.609+0.224=0.833$ in the tiny example. With $k=1$ a softmax over one logit is always $1$, which would make the gate a constant, so the task loss could not reach the router. Switch therefore keeps the full-softmax probability as the gate (the balance loss below still reaches the router through $P_i$). Shazeer et al. conjectured that $k>1$ was needed for router gradients; Switch showed $k=1$ keeps quality and cuts router computation and communication, and ST-MoE later found top-2 slightly better at capacity factor $1.25$, revising that recommendation.
 
 ## Route 16 tokens yourself
 
@@ -87,21 +87,21 @@ The paper says Mixtral "has access to 47B parameters, but only uses 13B active p
 
 **Compute.** P10.B4 gives about $2N$ FLOPs to write one token with a dense model. In a mixture of experts, $N$ is the active count: $2\cdot12{,}879{,}925{,}248\approx25.8$ billion FLOPs, not $93.4$ billion for all $46.7$ billion parameters. (Attention over a long context adds a term, P7.12, and routing and communication add costs this count leaves out.) The Mixtral paper says the active count "is directly proportional to the inference compute cost" but "does not consider the memory costs".
 
-**Memory.** Any token may choose any expert, so all experts must be available: in 16 bits the $46.7$ billion weights take $93.4$ GB. The paper says the memory cost of serving is proportional to the $47$B total.
+**Memory.** Any token may choose any expert, so all experts must be available: in 16 bits the $46.7$ billion weights take $93.4$ GB.
 
-**Reading the weights.** P10.C2 explains that writing one token is usually limited by moving weights from memory, and promises that a mixture of experts reads fewer. For one token a step reads the shared weights and two experts per layer, the active count: $25.8$ GB in 16 bits against $93.4$ GB for a dense model of $46.7$ billion parameters. On P10.C2's made-up $1$ TB/s chip the lower bound is $25.8$ ms against $93.4$ ms.
+**Reading the weights.** P10.C2 explains that writing one token is usually limited by moving weights from memory, and promises that a mixture of experts reads fewer. For one token a step reads the shared weights and two experts per layer, the active count: about $25.8$ GB in 16 bits against $93.4$ GB for a dense model of $46.7$ billion parameters. On P10.C2's made-up $1$ TB/s chip the bound is $25.8$ ms against $93.4$ ms.
 
-With a batch the promise needs care, because the tokens choose separately. Suppose each picks its $k$ experts at random with equal chances (an idealisation; real routers are not uniform). An expert is then used by at least one of $B$ tokens with probability $1-(1-k/E)^B$. For Mixtral ($k/E=\tfrac14$):
+With a batch the promise needs care, because the tokens choose separately. Suppose each picks its $k$ experts at random with equal chances (an idealisation; real routers are not uniform). In each layer, for $B$ different sequences, an expert is then used by at least one of the $B$ tokens with probability $1-(1-k/E)^B$. For Mixtral ($k/E=\tfrac14$):
 
-- $B=1$: $25\%$ of the experts are read, $25.8$ GB.
+- $B=1$: $25\%$ of the experts are read, about $25.8$ GB.
 - $B=4$: $68\%$, $64.9$ GB.
 - $B=16$: $99\%$, $92.5$ GB.
 
-So a mixture of experts saves bytes read at small batches and saves arithmetic at every batch size. The Mixtral paper says the layer "introduces additional overhead due to the routing mechanism" and that these models "are more suitable for batched workloads where one can reach a good degree of arithmetic intensity". Serving many users is P10.F3 and hardware numbers are P10.B8.
+Real routers are skewed, which lowers the share touched. So a mixture of experts saves bytes read at small batches and saves arithmetic at every batch size. The Mixtral paper says the layer "introduces additional overhead due to the routing mechanism" and that these models "are more suitable for batched workloads where one can reach a good degree of arithmetic intensity". Serving many users is P10.F3 and hardware numbers are P10.B8.
 
 ## Router collapse
 
-Nothing in the task loss asks the router to spread tokens evenly. Shazeer et al. (2017) report that the gating network "tends to converge to a state where it always produces large weights for the same few experts", and that this is "self-reinforcing, as the favored experts are trained more rapidly and thus are selected even more". The other experts get few tokens and learn little: **router collapse**. GShard describes the same effect, and DeepSeekMoE adds that with experts on different devices, imbalance makes the computation wait for the busiest one.
+Nothing in the task loss asks the router to spread tokens evenly. Shazeer et al. (2017) report that the gating network "tends to converge to a state where it always produces large weights for the same few experts", and that this is "self-reinforcing, as the favored experts are trained more rapidly and thus are selected even more". The other experts get few tokens and learn little: **router collapse**. GShard describes the same effect.
 
 ## Capacity and dropped tokens
 
@@ -115,7 +115,7 @@ Switch writes this for $k=1$, and GShard's top-2 setting uses $2T/E$; the formul
 
 An assignment that arrives after its expert holds $C$ tokens is **dropped**: no expert computes it. A token that loses all of its experts is **dropped** itself in that layer. Its vector goes to the next layer unchanged through the residual connection, which is why the layer can skip it (Fedus et al., 2021; Lepikhin et al., 2020). A dropped token is not deleted from the text, and only this layer's MLP update is missing. The widget places first choices before second choices, as GShard's algorithm does.
 
-A larger CF drops fewer tokens but pads the arrays, wasting memory and arithmetic on empty slots. Switch reports that with its balance loss, dropped tokens were typically under $1\%$; ST-MoE recommends top-2 routing with a training CF of $1.25$ in its setup. Dropping is a device for fixed-size arrays: the Mixtral code in the Hugging Face `transformers` library has no capacity limit and computes every chosen expert, and DeepSeek-V2 drops tokens only in training.
+A larger CF drops fewer tokens but pads the arrays, wasting memory and arithmetic on empty slots. Switch reports typically under $1\%$ of tokens dropped, and says its balance loss kept the loads even; ST-MoE recommends top-2 routing with a training CF of $1.25$ in its setup. Dropping is a device for fixed-size arrays: the Mixtral code in the Hugging Face `transformers` library has no capacity limit and computes every chosen expert, and DeepSeek-V2 drops tokens only in training (per device, lowest scores first).
 
 ## The balance loss
 
@@ -151,13 +151,13 @@ $$
 \mathcal{L}_Z=\frac1B\sum_{i=1}^{B}\Big(\log\sum_{j=1}^{E}e^{x^{(i)}_j}\Big)^{2}.
 $$
 
-The total loss is $\mathcal{L}_{\text{CE}}+c_B\mathcal{L}_B+c_Z\mathcal{L}_Z$ with $c_Z=0.001$. For the tiny logits $(2.0,1.0,0.5,-1.0)$, $\log\sum e^{x_j}=2.495$ and the penalty is $6.23$. Multiplied by $5$, the logits give $10.007$ and $100.15$, so large logits are punished much harder. In the authors' study of sparse models matched to T5-XL, the router z-loss made $3$ of $3$ runs stable against $4$ of $6$ for the baseline, with no loss of quality (Table 4). They also note that larger numbers have larger rounding errors in bfloat16, and that the z-loss keeps the logits small (Section 3.4).
+The total loss is $\mathcal{L}_{\text{CE}}+c_B\mathcal{L}_B+c_Z\mathcal{L}_Z$ with $c_Z=0.001$. For the tiny logits $(2.0,1.0,0.5,-1.0)$, $\log\sum e^{x_j}=2.495$ and the penalty is $6.23$. Multiplied by $5$, the logits give $10.007$ and $100.15$, so large logits are punished much harder. In one small study of sparse models matched to T5-XL, the router z-loss made $3$ of $3$ runs stable against $4$ of $6$ for the baseline, and the paper reports a slight quality boost (Table 4). It is the same $\log^2 Z$ penalty as the one in P10.B7, applied to the router's logits. They also note that larger numbers have larger rounding errors in bfloat16, and that the z-loss keeps the logits small (Section 3.4).
 
 ## Try it in NumPy
 
-The cell routes 16 tokens of 4 numbers with a random router and runs tiny experts. It checks that softmax-then-renormalise equals top-$k$-then-softmax, and that looping over the chosen experts equals running every expert and masking. Then it counts loads, balance loss and dropped assignments at CF $1.25$ for the random router and for one with $+4$ on expert 1's logit.
+The cell routes 16 tokens of 4 numbers with a random router and runs tiny experts. It checks that softmax-then-renormalise equals top-$k$-then-softmax, and that looping over the chosen experts equals running every expert and masking. Then it counts loads, balance loss and dropped assignments at CF $1.25$ for the random router and for one with $+4$ on the logit of expert 0 (the cell counts experts from 0, as the printed arrays do; the widget counts from 1).
 
-<Figure caption="Cell 1. A router, two tiny experts per token, and the load statistics. For 16 tokens and k = 2 there are 32 assignments. With CF 1.25 the capacity is ceil(1.25 × 32 / 8) = 5. The random router gives loads 0 to 8 and loses 4 assignments; the skewed router sends all 16 tokens to expert 1 and loses 11.">
+<Figure caption="Cell 1. A router, two tiny experts per token, and the load statistics. For 16 tokens and k = 2 there are 32 assignments. With CF 1.25 the capacity is ceil(1.25 × 32 / 8) = 5. The random router gives loads 0 to 8 and loses 4 assignments; the skewed router sends all 16 tokens to expert 0 and loses 11.">
 <CodeRunner client:visible title="Router, experts, loads and capacity" code={`
 import numpy as np
 r = np.random.default_rng(0)
@@ -226,11 +226,11 @@ for s, zz in [("random", z),
 `} />
 </Figure>
 
-Token 0 goes to experts $7$ and $6$ (counting from 0) with gates $0.589$ and $0.411$, and both checks print `True`. The random router has loads $0,4,5,3,4,6,2,8$ and balance loss $1.229$; at capacity $5$ it drops $3+1=4$ assignments. The skewed router has loads $16,2,5,1,1,2,0,5$, balance loss $2.82$, and drops $16-5=11$.
+Token 0 goes to experts $7$ and $6$ with gates $0.589$ and $0.411$, and both checks print `True`. The random router has loads $0,4,5,3,4,6,2,8$ and balance loss $1.229$; at capacity $5$ it drops $3+1=4$ assignments. The skewed router has loads $16,2,5,1,1,2,0,5$, balance loss $2.82$, and drops $16-5=11$.
 
 ## Where the idea came from, and two newer changes
 
-Shazeer et al. (2017) built a **sparsely-gated mixture-of-experts layer** of up to thousands of feed-forward experts with a trainable noisy top-$k$ gate, between stacked LSTM layers, up to $137$ billion parameters in all. GShard (2020) put it into the Transformer in place of every other feed-forward layer. The Switch Transformer (2021) simplified it to $k=1$, and Mixtral (2024) has an MoE layer in every block.
+Shazeer et al. (2017) built a **sparsely-gated mixture-of-experts layer** of up to thousands of feed-forward experts with a trainable noisy top-$k$ gate, between stacked LSTM layers, up to $137$ billion parameters in all. GShard (2020) put it into the Transformer, and Mixtral (2024) has an MoE layer in every block.
 
 DeepSeekMoE (Dai et al., 2024) changes two things.
 
@@ -249,16 +249,16 @@ P10.B6 taught all-reduce, reduce-scatter, all-gather and point-to-point messages
 
 Mixtral's authors looked (Section 5) for experts that specialise in domains such as mathematics, biology or philosophy. They measured which experts were chosen for subsets of The Pile validation set, in layers $0$, $15$ and $31$. In their words: "Surprisingly, we do not observe obvious patterns in the assignment of experts based on the topic." The distributions were very similar for ArXiv, PubMed abstracts and PhilPapers, and only DM Mathematics differed marginally, which they ascribe to its synthetic nature. They did see some syntactic structure: tokens such as `self` in Python and `Question` in English often go to the same expert, and so do indentation tokens in code.
 
-Consecutive tokens also often get the same expert in higher layers (Table 5). The first choice repeated for $13.6\%$ to $14.9\%$ of consecutive tokens in layer $0$ across the domains (random choices would give $12.5\%$), for $23.6\%$ to $28.4\%$ in layer $15$ and for $19.7\%$ to $26.3\%$ in layer $31$. This is one model and three layers. It does not show that the experts of Mixtral or of any other model are subject specialists, and the paper does not claim it.
+Consecutive tokens also often get the same expert in higher layers (Table 5). The first choice repeated for $23.6\%$ to $28.4\%$ of consecutive tokens in layer $15$, against $12.5\%$ for random choices. For Mixtral this is one model and three layers. It does not show that the experts of Mixtral or of any other model are subject specialists, and the paper does not claim it.
 
-Fine-tuning mixtures of experts is not covered in this course. Quantizing them is P10.F1, and serving them is P10.F3.
+ST-MoE (Section 7.1) reports a different picture for its encoder: some experts work mainly on punctuation, verbs, proper names or counting, and at least one per layer on sentinel tokens, with little specialisation in the decoder.
 
 ## Depth: three ways to see it
 
 <Depth>
 <Tab name="Intuition">
 
-An office has eight desks of the same kind and a receptionist. Each document goes to two desks, and their answers are merged with weights the receptionist chose. The office needs all eight desks in the building, but each document uses two. The analogy breaks in three places: the receptionist learns together with the desks, the desks are not trained as subject experts (Mixtral's analysis found no obvious topic split), and the same token meets a new receptionist and new desks in every layer.
+An office has eight desks of the same kind and a receptionist. Each document goes to two desks, and their answers are merged with weights the receptionist chose. The office needs all eight desks in the building, but each document uses two. The analogy breaks in three places: the receptionist learns together with the desks, nothing trains the desks to be subject experts (Mixtral's analysis found no obvious topic split), and the same token meets a new receptionist and new desks in every layer.
 
 </Tab>
 <Tab name="Math">
