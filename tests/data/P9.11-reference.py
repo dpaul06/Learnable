@@ -257,7 +257,7 @@ def main():
     out["lesson"] = L
 
     # the output of the lesson's NumPy cell (same numbers, formatted the same way)
-    lines = ["beta  reward    KL     J b*lnZ"]
+    lines = ["beta  reward   KL     J b*lnZ"]
     for beta in (5, 1, 0.5, 0.2):
         P = closed_form(beta)
         rw = sum(P[a][b] * reward(a, b) for a in range(4) for b in range(4))
