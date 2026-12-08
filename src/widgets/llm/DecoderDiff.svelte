@@ -116,10 +116,10 @@
   </div>
   <p class="dd-note">{shape.heads} heads of size {shape.headDim}; {shape.note}.</p>
 
-  <p class="dd-title">Step <span class="dd-sub">({step + 1} of {n}: {cur.title})</span></p>
+  <p class="dd-title">{step === 0 ? 'Start' : 'Change'} <span class="dd-sub">({step === 0 ? cur.title : `${step} of ${n - 1}: ${cur.title}`})</span></p>
   <div class="dd-steps" role="group" aria-label="Changes, one at a time" onkeydown={onStepKey}>
     {#each STEPS as s, k (k)}
-      <button type="button" class="dd-step" class:done={k < step} aria-pressed={k === step} aria-label={`Step ${k + 1}, ${s.title}`}
+      <button type="button" class="dd-step" class:done={k < step} aria-pressed={k === step} aria-label={k === 0 ? `Start, ${s.title}` : `Change ${k}, ${s.title}`}
         data-testid={`dd-step-${k}`} bind:this={stepBtns[k]} onclick={() => go(k)}>{k} {s.short}</button>
     {/each}
   </div>
@@ -130,7 +130,7 @@
   </div>
 
   <svg class="dd-svg" viewBox={`0 0 320 ${height}`} role="img" data-testid="dd-diagram"
-    aria-label={`One block after step ${step + 1}: ${f.pre ? 'pre-norm' : 'post-norm'}, ${normName}, ${f.swiglu ? 'SwiGLU' : 'ReLU'} MLP, ${f.rope ? 'rotary positions' : 'positions added at the input'}, ${f.bias ? 'with' : 'without'} biases, ${f.gqa ? 'grouped' : 'full'} key and value heads${f.finalNorm ? ', and a final norm' : ''}.`}>
+    aria-label={`One block after ${step === 0 ? 'the start' : `change ${step}`}: ${f.pre ? 'pre-norm' : 'post-norm'}, ${normName}, ${f.swiglu ? 'SwiGLU' : 'ReLU'} MLP, ${f.rope ? 'rotary positions' : 'positions added at the input'}, ${f.bias ? 'with' : 'without'} biases, ${f.gqa ? 'grouped' : 'full'} key and value heads${f.finalNorm ? ', and a final norm' : ''}.`}>
     <defs>
       <marker id="dd-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="dd-head" /></marker>
     </defs>
@@ -163,7 +163,7 @@
   </svg>
 
   <div class="dd-card">
-    <p class="dd-why" data-testid="dd-why" aria-live="polite"><b>Step {step}, {cur.title}.</b> {cur.why}</p>
+    <p class="dd-why" data-testid="dd-why" aria-live="polite"><b>{step === 0 ? 'Start' : `Change ${step}`}, {cur.title}.</b> {cur.why}</p>
     <p class="dd-src" data-testid="dd-src">Source: {cur.source}</p>
   </div>
 

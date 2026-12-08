@@ -19,7 +19,7 @@ export const SHAPES: Shape[] = [
   { d: 512, heads: 8, headDim: 64, kvHeads: 2, note: 'the base size of the 2017 paper; 2 K/V heads is a demo choice' },
   { d: 768, heads: 12, headDim: 64, kvHeads: 4, note: 'the width of GPT-2 small; 4 K/V heads is a demo choice' },
   { d: 2048, heads: 32, headDim: 64, kvHeads: 4, note: 'the width and head counts of TinyLlama (32 heads, 4 K/V heads)' },
-  { d: 4096, heads: 32, headDim: 128, kvHeads: 8, note: 'the width and head counts of Llama 3 8B (32 heads, 8 K/V heads)' },
+  { d: 4096, heads: 32, headDim: 128, kvHeads: 8, note: 'the width and head counts of Llama 3 8B; its MLP size is 14,336, not the 11,008 the rule gives here' },
 ];
 
 /** SwiGLU hidden size as in LLaMA's code: int(2/3 * 4d), rounded up to a multiple of 256. */
@@ -77,7 +77,7 @@ export const STEPS: Step[] = [
   },
   {
     short: 'RMSNorm', title: 'LayerNorm to RMSNorm', changed: ['norm1', 'norm2', 'normF'], flags: { ...F0, pre: true, finalNorm: true, rms: true },
-    why: 'Divide by the root mean square and skip the mean subtraction and the bias. Zhang and Sennrich suppose that re-centering is not needed, and report comparable performance with 7% to 64% less running time on their tasks. Each norm keeps one gain per number, so it has d parameters instead of 2d.',
+    why: 'Divide by the root mean square and skip the mean subtraction and the shift. Zhang and Sennrich suppose that re-centering is not needed, and report comparable performance with 7% to 64% less running time on their tasks. Each norm keeps one gain per number, so it has d parameters instead of 2d.',
     source: 'Zhang and Sennrich 2019, abstract and Eq. 4',
   },
   {
