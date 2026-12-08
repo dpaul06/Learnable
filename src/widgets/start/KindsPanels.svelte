@@ -52,7 +52,7 @@
       answer: 'None. The environment only says how good the result was, not which action was right.',
       loss: 'Built from rewards: actions that led to more reward are made more likely (P9.6, P9.7).',
       examples: ['A program that learns to play a video game from its score.', 'A robot that learns to walk, rewarded for moving forward and penalised for falling.'],
-      lessons: 'P9.1 to P9.9 (RL essentials), P10.D2 (RLHF), P10.D5 (reasoning models)',
+      lessons: 'P9.1 to P9.11 (RL essentials), P10.D2 (RLHF), P10.D5 (reasoning models)',
     },
   ];
 

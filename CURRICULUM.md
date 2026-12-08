@@ -324,9 +324,9 @@ Needed before RLHF and reasoning models in Part 10.
 | P9.6 | Policy gradients | REINFORCE, baselines | 🎞️ Policy probability bars shifting toward rewarded actions |
 | P9.7 | Actor-critic and PPO | Advantage, clipped objective | 🎛️ PPO clipping region plot |
 | P9.8 | Model-based RL and planning | MCTS, AlphaGo/AlphaZero/MuZero, learned world models (Dreamer) | 🎞️ Search tree expanding |
-| P9.10 | Continuous control and maximum-entropy RL | DDPG, TD3, SAC: off-policy actor-critics for continuous actions | 🎛️ Q-function landscape with the actor climbing it |
-| P9.11 | Offline RL and learning from demonstrations | Behaviour cloning, DAgger, distribution shift, CQL/IQL, Decision Transformer | 🎞️ Cloned policy drifting off the expert's path |
-| P9.9 | RL for language models (bridge) | Text generation as an MDP, reward models | 🖼️ Bridge diagram to Part 10D |
+| P9.9 | Continuous control and maximum-entropy RL | DDPG, TD3, SAC: off-policy actor-critics for continuous actions | 🎛️ Q-function landscape with the actor climbing it |
+| P9.10 | Offline RL and learning from demonstrations | Behaviour cloning, DAgger, distribution shift, CQL/IQL, Decision Transformer | 🎞️ Cloned policy drifting off the expert's path |
+| P9.11 | RL for language models (bridge) | Text generation as an MDP, reward models | 🖼️ Bridge diagram to Part 10D |
 
 ---
 
