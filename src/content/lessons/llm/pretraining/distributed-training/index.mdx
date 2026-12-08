@@ -22,7 +22,7 @@ objectives:
   - Compute the pipeline bubble from the number of stages and micro-batches, and say what 1F1B changes
   - Read a published configuration, such as the Megatron-LM trillion-parameter run or Llama 3 405B, as a product of parallelism degrees
 summary:
-  - "Data parallelism gives every GPU a copy of the model and a different part of the batch, and averages the gradients with an all-reduce. The result equals the gradient of the whole batch. A ring all-reduce sends $2(n-1)/n$ times the gradient size from each GPU, almost independent of $n$."
+  - "Data parallelism gives every GPU a copy of the model and a different part of the batch, and averages the gradients with an all-reduce. With equal shares the result equals the gradient of the whole batch, up to rounding. A ring all-reduce sends $2(n-1)/n$ times the gradient size from each GPU, almost independent of $n$."
   - "Mixed-precision Adam needs 16 bytes per parameter, and plain data parallelism repeats them on every GPU. ZeRO stage 1 shards the optimizer states, stage 2 also the gradients, stage 3 also the weights: per-GPU memory $4\\Psi+12\\Psi/n$, $2\\Psi+14\\Psi/n$, $16\\Psi/n$. Stage 3 sends 1.5 times the data of plain data parallelism. FSDP is PyTorch’s implementation of this kind of sharding."
   - "Tensor parallelism cuts each layer’s matrices (first matrix by columns, second by rows) and adds two all-reduces per layer in the forward pass and two in the backward pass. It needs fast links, so it is used inside a server."
   - "Pipeline parallelism puts different layers on different GPUs and feeds them micro-batches. With $p$ stages and $m$ micro-batches each GPU is idle for the fraction $(p-1)/(m+p-1)$ of the step. 1F1B has the same bubble as GPipe but stores fewer activations."
@@ -32,7 +32,7 @@ reviewed: 2026-12-08
 import DistTrainGpuGrid from '../../../../../widgets/llm/DistTrainGpuGrid.svelte';
 import CodeRunner from '../../../../../components/CodeRunner.svelte';
 
-A model with 7 billion parameters needs 112 GB for its weights, gradients and optimizer states when it is trained with mixed-precision Adam (P10.B4). A100 and H100 GPUs come with 80 GB. And even if the memory were there, one step after another on a single GPU is too slow: the $6ND$ rule of P10.B4 gives $8.4\times10^{21}$ FLOPs for 200 billion tokens. At 40% of the 312 trillion FLOP/s that an A100 reaches in bf16 (an assumption, as in P10.B4), one GPU would need about 779 days. One hundred GPUs working perfectly together would need about 7.8.
+A model with 7 billion parameters needs 112 GB for its weights, gradients and optimizer states when it is trained with mixed-precision Adam (P10.B4). A100 and H100 GPUs come with 80 GB. Even with enough memory, one GPU is too slow: the $6ND$ rule of P10.B4 gives $8.4\times10^{21}$ FLOPs for 200 billion tokens. At 40% of the 312 trillion FLOP/s that an A100 reaches in bf16 (an assumption, as in P10.B4), one GPU would need about 779 days. One hundred GPUs working perfectly together would need about 7.8.
 
 So large models are trained on many GPUs at once, and the real question is what to split. The data? The model? Each layer? The layers one after the other? This lesson goes through the five answers and what each one costs in memory and in bytes sent.
 
@@ -50,9 +50,9 @@ Why is this correct? Take a model with one weight $w=1$ and the squared error $(
 - **GPU B** gets the last two. Its mean gradient is $(6-16)/2=-5$.
 - **Average of the two:** $-4.5$. The gradient of all four examples is $(-4-4+6-16)/4=-4.5$. The same.
 
-With learning rate $0.1$ both GPUs make the same step, $w=1-0.1\cdot(-4.5)=1.45$, and they keep identical copies. The shares must have the same size. With 1 example on one GPU and 3 on the other, a plain average of the two means would weight the single example too much.
+With learning rate $0.1$ both GPUs make the same step, $w=1-0.1\cdot(-4.5)=1.45$, and they keep identical copies. The shares must have the same size, in tokens too.
 
-Averaging gradients over GPUs gives the gradient of the whole batch, up to floating-point rounding, because a sum can be taken in parts. It is not an approximation. So data parallelism changes the **global batch size** and nothing else:
+With equal shares, averaging gradients over GPUs gives the gradient of the whole batch, because a sum can be taken in parts, up to floating-point rounding (the sums are added in a different order). One caution: batch normalization uses the statistics of each GPU’s share unless they are synchronized (P4.19), while layer-norm transformers are not affected. So data parallelism changes the **global batch size** and nothing else:
 
 $$
 \begin{aligned}
@@ -61,7 +61,7 @@ B_{\text{global}} &= n_{\text{GPUs}} \times B_{\text{per GPU}}\\
 \end{aligned}
 $$
 
-This is why the batch size and the learning rate have to be chosen together, as P4.15 explained: adding GPUs to a data-parallel run raises the global batch unless the per-GPU batch is cut. GPT-3 175B used a batch of 3.2 million tokens (Brown et al., 2020, Table 2.1). In the Llama 3 405B paper (Table 4) one pre-training configuration ran on 8,192 GPUs with data-parallel size 64, 32 sequences of 8,192 tokens per data-parallel group and a global batch of 16M tokens: $64\times32\times8192=16{,}777{,}216$. When it went to 16,384 GPUs the data-parallel size doubled to 128 and the batch per group halved to 16, so the global batch stayed the same.
+This is why the batch size and the learning rate have to be chosen together, as P4.15 explained: adding GPUs to a data-parallel run raises the global batch unless the per-GPU batch is cut, and the usual rule of thumb is the linear scaling rule (Goyal et al., 2017). Gradient accumulation (P4.15) works on top: each GPU runs several micro-steps and the all-reduce happens only after the last one. GPT-3 175B used a batch of 3.2 million tokens (Brown et al., 2020, Table 2.1). In the Llama 3 405B paper (Table 4) one pre-training configuration ran on 8,192 GPUs with data-parallel size 64, 32 sequences of 8,192 tokens per data-parallel group and a global batch of 16M tokens: $64\times32\times8192=16{,}777{,}216$. When it went to 16,384 GPUs the data-parallel size doubled to 128 and the batch per group halved to 16, so the global batch stayed the same.
 
 ### The collectives: how GPUs talk
 
@@ -72,7 +72,7 @@ The averaging step is a **collective operation**: all GPUs take part. The NCCL l
 - **All-gather.** Every GPU provides one block. Every GPU receives all the blocks, in order.
 - **Point-to-point.** One GPU sends a tensor to one other GPU. Pipeline parallelism uses this.
 
-The NCCL documentation notes that a reduce-scatter followed by an all-gather is the same as an all-reduce. This is how a **ring all-reduce** works: put the GPUs in a ring and cut the array into $n$ chunks of $S/n$ numbers. In each of $n-1$ rounds, every GPU sends one chunk to its right neighbour, which adds it to its own (the reduce-scatter half). Then, in $n-1$ more rounds, the finished chunks go around the ring (the all-gather half). The Horovod paper (Sergeev and Del Balso, 2018) describes it as $2(N-1)$ rounds of communication with the two neighbours, and the data sent by one GPU is
+The NCCL documentation notes that a reduce-scatter followed by an all-gather is the same as an all-reduce. This is how a **ring all-reduce** works: put the GPUs in a ring and cut the array into $n$ chunks of $S/n$ numbers. In each of $n-1$ rounds, every GPU sends one chunk to its right neighbour, which adds it to its own (the reduce-scatter half). Then, in $n-1$ more rounds, the finished chunks go around the ring (the all-gather half). The Horovod paper (Sergeev and Del Balso, 2018) describes it as $2(N-1)$ rounds of communication with the two neighbours, and calls it bandwidth-optimal (citing Patarasuk and Yuan): every link is busy in every round and no GPU is a bottleneck. The data sent by one GPU is
 
 $$
 2(n-1)\times\frac{S}{n}=\frac{2(n-1)}{n}\,S .
@@ -145,23 +145,23 @@ The output is `sent per GPU: 12`, then `2(n-1)/n * S = 12.0`, and both checks `T
 
 Data parallelism makes training faster, but it does not help the 112 GB problem. Every GPU holds its own full copy of everything, so adding GPUs adds speed and **no memory**.
 
-Recall the count of P10.B4. With $\Psi$ parameters and mixed-precision Adam, each GPU holds $2\Psi$ bytes of weights, $2\Psi$ of gradients and $K\Psi$ of optimizer states with $K=12$ (a 32-bit master copy of the weights, and Adam’s two running averages, 4 bytes each): $2\Psi+2\Psi+12\Psi=16\Psi$ bytes (Rajbhandari et al., 2020, Section 3.1). For $\Psi=7\times10^9$ that is the 112 GB of the opening, on every GPU.
+Recall the count of P10.B4. With $\Psi$ parameters and mixed-precision Adam, each GPU holds $2\Psi$ bytes of weights, $2\Psi$ of gradients and $K\Psi$ of optimizer states with $K=12$: $2\Psi+2\Psi+12\Psi=16\Psi$ bytes (Rajbhandari et al., 2020, Section 3.1). For $\Psi=7\times10^9$ that is the 112 GB of the opening, on every GPU.
 
 But all $n$ copies are identical. Why keep $n$ of them?
 
 ## ZeRO and FSDP: share the storage
 
-The ZeRO paper (Zero Redundancy Optimizer; Rajbhandari et al., 2020) removes the repeated copies in three stages. The GPUs still do data parallelism: **each one still runs the whole model on its own part of the batch**. What changes is who **stores** what, and “the shards move” when someone needs a piece they do not own. With $n$ GPUs (“$N_d$” in the paper):
+The ZeRO paper (Zero Redundancy Optimizer; Rajbhandari et al., 2020) removes the repeated copies in three stages. The GPUs still do data parallelism: **each one still runs the whole model on its own part of the batch**. What changes is who **stores** what: a GPU gathers a piece it does not own just when it needs it. With $n$ GPUs (“$N_d$” in the paper):
 
-- **Stage 1** shards the **optimizer states**. GPU $r$ keeps $1/n$ of them and updates only the matching $1/n$ of the weights. Per-GPU memory: $4\Psi+12\Psi/n$.
+- **Stage 1** shards the **optimizer states**. GPU $r$ keeps $1/n$ of them and updates only the matching $1/n$ of the weights; the updated weights are then all-gathered. Per-GPU memory: $4\Psi+12\Psi/n$.
 - **Stage 2** shards the **gradients** too. Each gradient is sent to the GPU that owns that part, and dropped by the others. Memory: $2\Psi+14\Psi/n$.
 - **Stage 3** shards the **weights** too. Each GPU keeps only its part, and the missing parts are gathered just before a layer needs them and dropped after use. Memory: $16\Psi/n$.
 
-For our 7B model on $n=8$ GPUs these formulas give 112 GB (plain data parallelism), then 38.5 GB, 26.25 GB and 14 GB. The ZeRO paper’s Figure 1 shows the same formulas for a 7.5B model on 64 GPUs: 120 GB, 31.4 GB, 16.6 GB and 1.9 GB. Only the third version fits easily on an 80 GB GPU with room for activations.
+For our 7B model on $n=8$ GPUs these formulas give 112 GB (plain data parallelism), then 38.5 GB, 26.25 GB and 14 GB. The ZeRO paper’s Figure 1 shows the same formulas for a 7.5B model on 64 GPUs: 120 GB, 31.4 GB, 16.6 GB and 1.9 GB. All three ZeRO stages fit on an 80 GB GPU here; plain data parallelism (112 GB) does not. Only stage 3 keeps shrinking as $1/n$ and leaves almost the whole GPU for activations. ZeRO shards model states, not activations, which still depend on the per-GPU batch and sequence length (P10.B4).
 
-What does it cost in communication? Plain data parallelism sends the all-reduce: a reduce-scatter and an all-gather, which is $2\Psi$ numbers in the paper’s counting. Stage 2 replaces the all-reduce by a reduce-scatter of the gradients plus an all-gather of the updated weights: the same $2\Psi$. Stage 3 needs the weights gathered once for the forward pass and once more for the backward pass, plus the reduce-scatter of the gradients: $3\Psi$, which is **1.5 times** the baseline (Section 7 of the paper). Memory shrinks with the number of GPUs, at the price of half more traffic. The paper notes that the gathers can be pipelined layer by layer, so each GPU holds only one gathered layer at a time.
+What does it cost in communication? Plain data parallelism sends the all-reduce: a reduce-scatter and an all-gather, which is $2\Psi$ numbers in the paper’s counting. Stage 1, as the widget shows it (the lesson’s own description, since the paper analyses only stages 2 and 3), keeps the full gradients with an all-reduce and adds an all-gather of the updated weights, about $3\Psi$ in all. Stage 2 replaces the all-reduce by a reduce-scatter of the gradients plus an all-gather of the updated weights: the same $2\Psi$. Stage 3 needs the weights gathered once for the forward pass and once more for the backward pass, plus the reduce-scatter of the gradients: $3\Psi$, which is **1.5 times** the baseline (Section 7 of the paper). Memory shrinks with the number of GPUs, at the price of half more traffic.
 
-**FSDP** (Fully Sharded Data Parallel) is PyTorch’s built-in implementation of this idea (Zhao et al., 2023). It cuts the model into units, keeps one shard of each unit’s parameters per GPU, gathers a unit with an all-gather before it runs and frees it after, and reduce-scatters its gradients. Its documentation’s `FULL_SHARD` strategy shards parameters, gradients and optimizer states, in the spirit of ZeRO stage 3, and `SHARD_GRAD_OP` keeps the gathered weights between the forward and backward pass, in the spirit of stage 2. The FSDP paper states that full sharding has 1.5 times the communication volume of the standard data-parallel code (DDP) with a bandwidth-optimal ring.
+**FSDP** (Fully Sharded Data Parallel) is PyTorch’s built-in implementation of this idea (Zhao et al., 2023). It cuts the model into units, keeps one shard of each unit’s parameters per GPU, gathers a unit with an all-gather before it runs and frees it after, and reduce-scatters its gradients. Its documentation’s `FULL_SHARD` strategy shards parameters, gradients and optimizer states, in the spirit of ZeRO stage 3, and `SHARD_GRAD_OP` keeps the gathered weights between the forward and backward pass, in the spirit of stage 2. The FSDP paper also reports 1.5 times the communication of standard DDP for full sharding.
 
 ### The grid: watch one step
 
@@ -171,7 +171,7 @@ The widget below trains a 7B model (32 layers, width 4096) for one step on 4 or 
 <DistTrainGpuGrid client:visible />
 </Figure>
 
-Notice that ZeRO-1 reaches its highest memory during the backward pass, while the gradients are still full size, and that ZeRO-3 gathers one layer at a time (about 0.44 GB of weights per layer for this model, on top of the 14 GB).
+ZeRO-3 gathers one layer at a time: about 0.44 GB of weights per layer for this model, on top of the 14 GB.
 
 ## Tensor parallelism: cut every layer
 
@@ -190,7 +190,7 @@ import numpy as np
 def gelu(x):
     c = (2 / np.pi) ** 0.5
     u = c * (x + 0.044715 * x**3)
-    return 0.5 * x * (1 + np.tanh(u))
+    return 0.5*x*(1 + np.tanh(u))
 
 rng = np.random.default_rng(1)
 X = rng.normal(size=(3, 4))
@@ -240,7 +240,7 @@ $$
 
 With $p=4$ stages: $m=1$ micro-batch gives $3/4=75\%$ idle, $m=4$ gives $3/7=42.9\%$, $m=8$ gives $3/11=27.3\%$, $m=16$ gives $3/19=15.8\%$. More micro-batches shrink the bubble. GPipe’s authors report that the bubble overhead was negligible in their experiments when $m\ge4p$ (partly because recomputation in the backward pass can be scheduled early).
 
-Choose **Pipeline parallel** in the grid above to see it. The chart shows each GPU’s forward passes (blue, 1 time unit) and backward passes (orange, 2 units), as assumed in the figures of Narayanan et al. The hatched space is the bubble. Move the micro-batch slider and compare the two idle fractions.
+In the grid above, choose **Pipeline parallel**: forward passes are blue (1 time unit), backward passes orange (2 units, as in the figures of Narayanan et al.), and the hatched space is the bubble.
 
 More micro-batches cost memory, because the activations of every micro-batch that has been through the forward pass are kept until its backward pass. GPipe (all forwards, then all backwards) keeps all $m$. The **1F1B** schedule (one forward, one backward; used in PipeDream-Flush, Narayanan et al., 2021) starts the backward passes as early as possible, so a stage holds at most about $p$ micro-batches. The bubble is the same. In the widget’s simulation, with 4 stages and 16 micro-batches, GPipe stores 16 and 1F1B stores 4 at the busiest GPU, and both are idle 15.8% of the time.
 
@@ -250,7 +250,7 @@ The last cut is along the **sequence**. Two different things carry this name.
 
 **Sequence parallelism** (Korthikanti et al., 2022) works inside a tensor-parallel group. Tensor parallelism splits the matrices but leaves the layer norms and dropouts **repeated** on every GPU of the group, and their activations take memory. These operations treat each token on its own, so the group can split them **along the sequence**. The all-reduce after attention or the feed-forward part is then replaced by a reduce-scatter and, before the next layer, an all-gather. A ring all-reduce is a reduce-scatter followed by an all-gather, so the bandwidth is the same, and the paper reports no extra communication cost.
 
-**Context parallelism** splits the whole input sequence over GPUs, including attention, so that very long inputs fit. Attention is the hard part, because every token needs the keys and values of earlier tokens. Llama 3 (Llama Team, 2024) uses it for sequences up to 131,072 tokens: each GPU **all-gathers the keys and values** and then computes attention for its own chunk of queries. Other implementations pass key and value blocks around a ring while computing, an idea named **ring attention**, covered with long-context methods in P10.C6.
+**Context parallelism** splits the whole input sequence over GPUs, including attention, so that very long inputs fit. Attention is the hard part, because every token needs the keys and values of earlier tokens. Llama 3 (Llama Team, 2024) uses it for sequences up to 131,072 tokens: each GPU **all-gathers the keys and values** and then computes attention for its own chunk of queries. Passing key and value blocks around a ring instead is called **ring attention** (P10.C6).
 
 ## Putting it together
 
@@ -264,9 +264,10 @@ with tensor-parallel size $t$, pipeline-parallel size $p$ and data-parallel size
 
 - **Megatron-LM, 1 trillion parameters** (Narayanan et al., 2021, Table 1): 128 layers, hidden size 25,600, tensor-parallel size 8, pipeline-parallel size 64 and a batch of 3,072 sequences on 3,072 GPUs. So the data-parallel size is $3072/(8\times64)=6$. They report 163 teraFLOP/s per GPU, 52% of the theoretical peak.
 - **Llama 3 405B** (Llama Team, 2024, Table 4): one configuration used 8,192 GPUs with tensor 8, pipeline 16, data 64 ($8\times16\times64=8192$), at a model FLOPs utilization of 43% (P10.B4). For the very long sequences of 131,072 tokens, 16,384 GPUs were used with tensor 8, context 16, pipeline 16 and data 8 ($8\times16\times16\times8=16384$), at 38%. The data-parallel part is FSDP.
-- **GPT-3** (Brown et al., 2020) says only that it used “a mixture of model parallelism within each matrix multiply and model parallelism across the layers”, that is, tensor and pipeline parallelism.
 
-The Llama 3 paper orders the dimensions tensor, context, pipeline, data, from innermost to outermost. The innermost one “requires the highest network bandwidth and lowest latency, and hence is usually constrained to within the same server”, while data parallelism (FSDP) tolerates more latency because it can prefetch shards and overlap the reduction of gradients. This matches the rule of Narayanan et al. above. One more point from the Llama 3 paper: different splits sum the same numbers in a different order, so they agree only up to rounding, and the authors compared the loss of different setups to find and fix numerical issues. They accumulate gradients and reduce-scatter them in FP32.
+The Llama 3 paper orders the dimensions tensor, context, pipeline, data, from innermost to outermost. The innermost one “requires the highest network bandwidth and lowest latency, and hence is usually constrained to within the same server”, while data parallelism (FSDP) tolerates more latency because it can prefetch shards and overlap the reduction of gradients. 
+
+How to choose, as a rough ladder: if the model states fit on one GPU, use data parallelism. If not, shard them with ZeRO or FSDP. If a layer is too big or the sharding messages are too slow, add tensor parallelism inside a server, then pipeline parallelism across servers, and context parallelism for long sequences. Narayanan’s second takeaway is that the model-parallel size $t\cdot p$ should be just large enough for the model and its activations to fit, and data parallelism then scales to the remaining GPUs. The Llama 3 authors compared the loss of different parallelism setups to find numerical issues, and accumulate and reduce-scatter gradients in FP32 (Section 3.3.2). Different splits also add numbers in a different order, so runs agree only up to rounding.
 
 <GoDeeper title="Overlapping messages with compute">
 
@@ -285,7 +286,7 @@ Narayanan et al. (2021) give each GPU several smaller chunks of layers ($v$ chun
 <Depth>
 <Tab name="Intuition">
 
-Think of a team writing a report. **Data parallelism**: everyone has the whole book and checks a different chapter. **ZeRO**: nobody keeps the whole book, and everyone borrows pages when needed. **Tensor parallelism**: each sentence is written by several people at once, so they talk all the time. **Pipeline**: a production line, which needs a stream of items to keep everyone busy. The analogy breaks at one point: every step ends with a global agreement, so one slow GPU makes all the others wait.
+Think of a team writing a report. **Data parallelism**: everyone has the whole book and checks a different chapter. **ZeRO**: nobody keeps the whole book, and pages are borrowed when needed. **Tensor parallelism**: each sentence is written by several people at once. **Pipeline**: a production line. The analogy breaks at one point: every step ends with a global agreement, so one slow GPU makes all the others wait.
 
 </Tab>
 <Tab name="Math">
@@ -295,31 +296,50 @@ All-reduce volume per GPU: $\frac{2(n-1)}{n}S$. Memory per GPU ($K=12$): $(2+2+K
 </Tab>
 <Tab name="Code">
 
-The cells above simulate the arithmetic. In PyTorch the two main tools are `DistributedDataParallel` (data parallelism) and `FullyShardedDataParallel` (FSDP). The code below needs at least 2 GPUs and was not run for this lesson. It is started with `torchrun --nproc_per_node=8 train.py`, which starts one process per GPU.
+The cells above simulate the arithmetic. In PyTorch the two main tools are `DistributedDataParallel` and `FullyShardedDataParallel` (FSDP). The code below needs 2 or more GPUs and was not run for this lesson. `torchrun --nproc_per_node=8 train.py` starts one process per GPU.
 
 ```python
-import torch
+import os, functools, torch
 import torch.distributed as dist
-from torch.distributed.fsdp import (
-    FullyShardedDataParallel as FSDP)
+from torch.distributed import (
+  fsdp)
+from torch.utils.data import (
+  DataLoader, DistributedSampler)
 
 dist.init_process_group("nccl")
-rank = dist.get_rank()
-torch.cuda.set_device(rank)
+dev = int(os.environ[
+  "LOCAL_RANK"])
+torch.cuda.set_device(dev)
 
+W = fsdp.wrap
+FSDP = (
+  fsdp.FullyShardedDataParallel)
 model = MyGPT().cuda()
-model = FSDP(model)  # shard it
+policy = functools.partial(
+  W.transformer_auto_wrap_policy,
+  transformer_layer_cls={Block})
+model = FSDP(
+  model,
+  auto_wrap_policy=policy)
 opt = torch.optim.AdamW(
-    model.parameters(), lr=3e-4)
+  model.parameters(), lr=3e-4)
 
-for x, y in loader:  # own data
+samp = DistributedSampler(data)
+loader = DataLoader(
+  data, batch_size=8,
+  sampler=samp)
+for epoch in range(3):
+  samp.set_epoch(epoch)
+  for x, y in loader:
+    x = x.cuda()
+    y = y.cuda()
     loss = model(x, y)
     loss.backward()
     opt.step()
     opt.zero_grad()
 ```
 
-The loop is the one of P2.7. Wrapping the model with `DistributedDataParallel` instead of `FSDP` gives plain data parallelism. The optimizer is created after the wrapping, so that it holds the sharded parameters.
+`Block` is the model’s transformer layer class. The policy makes each layer its own FSDP unit, so one layer at a time is gathered; without a policy, FSDP treats the whole model as one unit. The `DistributedSampler` gives each process a different part of the data. This is the older FSDP interface; the newer one is `fully_shard` in `torch.distributed.fsdp`. Wrapping with `DistributedDataParallel` instead gives plain data parallelism, and the optimizer is created after the wrapping.
 
 </Tab>
 </Depth>
@@ -328,7 +348,7 @@ The loop is the one of P2.7. Wrapping the model with `DistributedDataParallel` i
 
 1. In the grid choose **Data parallel** with 8 GPUs and press Next to the end: how much does each GPU hold, and how much does it send? Then choose **ZeRO-3 / FSDP**: what are the memory and the total communication now?
 2. Choose **ZeRO-1** and step to “Update own part”. Which weights are out of date, and which step makes them current again?
-3. Choose **Pipeline parallel** with 4 GPUs. Raise the micro-batches from 4 to 16: how does the idle fraction change? Switch from GPipe to 1F1B: what changes in the number of micro-batches stored?
+3. Choose **Pipeline parallel** with 4 GPUs and raise the micro-batches from 4 to 16. How does the idle fraction change? What changes when you switch to 1F1B?
 
 ## Common mistakes
 
@@ -361,7 +381,7 @@ The loop is the one of P2.7. Wrapping the model with `DistributedDataParallel` i
 
 ## Exercises
 
-1. Three GPUs hold 1, 1 and 2 examples. Their mean gradients are $-2$, $4$ and $3$ (the last is the mean of its two examples). What is the gradient of the whole batch of four examples, and what does a plain average of the three numbers give? <Answer>The whole-batch gradient weights each GPU by its number of examples: $(1\cdot(-2)+1\cdot4+2\cdot3)/4=2$. The plain average is $(-2+4+3)/3\approx1.67$, which is wrong because the GPU with two examples counts as much as the others. Shares of different sizes must be weighted, and in practice they are kept equal.</Answer>
+1. Which ZeRO stage reduces the memory of the activations? <Answer>None. ZeRO shards the weights, gradients and optimizer states. Activations depend on the per-GPU batch and sequence length (P10.B4), and each GPU still runs its own part of the batch through the whole model.</Answer>
 2. How many bytes does one GPU send in a ring all-reduce of a gradient with 1 billion numbers in 16 bits, on 16 GPUs? <Answer>$2(n-1)/n\times S=2\times15/16\times2\text{ GB}=3.75$ GB, because the gradient is $10^9\times2$ bytes $=2$ GB.</Answer>
 3. A model with 13 billion parameters is trained with mixed-precision Adam on 16 GPUs. How much do the model states need per GPU under ZeRO stages 1, 2 and 3? <Answer>$\Psi=13\times10^9$. Stage 1: $4\Psi+12\Psi/16=52+9.75=61.75$ GB. Stage 2: $2\Psi+14\Psi/16=26+11.375=37.4$ GB. Stage 3: $16\Psi/16=13$ GB.</Answer>
 4. A pipeline with 8 stages should be idle less than 10% of a step. How many micro-batches are needed? <Answer>$7/(m+7)<0.1$ gives $m+7>70$, so $m\ge64$ (with $m=64$ the idle share is $7/71=9.9\%$). With $m=63$ it would be $7/70=10\%$, which is not below 10%.</Answer>

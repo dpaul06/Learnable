@@ -55,7 +55,8 @@ export function tpCommGb(n: number): number {
 
 export function totalCommGb(s: Strategy, n: number): number {
   const g = gradBytes / GB;
-  if (s === 'dp' || s === 'z1' || s === 'z2') return ring(n) * g;
+  if (s === 'dp' || s === 'z2') return ring(n) * g;
+  if (s === 'z1') return ring(n) * g + half(n) * g; // all-reduce of the gradients, then all-gather of the weights
   if (s === 'z3') return 3 * half(n) * g;
   if (s === 'tp') return 2 * tpCommGb(n);
   return 0;
@@ -81,9 +82,9 @@ export function stepsFor(s: Exclude<Strategy, 'pp'>, n: number): Step[] {
     return [
       { title: 'Start', text: `The weights are copied on every GPU. The optimizer states (the largest part) are split: GPU r keeps only part r, which is 1/${n} of them.`, w: full, g: empty, o: mine, temp: false, comm: null },
       { title: 'Forward and backward', text: 'As in data parallelism: each GPU works on its own share of the batch and gets a full-size local gradient.', w: full, g: local, o: mine, temp: false, comm: null },
-      { title: 'Reduce-scatter the gradients', text: 'GPU r only needs the averaged gradient for part r, because it only updates part r. So the gradients are summed and each part is sent to its owner only.', w: full, g: mine, o: mine, temp: false, comm: rs },
-      { title: 'Update own part', text: 'Each GPU updates only its own part of the weights with its own part of the optimizer states. The other parts of its weights are now out of date.', w: own(n, 1, 4), g: mine, o: mine, temp: false, comm: null },
-      { title: 'All-gather the weights', text: 'Each GPU sends its updated part to all the others. Every GPU again holds a full, up to date copy of the weights.', w: own(n, 1, 2), g: mine, o: mine, temp: false, comm: ag },
+      { title: 'All-reduce the gradients', text: 'As in data parallelism, the gradients are averaged and every GPU keeps the full averaged gradient. (The ZeRO paper analyses stages 2 and 3; this form of stage 1 is the lesson’s own description.)', w: full, g: full, o: mine, temp: false, comm: { kind: 'all-reduce', gb: ring(n) * g, note: 'the same all-reduce as plain data parallelism' } },
+      { title: 'Update own part', text: 'Each GPU updates only its own part of the weights with its own part of the optimizer states. The other parts of its weights are now out of date.', w: own(n, 1, 4), g: full, o: mine, temp: false, comm: null },
+      { title: 'All-gather the weights', text: 'Each GPU sends its updated part to all the others. Every GPU again holds a full, up to date copy of the weights.', w: own(n, 1, 2), g: full, o: mine, temp: false, comm: ag },
     ];
   }
   if (s === 'z2') {

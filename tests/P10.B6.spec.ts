@@ -43,7 +43,7 @@ test.describe('P10.B6 GPU grid', () => {
   test('ZeRO stages: highest memory per GPU on 8 GPUs and 4 GPUs', async ({ page }) => {
     const w = await open(page);
     const expected: Record<string, [string, string]> = {
-      z1: ['38.5 GB', '24.5 GB'],
+      z1: ['38.5 GB', '36.75 GB'],
       z2: ['26.25 GB', '24.5 GB'],
       z3: ['14 GB', '36.75 GB'],
     };
@@ -68,6 +68,8 @@ test.describe('P10.B6 GPU grid', () => {
     await expect(w.locator('.slot.w.s4')).toHaveCount(0);
     await expect(w.locator('.slot.w.s2')).toHaveCount(8 * 7);
     await expect(t(w, 'dt-comm-gb')).toHaveText('12.25 GB per GPU');
+    await t(w, 'dt-back').click();
+    await expect(t(w, 'dt-mem-total')).toHaveText('38.5 GB'); // 14 + 14 + 10.5
   });
 
   test('ZeRO-3 notes the gathered layer and does not count it', async ({ page }) => {
