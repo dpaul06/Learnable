@@ -316,9 +316,9 @@ Needed before RLHF and reasoning models in Part 10.
 
 | ID | Lesson | Key ideas | Signature visual |
 |---|---|---|---|
-| P9.1 | The RL setup | Agent, environment, state, action, reward, MDP | 🎛️ Gridworld you can play yourself |
+| P9.1 | The RL setup | Agent, environment, state, action, reward, MDP, return and discounting | 🎛️ Gridworld you can play yourself |
 | P9.2 | Exploration vs. exploitation | Multi-armed bandits, ε-greedy, UCB | 🎛️ Slot-machine bandit game |
-| P9.3 | Value functions and the Bellman equation | Returns, discounting, V and Q | 🎞️ Values propagating across the grid |
+| P9.3 | Value functions and the Bellman equation | V and Q, Bellman equations (returns and discounting from P9.1) | 🎞️ Values propagating across the grid |
 | P9.4 | Q-learning | Temporal difference learning | 🎛️ Watch the agent learn in gridworld, live |
 | P9.5 | Deep Q-Networks | Replay buffer, target networks | 🎥 Agent playing a simple game over training |
 | P9.6 | Policy gradients | REINFORCE, baselines | 🎞️ Policy probability bars shifting toward rewarded actions |
