@@ -1,0 +1,446 @@
+---
+id: P10.A2
+title: Tokenization deep dive
+description: How the pieces a language model reads are chosen. Byte-pair encoding step by step (training the merges and encoding new text), why GPT-2 starts from bytes, how WordPiece, Unigram and SentencePiece differ, special tokens, and what the vocabulary size trades off. A widget learns byte-pair encoding from your own text in the browser.
+minutes: 40
+difficulty: 2
+prerequisites: [P6.1, P10.A1]
+whyItMatters:
+  summary: "A language model never sees text, only the integer ids of tokens. The tokenizer decides what the pieces are, how long every sequence becomes and which strings can be read at all, and it is trained once, before the model, and then frozen."
+  uses:
+    - text: "The odd behaviour of real tokenizers with numbers, spaces, other languages and spelling comes from the choices made here."
+      lesson: P10.A3
+    - text: "A vocabulary of $V$ tokens means an embedding table with $V$ rows, and a text of $T$ tokens costs attention and cache that grow with $T$."
+      lesson: P4.21
+    - text: "Memory and compute are counted per token, so the same text costs different amounts under different tokenizers."
+      lesson: P10.B4
+    - text: "The key-value cache holds one entry per token, so a tokenizer that cuts text into fewer tokens needs a smaller cache."
+      lesson: P10.C2
+objectives:
+  - "Train byte-pair encoding by hand: count pairs, merge the most frequent one everywhere, repeat, and then encode new text by applying the merges in the order they were learned"
+  - "Explain why GPT-2 starts from the 256 byte values, what that guarantees, and what cutting text into words first (and the space symbol) is for"
+  - "Say in one sentence each how WordPiece (greedy longest match), Unigram (best segmentation by probability) and SentencePiece (raw text, the space as a symbol) differ from byte-pair encoding"
+  - "Predict what a larger or smaller vocabulary does to sequence length, to the size of the embedding table and to a per-token loss"
+summary:
+  - "A **tokenizer** cuts text into pieces from a fixed vocabulary and maps them to integer ids. Subwords sit between characters (long sequences) and words (huge vocabulary, unknown words): frequent strings become single tokens, rare ones are spelled with smaller pieces."
+  - "**Byte-pair encoding** (BPE) starts from single symbols, counts adjacent pairs in the training text, merges the most frequent pair everywhere, and repeats. The number of merges is the only setting: vocabulary size = starting symbols + merges. On the words low (5), lower (2), newest (6), widest (3) the first merges are e+s, es+t, est+word end, l+o and lo+w."
+  - "To **encode** new text, split it into starting symbols and apply the merges in the order they were learned. The unseen word “lowest” becomes `low` + `est</w>` with the first nine merges. Training counts frequencies; encoding only replays the merge list."
+  - "Text is first cut into words, and a space is kept as part of the next word (▁ in SentencePiece, Ġ in GPT-2), so no token crosses a word and the text can be restored exactly. **Byte-level** BPE (GPT-2) starts from the 256 byte values, so any string can be encoded and no unknown token is needed: 50,257 = 256 + 50,000 merges + 1 special token."
+  - "**WordPiece** picks merges by a likelihood score (a common description: pair count divided by the counts of its two parts) and encodes by greedy longest match, with ## marking a continuation; a word that cannot be matched becomes one unknown token. **Unigram** starts big, gives every piece a probability, segments with the most probable path (Viterbi) and prunes the pieces whose removal costs the least likelihood. **SentencePiece** is a library that trains BPE or Unigram directly on raw text."
+  - "A bigger vocabulary gives shorter sequences but a bigger embedding and output table and more rarely seen tokens; a smaller one gives longer sequences. A per-token loss or perplexity depends on the tokenizer, so models with different tokenizers are compared per character or per byte (P1.E5)."
+reviewed: 2026-12-08
+---
+import BpeMergeLab from '../../../../../widgets/llm/BpeMergeLab.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+Ask GPT-2's tokenizer to read the word “unfriendliness” and it returns three pieces: `un`, `friend` and `liness`, with the ids 403, 6726 and 26061. Give the same word to the tokenizer of BERT and it returns five: `un`, `##fr`, `##ien`, `##dl` and `##iness`. Same word, same job, different pieces.
+
+Nobody wrote these pieces by hand: an algorithm counted. This lesson shows it, **byte-pair encoding**, and three variations on it. A widget runs it on your own text.
+
+## Why pieces?
+
+P6.1 compared three choices. Characters give a tiny vocabulary and very long sequences. Whole words give short sequences but a huge vocabulary, and every new word is an unknown. **Subwords** sit between: frequent words stay whole, and rare words are spelled with a few smaller pieces. A language model can then read any text, with a vocabulary of a few tens of thousands of entries.
+
+A tokenizer should encode any string, make frequent strings short, have a fixed vocabulary (the model has one embedding row and one output score per token, P4.21) and let us restore the text.
+
+Learning the pieces from counts is a form of compression, which is where the idea comes from: Sennrich et al. (2016) adapted a data-compression method of Gage (1994) to word segmentation.
+
+## Byte-pair encoding: learning the merges
+
+**The recipe** (Algorithm 1 of Sennrich et al., 2016):
+
+1. Cut the training text into words. Write each word as a list of single characters plus an end-of-word symbol, `</w>`.
+2. Count every pair of neighbouring symbols, over all words, weighted by how often each word occurs.
+3. Take the most frequent pair, say $(a, b)$, and replace it everywhere by one new symbol $ab$. This is one **merge**. Write it down.
+4. Repeat from step 2 until you have made the number of merges you chose.
+
+The number of merges is the only setting. The vocabulary is the starting symbols plus one new symbol per merge. If two pairs tie, take the one seen first (this is what the paper's Python code does, because `max` returns the first maximum).
+
+**A worked example.** The paper's own words: *low* occurs 5 times, *lower* 2 times, *newest* 6 times and *widest* 3 times. The starting symbols are `l o w e r n s t i d` and `</w>`: 11 symbols, and the 16 words are 95 symbols in all.
+
+- Start: `l o w </w>`, `l o w e r </w>`, `n e w e s t </w>`, `w i d e s t </w>`. 95 symbols.
+- Merge 1, e + s (9): `n e w es t </w>`, `w i d es t </w>`. 86 symbols.
+- Merge 2, es + t (9): `n e w est </w>`, `w i d est </w>`. 77 symbols.
+- Merge 3, est + `</w>` (9): `n e w est</w>`, `w i d est</w>`. 68 symbols.
+- Merge 4, l + o (7): `lo w </w>`, `lo w e r </w>`. 61 symbols.
+
+(Each line shows only the words that changed.) The first pair has 9 because *newest* gives 6 and *widest* gives 3. Three pairs tie at 9: e+s, s+t and t+`</w>`. The first one met when reading the words in order is e+s. The next merges are lo+w (7), n+e (6), ne+w (6), new+est`</w>` (6) and low+`</w>` (5). After 15 merges every word is one symbol and the vocabulary has $11+15=26$ symbols. The early merges are the frequent, reusable pieces (`est</w>`, `low`), and the late ones (w+i, wi+d, wid+est`</w>`) serve one word only. Running the Python code of the paper on these four words gives the same merges in the same order.
+
+BPE is greedy counting: it never asks what a piece means, only which two neighbours occur together most often. Frequent text becomes short; rare text stays in small pieces.
+
+**Encoding new text.** The merge list is now a recipe. To tokenize a word, split it into starting symbols and apply the merges **in the order they were learned**. Take *lowest*, a word that was not in the training text, and the first nine merges:
+
+`l o w e s t </w>` becomes, merge by merge: `l o w es t </w>` (e + s), `l o w est </w>` (es + t), `l o w est</w>` (est + `</w>`), `lo w est</w>` (l + o) and `low est</w>` (lo + w).
+
+The merges n+e, ne+w, new+est`</w>` and low+`</w>` do not apply, and the result is two tokens, `low` and `est</w>`, from a word never seen. Two points to remember. Encoding does not look at frequencies, only at the order of the merges. And it is not “longest match”: a later merge can never be applied before an earlier one, so the order of the list decides the result.
+
+**Ids.** The vocabulary is a list, and a token's id is its position in it: the starting symbols first, then the merges in the order they were learned. In GPT-2 the ids 0 to 255 are the single bytes, id 256 is ` t` (the first merge) and the last id, 50256, is the special token `<|endoftext|>`.
+
+If a character was not among the starting symbols, there is nothing to merge it with, and a tokenizer built on characters has to give it an unknown token. Byte-level BPE, below, removes this problem.
+
+## See it: BPE on your own text
+
+<Figure caption="Byte-pair encoding learned from your own text. Pick an example or type a text, then step through the merges with Back, Next, Play or the slider. The strip shows your text as tokens (tokens of the latest merge in pink and underlined), with the token count, the vocabulary size, the merges so far and a box that cuts new text with them. Choose characters or UTF-8 bytes as starting symbols, and the space symbol before or after the word. In Lite Mode, Play jumps to the end.">
+<BpeMergeLab client:visible />
+</Figure>
+
+Things to try:
+
+1. Pick **Four words** and press Next: the merges and token counts (95, 86, 77, …) are those of the table above.
+2. Pick **A paragraph** and drag the slider to the end. The first 25 merges take the text from 201 tokens to 126, the last 27 only from 65 to 38.
+3. In **Accents**, switch between characters and bytes: in byte mode é starts as two symbols (`Ã©`) that a merge joins. Then type `☃` into the new-text box in both modes.
+
+## Cutting text into words first, and the space
+
+BPE never merges across a word boundary. Cutting the text into words first has two reasons. It is cheaper, because pairs are counted inside words, and it stops tokens such as `dog.` and `dog!` from taking vocabulary slots: the GPT-2 paper reports that without such a rule BPE built many versions of common words like *dog* with different punctuation after them.
+
+What do we do with the space? It must not be lost, or the text cannot be restored. Three conventions are in use:
+
+- **A symbol after the word.** Sennrich et al. use `</w>`, as above.
+- **A symbol before the word.** SentencePiece writes a space as `▁` (a low block, U+2581), so “▁text” means “text, after a space”. GPT-2 does the same with `Ġ`, which is how it displays the space byte (explained below).
+- **A mark on the continuation.** BERT splits text into words first, and a piece that continues a word carries `##` (see WordPiece).
+
+With the space attached to the word after it, “text” and “ text” are two different tokens (see P10.A3).
+
+GPT-2 cuts text into runs of letters, runs of digits and runs of other symbols, each with an optional space in front, and separates contractions (“I'm” becomes `I` and `'m`). The pattern is in a Go-deeper box below.
+
+## Byte-level BPE: starting from bytes
+
+Computers store text as **bytes**. In UTF-8, a letter of English is one byte, an accented letter such as é is two (`c3 a9`), a Chinese character is three and an emoji is four. There are only 256 possible byte values.
+
+If the starting symbols are Unicode characters, the base vocabulary has to hold every character the tokenizer might meet. The GPT-2 paper (Radford et al., 2019, Section 2.2) points out that this is over 130,000 symbols before a single merge, much larger than the 32,000 to 64,000 token vocabularies that were usual. Their solution: run BPE on **bytes**. The starting vocabulary has exactly 256 symbols, and every possible string is a sequence of them. No unknown token is ever needed.
+
+GPT-2's vocabulary is $256$ bytes, plus $50{,}000$ merges, plus one special token (`<|endoftext|>`, see below): $50{,}257$ tokens.
+
+What this does to real text, with GPT-2's tokenizer:
+
+- `Hello world` is `Hello` and ` world` (the space belongs to the second token).
+- `café` is `c`, `af` and `é`: the last token holds both bytes of the é.
+- `日本語` is 3 characters but 9 bytes, and comes out as 6 tokens, each cutting through a character: a token does not have to be a whole character.
+So the price of never failing is that unfamiliar scripts and symbols fall back to bytes, which means more tokens. How much more, and what it does to cost and to quality, is P10.A3.
+
+<GoDeeper title="How GPT-2 writes bytes as printable characters, and its cutting pattern">
+
+The 256 bytes include control codes and spaces that cannot be shown, so GPT-2's code maps each byte to a printable character: the bytes of visible ASCII and most of Latin-1 map to themselves, and the remaining ones (such as the space, byte 32) map to characters from 256 up. The space becomes `Ġ` (U+0120). This is only a way of writing the tokens in a file or on a screen: the token `Ġworld` is the 6 bytes of “ world”. The widget's byte mode writes symbols in the same way.
+
+Cutting uses a regular expression. In the form used by the `tiktoken` library for GPT-2 it reads: the contractions `'s 'd 'm 't 'll 've 're`, then letters with an optional space in front, digits with an optional space, other symbols with an optional space, and runs of spaces. Newer encodings (`cl100k_base`, `o200k_base`) use different patterns: digits are cut into groups of at most three, for example. The pattern is part of the tokenizer, and it must match the one used in training.
+
+</GoDeeper>
+
+## WordPiece
+
+**WordPiece** is the method behind BERT (Devlin et al., 2019 use a WordPiece vocabulary of 30,000 tokens). It comes from Google, where it was developed for Japanese and Korean speech recognition (Schuster and Nakajima, 2012) and used in translation by Wu et al. (2016). Its training is bottom-up like BPE, but a merge is chosen to **increase the likelihood** of the training text under a language model, not just by count. The Hugging Face course notes that Google did not open-source its training code and gives a best reconstruction, which this lesson follows: score each pair as
+
+$$
+\text{score}(a,b)=\frac{n(a,b)}{n(a)\,n(b)}
+$$
+
+where $n(\cdot)$ counts occurrences. A pair whose parts almost always appear together scores high, even if the pair is rare. On the four words above, e+s occurs 9 times but $e$ occurs 17 times and $s$ 9 times, so its score is $9/(17\cdot9)=0.059$. The pair i+d occurs 3 times, but $i$ and $d$ occur only inside *widest*, so its score is $3/(3\cdot3)=0.333$. BPE would merge e+s first, and this score prefers i+d.
+
+**Encoding** is different from BPE. WordPiece takes a finished vocabulary and cuts each word by **greedy longest match from the left**: take the longest piece in the vocabulary that starts the word, then the longest that starts the rest, and so on. Pieces after the first carry the prefix `##`, which says “this continues a word”. The tokenizer of BERT works like this; its vocabulary file has 30,522 entries, 5,828 of them with `##`. Take a toy vocabulary with `un`, `##aff`, `##able`, `##a` and `##ble`:
+
+- `unaffable`: the longest start is `un`; then `##aff`; then `##able`. Result: `un ##aff ##able`.
+- If no piece matches at some point, the **whole word** becomes one unknown token, `[UNK]`: `unaffluent` becomes `[UNK]`, even though `un` and `##aff` matched.
+
+The real BERT vocabulary cuts the same word differently, to `una ##ffa ##ble`, because its pieces differ from the toy list. Pieces are whatever the counting produced: “unfriendliness” is `un ##fr ##ien ##dl ##iness` in BERT.
+
+## Unigram and SentencePiece
+
+BPE builds a vocabulary from the bottom up. The **Unigram** language model (Kudo, 2018) goes **top down**: start with a big vocabulary and remove pieces. Its model is simple: every piece $x$ has a probability $p(x)$, the probability of a segmentation $\mathbf{x}=(x_1,\dots,x_n)$ of a text is the product of its pieces' probabilities (Kudo, Equation 6), and the tokenization of a text is the **most probable** segmentation (Equation 7):
+
+$$
+\begin{aligned}
+P(\mathbf{x})&=\prod_{i}p(x_i),\\
+\mathbf{x}^*&=\arg\max_{\mathbf{x}}P(\mathbf{x}).
+\end{aligned}
+$$
+
+The best segmentation is found with the **Viterbi** algorithm, a dynamic program over the positions of the word: the best way to cut the first $j$ characters is the best over every last piece $i\to j$ of (best score for the first $i$ characters) plus $\log p$ of that piece.
+
+**Training** (Kudo, Section 3.2) starts from a big seed vocabulary: all characters plus the most frequent substrings. Then it repeats: fit the probabilities with the EM algorithm; for every piece, compute how much the likelihood of the training text would fall if it were removed; keep the best 80% (the paper's example value). Single characters are always kept, so nothing is ever out of vocabulary. Repeat until the vocabulary has the size you want.
+
+**A tiny example.** Six words with counts: *walk* 6, *walked* 3, *walking* 4, *talk* 5, *talked* 2, *talking* 5. The seed vocabulary is the 10 letters plus the six pieces `walk`, `talk`, `alk`, `ed`, `ing`, `ng`. After one round of EM from equal probabilities the largest probabilities are `walk` 0.296, `talk` 0.273, `ing` 0.204 and `ed` 0.114. `alk` gets 0.036, and the letters and `ng` get less than 0.02 each. The word *talked* can be cut in six ways:
+
+| Segmentation of *talked* | Probability |
+|---|---|
+| `talk ed` | 0.031 |
+| `t alk ed` | $6.9\times10^{-5}$ |
+| `talk e d` | $1.4\times10^{-5}$ |
+| `t alk e d` | $3.1\times10^{-8}$ |
+| `t a l k ed` | $5.2\times10^{-15}$ |
+| `t a l k e d` | $2.3\times10^{-18}$ |
+
+(For example, $0.273\times0.114=0.031$.) The most probable segmentation, `talk ed`, is the one Viterbi returns. Now the pruning step. Remove `alk` or `ng`: no word's best segmentation changes, the loss is 0, and they go first. Remove `ed`: *walked* and *talked* must fall back on `e d`, and the log-probability of the corpus drops by 38.6. Removing `ing` costs 63.7, `talk` 73.3 and `walk` 79.4. (Here the loss is the fall in the log-probability of the best segmentations, other probabilities kept; Kudo's algorithm refits them and sums over all segmentations.)
+
+**SentencePiece** (Kudo and Richardson, 2018) is a library, not a new algorithm. It implements both BPE and Unigram and has two features that matter:
+
+- It trains and encodes on **raw text**, with no separate word-cutting step, so languages that do not put spaces between words need no special tool.
+- It treats the space as an ordinary symbol, `▁`. The tokens joined together give the text back exactly (after the normalization it applies, NFKC by default, which includes collapsing repeated spaces). The paper calls this *lossless tokenization*.
+
+<GoDeeper title="A real SentencePiece run on the widget's paragraph">
+
+Real output from the library (version 0.2.1), trained on the paragraph of the widget:
+
+```python
+import io
+import sentencepiece as spm
+
+text = (
+  "A tokenizer splits "
+  "text into tokens. "
+  "Tokenization is learned "
+  "from text: the tokenizer "
+  "counts pairs, merges the "
+  "most common pair, and "
+  "repeats. Frequent words "
+  "become single tokens; "
+  "rare words stay split.")
+T = spm.SentencePieceTrainer
+P = spm.SentencePieceProcessor
+
+def pieces(kind, s):
+  m = io.BytesIO()
+  it = iter([text])
+  T.train(
+    sentence_iterator=it,
+    model_writer=m,
+    vocab_size=50,
+    model_type=kind,
+    character_coverage=1.0,
+    hard_vocab_limit=False,
+    minloglevel=2)
+  b = m.getvalue()
+  sp = P(model_proto=b)
+  p = sp.encode(s, out_type=str)
+  d = sp.decode(p)
+  return " ".join(p), d
+
+s = "A tokenizer splits text."
+for k in ("unigram", "bpe"):
+  print(*pieces(k, s), sep="\n")
+r = pieces("bpe", "a  b  c")
+print(r[1])
+```
+
+```text
+▁ A ▁t okeniz er ▁split s ▁text .
+A tokenizer splits text.
+▁ A ▁token iz er ▁s p l i ts ▁t ex t .
+A tokenizer splits text.
+a b c
+```
+
+With only 201 characters of training text both models are poor, but the shape is right: pieces start with `▁` where a word starts, Unigram and BPE choose different pieces, `decode` restores the text, and the repeated spaces of the last input come back as single spaces.
+
+</GoDeeper>
+
+Llama 1 (Touvron et al., 2023) used SentencePiece's BPE, with numbers split into single digits and a fallback to bytes for unknown characters.
+
+## Special tokens
+
+Besides the learned pieces, a vocabulary holds a few **special tokens**: ids that no merge produces, added by hand to carry a job.
+
+- GPT-2 has one: `<|endoftext|>`, id 50256, whose name says what it is for: the end of a text.
+- BERT has `[PAD]` (id 0), `[UNK]` (100), `[CLS]` (101, in front of every input), `[SEP]` (102, between two texts) and `[MASK]` (103), as in the `bert-base-uncased` vocabulary.
+- Chat models add tokens that mark who is speaking and where a message ends. They are met in P10.D1.
+
+A model learns what the special tokens mean from how they are used. Tokenizer libraries decide whether the **text** `<|endoftext|>` in an input is read as the special token or as plain characters: `tiktoken` refuses by default, with an error, unless you allow it.
+
+## How big should the vocabulary be?
+
+The number of merges is a choice, and so the vocabulary size $V$ is a choice. The widget's curve shows the first effect: with more merges, the same text needs fewer tokens, with **diminishing returns**.
+
+**Larger $V$.** Shorter sequences, so more text fits in the context window, and attention and cache grow with the number of tokens (P7.12, P10.C2). The price: the embedding table has $V\times d_{\text{model}}$ numbers and the output layer one score per token. In GPT-2 small ($d_{\text{model}}=768$) the table has $50{,}257\times768=38{,}597{,}376$ numbers, 31% of the $124{,}439{,}808$ parameters of the Hugging Face implementation (which shares it with the output layer). Rare tokens are seen so seldom that their vectors stay poor.
+
+**Smaller $V$.** A small table and well-trained tokens, but longer sequences.
+
+There is no best size. Real tokenizers differ: according to the `tiktoken` library, the vocabulary of GPT-2 has 50,257 entries, that of `cl100k_base` 100,277 and that of `o200k_base` 200,019.
+
+**A trap when comparing models.** A model's loss (or perplexity) is an average per token, and the number of tokens depends on the tokenizer. A larger vocabulary means fewer, harder tokens: the loss per token rises while the quality may not. To compare models with different tokenizers, divide the total by something that does not depend on the tokenizer, such as characters or bytes (P1.E5). With $c$ characters per token,
+
+$$
+\text{bpc}=\frac{\ell}{\ln 2\cdot c}
+$$
+
+where $\ell$ is the loss per token in nats and bpc means bits per character.
+
+P7.11 trained a small GPT with BPE on a small text and got $3.4573$ nats per token at $2.085$ characters per token, so $3.4573/(0.6931\times2.085)=2.392$ bits per character.
+
+**The tokenizer is trained before the model, and then frozen**, on text like the model will read. Changing it later means retraining the model, because every embedding row belongs to one token id.
+
+<GoDeeper title="Reading text as bytes, with no tokenizer">
+
+Some research models skip the tokenizer and read the bytes directly. The vocabulary is then 256, nothing is ever unknown, and spelling is easy to see. The price is length. A 92-character English sentence of ASCII text is 92 bytes but only 19 tokens in GPT-2's vocabulary, about five times shorter, and the cost of attention grows with the square of the length (P7.12). Byte-level BPE keeps the bytes as the floor and uses merges to get short sequences.
+
+</GoDeeper>
+
+<GoDeeper title="Subword regularization and noisy segmentations">
+
+A text can be cut into tokens in more than one way, and a model trained on one fixed cut sees each word in a single form. Kudo (2018) trained translation models on segmentations **sampled** from the Unigram model (the sampling uses probabilities raised to a power $\alpha$, where a larger $\alpha$ is closer to always taking the best cut). The model sees different cuts of the same word from step to step, which makes it less dependent on one segmentation. The idea needs a model with probabilities, which Unigram has and plain BPE does not.
+
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Think of a **shorthand dictionary** for a busy secretary. At first every word is spelled with single letters. Whenever two letters keep appearing side by side in the letters she writes, she invents one symbol for them and adds it to the dictionary. After a few thousand rounds, “the” and “ing” and “tion” each have a symbol, and rare names are still spelled letter by letter. Any text can still be written, because the letters are always there.
+
+The picture breaks in two places. A secretary chooses symbols for their meaning, and BPE only counts, so its pieces often cut through roots and syllables (BERT's `##fr ##ien ##dl`). And the model reads **ids**, which are labels, not quantities: id 6726 is not “bigger” than id 403.
+
+</Tab>
+<Tab name="Math">
+
+**BPE.** Let the starting symbols be $A$, the words $w$ with counts $f_w$, and $n(a,b)=\sum_w f_w\cdot\#\{\text{times } a \text{ is followed by } b \text{ in } w\}$. Each merge picks $\arg\max_{(a,b)}n(a,b)$, and after $m$ merges the vocabulary has $V=|A|+m$ symbols.
+
+**Other methods.** WordPiece picks the pair with the largest $n(a,b)\,/\,\bigl(n(a)\,n(b)\bigr)$. Unigram scores a segmentation by $\prod_i p(x_i)$ and takes the best one with Viterbi.
+
+**Size and loss.** An embedding table has $V\,d_{\text{model}}$ entries. The total negative log-probability $N_{\text{tok}}\,\bar\ell$ of a text does not depend on how it is cut, so for $N_{\text{char}}$ characters, bits per character $=N_{\text{tok}}\bar\ell/(N_{\text{char}}\ln2)$.
+
+</Tab>
+<Tab name="Code">
+
+This is real output from a local run (tiktoken 0.12.0, and BERT through `transformers` 4.57.6).
+
+```python
+from tiktoken import get_encoding
+enc = get_encoding("gpt2")
+d = enc.decode_single_token_bytes
+w = "unfriendliness"
+ids = enc.encode(w)
+print(ids)
+print([d(i) for i in ids])
+print(enc.n_vocab)
+```
+
+```text
+[403, 6726, 26061]
+[b'un', b'friend', b'liness']
+50257
+```
+
+BPE on bytes: the accent and the emoji.
+
+```python
+for w in ["café", "😀"]:
+    ids = enc.encode(w)
+    print(w, [d(i) for i in ids])
+```
+
+```text
+café [b'c', b'af', b'\xc3\xa9']
+😀 [b'\xf0\x9f\x98', b'\x80']
+```
+
+WordPiece: BERT.
+
+```python
+import transformers
+T = transformers.AutoTokenizer
+tok = T.from_pretrained(
+    "bert-base-uncased")
+w = "unfriendliness"
+print(" ".join(tok.tokenize(w)))
+print(tok.convert_tokens_to_ids(
+    ["[PAD]", "[UNK]", "[CLS]"]))
+```
+
+```text
+un ##fr ##ien ##dl ##iness
+[0, 100, 101]
+```
+
+The Hugging Face Hub and these calls are in P2.8.
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+This cell is BPE in about 25 lines: Algorithm 1 for training and the replay of the merges for encoding. Change the words or the number of merges, and try encoding `newer`, `wide` or `lowish`.
+
+<CodeRunner client:visible title="Train BPE and encode new words" code={`
+from collections import Counter
+
+words = {"low": 5, "lower": 2,
+         "newest": 6, "widest": 3}
+vocab = {tuple(w) + ("</w>",): n
+         for w, n in words.items()}
+
+def merge(word, a, b):
+    out, i = [], 0
+    while i < len(word):
+        if word[i:i + 2] == (a, b):
+            out.append(a + b)
+            i += 2
+        else:
+            out.append(word[i])
+            i += 1
+    return tuple(out)
+
+merges = []
+for _ in range(9):
+    pairs = Counter()
+    for w, n in vocab.items():
+        for p in zip(w, w[1:]):
+            pairs[p] += n
+    best = max(pairs, key=pairs.get)
+    merges.append(best)
+    vocab = {
+        merge(w, *best): n
+        for w, n in vocab.items()}
+    print(best, pairs[best])
+
+def encode(word):
+    w = tuple(word) + ("</w>",)
+    for a, b in merges:
+        w = merge(w, a, b)
+    return w
+
+print(encode("lowest"))
+print(encode("newer"))
+`} />
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think a token is a word, or “about three quarters of a word”, and that a tokenizer finds the meaningful parts of words. A token is whatever piece the counting produced. It can be a whole word with a space in front (` world`), a part of a word, a run of punctuation, or, for GPT-2, half of a character. The splits are not morphology: BERT cuts “unfriendliness” into `un ##fr ##ien ##dl ##iness`, which are not the roots and endings of the word. If a split looks tidy, as GPT-2's `un friend liness` does, it is because those pieces were frequent, not because the algorithm knows grammar.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A BPE tokenizer learned these merges, in this order: e + s, es + t, est + `</w>`, l + o, lo + w. How is the new word “lowest” (written `l o w e s t </w>`) cut?',
+    options: ['low and est</w>, because the merges are replayed on the word in the order they were learned', 'lowest</w> as a single token, because the longest piece that fits in the word always wins', 'l, o, w, e, s, t and </w>, because the word was not in the training text, so no merge applies', 'lo, w and est</w>, because the merge l + o comes before the merge e + s in the list'],
+    answer: 0,
+    explain: 'Replaying the merges in order gives l o w es t </w>, then l o w est </w>, then l o w est</w>, then lo w est</w> and finally low est</w>. No merge makes lowest</w>, since that symbol was never created. Merges apply to any word that contains the pair, so an unseen word is cut too. The merge e + s comes first in the list, so it is applied before l + o, and lo and w then merge into low.'
+  },
+  {
+    q: 'Why can GPT-2’s tokenizer encode any string without ever producing an unknown token?',
+    options: ['Its starting symbols are the 256 byte values, because every text is a sequence of bytes in UTF-8', 'Its vocabulary contains every Unicode character, because 50,000 merges were enough to cover them', 'It replaces unseen characters by a special token, because the model learns to ignore that token', 'It first transliterates every script into Latin letters, because the starting symbols are 26 letters'],
+    answer: 0,
+    explain: 'Any text in UTF-8 is a sequence of bytes, and all 256 byte values are in the vocabulary from the start, so nothing can fall outside it. Covering every Unicode character would need over 130,000 starting symbols, far more than the 50,257 tokens. GPT-2 has no unknown-token replacement, and it does not transliterate: it simply falls back to byte pieces for rare characters.'
+  },
+  {
+    q: 'A Unigram model can cut a word into [talk, ed] with $p(\\text{talk})=0.3$ and $p(\\text{ed})=0.1$, or into [t, alk, ed] with $p(\\text{t})=0.02$, $p(\\text{alk})=0.04$ and $p(\\text{ed})=0.1$. Which cut does Viterbi return?',
+    options: ['[talk, ed], because its product 0.03 is larger than the 0.00008 of the other cut', '[t, alk, ed], because it has more pieces, and more pieces carry more information', 'Neither is chosen, because Viterbi only compares cuts with the same number of pieces', 'Both cuts are returned, because Viterbi keeps every cut whose score is above zero'],
+    answer: 0,
+    explain: 'The score of a cut is the product of its piece probabilities: $0.3\\times0.1=0.03$ against $0.02\\times0.04\\times0.1=0.00008$. The two-piece cut has the larger product, and Viterbi returns the cut with the largest score. Having more pieces earns nothing: every extra piece multiplies the score by a number below one. Viterbi compares cuts of any length, and it returns exactly one best cut, not all of them.'
+  },
+  {
+    q: 'A tokenizer’s vocabulary is doubled by learning more merges, and the model is trained again on the same text. What should we expect?',
+    options: ['Fewer tokens for the same text, but a larger embedding table and more rarely seen tokens', 'More tokens for the same text, because longer pieces are harder to find in the text', 'The same number of tokens, because the text did not change, but a larger output layer', 'Fewer tokens for the same text and a smaller embedding table, because each token carries more text'],
+    answer: 0,
+    explain: 'More merges turn runs of small pieces into single tokens, so the same text has fewer tokens, with diminishing returns. The embedding table has one row per token, so it grows, and the new tokens are rarer. The number of tokens depends on the cut, and the cut changed. The table cannot shrink when the vocabulary grows.'
+  },
+]} />
+
+## Exercises
+
+1. Train BPE by hand with the end symbol `</w>` on *banana* (3 times) and *bandana* (2 times). Write the first four merges and their counts. <Answer>The pair a+n occurs twice in *banana* and twice in *bandana*: $2\cdot3+2\cdot2=10$. After it, *banana* is `b an an a </w>` and *bandana* is `b an d an a </w>`. Now b+an is 5, an+a is 5, a+`</w>` is 5, an+an is 3 and an+d and d+an are 2. Three pairs tie at 5, and the one seen first is b+an. Then an+a (5), then ana+`</w>` (5) are next. The first four merges are a+n (10), b+an (5), an+a (5) and ana+`</w>` (5). The widget's **Repeats** example shows them (the count of the last merges can be read there as well).</Answer>
+2. A vocabulary has $V=100{,}277$ tokens and the embedding size is $d_{\text{model}}=768$. How many numbers are in the embedding table, and how many megabytes in 32-bit floating point? <Answer>$100{,}277\times768=77{,}012{,}736$ numbers. At 4 bytes each that is $308{,}050{,}944$ bytes, about 308 MB. The same table for $V=50{,}257$ is about 154 MB.</Answer>
+3. Model A has a loss of 3.0 nats per token on a text with 2.5 characters per token. Model B has 2.4 nats per token on the same text cut by another tokenizer into 1.5 characters per token. Which model predicts the text better? <Answer>Compare per character. A: $3.0/(\ln2\cdot2.5)=1.731$ bits per character. B: $2.4/(\ln2\cdot1.5)=2.308$ bits per character. A is better, although its loss per token is higher: its tokens are longer, so each one is harder to predict.</Answer>
+
+**Next:** P10.A3 shows what these choices do in real tokenizers: numbers, spaces, other languages and spelling. P10.A4 follows the token ids through a model, and P10.A5 turns the model's scores for the next token into text. P6.2 and P7.11 are the earlier lessons that count characters and tokens.
