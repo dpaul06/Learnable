@@ -125,7 +125,7 @@
   <p class="key"><span class="sw sw-ghost" aria-hidden="true"></span> model’s own probability <span class="sw sw-fin" aria-hidden="true"></span> after the settings. ␣ marks a leading space.</p>
 
   <p class="read" data-testid="dc-read" role="status">
-    Tokens that can still be drawn: <b data-testid="dc-kept-text">{n0(res.kept)}</b> of {n0(VOCAB)}{anyCut ? ` (${n0(keptOther)} of them among the others)` : ''}.
+    Tokens that can still be drawn: <b data-testid="dc-kept-text">{n0(res.kept)}</b> of {n0(VOCAB)}{anyCut ? ` (${n0(keptOther)} of them among the others)` : ' (some with almost no probability)'}.
     Probability that the cutting kept, before renormalising: <b data-testid="dc-keptmass-text">{res.keptMass.toFixed(3)}</b>.
     Entropy of the result: <b data-testid="dc-bits-text">{res.bits.toFixed(2)}</b> bits.
   </p>
@@ -160,7 +160,7 @@
   .pv { font-variant-numeric: tabular-nums; font-family: var(--font-mono); font-size: 0.76rem; text-align: right; white-space: nowrap; }
   .key { font-size: 0.8rem; color: var(--text-muted); margin: 0.5rem 0; }
   .sw { display: inline-block; width: 0.9rem; height: 0.7rem; vertical-align: -0.05rem; border-radius: 2px; }
-  .sw-ghost { border: 1.5px solid var(--c-neutral); }
+  .sw-ghost { border: 2px solid var(--c-neutral); background: var(--c-grid); }
   .sw-fin { background: var(--c-value); }
   .read { margin: 0.45rem 0; font-size: 0.88rem; overflow-wrap: anywhere; }
   .seed { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.85rem; font-weight: 600; }
