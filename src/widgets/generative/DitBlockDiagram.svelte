@@ -27,7 +27,7 @@
   <text x="19" y="118" class="t small" transform="rotate(-90 19 118)" text-anchor="middle">residual</text>
   <!-- main column -->
   {#each rows as r (r.y)}
-    <rect x="30" y={r.y - 14} width="130" height="28" rx="6" class={`box ${r.kind}`} />
+    <rect x="24" y={r.y - 14} width="142" height="28" rx="6" class={`box ${r.kind}`} />
     <text x="95" y={r.y + 4.5} text-anchor="middle" class="t">{r.label}</text>
   {/each}
   <path d="M95 48V56M95 84V92M95 120V128M95 156V182" class="line" marker-end="url(#dbd-arr)" />
@@ -40,27 +40,27 @@
   <text x="95" y="428" text-anchor="middle" class="t">tokens out</text>
   <path d="M95 398V416" class="line" marker-end="url(#dbd-arr)" />
   <!-- conditioning column -->
-  <rect x="190" y="12" width="122" height="54" rx="6" class="box cond" />
-  <text x="251" y="29" text-anchor="middle" class="t small">timestep t + class</text>
-  <text x="251" y="43" text-anchor="middle" class="t small">label, embedded and</text>
-  <text x="251" y="57" text-anchor="middle" class="t small">summed: vector c</text>
-  <path d="M251 66V78" class="line" marker-end="url(#dbd-arr)" />
-  <rect x="190" y="80" width="122" height="44" rx="6" class="box cond" />
-  <text x="251" y="98" text-anchor="middle" class="t small">SiLU, then Linear</text>
-  <text x="251" y="114" text-anchor="middle" class="t small">starts at zero</text>
-  <path d="M251 124V140" class="line" />
-  <path d="M251 140H178V335" class="bus" />
+  <rect x="184" y="10" width="132" height="54" rx="6" class="box cond" />
+  <text x="250" y="28" text-anchor="middle" class="t small">timestep t + class</text>
+  <text x="250" y="43" text-anchor="middle" class="t small">label, embedded and</text>
+  <text x="250" y="57" text-anchor="middle" class="t small">summed: vector c</text>
+  <path d="M250 66V78" class="line" marker-end="url(#dbd-arr)" />
+  <rect x="184" y="80" width="132" height="44" rx="6" class="box cond" />
+  <text x="250" y="98" text-anchor="middle" class="t small">SiLU, then Linear</text>
+  <text x="250" y="114" text-anchor="middle" class="t small">starts at zero</text>
+  <path d="M250 124V140" class="line" />
+  <path d="M250 140H176V335" class="bus" />
   {#each rows.filter((r) => r.kind === 'cond') as r (r.y)}
-    <path d={`M178 ${r.y}H165`} class="bus" marker-end="url(#dbd-arr)" />
+    <path d={`M176 ${r.y}H169`} class="bus" marker-end="url(#dbd-arr)" />
   {/each}
-  <text x="251" y="158" text-anchor="middle" class="t small">6 vectors of</text>
-  <text x="251" y="174" text-anchor="middle" class="t small">length d per block</text>
+  <text x="250" y="158" text-anchor="middle" class="t small">6 vectors of</text>
+  <text x="250" y="174" text-anchor="middle" class="t small">length d per block</text>
 </svg>
 
 <style>
   svg { display: block; width: 100%; max-width: 320px; margin: 0 auto; }
-  .t { fill: var(--text); font-size: 12.5px; font-family: var(--font-sans); }
-  .t.small { font-size: 11px; }
+  .t { fill: var(--text); font-size: 13.5px; font-family: var(--font-sans); }
+  .t.small { font-size: 12px; }
   .box { fill: var(--bg-elev); stroke-width: 1.6; }
   .box.base { stroke: var(--c-value); }
   .box.cond { stroke: var(--c-second); stroke-dasharray: 5 3; }

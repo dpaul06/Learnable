@@ -36,7 +36,7 @@
     <li><span>entries in one attention matrix, <i>T</i>²</span><b data-testid="dpf-attn">{fmtInt(T * T)}</b></li>
     <li><span>DiT-XL forward pass (paper, Table 4)</span><b data-testid="dpf-gflops">{GFLOPS[p]} Gflops</b></li>
   </ul>
-  <p class="widget-hint">Same model weights up to the patch layer: a smaller <i>p</i> gives more tokens, so more computation per image. Cutting loses nothing: tokens × numbers per patch is always {fmtInt(I * I * C)}.</p>
+  <p class="widget-hint">Same model weights up to the patch layer: a smaller <i>p</i> gives more tokens, so more computation per image.</p>
 </div>
 
 <style>

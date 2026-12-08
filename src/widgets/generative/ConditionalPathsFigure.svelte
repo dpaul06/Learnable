@@ -28,10 +28,6 @@
   <text x={ox + k * E[0] - 6} y={oy - k * (E[1] - y0) + 22} class="t">noise ε</text>
   <text x={ox + k * X[0] - 38} y={oy - k * (X[1] - y0) + 22} class="t">data x</text>
 </svg>
-<ul class="legend">
-  <li><svg width="30" height="14" aria-hidden="true"><line x1="1" x2="29" y1="7" y2="7" class="flow" /><circle cx="15" cy="7" r="3.4" class="fdots" /></svg><span>flow matching: a straight line, dots 0.1 apart in time</span></li>
-  <li><svg width="30" height="14" aria-hidden="true"><line x1="1" x2="29" y1="7" y2="7" class="vp" /><path d="M15 2.6L19.4 7L15 11.4L10.6 7Z" class="vdots" /></svg><span>diffusion noising of the same pair: a bent arc, dots 0.1 apart in time</span></li>
-</ul>
 
 <style>
   svg { display: block; width: 100%; max-width: 320px; margin: 0 auto; }

@@ -78,6 +78,20 @@ test('P8.12: the numbers quoted on the page are what the engine and the Python r
   expect(slicedW1(r.pf.xs[4])).toBeCloseTo(0.292, 3);
   expect(slicedW1(r.ddim.xs[4])).toBeCloseTo(0.287, 3);
   expect(st.straight.flow).toBeCloseTo(0.79, 2);
+  // path length over straight distance, averaged over the 60 points of the 200-step solutions (quoted on the page)
+  const ratio = (m: 'pf' | 'ddim' | 'flow') => {
+    const xs = st.fine[m].xs, n = xs[0].length / 2;
+    let tot = 0;
+    for (let p = 0; p < n; p++) {
+      let L = 0;
+      for (let j = 0; j < 200; j++) L += Math.hypot(xs[j + 1][2 * p] - xs[j][2 * p], xs[j + 1][2 * p + 1] - xs[j][2 * p + 1]);
+      tot += L / Math.hypot(xs[200][2 * p] - xs[0][2 * p], xs[200][2 * p + 1] - xs[0][2 * p + 1]);
+    }
+    return tot / n;
+  };
+  expect(ratio('flow')).toBeCloseTo(1.315, 3);
+  expect(ratio('pf')).toBeCloseTo(1.225, 3);
+  expect(ratio('ddim')).toBeCloseTo(1.232, 3);
   expect(st.straight.pf).toBeCloseTo(1.82, 2);
   for (const m of ['pf', 'ddim', 'flow'] as const) expect(pct(8, m)).toBeGreaterThanOrEqual(97);
   // one step of flow matching puts every point at the data mean (0.4 * -2.2 + 0.6 * 1.5, 0.3 * 1.8 - 0.3 * 1.8)
@@ -89,7 +103,7 @@ test('P8.12: the numbers quoted on the page are what the engine and the Python r
 test('P8.12: the text quotes the numbers of the lesson', async ({ page }) => {
   await page.goto(URL);
   const body = (await page.locator('main').innerText()).replace(/\s+/g, ' ');
-  for (const s of ['118.64', '29.05', '7.39', '2.27', '9.62', '3.22', '137.6', '268,435,456', '0.360', '0.690', '1.099', '0.055', '1.302', '0.840', '0.113', '0.208', '0.79', '1.82', '118.38']) {
+  for (const s of ['118.64', '29.05', '7.39', '2.27', '9.62', '3.22', '137.6', '268,435,456', '0.360', '0.690', '1.099', '0.055', '1.302', '0.840', '0.113', '0.208', '0.79', '1.82', '1.315', '1.225', '35.24', '19.47', '118.38']) {
     expect(body, s).toContain(s);
   }
 });

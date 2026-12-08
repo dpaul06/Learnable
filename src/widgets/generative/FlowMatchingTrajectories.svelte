@@ -148,7 +148,7 @@
 
   <table class="scores" data-testid="fm-table">
     <caption>Result after {n} {n === 1 ? 'step' : 'steps'} (all {N_PTS} points)</caption>
-    <thead><tr><th scope="col">Method</th><th scope="col">Distance to data</th><th scope="col">Near a blob</th><th scope="col">Straightness</th></tr></thead>
+    <thead><tr><th scope="col">Method</th><th scope="col">Distance to data</th><th scope="col">Near a blob</th><th scope="col">Straightness <i>S</i></th></tr></thead>
     <tbody>
       {#each METHODS as m (m)}
         <tr class:sel={m === method} data-testid={`fm-row-${m}`}>
@@ -161,7 +161,7 @@
     </tbody>
   </table>
   <p class="status" data-testid="fm-status" aria-live="polite">{status}</p>
-  <p class="widget-hint">Distance to data: sliced Wasserstein distance to a fixed sample of the mixture (lower is better). The starting noise scores {f2(slicedW1(study.start))}. Even 240 fresh data points score between about 0.04 and 0.22, so compare methods at the same step count, and look for big gaps. Straightness (Liu et al.): 0 means a straight line at constant speed; it does not depend on the number of steps.</p>
+  <p class="widget-hint">The starting noise scores {f2(slicedW1(study.start))} for distance to data (metrics are defined in the lesson text). Straightness <i>S</i> is normalised; it counts uneven speed as well as bending, and does not depend on the number of steps.</p>
 </div>
 
 <style>
