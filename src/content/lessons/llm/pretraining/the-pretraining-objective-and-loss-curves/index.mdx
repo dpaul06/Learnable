@@ -1,0 +1,303 @@
+---
+id: P10.B2
+title: The pretraining objective and loss curves
+description: How a language model is pretrained with one rule, give high probability to the token that really comes next, at every position of every text. The loss is the average surprise per token. The lesson covers teacher forcing, nats and bits, loss per token against per byte, and how to read a real loss curve (the start at the log of the vocabulary size, the fast drop and slow tail, noise, schedules, repeated data, spikes), then what a loss number does and does not say about a model.
+minutes: 40
+difficulty: 2
+prerequisites: [P7.11, P1.E3, P1.E5, P4.22]
+whyItMatters:
+  summary: "Pretraining turns a pile of text into a language model with one rule: at every position, give high probability to the token that really comes next. The loss is the average surprise at that token, and its curve over training is the picture that shows whether a run that costs weeks is healthy."
+  uses:
+    - text: "Every decoder-only language model, from the small GPT of P7.11 to the largest open ones, starts from a model trained with this loss; chat tuning begins from that model."
+      lesson: P10.D1
+    - text: "Scaling laws are fitted to this loss: they predict the final loss from the model size, the amount of data and the compute."
+      lesson: P10.B3
+    - text: "Loss spikes and divergence are seen first on the loss curve and are cured with a few standard remedies."
+      lesson: P10.B7
+    - text: "A low loss is not a finished model: evaluation asks what the loss leaves out."
+      lesson: P10.G1
+objectives:
+  - "Write the causal language-model loss and say why one window gives one training example per position (teacher forcing)"
+  - "Convert a loss between nats and bits, and between per token and per byte, and say which can compare two tokenizers"
+  - "Read a real loss curve: the start near the log of the vocabulary size, the fast drop and slow tail, noise, the schedule, the train–validation gap, a spike"
+  - "Say what a loss value tells about a model and what it leaves out"
+summary:
+  - "The pretraining loss is the **average next-token cross-entropy**: $\\mathcal{L}=-\\frac1{NT}\\sum\\ln p_{\\boldsymbol{\\theta}}(\\text{real next token}\\mid\\text{what came before})$. It needs no labels, and its exponential is the perplexity."
+  - "One window of $T$ tokens gives $T$ training examples in one pass: the causal mask hides later tokens and the real previous tokens are always the input (**teacher forcing**)."
+  - "A loss is in **nats** or **bits** (divide by $\\ln2$). Only the total over the same text, such as bits per byte $=\\mathcal{L}/(c\\ln2)$ with $c$ bytes per token, compares tokenizers."
+  - "A healthy curve starts near $\\ln V$, drops fast and then slowly, is noisy per batch (about $1/\\sqrt{B}$) and keeps training and validation close while the text is new. A spike or a widening gap has a cause to find."
+  - "A smooth loss does not make every skill smooth: it is an average, it says nothing about being helpful, and an all-or-nothing benchmark can jump while the loss falls gently (Schaeffer et al., 2023)."
+reviewed: 2026-12-08
+---
+import LossCurveExplorer from '../../../../../widgets/llm/LossCurveExplorer.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+A small GPT with $63{,}552$ numbers reads Shakespeare. Before training its loss is $4.39$. After 6,000 steps, 24.6 million characters later, it is $1.81$ on text it never trained on. At no point was it told what a word, a play or a verb is. At each position it was asked one thing: how likely is the character that really comes next?
+
+This lesson is about that number. What does it average, in which units does it come, and what does its curve over training time show and hide? The curves are real: they were logged from small models trained for this lesson, with the recipe of P7.11. The numbers are small-model numbers. Where the lesson says something about large runs, it relies on what papers report.
+
+## One rule at every position
+
+A language model reads a sequence of tokens and gives a probability to every possible next token (P7.10, P10.A1). **Pretraining** is the stage that learns these probabilities from a very large amount of text. The text needs no labels, because it labels itself: at each position, the token that really comes next is the answer. This is why it is called self-supervised (P0.3).
+
+The loss at one position is the cross-entropy of P1.E3 with a one-hot target, which is $-\ln p$ for the probability $p$ the model gave to the real next token. Each step is a classification over the vocabulary, as in the supervised setup of P3.A1, with the next token as the label. A confident right guess costs almost nothing, a confident wrong guess costs a lot. A short example with the text “the cat sat on the”:
+
+- After “the”, the real next token is “cat”. The model gave it $p=0.5$: loss $-\ln0.5=0.693$.
+- After “the cat”, the real next token is “sat”, with $p=0.25$: loss $1.386$.
+- After “the cat sat”, the real next token is “on”, with $p=0.10$: loss $2.303$.
+- After “the cat sat on”, the real next token is “the”, with $p=0.40$: loss $0.916$.
+
+The loss of this sequence is the average, $(0.693+1.386+2.303+0.916)/4=1.325$ nats. In general, for a batch of $N$ windows of $T$ positions each, with $x^{(n)}_{t+1}$ the real token that follows the first $t$ tokens of window $n$,
+
+$$
+\begin{aligned}
+\mathcal{L}(\boldsymbol{\theta})=-\frac1{NT}&\sum_{n=1}^{N}\sum_{t=1}^{T}\\
+&\ln p_{\boldsymbol{\theta}}\!\left(x^{(n)}_{t+1}\mid x^{(n)}_{\le t}\right).
+\end{aligned}
+$$
+
+The mean (and not the sum) keeps the size of the loss and of its gradient independent of the batch and of the window length. A mean over tokens weights every token equally, so a long document counts for more than a short one, and padded or masked positions are left out of both the sum and the count. This is the **causal language-model loss**. “Causal” means that each prediction uses only what came before it, which the causal mask of P7.8 enforces. There is a second way to read it. The chain rule of probability (P1.D5) writes the probability of a whole text as a product of next-token probabilities, so $NT\cdot\mathcal{L}$ is minus the log of the probability the model gives to the batch. Minimizing $\mathcal{L}$ is maximum likelihood (P1.D10): the model is pushed to give real text as much probability as it can.
+
+<KeyIdea>
+The pretraining loss is the average, over every position of every text, of the surprise ($-\ln p$) at the token that really came next. It needs no labels. A lower loss means the model gave more probability to real text.
+</KeyIdea>
+
+Cross-entropy, entropy and perplexity are taught in P1.E2, P1.E3 and P1.E5. This lesson uses them and does not repeat the derivations.
+
+## One window, many examples: teacher forcing
+
+Take a window of $T+1$ tokens from a text. The first $T$ are the input and the same window shifted by one is the target, so the target at position $t$ is the input at position $t+1$. This is the `get_batch` of P7.11. One forward pass through a decoder produces $T$ predictions at once, and the **causal mask** is what makes each of them fair: the output at position $t$ cannot see the token at $t+1$, so it cannot copy its own answer. Without the mask the loss would quickly fall toward zero, because the model could simply copy its answer from the input. A batch of $N$ windows then gives $N\cdot T$ examples per step. In the small runs here that is $64\cdot64=4{,}096$ predictions per step. GPT-3 was trained on sequences of the full context window of 2,048 tokens (Brown et al., 2020, Appendix B).
+
+The input at every position is the **real** previous text, even where the model would have guessed another token earlier. This is called **teacher forcing**. It keeps training fast and stable, because every position can be computed in parallel from known tokens. The price is a mismatch: when the model writes (P10.A5), its inputs are its own earlier samples, which training never showed it.
+
+Real pipelines also **pack** several documents into one sequence, separated by a special end-of-text token (box below). Where the text comes from is P10.B1; how it is cut into tokens is P10.A2. The very first token of a text has nothing before it to predict from, unless a special start token is put in front.
+
+## What the number means: units
+
+The cross-entropy loss in PyTorch uses the natural logarithm, so the loss is in **nats**. Taking the logarithm to base 2 gives **bits**: divide by $\ln2=0.693$. A loss of 1.8055 nats is $2.605$ bits. The **perplexity** (P1.E5) is $\mathrm{e}^{\mathcal{L}}$ for a loss in nats: the model is as unsure as a fair choice among that many tokens. The example above has $\mathrm{e}^{1.325}=3.76$ and $1.911$ bits.
+
+A loss also has a second unit, the thing it is divided by. Two tokenizers cut the same text into different numbers of tokens (P10.A2, which also shows the conversion), so a loss per token cannot compare them: in P7.11 the subword model has the *higher* loss per token ($3.4573$ against $1.8055$ nats) and the lower loss per character ($2.392$ against $2.605$ bits). The common unit is **bits per byte**, the total bits divided by the bytes of text:
+
+$$
+\text{bits per byte}=\frac{\mathcal{L}_{\text{token}}}{c\,\ln2},
+$$
+
+where $c$ is the number of bytes per token. It depends on the tokenizer and on the language of the text (P10.A3). On the Shakespeare text of this lesson (5,350,564 bytes after cleaning), the byte-level BPE tokenizer of GPT-2 gives 1,631,692 tokens, which is 3.28 bytes per token.
+
+<CodeRunner client:visible title="Try it: one sequence, three units" code={`
+import numpy as np
+p = np.array([0.5, 0.25, 0.1, 0.4])
+nats = -np.log(p)
+print("each:", nats.round(3))
+L = nats.mean()
+print(f"loss {L:.3f} nats")
+print(f"= {L/np.log(2):.3f} bits")
+print(f"perplexity {np.exp(L):.2f}")
+`} />
+
+Running the cell prints the four losses $0.693$, $1.386$, $2.303$, $0.916$, then $1.325$ nats, $1.911$ bits and perplexity $3.76$.
+
+## Reading a loss curve
+
+A **loss curve** plots the loss against the training step (P4.22 introduces the shapes on small networks). For a language model the horizontal axis is steps or the number of tokens seen, which is steps times the batch times $T$. Step through the seven notes of the widget with **Next**, then try the controls: a log axis, bits in place of nats, the raw loss of each batch against an average of 50 steps, and a cursor that reads off the values.
+
+<Figure caption="Annotated loss curves of real training runs of small character-level GPTs on Shakespeare. Seven notes step through the main points. Tabs: the main run (blue solid is training loss, pink dashed is validation loss, the faint line is the loss of each step’s own batch, dotted lines are what counting models reach), the same run with a constant learning rate, four batch sizes, a bigger model on a small repeated text, and a run with bad batches put in on purpose. The purple strip under the chart is the learning rate. Axes can be linear or log and the loss can be shown in nats or bits per character.">
+  <LossCurveExplorer client:visible />
+</Figure>
+
+**How the curves were made.** The recipe is that of P7.11: AdamW, gradient clipping at norm 1, a linear warm-up of 100 steps, then a cosine decay to 10 % of the peak rate. The **main run** is the run of P7.11: 63,552 numbers, a batch of 64 windows of 64 characters, dropout 0.1, peak rate $3\times10^{-3}$, 6,000 steps, so its final validation loss $1.8079$ is the figure P7.11 reports. Every step logs the loss of its own batch. Every 25 to 100 steps the loss is also measured, with dropout off, on a fixed set of 40 batches of training windows and of validation windows. The validation text is the last tenth of the file, a different mix of plays and poems, so part of the gap between the lines is only that it is different text. The other tabs change one thing: the schedule; the batch size (1,500 steps, no dropout); a bigger model (811,776 numbers) on a text of 135,000 characters; and bad batches put in on purpose. The text is Shakespeare’s complete works from Project Gutenberg (public domain), cleaned as in P7.11.
+
+### The first number is about $\ln V$
+
+At step 0 the weights are small random numbers, all scores are nearly equal and every token gets a probability near $1/V$. The loss is then $-\ln(1/V)=\ln V$. The main run starts at $4.39$ for $V=80$. A model with the 50,257 tokens of GPT-2’s vocabulary would start near $10.82$. A first loss far from $\ln V$ is a bug alarm: much higher means the model starts confidently wrong, often because of large starting values, and much lower can mean that the model sees its answers, for example a missing mask or a target that is not shifted (P4.22).
+
+### A fast drop, then a slow tail
+
+The loss falls quickly at first. The reference lines show what the model has learned along the way. The first thing to learn is which characters are common, which is worth about $1.1$ nats ($4.38\to3.27$). Next comes which characters follow which, and then which follow a pair. The dotted lines are counting models (P6.2), built from the training text with a small smoothing constant and measured on the validation text: letter frequencies alone give $3.27$ nats, using the previous character gives $2.50$, and using the previous two gives $2.03$. The transformer passes the first of these by step 50, the second by step 200 and the third at about step 1,100. After that the curve flattens: each further improvement needs more steps than the one before. From step 2,000 to 6,000 the validation loss falls by only $0.11$ nats.
+
+Two reasons are mixed in the tail: what is left to learn is harder (longer context, rarer patterns), and the learning rate is shrinking. The loss cannot reach zero either, because text is partly unpredictable: after “the” many words are possible. The lowest loss any model could reach is the entropy of the text (P1.E2), which nobody knows for natural text. So a curve alone cannot tell you whether it is near a floor or only slow.
+
+### Noise, smoothing and batch size
+
+The faint line in the main run is the loss of each step’s own batch (measured with dropout on, so it sits about 0.15 above the training line). It jumps around because a batch is a random sample of text (P1.F4), while the training and validation lines come from fixed sets of windows and are smooth. To see the trend of the noisy line, average it. The widget’s average is the mean of the last 50 batch losses; it lags, so a change shows up about half a window late, and it cuts the jitter by about $\sqrt{50}=7.1$.
+
+The noise depends on the batch. If the loss of one window has a spread $s$, the mean over $B$ independent windows has a spread $s/\sqrt{B}$. In the four batch runs the jitter around the 50-step average (steps 1,000 to 1,500) is $0.094$, $0.050$, $0.027$ and $0.014$ nats for batches of 4, 16, 64 and 256: about halved for each fourfold batch. The cell below reproduces the rule on made-up window losses with a spread of $0.2$ nats, close to what the runs imply. P4.15 covers what batch size does to training itself; here, at the same number of steps, a larger batch has also read more text, which is partly why the larger batches end lower.
+
+<CodeRunner client:visible title="Try it: noise against batch size" code={`
+import numpy as np
+rng = np.random.default_rng(0)
+w = rng.gamma(80, 1.8 / 80, 400000)
+print(f"mean {w.mean():.2f}")
+print(f"sd {w.std():.3f}")
+for B in (4, 16, 64, 256):
+    n = len(w) // B * B
+    m = w[:n].reshape(-1, B).mean(1)
+    r = w.std() / np.sqrt(B)
+    print(f"B={B} sd {m.std():.3f}",
+          f"rule {r:.3f}")
+s = rng.normal(0, 0.1, 5000)
+k = np.ones(50) / 50
+a = np.convolve(s, k, "valid")
+q = s.std() / a.std()
+print(f"50-avg: {q:.1f}x less")
+`} />
+
+Running the cell gives a window spread of $0.201$, then $0.101$, $0.050$, $0.025$ and $0.013$ for the four batch sizes (the rule gives the same), and a 50-step average $7.2$ times quieter than single steps.
+
+### The learning-rate schedule
+
+Large-model recipes use a **warm-up** and a **decay** (P4.14). GPT-3, for example, used a linear warm-up over the first 375 million tokens, then a cosine decay to 10 % of the peak over 260 billion tokens, with gradient clipping at 1.0 (Brown et al., 2020, Appendix B). The small runs copy that shape. In the learning-rate tab, the same model with a constant rate of $3\times10^{-3}$ (same 100-step warm-up, no decay) ends at a validation loss of $1.834$ against $1.808$ for the decayed run. The gap is $0.003$ at step 2,000, $0.020$ at step 4,000 and $0.026$ at step 6,000: the decay probably pays off late because the steps are then small enough to settle into the bottom of the valley. This is one run per setting, so it shows what happened here and not how large the gap is in general. Why large runs need the warm-up is a stability question (P10.B7).
+
+### Training against validation, and repeated text
+
+In the main run the gap is small: $1.7491$ on training windows against $1.8079$ on validation windows. The model has 63,552 numbers and the text 4.8 million characters, so it cannot memorize it. The run reads the training text about 5 times ($24.6$ million predictions in all), and that does little harm for a model this small.
+
+The repeated-text tab shows what happens when the model is large for the text. Here an 811,776-number model reads a text of 135,000 characters, about 91 times in 3,000 steps. Its training loss keeps falling, to $0.645$, while its validation loss reaches its lowest value, $1.722$, at step 1,150 (about 35 passes) and then rises to $2.432$. That is overfitting (P3.A3): the model is learning the text itself. With dropout $0.2$ (P4.17) the validation loss was still falling at step 3,000 ($1.647$ against $2.432$ without dropout), because dropout makes memorizing harder.
+
+Large pretraining sits at the other end. In recipes like GPT-3’s the training set is so large that each token is read about once, so each batch is new text. The loss of a batch measured before the update on it is then already a held-out measurement, and the training and validation curves stay close. When the data is limited and has to be repeated, Muennighoff et al. (2023) found, in their setting, that up to 4 epochs of repeated data gave negligible changes in loss compared with unique data, and that further repeats added less and less. The mixtures and epochs of real data sets are P10.B1.
+
+### Spikes
+
+Sometimes the loss jumps up in the middle of a healthy run. PaLM’s authors report that for their largest model the loss spiked about 20 times, at irregular intervals, even with gradient clipping on; they restarted from a checkpoint about 100 steps before the spike and skipped 200 to 500 data batches (Chowdhery et al., 2022, Section 5.1). Their tests suggested that spikes came from particular batches meeting a particular state of the model, not from the batches alone.
+
+The small runs here are too well-behaved to spike on their own, so the last tab puts the cause in by hand: at step 600 the targets of 3 (or 10) batches are replaced by random characters. The loss of such a batch jumps to as much as $9.6$ nats, far above $\ln80$, because the model is confidently wrong, and the gradient norm before clipping jumps from about $0.9$ to about $9$ (clipping then caps the step). After 3 bad batches the validation loss shows no visible jump. After 10 it is $2.202$ at step 650 (it was $2.094$ at step 600; the loss is logged every 50 steps, so the peak may be higher) and is back at $2.094$ by step 700, when the run without bad batches has moved on to $2.040$: the damage cost about 100 steps of progress. A spike on a curve is a symptom, and the first questions are always the same: was it one batch, did the gradient norm jump, did the learning rate change? The standard remedies are the subject of P10.B7. The other shapes of P4.22 (a flat start before a drop, a line that does not move, a validation loss below the training loss) are read the same way on a language-model curve.
+
+## What the loss does and does not tell you
+
+A loss curve is the cheapest summary of a run, and it still leaves things out.
+
+- **It is an average.** Every position counts the same. In P7.11 the main model’s validation loss was $2.563$ at the first position of a window and $1.819$ at the fourth, because the first characters have little to go on. Two models with the same average can differ in which tokens they get right.
+- **It compares only like with like.** A loss is meaningful only for the same text, the same tokenizer and the same measuring set. The validation text of this lesson is a different mix from the training text. A per-token loss across tokenizers needs the per-byte conversion of the section on units.
+- **It follows capability only loosely.** Across models of one family trained the same way, a lower loss has often gone with better results on many tasks, and scaling studies fit the loss because it changes smoothly (P10.B3). That is an empirical pattern, not a law, and two models with the same loss can differ at a particular task.
+- **A smooth loss can sit under a sudden-looking score.** Suppose a model gets each token of a 10-token answer right with probability $q$ and a benchmark counts an answer only if all 10 are right. Then the score is $q^{10}$: $0.001$ at $q=0.5$, $0.107$ at $0.8$, $0.349$ at $0.9$ and $0.599$ at $0.95$. A gentle rise of $q$ becomes a sharp bend. Schaeffer et al. (2023) argue that many reported sudden jumps in abilities with scale come from the choice of such all-or-nothing metrics, and that continuous metrics show smooth change. That paper does not show that every such ability is smooth, and this lesson does not claim it.
+- **It does not say whether a model is helpful, truthful or safe.** A pretrained model is trained to continue text, not to answer questions. Turning it into an assistant is P10.D1 and P10.D2, and measuring what a model can do is P10.G1.
+
+<GoDeeper title="The floor of the loss: entropy and KL divergence">
+
+For the true next-token distribution $p$ and the model $q$, the expected loss at a position is the cross-entropy $H(p,q)=H(p)+D_{\mathrm{KL}}(p\,\Vert\,q)$ (P1.E3, P1.E4). The first term is the entropy of the text: how unpredictable it is, which no model can remove. The second is how far the model is from the truth, which training can shrink toward zero. So a loss curve measures the sum of an unknown floor and a distance to it. A curve that flattens can mean that the distance is small or that learning slowed down, and it cannot tell the two apart. Only a comparison with another, better model on the same text shows how much room is left.
+
+</GoDeeper>
+
+<GoDeeper title="Packing, document boundaries and loss masks">
+
+When documents are packed into one sequence, a position right after an end-of-text token is predicted from a context that belongs to a different document. GPT-3 left this as it was: no special mask, only the separator token, which lets the model learn that what comes before it is unrelated (Brown et al., 2020, Appendix B). Some pipelines mask attention across documents instead. The loss itself can also be masked, so that some positions give no gradient. Fine-tuning a chat model often counts the loss only on the assistant’s answer and not on the user’s question (P10.D1). Pretraining usually counts every token.
+
+</GoDeeper>
+
+<GoDeeper title="Log axes and power laws">
+
+The log step axis of the widget only spreads the early steps out and squeezes the tail; it is not a power-law test. Power-law fits of loss against compute, data and parameters are the subject of P10.B3.
+
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Imagine reading a book through a slot that hides the next word. At every word you write down how likely you think each possible next word is, then the slot moves and the real word is shown. You are scored by how little probability you gave the real word, and the scores of all words in all books are averaged. A teacher who never lets you see your own wrong guesses, but always shows you the real text so far, is **teacher forcing**.
+
+The picture breaks in two places. You are scored on a whole probability list, not on one guess, so a careful 50-50 gets partial credit. And the model reads the whole window in one pass, because the mask makes each position independent of the words after it.
+
+</Tab>
+<Tab name="Math">
+
+For a text $x_1,\dots,x_M$ cut into $N$ windows, the loss is
+$$
+\begin{aligned}
+\mathcal{L}=-\frac1{NT}&\sum_{n,t}\\
+&\ln p_{\boldsymbol{\theta}}\!\left(x^{(n)}_{t+1}\mid x^{(n)}_{\le t}\right).
+\end{aligned}
+$$
+By the chain rule, $\ln p(x_1,\dots,x_M)=\sum_t\ln p(x_t\mid x_{<t})$, so minimizing $\mathcal{L}$ maximizes the likelihood of the training text.
+
+With logits $\mathbf{z}_t$ at position $t$, $p=\mathrm{softmax}(\mathbf{z}_t)$ and a real next token $y_t$, the gradient of the loss at that position with respect to the logits is $(p-\mathbf{e}_{y_t})/(NT)$, where $\mathbf{e}_{y}$ is the one-hot vector. A confident wrong prediction has a large entry in $p-\mathbf{e}_y$ and pushes hardest.
+
+Units: $\mathcal{L}_{\text{bits}}=\mathcal{L}_{\text{nats}}/\ln2$, perplexity $=\mathrm{e}^{\mathcal{L}_{\text{nats}}}$, and with $c$ bytes per token, $\text{bits per byte}=\mathcal{L}_{\text{nats}}/(c\ln2)$.
+
+Initial loss: if all $V$ probabilities are $1/V$, then $\mathcal{L}=\ln V$. Noise: a batch mean of $B$ independent window losses with spread $s$ has spread $s/\sqrt{B}$.
+
+</Tab>
+<Tab name="Code">
+
+The loss in PyTorch is `cross_entropy` on logits and targets shifted by one. This is the line of P7.11 in two steps.
+
+```python
+import math, torch
+import torch.nn.functional as F
+N, T, V = 2, 5, 80
+ids = torch.randint(V, (N, T+1))
+x, y = ids[:, :-1], ids[:, 1:]
+# logits: model(x), (N, T, V)
+loss = F.cross_entropy(
+    logits.reshape(N * T, V),
+    y.reshape(N * T))
+```
+
+With the small scores of an untrained model (random numbers of size 0.02) it printed, shortened:
+
+```text
+x (2, 5), logits (2, 5, 80)
+loss 4.3811  ln V 4.3820
+bits per token 6.321
+gradient check: see P7.11
+```
+
+Separately, a check against autograd confirmed that the gradient with respect to the logits is $(p-\mathbf{e}_y)/(NT)$.
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that the model sees its own guesses while it trains, as it does when it writes. In training every position is fed the real text, so one pass scores all $T$ positions in parallel. In writing, each new token is a sample from the model and becomes part of the next input (P10.A5).
+</Misconception>
+
+<Misconception>
+It is tempting to think that a falling training loss means the run is healthy. It also falls when the model memorizes a text that it reads many times, while the validation loss rises ($0.645$ against $2.432$ in the repeated-text tab). Read the two together.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A language model with a vocabulary of 50,257 tokens is created with small random weights. Which first loss is expected, and why?',
+    options: ['About 10.8, because each token gets a probability near $1/V$, so the loss is $\\ln V$', 'About 0.00002, because the loss equals the probability the model gives to the real token', 'About 50,257, because the loss counts how many tokens the model could pick', 'About 0.69, because with no knowledge the model is as unsure as a coin flip'],
+    answer: 0,
+    explain: 'With nearly equal scores every token gets a probability near $1/V$, and the cross-entropy is $-\\ln(1/V)=\\ln V=10.8$ nats. The loss is a negative log of the probability, not the probability itself, so $0.00002$ is wrong. The count of choices is the perplexity, $\\mathrm{e}^{10.8}\\approx V$, not the loss. A coin flip has two choices, which is $\\ln2=0.69$, and a vocabulary has $V$.'
+  },
+  {
+    q: 'A batch holds 8 windows, each with 512 input tokens and the same window shifted by one as targets. How many next-token predictions, each with its own loss term, does one forward pass of a causal decoder give?',
+    options: ['4,096, because each position of each window predicts its next token at once', '8, because each window predicts only one token, the one after its final input', '512, because the 8 windows are averaged into one window before the pass', '4,088, because the last position of each window has no next token to predict from'],
+    answer: 0,
+    explain: 'The causal mask lets all 512 positions of a window predict at the same time, so the batch gives $8\\cdot512=4{,}096$ terms. A window predicting only one token would waste the parallelism. Windows are not averaged before the pass, they are separate rows. Each window has 512 inputs and 512 targets, so no position is lost.'
+  },
+  {
+    q: 'Model A has a loss of 2.0 nats per token with 3 bytes per token. Model B has 2.6 nats per token with 4 bytes per token, on the same text. Which is better, and why?',
+    options: ['Model B, because its bits per byte is $2.6/(\\ln2\\cdot4)=0.94$ against $0.96$', 'Model A, because a lower loss per token always means a better model', 'Model A, because its bytes per token is smaller, which means finer pieces', 'Model B, because a larger number of bytes per token always means a better model'],
+    answer: 0,
+    explain: 'The two tokenizers cut the text into different numbers of tokens, so the loss per token is not comparable. Per byte, A has $2.0/(\\ln2\\cdot3)=0.962$ bits and B has $2.6/(\\ln2\\cdot4)=0.938$ bits, so B gives the text slightly more probability. A lower loss per token across tokenizers cannot rank them. Fewer bytes per token is not a virtue of the model, and more bytes per token alone is not either: it is the total over the same text that counts.'
+  },
+  {
+    q: 'In a run, the training loss falls steadily to 0.6 while the validation loss reaches 1.7 and then climbs to 2.4. What is the most likely reason?',
+    options: ['The model memorizes a text it reads many times, because the text is small for it', 'The learning rate is too low, because both curves should fall together when it is right', 'The validation loss is noisy, because it is measured on one batch at a time', 'The model learns long-range structure, because the training loss keeps on falling'],
+    answer: 0,
+    explain: 'A training loss that keeps falling while a validation loss climbs is the sign of overfitting: the model fits the particular training text. A too-low rate would slow both curves and not push validation up. The validation loss of this lesson is measured on a fixed set, and a noise of that size would not produce a steady climb. Learning real structure would lower the loss on new text too.'
+  },
+  {
+    q: 'A model’s loss on held-out text falls smoothly with scale, but its exact-match score on a task jumps from near zero to high. Which explanation does Schaeffer et al. (2023) offer for some reported jumps like this?',
+    options: ['An all-or-nothing metric turns a smooth gain per token into a sharp bend', 'The loss is measured in nats and the score in bits, so the two cannot agree', 'The model finds a new circuit at one size, which the loss cannot show at all', 'The training text contains the task, so the score jumps once the model has seen it'],
+    answer: 0,
+    explain: 'The paper’s argument is that nonlinear or discontinuous metrics, such as requiring every token of an answer to be right, produce apparent sudden jumps, while continuous metrics change smoothly. Nats against bits is only a constant factor and cannot cause a jump. Whether a new internal mechanism appears at some size is a different question that the paper does not settle. Contamination of the training text is a separate problem (P10.G1), and it is not the explanation the paper gives.'
+  },
+]} />
+
+## Exercises
+
+1. A model gives the real next tokens of a three-token text the probabilities $0.2$, $0.9$ and $0.05$. What are the loss in nats, in bits, and the perplexity? <Answer>The three terms are $-\ln0.2=1.609$, $-\ln0.9=0.105$ and $-\ln0.05=2.996$. The mean is $1.570$ nats, which is $1.570/0.693=2.265$ bits, and the perplexity is $\mathrm{e}^{1.570}=4.81$. One unlikely token (the $0.05$) contributes most of the loss.</Answer>
+2. A model has a loss of 3.0 nats per token on a text where its tokenizer gives 3.28 bytes per token. What is its loss in bits per byte? <Answer>$3.0/(\ln2\cdot3.28)=3.0/2.274=1.32$ bits per byte. To compare it with a model that uses another tokenizer on the same text, the other model’s loss must also be turned into bits per byte.</Answer>
+3. A new GPT trains and its loss drops from $\ln V$ to nearly $0$ in a few hundred steps, on a large and varied text. Name the first thing to check. <Answer>Whether the model can see the answer: the causal mask is missing or wrong, or the targets are not shifted by one, so that the target of a position is its own input. A model that learns language from a large text does not reach a loss near zero within a few hundred steps (P7.8, P4.22).</Answer>
+4. The main run uses a batch of 64 windows of 64 characters for 6,000 steps on a training text of 4,815,507 characters. How many predictions did it make, and how many passes over the text is that? <Answer>$6{,}000\cdot64\cdot64=24{,}576{,}000$ predictions, and $24{,}576{,}000/4{,}815{,}507=5.1$ passes.</Answer>
+
+**Next:** P10.B3 asks how the final loss depends on the model size, the data and the compute, and how to spend a fixed budget. P10.B7 covers spikes and the remedies for them, P10.D1 starts from the pretrained model to build an assistant, and P10.G1 turns to evaluating what the loss leaves out.
