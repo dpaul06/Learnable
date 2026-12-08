@@ -67,7 +67,7 @@
     if (first) parts.push(`Load query block ${c.i + 1} (rows ${c.i * b} to ${c.i * b + b - 1}) into SRAM.`);
     parts.push(`Load key and value block ${c.j + 1} (tokens ${c.j * b} to ${c.j * b + b - 1}). The ${b}×${b} scores exist only on chip.`);
     const rescaled = blockRows.some((r) => st.rows[r].alpha !== null && (st.rows[r].alpha as number) < 1);
-    parts.push(rescaled ? 'Where a new maximum appeared, the old sum and output are shrunk by the rescale factor.' : 'No row found a new maximum, so nothing is shrunk.');
+    parts.push(rescaled ? 'Where a new maximum appeared, the old sum and output are shrunk by the rescale factor.' : (first ? 'First block for these rows: the maximum starts here, nothing to shrink.' : 'No row found a new maximum, so nothing is shrunk.'));
     if (last) parts.push('Divide by the sum and write the output rows to HBM once.');
     return parts.join(' ');
   });
@@ -159,7 +159,7 @@
   </div>
 
   {#if finished}
-    <p class="verdict" data-testid="ft-done">Finished. Largest difference from plain attention: <b data-testid="ft-diff">{diff === 0 ? '0' : diff!.toExponential(1)}</b>. Rounding only: the tiled result is exact.</p>
+    <p class="verdict" data-testid="ft-done">Finished. Largest difference from plain attention: <b data-testid="ft-diff">{diff === 0 ? '0' : diff!.toExponential(1)}</b>. Equal up to rounding.</p>
   {/if}
 </div>
 

@@ -1,7 +1,7 @@
 ---
 id: P10.C4
 title: FlashAttention
-description: How FlashAttention computes exactly the same attention as the plain code while moving far fewer bytes between the GPU's main memory and its fast on-chip memory. The memory hierarchy, the online softmax with a running maximum and sum, tiling, the IO complexity of Dao et al. (2022), recomputation in the backward pass, skipping masked blocks, and what the later versions and PyTorch add. A widget steps through tiles and counts the bytes.
+description: How FlashAttention computes the same attention as the plain code (equal up to rounding) while moving far fewer bytes between the GPU's main memory and its fast on-chip memory. The memory hierarchy, the online softmax with a running maximum and sum, tiling, the IO complexity of Dao et al. (2022), recomputation in the backward pass, skipping masked blocks, and what the later versions and PyTorch add. A widget steps through tiles and counts the bytes.
 minutes: 40
 difficulty: 3
 prerequisites: [P7.12, P10.B8, P7.3]
@@ -21,16 +21,16 @@ objectives:
   - Explain recomputation, skipped masked blocks, and what FlashAttention does not change
 summary:
   - "A GPU has a large, slower main memory (HBM) and a small, fast on-chip memory (SRAM). Plain attention writes and reads the $T\\times T$ tables of scores and probabilities in HBM, so for long sequences its time is set by bytes moved, not by FLOPs (P10.B8)."
-  - "The online softmax keeps a running maximum $m$ and running sum $\\ell$ for each row. When a new block raises the maximum, the old sum and the old output are multiplied by $e^{m_{\\text{old}}-m_{\\text{new}}}$. The final result equals the plain softmax up to rounding."
-  - "FlashAttention loads blocks of $\\mathbf{Q}$, $\\mathbf{K}$ and $\\mathbf{V}$ into SRAM, runs both products and the softmax on chip, and writes each output block once. Dao et al. (2022, Theorem 2): standard attention needs $\\Theta(Nd+N^2)$ HBM accesses and FlashAttention $\\Theta(N^2d^2M^{-1})$, with $M$ the SRAM size."
-  - "The backward pass stores no table. It keeps the output and per-row statistics and recomputes the scores in tiles, which adds FLOPs but removes HBM traffic. Extra memory beyond inputs and output is $O(N)$. Causal masks let kernels skip blocks above the diagonal."
-  - "FlashAttention is exact, and the pair FLOPs are still quadratic. It does not shrink the KV cache (P10.C2, P10.C3), and it is not a sparse or approximate method (P7.13). Later versions (FlashAttention-2, FlashAttention-3) improve how the work maps to GPUs."
+  - "The online softmax keeps a running maximum $m$ and sum $\\ell$ per row. A new maximum multiplies the old sum and output by $e^{m_{\\text{old}}-m_{\\text{new}}}$. The result equals the plain softmax up to rounding."
+  - "FlashAttention loads blocks of $\\mathbf{Q}$, $\\mathbf{K}$ and $\\mathbf{V}$ into SRAM, runs both products and the softmax on chip, and writes each output block once. Dao et al. (2022, Theorem 2): $\\Theta(N^2d^2M^{-1})$ HBM accesses against $\\Theta(Nd+N^2)$ for standard attention, with $M$ the SRAM size."
+  - "The backward pass stores no table: it recomputes the scores in tiles from the output and per-row statistics, adding FLOPs but removing HBM traffic. Causal masks let kernels skip blocks above the diagonal."
+  - "FlashAttention is exact (up to rounding), and the pair FLOPs are still quadratic. It does not shrink the KV cache (P10.C2, P10.C3) and does not speed up one-token decoding. It is not a sparse or approximate method (P7.13)."
 reviewed: 2026-12-09
 ---
 import FlashTiles from '../../../../../widgets/llm/FlashTiles.svelte';
 import CodeRunner from '../../../../../components/CodeRunner.svelte';
 
-Take one attention layer with 12 heads and a context of $32{,}768$ tokens. Plain code builds a table of scores for every head, $12\cdot32{,}768^2$ entries, which is $25.8$ GB in 16-bit numbers (P7.12). Before the arithmetic can go on, that table has to be written to the GPU’s main memory and read back, more than once. FlashAttention returns the same numbers and never writes the table at all.
+Take one attention layer with 12 heads and a context of $32{,}768$ tokens. Plain code builds a table of scores for every head, $12\cdot32{,}768^2$ entries, which is $25.8$ GB in 16-bit numbers (P7.12). Before the arithmetic can go on, that table has to be written to the GPU’s main memory and read back, more than once. FlashAttention returns the same numbers, up to rounding, and never writes the table at all.
 
 How can a softmax be computed without seeing the whole row? That is the puzzle of this lesson, and its answer, the **online softmax**, is a few lines of algebra.
 
@@ -40,16 +40,16 @@ Attention is limited by the bytes it moves, not by its FLOPs. FlashAttention cut
 
 ## The problem: a table that has to travel
 
-P10.B8 described two memories on a GPU. The large one is **HBM**, high-bandwidth memory. On an A100 80GB it holds 80 GB and delivers 2,039 GB/s. The small one is on-chip **SRAM**: 192 KB for each of the 108 streaming multiprocessors, at a speed Dao et al. estimate as about 19 TB/s, roughly nine times that of HBM. A step that does little arithmetic for each number it moves waits for HBM.
+P10.B8 described the two memories: **HBM**, the large main memory (80 GB at 2,039 GB/s on an A100 80GB), and on-chip **SRAM** (192 KB for each of 108 streaming multiprocessors, estimated by Dao et al. at about 19 TB/s, which they put at ten times HBM speed or more). A step that does little arithmetic per number moved waits for HBM. A **kernel** is one program run on the GPU; it reads its inputs from HBM and writes its outputs back, and a **fused** kernel does several steps in one program.
 
-Plain attention is such a step. For one head with $T$ tokens and head size $d$ (P7.3), it computes $\mathbf{S}=\mathbf{Q}\mathbf{K}^\top$, then $\mathbf{P}=\operatorname{softmax}(\mathbf{S})$ row by row, then $\mathbf{O}=\mathbf{P}\mathbf{V}$. Dao et al. (2022, Algorithm 0) run these as three kernels, and each kernel reads its input from HBM and writes its output back. The count of numbers that cross the HBM boundary is
+Plain attention is such a step. For one head with $T$ tokens and head size $d$ (P7.3), it computes $\mathbf{S}=\mathbf{Q}\mathbf{K}^\top$, then $\mathbf{P}=\operatorname{softmax}(\mathbf{S})$ row by row, then $\mathbf{O}=\mathbf{P}\mathbf{V}$. Dao et al. (2022, Algorithm 0) run these as three kernels. The count of numbers that cross the HBM boundary is
 
 - $\mathbf{Q}$ and $\mathbf{K}$ read: $2Td$,
 - $\mathbf{S}$ written, then read: $2T^2$,
 - $\mathbf{P}$ written, then read: $2T^2$,
 - $\mathbf{V}$ read and $\mathbf{O}$ written: $2Td$.
 
-The total is $4Td+4T^2$ numbers. This is the four-pass count of P10.B8 (the table written, read, written and read again). P7.12 counts about eight passes for real code with a scale, a mask and dropout, so four is the least. With $T$ much larger than $d$, the $T^2$ part dominates. The roofline of P10.B8 puts this at about $d/b=32$ FLOPs per byte for $b=2$ bytes per number, far below the A100’s ridge at 153: the speed is set by HBM.
+The total is $4Td+4T^2$ numbers. This is the four-pass count of P10.B8 (the table written, read, written and read again). P7.12 counts about eight passes for real code with a scale, a mask and dropout, so four is the least. With $T$ much larger than $d$, the $T^2$ part dominates. P10.B8 puts this at about $d/b=32$ FLOPs per byte for $d=64$ and $b=2$ bytes per number, far below the A100’s ridge at 153.
 
 The remedy is not fewer FLOPs but never writing $\mathbf{S}$ and $\mathbf{P}$. That needs a softmax that works on a piece of a row.
 
@@ -76,10 +76,10 @@ Take the row $\mathbf{x}=(2,4,1,3)$ and read it one entry at a time. Keep a runn
 2. The old sum was measured against the old maximum. To measure it against the new one, multiply it by $e^{m-m_{\text{new}}}$. This is exact, because $e^{x_j-m}\cdot e^{m-m_{\text{new}}}=e^{x_j-m_{\text{new}}}$.
 3. Add the new term: $\ell_{\text{new}}=\ell\,e^{m-m_{\text{new}}}+e^{x-m_{\text{new}}}$.
 
-- Entry $2$: $m=2$ (start), $\ell=1$.
-- Entry $4$: $m=4$, factor $e^{-2}=0.1353$, $\ell=0.1353+1=1.1353$.
-- Entry $1$: $m=4$, factor $1$, $\ell=1.1353+e^{-3}=1.1851$.
-- Entry $3$: $m=4$, factor $1$, $\ell=1.1851+e^{-1}=1.5530$.
+- $x_1=2$: $m=2$ (start), $\ell=1$.
+- $x_2=4$: $m=4$, factor $e^{-2}=0.1353$, $\ell=0.1353+1=1.1353$.
+- $x_3=1$: $m=4$, factor $1$, $\ell=1.1353+e^{-3}=1.1851$.
+- $x_4=3$: $m=4$, factor $1$, $\ell=1.1851+e^{-1}=1.5530$.
 
 The direct formula gives $m=4$ and $\ell=e^{-2}+1+e^{-3}+e^{-1}=1.5530$, the same. The softmax is $(0.0871,\ 0.6439,\ 0.0321,\ 0.2369)$. By induction the one-pass result equals the three-pass result for any length (Milakov and Gimelshein, Theorem 1): the step keeps $\ell=\sum_{j\le n}e^{x_j-m}$ true for the first $n$ entries. Nothing is approximated. A different order of additions changes only the rounding.
 
@@ -103,13 +103,13 @@ Split $\mathbf{Q}$ into blocks of $B_r$ rows and $\mathbf{K}$ and $\mathbf{V}$ i
 2. For each block of keys and values: load it, compute the $B_r\times B_c$ block of scores on chip, apply the update above, and discard the scores.
 3. Divide by $\ell$ and write the output block to HBM once. Also write the per-row statistic the backward pass needs (below).
 
-The loop over query blocks is the outer loop here. The original paper has it the other way round, with $\mathbf{K}$ and $\mathbf{V}$ outer and the partial outputs read and written to HBM in the inner loop. FlashAttention-2 swapped the loops and credits Phil Tillet’s Triton implementation with the idea (Dao, 2023, Section 3.2). Both orders need $\Theta(N^2d^2M^{-1})$ accesses. The widget uses the query-outer order.
+The loop over query blocks is the outer loop here. The original paper has it the other way round, with $\mathbf{K}$ and $\mathbf{V}$ outer and the partial outputs read and written to HBM in the inner loop. FlashAttention-2 swapped the loops and credits Phil Tillet’s Triton implementation with the idea (Dao, 2023, Section 3.2). By the same count (not a claim of the paper) both orders need $\Theta(T^2d^2M^{-1})$ accesses. The widget uses the query-outer order. In the paper’s loop the block kept on chip while the other loop runs is the $\mathbf{K}$, $\mathbf{V}$ block, and in the query-outer loop it is the query block.
 
 <Figure caption="Tiled attention for 8 tokens and head size 2, in blocks of 2 or 4. Each step loads one block of keys and values and updates the running maximum, rescale factor, sum and output of the current query rows. The grid shows the blocks of the 8-by-8 score table visited so far; the counter is computed from the loop. Made-up numbers, not a trained model.">
 <FlashTiles client:visible />
 </Figure>
 
-Things to try. With blocks of 2 and all pairs, press Step eight times and read the table for rows q2 and q3: at the last key block the maximum of q2 rises from 2 to 3 and its old sum and output are multiplied by $e^{-1}=0.37$. Press To the end and read the difference from plain attention. Then try blocks of 4 and the causal mask: the counter for plain attention is $4\cdot8\cdot2+4\cdot8^2=320$ numbers, and the tiled count falls from $168$ to $104$ with bigger blocks. At this size the gain is small, and it grows with $T$.
+Press Step eight times with blocks of 2 and all pairs: at the last key block the maximum of row q2 rises from 2 to 3, and its old sum and output are multiplied by $e^{-1}=0.37$. At this size the gain is small ($320$ numbers against $168$), and it grows with $T$.
 
 ### Worked row
 
@@ -126,19 +126,19 @@ The output is $\tilde{\mathbf{o}}/\ell=(2.83,1.69)/2.33=(1.2164,\,0.7286)$. The 
 
 The counter uses this model, per head, in numbers, with $T_r=T/B_r$ query blocks. Each query block is loaded once ($Td$ in all). Each key block and value block is loaded once for every query block ($2Td\cdot T_r$). The output is written once ($Td$), plus $T$ numbers of statistics. The total is $2Td+2Td\,T/B_r+T$, against $4Td+4T^2$ for the plain code. The mask, the scale and dropout are not counted for either. For $T=1{,}024$ and $d=64$: plain $4{,}456{,}448$. Tiled with $B_r=64$: $2{,}229{,}248$, which is $2.0$ times less. With $B_r=128$: $1{,}180{,}672$, $3.77$ times less. Bigger query blocks mean fewer re-reads of $\mathbf{K}$ and $\mathbf{V}$.
 
-What limits the block size is the SRAM. The blocks of $\mathbf{Q}$, $\mathbf{K}$, $\mathbf{V}$ and $\mathbf{O}$ and the block of scores must all fit at once. Dao et al. write the SRAM size as $M$ and set (Algorithm 1) $B_c=\lceil M/4d\rceil$ and $B_r=\min(\lceil M/4d\rceil,d)$. A block of $\lceil M/4d\rceil$ rows of $d$ numbers takes about $M/4$ numbers, so four such blocks fill $M$: in the paper $M$ counts numbers, not bytes. On the A100, 192 KB of 16-bit numbers is $98{,}304$ numbers, and for $d=64$ the formula gives $B_c=384$. A larger head needs smaller blocks: for $d=128$ it is $192$ (the paper reports smaller blocks and a smaller speedup for $d=128$). Figure 2 of the paper shows that bigger blocks lower the HBM accesses and the runtime, up to a point.
+What limits the block size is the SRAM: the blocks of $\mathbf{Q}$, $\mathbf{K}$, $\mathbf{V}$ and $\mathbf{O}$ and the block of scores must fit at once. Dao et al. write the SRAM size as $M$ and set (Algorithm 1) $B_c=\lceil M/4d\rceil$ and $B_r=\min(\lceil M/4d\rceil,d)$. This only makes sense if $M$ counts numbers: a $K$ block of $B_c$ rows of $d$ numbers then takes about $M/4$ numbers. The $\mathbf{K}$ and $\mathbf{V}$ blocks take about $M/2$; the $\mathbf{Q}$ block, the $\mathbf{O}$ block and the scores use the rest. On the A100, 192 KB of 16-bit numbers is $98{,}304$ numbers, and for $d=64$ the formula gives $B_c=384$ and $B_r=64$. A larger head needs smaller blocks: for $d=128$, $B_c=192$ (the paper reports smaller blocks and a smaller speedup there). The cap $B_r\le d$ belongs to the paper’s own inner loop. In the query-outer loop of this lesson the query block plays the role that the $\mathbf{K}$, $\mathbf{V}$ block plays there, so $B_r$ can be as large as the SRAM allows. The value $128$ above is an example, not the output of the formula. Figure 2 of the paper shows that bigger blocks lower the HBM accesses and the runtime, up to a point.
 
 ## The IO complexity theorem
 
-The count of the previous section has a general form, and Dao et al. (2022) prove it as Theorem 2. It is stated in their notation, where $N$ is the sequence length (this lesson writes $T$):
+**IO complexity** counts the reads and writes between HBM and SRAM, not FLOPs. Dao et al. (2022) prove it as Theorem 2, in their notation, where $N$ is the sequence length (the lesson writes $T$ elsewhere):
 
 > Let $N$ be the sequence length, $d$ be the head dimension, and $M$ be size of SRAM with $d\le M\le Nd$. Standard attention (Algorithm 0) requires $\Theta(Nd+N^2)$ HBM accesses, while FlashAttention (Algorithm 1) requires $\Theta(N^2d^2M^{-1})$ HBM accesses.
 
-$M$ is the size of the on-chip memory, in the unit of numbers (above). The condition $d\le M\le Nd$ says that SRAM holds at least one row and not more than all of $\mathbf{Q}$. The reading: the first count is dominated by $N^2$, the second by $N^2$ times the small factor $d^2/M$. For $d=64$ and $M=98{,}304$ that factor is $4{,}096/98{,}304=1/24$. The $\Theta$ hides constants, so this is the scale of the gain, not a prediction: the paper’s measurement (Figure 2, GPT-2 medium shapes, A100) lists $40.3$ GB of HBM reads and writes for standard attention against $4.4$ GB for FlashAttention, forward and backward together, which is $9.2$ times less. The paper also proves a lower bound (Proposition 3): no exact algorithm has $o(N^2d^2M^{-1})$ accesses for all $M$ in $[d,Nd]$.
+$M$ is the size of the on-chip memory (in numbers, as argued above). The condition $d\le M\le Nd$ says that SRAM holds at least one row and not more than all of $\mathbf{Q}$. The reading: the first count is dominated by $N^2$, the second by $N^2$ times the small factor $d^2/M$. For $d=64$ and $M=98{,}304$ that factor is $4{,}096/98{,}304=1/24$. The $\Theta$ hides constants, so this is the scale of the gain, not a prediction: the paper’s measurement (Figure 2, GPT-2 medium shapes, A100) lists $40.3$ GB of HBM reads and writes for standard attention against $4.4$ GB for FlashAttention, forward and backward together, which is $9.2$ times less. The paper also proves a lower bound (Proposition 3): no exact algorithm has $o(N^2d^2M^{-1})$ accesses for all $M$ in $[d,Nd]$.
 
-The counting model above agrees with the shape of the theorem. With $B_r\approx M/4d$, the loop moves about $2Td\cdot T\cdot4d/M=8T^2d^2/M$ numbers, which is $\Theta(T^2d^2M^{-1})$.
+The counting model above agrees with the shape of the theorem. With $B_r\approx M/4d$ (the largest block of the paper’s rule), the loop moves about $2Td\cdot T\cdot4d/M=8T^2d^2/M$ numbers, which is $\Theta(T^2d^2M^{-1})$.
 
-The extra memory is small. Besides inputs and output, tiled attention keeps $O(N)$ numbers (Theorem 1 of the paper), the statistics per row. For the opening example, 12 heads at $T=32{,}768$, that is $12\cdot32{,}768=393{,}216$ numbers per layer, instead of the $12\cdot32{,}768^2$ entries of the table. That is the sense in which the memory of the attention part is linear in the sequence length.
+Besides inputs and output, tiled attention keeps $O(N)$ numbers (Theorem 1 of the paper): one statistic per row, $L$ in FlashAttention-2 (the original stores $m$ and $\ell$). For the opening example, 12 heads at $T=32{,}768$, that is $12\cdot32{,}768=393{,}216$ numbers per layer, instead of the $12\cdot32{,}768^2$ entries of the table. That is the sense in which the memory of the attention part is linear in the sequence length.
 
 ## Back to the roofline
 
@@ -152,7 +152,7 @@ I&=\frac{4T^2d}{2bTd\,(1+T/B_r)}\\
 \end{aligned}
 $$
 
-It stops growing with $T$. With $B_r=128$ and $b=2$ it tends to $128$, and at $T=4{,}096$ it is $124$ FLOPs per byte, a little under the A100’s ridge of $153$ (a model value that ignores the softmax). It is far above plain attention’s $32$ and far below $T/b$.
+It stops growing with $T$. With $B_r=128$ and $b=2$ it tends to $128$, and at $T=4{,}096$ it is $124$ FLOPs per byte, a little under the A100’s ridge of $153$ (a model value that ignores the softmax, and some re-reads may be served by a cache, so a real kernel may move fewer bytes). It is far above plain attention’s $32$ and far below $T/b$.
 
 ## The same thing in NumPy
 
@@ -211,11 +211,11 @@ print("ratio", round(std/moved, 2))
 `} />
 </Figure>
 
-Running the cell prints that the two results agree to $10^{-12}$, then $278{,}528$ numbers for the plain code and $73{,}984$ for the tiled code, a ratio of $3.76$. The largest array of scores is $32\times32$, never $256\times256$. The counts come from a model, not a timer, and NumPy on a CPU shows the same arithmetic, not a speedup.
+Running the cell prints that the two results agree to $10^{-12}$, then $278{,}528$ numbers for the plain code and $73{,}984$ for the tiled code, a ratio of $3.76$. The largest array of scores is $32\times32$, never $256\times256$. The counts come from a model, not a timer.
 
 ## Causal masks: skipping whole blocks
 
-A decoder uses a causal mask (P7.8). The plain code computes the whole $T\times T$ table and throws away $T(T-1)/2$ of its entries: $49.5\%$ at $T=100$ and $50.0\%$ at $T=1{,}000$ (P7.12). A tiled kernel can do better, because it works on blocks. With $n=T/B$ blocks on a side:
+A decoder uses a causal mask (P7.8). Plain code computes the whole $T\times T$ table and throws away $T(T-1)/2$ of its entries: $49.5\%$ at $T=100$ and $50.0\%$ at $T=1{,}000$ (P7.12). A tiled kernel can do better, because it works on blocks. With $n=T/B$ blocks on a side:
 
 - A block entirely above the diagonal (every key is in the future of every query in it) is skipped: not loaded, not computed.
 - A block entirely below the diagonal needs no mask.
@@ -229,33 +229,32 @@ The plain backward pass needs the table $\mathbf{P}$ from the forward pass (P7.1
 
 The original paper keeps the row maximum $m$ and sum $\ell$. FlashAttention-2 keeps one number per row, the log-sum-exp $L=m+\log\ell$, which is enough: for a recomputed score $s$ the probability is $e^{s-m}/\ell=e^{s-L}$. Dropout’s mask is regenerated from a saved random-number state, not stored (Appendix B.4).
 
-Recomputing costs FLOPs. The forward pass has two products of $T\times T$ size ($\mathbf{Q}\mathbf{K}^\top$ and $\mathbf{P}\mathbf{V}$). The standard backward pass has four more (Algorithm 3 of the paper) and the tiled backward pass has five, because it recomputes $\mathbf{Q}\mathbf{K}^\top$: seven large products against six in all. The paper’s Figure 2 lists, for GPT-2 medium shapes on an A100 (sequence length 1024, head size 64, 16 heads, batch 64, forward and backward), $66.6$ GFLOPs for standard attention and $75.2$ for FlashAttention, but $41.7$ ms against $7.3$ ms, because HBM traffic falls from $40.3$ GB to $4.4$ GB. The paper says that even with more FLOPs, recomputation “speeds up the backward pass due to reduced HBM accesses”: FLOPs traded for bytes, which pays because attention is memory-bound.
+Recomputing costs FLOPs. The forward pass has two products of $T\times T$ size ($\mathbf{Q}\mathbf{K}^\top$ and $\mathbf{P}\mathbf{V}$). The standard backward pass has four more (Algorithm 3 of the paper) and the tiled backward pass has five, because it recomputes $\mathbf{Q}\mathbf{K}^\top$: seven for FlashAttention and six for plain. The paper’s Figure 2 lists, for GPT-2 medium shapes on an A100 (length 1024, head size 64, 16 heads, batch 64, forward and backward), about 13% more FLOPs for FlashAttention, but $41.7$ ms against $7.3$ ms, because HBM traffic falls from $40.3$ GB to $4.4$ GB. The paper says that even with more FLOPs, recomputation “speeds up the backward pass due to reduced HBM accesses”: FLOPs traded for bytes, which pays because attention is memory-bound.
 
 ## What the paper measured
 
 These numbers are the paper’s own, with its hardware and setting.
 
 - **Attention alone.** On one A100 with 40 GB, with dropout and a padding mask, FlashAttention was up to $3\times$ faster than the PyTorch implementation for lengths 128 to 2,048 (forward and backward). Its memory grows linearly with the length and was up to $20\times$ smaller than exact baselines (Section 4.3).
-- **BERT-large**, length 512, 8 A100 GPUs: $17.4$ minutes against $20.0$ for the Nvidia MLPerf 1.1 implementation, to the same target (Table 1).
-- **GPT-2 small**, OpenWebText, 8 A100 GPUs, the same perplexity ($18.2$): $9.5$ days with Hugging Face, $4.7$ with Megatron-LM, $2.7$ with FlashAttention (Table 2). With a context of 4,096 it took $3.6$ days and reached $17.5$ (Table 4).
+- **GPT-2 small**, OpenWebText, 8 A100 GPUs, the same perplexity ($18.2$): $9.5$ days with Hugging Face, $4.7$ with Megatron-LM, $2.7$ with FlashAttention (Table 2). BERT-large (length 512) needed $17.4$ minutes against $20.0$ for the Nvidia MLPerf 1.1 implementation (Table 1).
 
 The paper also reports an RTX 3090 in its appendix. Other hardware is not covered by these numbers.
 
 ## Later versions
 
-- **FlashAttention-2** (Dao, 2023, arXiv 2307.08691). The abstract says FlashAttention reached only 25-40% of the theoretical maximum FLOPs/s because of suboptimal work partitioning. The new version reduces non-matmul FLOPs, parallelises over the sequence length even for one head, and splits work between warps. It reports around $2\times$ over FlashAttention, 50-73% of the maximum on A100.
-- **FlashAttention-3** (Shah et al., 2024, arXiv 2407.08608). It targets Hopper GPUs, using asynchrony of the Tensor Cores and TMA, interleaved matmul and softmax, and FP8 with block quantization and incoherent processing. It reports $1.5$-$2.0\times$ on H100 with FP16, up to 740 TFLOPs/s (75% utilization), and FP8 close to 1.2 PFLOPs/s.
+- **FlashAttention-2** (Dao, 2023, arXiv 2307.08691): better work partitioning and fewer non-matmul FLOPs; the abstract reports around $2\times$ over FlashAttention and 50-73% of the theoretical maximum FLOPs/s on A100.
+- **FlashAttention-3** (Shah et al., 2024, arXiv 2407.08608): for Hopper GPUs, using asynchrony and FP8; the abstract reports $1.5$-$2.0\times$ over FlashAttention-2 (forward pass) on H100 with FP16, up to 740 TFLOPs/s, and FP8 close to 1.2 PFLOPs/s.
 
 The algebra is the same in all three. What changes is how tiles map onto the hardware.
 
 ## In practice: PyTorch
 
-Most people do not write a kernel. PyTorch’s `F.scaled_dot_product_attention` (with `F` for `torch.nn.functional`; P7.4 uses it) is documented as having three implementations: FlashAttention-2, Memory-Efficient Attention and a C++ implementation of the plain formula. The documentation says the function “may call optimized kernels for improved performance when using the CUDA backend”, that for other backends the PyTorch implementation is used, that all implementations are enabled by default and that it “attempts to automatically select the most optimal implementation based on the inputs”. Each fused kernel has input limitations, the output “may be different depending on what backend kernel is chosen” (fusing changes the order of floating-point operations), and the function is marked beta. The documentation does not promise that the flash kernel is used for a given call.
+PyTorch’s `F.scaled_dot_product_attention` (`F` is `torch.nn.functional`; P7.4 uses it) is documented as having three implementations: FlashAttention-2, Memory-Efficient Attention and a C++ version of the plain formula. The documentation says it “attempts to automatically select the most optimal implementation based on the inputs”, and does not promise which kernel a given call uses. The output “may be different depending on what backend kernel is chosen”.
 
 <Depth>
 <Tab name="Intuition">
 
-A cook has a huge pantry across the street (HBM) and a small counter (SRAM). Plain attention carries the whole pantry’s worth of intermediate dishes across the street and back at every stage. FlashAttention takes one small tray of ingredients at a time, finishes the dish on the counter, and sends out only the finished plate. The running maximum and sum are the cook’s notes: when a later tray has a stronger ingredient, the notes are rescaled instead of starting over. The picture breaks in one way: the counter has many cooks sharing it, so the tray size is a trade, not a free choice.
+A cook has a huge pantry across the street (HBM) and a small counter (SRAM). Plain attention carries every intermediate dish across the street and back. FlashAttention takes one small tray at a time, finishes the dish on the counter, and sends out only the finished plate. The running maximum and sum are the cook’s notes: when a later tray has a stronger ingredient, the notes are rescaled instead of starting over. The picture breaks in one way: the counter has many cooks sharing it, so the tray size is a trade, not a free choice.
 
 </Tab>
 <Tab name="Math">
@@ -275,22 +274,22 @@ At the end, $\mathbf{o}=\tilde{\mathbf{o}}/\ell$ and $L=m+\log\ell$. Numbers mov
 </Tab>
 <Tab name="Code">
 
-PyTorch picks a kernel itself. To ask for the flash kernel and fail loudly if it cannot be used, restrict the backend. This needs a CUDA GPU.
+PyTorch picks a kernel itself. To request the flash kernel, so that a silent fallback to another kernel cannot hide a problem, restrict the backend. This sketch assumes a CUDA GPU.
 
 ```python
 import torch
-import torch.nn.functional as F
+from torch.nn.functional import (
+    scaled_dot_product_attention)
 from torch.nn.attention import (
     SDPBackend, sdpa_kernel)
-sdpa = F.scaled_dot_product_attention
-dev = "cuda"
-half = torch.float16
-q = torch.randn(1, 12, 4096, 64,
-                device=dev,
-                dtype=half)
-with sdpa_kernel(
-        SDPBackend.FLASH_ATTENTION):
-    o = sdpa(q, q, q, is_causal=True)
+f = scaled_dot_product_attention
+fl = SDPBackend.FLASH_ATTENTION
+q = torch.randn(
+    1, 12, 4096, 64,
+    device="cuda",
+    dtype=torch.float16)
+with sdpa_kernel(fl):
+    f(q, q, q, is_causal=True)
 ```
 
 No output is shown: it was not run for this lesson, because it needs a GPU. If the flash kernel cannot be used for the inputs, the documentation says a warning explains why.
@@ -298,11 +297,9 @@ No output is shown: it was not run for this lesson, because it needs a GPU. If t
 </Tab>
 </Depth>
 
-<GoDeeper title="Details: a fully masked block, the paper’s loop order, and block-sparse attention">
+<GoDeeper title="Details: a fully masked block and block-sparse attention">
 
 **A fully masked block.** If the first block a row sees is entirely masked, its maximum is $-\infty$, and the factor $e^{m-m'}=e^{-\infty-(-\infty)}$ is not a number. A kernel must guard that case. For a causal mask this cannot happen to a block that is processed, because every row has its own diagonal entry in the first block it needs, and blocks above the diagonal are skipped. The widget uses the start step instead of a factor when $m=-\infty$.
-
-**The original loop order.** In Algorithm 1 of the paper, $\mathbf{K}$ and $\mathbf{V}$ blocks are in the outer loop. For each, the code loops over all query blocks and reads and writes $\mathbf{O}$, $m$ and $\ell$ in HBM each time. FlashAttention-2 puts the query blocks in the outer loop, so the output of a block stays on chip until it is final, and the outer loop can be spread over the GPU’s processors.
 
 **Block-sparse FlashAttention.** The paper also extends the algorithm to a *given* block-sparsity mask, skipping the blocks the mask removes (Section 3.3). This is an approximate attention, a different model of which pairs count, and its IO cost falls in proportion to the share $s$ of nonzero blocks (Proposition 4). It is not the same as the exact algorithm of this lesson. P7.13 covers sparse patterns.
 
@@ -311,24 +308,25 @@ No output is shown: it was not run for this lesson, because it needs a GPU. If t
 ## What FlashAttention is not
 
 - **Not an approximation.** Sparse, low-rank and linear attention (P7.13) change which pairs count or the softmax itself. FlashAttention computes the same $\operatorname{softmax}(\mathbf{Q}\mathbf{K}^\top)\mathbf{V}$, up to rounding, so the model definition does not change.
-- **Not fewer pair FLOPs.** Theorem 1 gives $O(N^2d)$ FLOPs, so time still grows with the square of the length, with a smaller constant for the traffic.
-- **Not a smaller KV cache.** The cache (P10.C2) holds the keys and values of earlier tokens whatever kernel reads them, $2\,L_{\text{layers}}\,n_{kv}\,d_k\,b$ bytes per token. P10.C3 and quantization (P10.F1) shrink it, and P10.F3 covers how a server organises it (paging).
+- **Not fewer pair FLOPs.** Theorem 1 gives $O(N^2d)$ FLOPs (with $N=T$), so time still grows with the square of the length, with a smaller constant for the traffic.
+- **Not a smaller KV cache.** The cache (P10.C2) holds the keys and values of earlier tokens whatever kernel reads them, $2\,L_{\text{layers}}\,n_{\text{kv}}\,d_{\text{head}}\,\beta$ bytes per token (P10.C2). P10.C3 and quantization (P10.F1) shrink it, and P10.F3 covers how a server organises it (paging).
+- **Not a fix for one-token decoding.** With one query row there is no $T\times T$ table, and decoding is limited by reading the KV cache (P10.C2). The gain is for training and for processing a whole prompt.
 - **Not free long context.** Very long inputs need more (P10.C6, including ring attention).
 
 ## Try it
 
-1. In the widget, with blocks of 2 and all pairs, find the step where a row’s maximum rises. Which rows have a rescale factor under $1$ at the last step?
+1. In the widget, with blocks of 2 and all pairs, find the rows whose maximum rises, and at which key block.
 2. Compare the tiled counts for blocks of 2 and 4. How many times is each block of $\mathbf{K}$ and $\mathbf{V}$ loaded in each case, and why does a bigger block lower the count?
 3. Switch on the causal mask and count the × blocks for blocks of 2 and for blocks of 4. Why is the saving larger for small blocks?
 
 ## Common mistakes
 
 <Misconception>
-“FlashAttention is a cheaper, approximate attention, so models trained with it behave differently.” The result is the same up to rounding, as the online softmax shows. What changes is the order of the work and what is stored. The paper reports the same perplexity as the baselines it compares with, since the model definition is unchanged.
+“FlashAttention is a cheaper, approximate attention, so models trained with it behave differently.” The result is the same up to rounding, as the online softmax shows. What changes is the order of the work and what is stored.
 </Misconception>
 
 <Misconception>
-“It makes attention linear in the sequence length, because memory is linear.” Memory for the attention part is linear. The number of pair FLOPs is still $O(N^2d)$, and the runtime still grows quadratically with the length (Dao et al., 2022, Section 4.3). The gain is a smaller constant, because the table’s traffic disappears.
+“It makes attention linear in the sequence length, because memory is linear.” Memory for the attention part is linear. The number of pair FLOPs is still $O(T^2d)$, and the runtime still grows quadratically with the length (Dao et al., 2022, Section 4.3). The gain is a smaller constant, because the table’s traffic disappears.
 </Misconception>
 
 <Misconception>
@@ -388,6 +386,6 @@ No output is shown: it was not run for this lesson, because it needs a GPU. If t
 
 1. Using the counting model of this lesson, how many numbers does the plain code move for $T=2{,}048$ and $d=64$, and how many does the tiled code move with $B_r=128$? What is the ratio? <Answer>Plain: $4\cdot2048\cdot64+4\cdot2048^2=524{,}288+16{,}777{,}216=17{,}301{,}504$. Tiled: $T_r=16$, so $2Td+2Td\,T_r+T=262{,}144+4{,}194{,}304+2{,}048=4{,}458{,}496$. The ratio is $3.88$. It is nearly the ratio $\dfrac{4T^2}{2Td\,T/B_r}=2B_r/d=4$ that the large terms give.</Answer>
 2. Run the online softmax on $\mathbf{x}=(1,3,2,5)$ and give $m$ and $\ell$ after every entry. <Answer>$(m,\ell)$: $(1,\,1)$, then $(3,\ 1\cdot e^{-2}+1=1.1353)$, then $(3,\ 1.1353+e^{-1}=1.5032)$, then $(5,\ 1.5032\,e^{-2}+1=1.2034)$. The direct formula gives $e^{-4}+e^{-2}+e^{-3}+1=1.2034$.</Answer>
-3. A causal model uses $T=8{,}192$ and blocks of $128\times128$. How many blocks are processed, and what share of the table? What changes with blocks of $256$? <Answer>$n=64$, so $n(n+1)/2=2{,}080$ of $4{,}096$ blocks, $50.8\%$. With blocks of 256, $n=32$ and $528$ of $1{,}024$, $51.6\%$. Bigger blocks skip slightly less, because more of the diagonal blocks are partly masked.</Answer>
+3. A causal model uses $T=8{,}192$ and blocks of $128\times128$. How many blocks are processed, and what share of the table? What changes with blocks of $256$? <Answer>$n=64$, so $n(n+1)/2=2{,}080$ of $4{,}096$ blocks, $50.8\%$. With blocks of 256, $n=32$ and $528$ of $1{,}024$, $51.6\%$. Bigger blocks skip slightly less, because the diagonal blocks cover a larger share of the table.</Answer>
 
 **Next:** P10.C5 covers mixture-of-experts layers, which replace the feed-forward part and change where the parameters are. P10.C6 returns to long inputs, with the methods that go beyond a fast exact kernel (ring attention among them). P10.F3 covers how servers page the KV cache (PagedAttention) and batch many conversations, and P10.F1 how numbers in the cache and weights are stored in fewer bits.
