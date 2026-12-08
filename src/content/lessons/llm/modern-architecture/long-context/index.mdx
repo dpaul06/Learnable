@@ -1,0 +1,385 @@
+---
+id: P10.C6
+title: Long context
+description: Why a longer context is hard (attention arithmetic that grows with the square of the length, a key-value cache that grows with the length, and rotation angles the model never saw) and the main ways to get there. RoPE scaling by position interpolation, the NTK-aware base change and YaRN's frequency ramp and attention temperature, worked from the formulas for a head of size 64. Sliding windows and attention sinks (StreamingLLM), ring attention across devices, the lost-in-the-middle result read from the paper's tables, needle-in-a-haystack tests and RULER, and why an advertised context length is not an effective one.
+minutes: 40
+difficulty: 3
+prerequisites: [P7.14, P10.C2, P10.C4, P10.C1]
+whyItMatters:
+  summary: "A longer context lets a model read a whole document, codebase or conversation at once, but it costs memory and arithmetic, it shows rotary models angles they never trained on, and it does not guarantee that the model uses every position equally well."
+  uses:
+    - text: "Retrieval-augmented generation puts passages into the window, and where a fact sits in the window changes how often the model uses it."
+      lesson: P10.E5
+    - text: "The key-value cache grows with the length of the context, so a longer window means fewer users per GPU."
+      lesson: P10.F3
+    - text: "Needle-in-a-haystack tests and wider benchmarks measure the length at which a model still works, which can be shorter than the length it advertises."
+      lesson: P10.G1
+objectives:
+  - Say why long contexts are hard (arithmetic, cache, unseen positions) and compute the cost numbers for a 7B-class block and cache
+  - Compute the rotation angle of a RoPE pair beyond the training length under plain extrapolation, position interpolation, the NTK-aware base change and YaRN, and say which pairs see unseen angles
+  - Explain sliding windows with attention sinks and ring attention, and say what each does and does not extend
+  - Read the lost-in-the-middle tables and say what needle tests and RULER do and do not show
+summary:
+  - "Long context costs arithmetic ($T^2$ pair FLOPs) and memory (the cache grows with $T$: $16$ GiB at $131{,}072$ tokens in Mistral 7B's shape). RoPE pairs with wavelength above the training length $L$ show angles never seen. A model can also use its window unevenly."
+  - "**Position interpolation** divides positions by $s=L'/L$ and needs a short fine-tune (Chen et al.: within $1{,}000$ steps). It squeezes the fast pairs too."
+  - "**NTK-aware** scaling uses the base $b'=b\\,s^{d_k/(d_k-2)}$ and came from a community post. **YaRN** leaves fast pairs alone, divides slow ones by $s$, blends between, and scales the logits by $(0.1\\ln s+1)^2$."
+  - "**StreamingLLM** keeps $4$ sink tokens plus recent ones, with positions counted inside the cache. It does not extend the context. **Ring attention** passes key/value blocks around devices and is exact."
+  - "**Lost in the middle**: in 2023 models accuracy was highest at the first and last positions. An advertised length is not an effective one (RULER)."
+reviewed: 2026-12-09
+---
+import LongCtxNeedle from '../../../../../widgets/llm/LongCtxNeedle.svelte';
+import LongCtxRing from '../../../../../widgets/llm/LongCtxRing.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+GPT-2 read $1{,}024$ tokens at once, and Llama 3.1 405B reads up to $128$K. Extending the window looks like changing one number in a config file. It is not. A rotary model trained on $2{,}048$ positions and run at position $16{,}000$ shows 7 of its 32 rotation pairs an angle that they never showed in training. Once the window is long enough there is a second problem: a model may use the middle of a long text worse than its two ends.
+
+<KeyIdea>
+Long context is three separate problems. It costs more (arithmetic and memory), it shows the model positions it never trained on, and a model with room for a long text may still use it unevenly. RoPE scaling, sliding windows with sinks and ring attention each treat one of the first two. None of them promises the third.
+</KeyIdea>
+
+## Why a long context is hard
+
+**Arithmetic.** P7.12 counted one block of width $d$ reading $T$ tokens: the projections and feed-forward part cost $24Td^2$ FLOPs, and the two pair products $4T^2d$. They are equal at $T=6d$. Take $d=4{,}096$, the width of Mistral 7B (P10.C2). Then $T=24{,}576$ is the crossover. At $T=4{,}096$ the pair work is $14\%$ of the block, and at $T=131{,}072$ it is $84\%$ ($2.8\times10^{14}$ FLOPs against $5.3\times10^{13}$).
+
+**Memory.** P10.C2 gave the cache size, $c$ bytes per token. Mistral 7B v0.1 has $c=128$ KiB: $0.5$ GiB for $4{,}096$ tokens, $4$ GiB for $32{,}768$ and $16$ GiB for $131{,}072$, more than its $14.5$ GB of 16-bit weights. (The real Mistral 7B v0.1 uses a window, so this is the size with full attention.) Qwen2.5-7B, from its config file ($28$ layers, $4$ key/value heads, head size $128$), has $56$ KiB per token and $7.0$ GiB at $131{,}072$ tokens. FlashAttention (P10.C4) never stores the $T\times T$ table, but the pair FLOPs and the cache remain.
+
+**Positions.** The formula works at any position, but the trained model has only seen the angles of its training length.
+
+## Angles the model never saw
+
+Only what is needed from P7.14 is repeated. Pair $i$ of a head of size $d_k$ at position $m$ is turned by $m\theta_i$, with $\theta_i=10000^{-2i/d_k}$, and one full turn takes the **wavelength** $\lambda_i=2\pi/\theta_i$ positions. Take the running example of P7.14, $d_k=64$ (32 pairs), and a model trained on $L=2{,}048$ positions.
+
+- **Pairs $0$ to $20$** have a wavelength of at most $1{,}987$. They complete a turn or more inside the training length, so they have shown every angle many times.
+- **Pairs $21$ to $31$** (11 of the 32, the count of P7.14) have longer wavelengths. They showed only part of a turn. Pair 31 has $\theta_{31}=0.000133$ radian per position, so over the training length its angle ran from $0$ up to $2048\theta_{31}=0.273$ radian, which is $15.6^\circ$.
+
+At position $16{,}000$ the angle of pair 31 is $16000\theta_{31}=2.134$ radians, $122^\circ$, far outside the trained arc. Cell 1 below counts every pair at that position, taking an angle as unseen when, reduced modulo one turn, it falls outside the arc that the pair showed. Plain RoPE has $7$ unseen pairs there ($24$ to $26$ and $28$ to $31$).
+
+This is a per-pair check, not proof of failure. Measurements agree that plain use beyond the trained length is poor: Chen et al. (2023, Table 1) report a perplexity above $10^3$ for LLaMA 7B (trained on $2{,}048$ positions) at lengths of $4{,}096$ and more, and fine-tuning it directly to $8{,}192$ for $10{,}000$ steps raised its effective window, measured with a hidden passkey, only from $2{,}048$ to $2{,}560$ (Table 4).
+
+## Position interpolation
+
+Chen et al. (2023) proposed to stop extrapolating. To extend the window from $L$ to $L'$, let $s=L'/L$ and replace position $m$ by $m/s$ before the rotation, so the angles of the longer text lie inside the range of the shorter one. Equivalently, every $\theta_i$ becomes $\theta_i/s$.
+
+With $s=8$ ($L'=16{,}384$), pair 31 at position $16{,}000$ gets the angle $(16000/8)\,\theta_{31}=0.267$ radian, inside its trained arc of $0.273$. No pair is outside its arc at any position up to $L'$. The architecture stays and a short fine-tune is added: LLaMA 7B to 65B were extended up to $32{,}768$ positions, and the abstract says "within 1000 steps". For LLaMA 7B extended to $8{,}192$ (Table 3, PG19 perplexity): $16.10$ with no fine-tuning, $7.12$ after $200$ steps and $6.95$ after $1{,}000$, against $7.20$ for the original model at $2{,}048$. The passkey test (Table 4) reached the whole new window after $200$ steps.
+
+The price is on the fast pairs. Pair 0 turns $1$ radian per position ($57.3^\circ$); after dividing by $8$ it turns $0.125$ radian ($7.2^\circ$). Neighbouring tokens now differ much less in that pair. The YaRN paper reports that earlier fine-tunes with this method reached roughly $s=8$ before outputs degraded.
+
+## The NTK-aware base change
+
+Position interpolation shrinks every pair by the same factor. The **NTK-aware** idea shrinks the slow pairs a lot and the fast ones little. It started in a Reddit post by a user named bloc97 in 2023, not in a peer-reviewed paper. The YaRN paper credits it and writes it up in its Appendix A.2, and this lesson follows that description.
+
+It keeps the positions and changes the **base** $b=10000$ to
+
+$$
+b'=b\,s^{\,d_k/(d_k-2)} .
+$$
+
+Then pair $i$ turns $\theta'_i=b'^{-2i/d_k}$ per position, which is $\theta_i\,s^{-2i/(d_k-2)}$. Pair 0 is unchanged (the factor is $1$), and the last pair, $i=d_k/2-1$, is divided by exactly $s$, as in interpolation. For $s=8$ and $d_k=64$: $b'=85{,}550.4$. The factor is $0.585$ for pair 8, $0.342$ for pair 16 and $0.200$ for pair 24 (Cell 1).
+
+The YaRN paper lists weaknesses. Some pairs are slightly extrapolated (Cell 1: at position $16{,}000$ pairs 23 to 30 are still outside their arc), so $s$ must be set above the real extension; the best base is hard to find; and fine-tuning with it gave worse results than interpolation. It is useful without fine-tuning. **Dynamic NTK** sets $s=\max(1,T'/L)$ from the current length $T'$, so a short text meets the original model (credited to a post by emozilla). Code Llama used the base change with a base of $1{,}000{,}000$, says the paper.
+
+## YaRN
+
+Peng et al. (2023) combined three ideas. Let $r_i=L/\lambda_i$ be the number of turns that pair $i$ made over the training length, and use two cut-offs $\alpha=1$ and $\beta=32$ (the values the paper found for the Llama family).
+
+- **Many turns** ($r_i>\beta$): leave the pair alone. It carries the fine detail of nearby positions.
+- **Fewer than one turn** ($r_i<\alpha$): divide by $s$, exactly as interpolation does. These are the pairs whose angles would otherwise leave the trained range.
+- **In between**: a linear ramp $\gamma(r)=(r-\alpha)/(\beta-\alpha)$ blends the two: $\theta'_i=(1-\gamma)\,\theta_i/s+\gamma\,\theta_i$.
+
+For $d_k=64$ and $L=2{,}048$, pairs $0$ to $8$ have $r_i>32$ ($9$ pairs: unchanged), pairs $21$ to $31$ have $r_i<1$ ($11$ pairs: divided by $s$), and the other $12$ are blended. For $s=8$ pair 16 has $r=3.26$, $\gamma=0.073$ and a factor of $0.189$; pair 20 has $r=1.031$ and a factor of $0.126$.
+
+The second idea is a temperature: the logits $\mathbf{q}^\top\mathbf{k}/\sqrt{d_k}$ are divided by $t$, with $\sqrt{1/t}=0.1\ln s+1$, a fit to the lowest perplexity for LLaMA models without fine-tuning. The logits are multiplied by $1/t=(0.1\ln s+1)^2$, which is $1.459$ for $s=8$ (the paper's $\sqrt{1/t}$ is $1.208$). Scaling the cosine and sine tables does it at no extra cost. The third idea is the dynamic scaling above.
+
+The abstract says YaRN needs $10\times$ fewer tokens and $2.5\times$ fewer training steps than previous methods. Llama 2 7B with $s=16$ was fine-tuned for $400$ steps. Its perplexity on ten long Proof-pile documents (Table 1) falls with length: $3.51$ at $8{,}192$, $2.65$ at $32{,}768$ and $2.42$ at $65{,}536$, and is above $10$ at $131{,}072$. An $s=32$ model, trained $200$ more steps, gets $2.37$ at $131{,}072$. Falling perplexity shows that more text helps prediction, not that every fact in it is used (last sections).
+
+## Try it: the four rules side by side
+
+<Figure caption="One RoPE pair under four rules (head size 64, trained on 2,048 positions), computed from the formulas of this lesson. No model is involved.">
+<LongCtxNeedle show="angles" client:visible />
+</Figure>
+
+Set $s=8$ and the position to $16{,}000$ and move the pair slider from 0 to 31. Plain RoPE has red crosses on slow pairs. Interpolation has none but divides pair 0 by $8$. The NTK-aware row keeps pair 0 and still shows crosses on pairs 23 to 30. YaRN keeps pairs 0 to 8 and shows none. At position $1{,}000$ plain RoPE shows none.
+
+## A larger base, set before training
+
+A third way is to choose the base when training. The Llama 3 paper (Llama Team, 2024) raised the RoPE base to $500{,}000$ "to better support longer contexts" and notes that Xiong et al. (2023) showed this value effective up to $32{,}768$ (the number of P10.C1). In the final stages of pre-training, Llama 3 405B went from its $8$K window to $128$K "gradually in six stages", with about $800$B tokens. It moved to the next length only after two checks: short-context scores had recovered, and the model "perfectly solves" needle-in-a-haystack tasks up to that length.
+
+Config files (base, then the length in `max_position_embeddings`):
+
+- **TinyLlama 1.1B Chat:** $10{,}000$ and $2{,}048$ (head size $64$, the example above).
+- **Mistral 7B v0.3:** $1{,}000{,}000$ and $32{,}768$.
+- **Qwen2.5-7B:** $1{,}000{,}000$ and $131{,}072$.
+
+A larger base lengthens every wavelength except the first: for head size $128$ the slowest, $2\pi b^{126/128}$, is about $54{,}000$ positions at $b=10{,}000$, $2.56$ million at $500{,}000$ and $5.06$ million at $1{,}000{,}000$. This alone does not make a model work at any length; it is also trained on the lengths it will see.
+
+<GoDeeper title="Dynamic scaling, the cache and the Hugging Face names">
+
+Dynamic scaling changes $s$ with the length of the text, so the angle of a token changes from one step to the next. A cache that stores keys **after** the rotation (P10.C2) then holds out-of-date keys. The YaRN paper's advice is to cache the keys before applying RoPE, as the rotation of every token changes when $s$ changes. The cost is to rotate the cached keys again at each step.
+
+The Hugging Face library (`transformers` 4.57.6, read on the machine used for this lesson) lists the rope types `default`, `linear`, `dynamic`, `yarn`, `longrope` and `llama3`. In its code `linear` divides the inverse frequencies by the factor (position interpolation), and `dynamic` uses the base $b\,\big(sT'/L-(s-1)\big)^{d_k/(d_k-2)}$ for a text of $T'\ge L$ tokens, where $s$ here is the configured factor. At $T'=L$ the base is unchanged, and at $T'=sL$ it is the NTK-aware base. The `llama3` type divides pairs whose wavelength exceeds $8{,}192/1$ by a factor, leaves pairs below $8{,}192/4$ alone and blends in between (the numbers $8{,}192$, $1$, $4$ and a factor of $8$ are the values in the code's comments): a ramp like YaRN's, in wavelength.
+
+</GoDeeper>
+
+## Sliding windows and attention sinks
+
+A **sliding window** (P7.13) lets each token read only the last $W$ tokens, and the cache can be a rolling buffer of $W$ slots (P10.C2, Mistral 7B with $W=4{,}096$). How far back can such a model reach? Each layer moves information forward by at most $W$ positions, so after $k$ layers it can move up to $k\times W$ tokens (Mistral paper): a "theoretical attention span of approximately 131K tokens" for $W=4{,}096$ and $32$ layers ($4096\times32=131{,}072$). That counts routes, not how much information survives them.
+
+Now run a model trained with full attention using a window anyway, to keep the cache small. Xiao et al. (2023) found that it breaks once the first token leaves the cache. For Llama-2-13B on a PG19 book, a window of the last $1{,}024$ tokens gave a perplexity of $5{,}158.07$; the first $4$ tokens plus the last $1{,}020$ gave $5.40$ (their Table 1).
+
+The authors call the first tokens **attention sinks**. Their explanation: softmax weights must sum to $1$, so a query with no strong match still puts its weight somewhere, and trained models tend to put it on the first tokens, which every later token can see. Replacing the first four tokens with newlines gives $5.60$, close to $5.40$, which suggests that their position matters more than their meaning. About $4$ initial tokens generally suffice (their Table 2).
+
+**StreamingLLM** keeps the first $4$ tokens plus a rolling window of recent ones. It also answers what P10.C2 left open, what happens to positions when tokens are dropped: the kept tokens are numbered by their place **inside the cache**. If the cache holds tokens $0,1,2,3,6,7,8$ and the model writes token $9$, the positions used are $0$ to $7$, not $0,1,2,3,6,7,8,9$. For RoPE the keys are stored before the rotation and rotated at each step by their slot, since a key rotated for position $6$ would be wrong in slot $4$.
+
+What it does not do, in the paper's words: it "cannot extend the context length of language models". On their StreamEval task accuracy falls to zero when the question and its answer are further apart than the cache. The abstract reports stable language modelling up to $4$ million tokens and up to a $22.2\times$ speedup over recomputing the window at each step.
+
+## Ring attention
+
+Even with FlashAttention, one device must hold the keys, values and layer outputs of the whole sequence. **Ring attention** (Liu, Zaharia and Abbeel, 2023) splits the sequence into blocks, one per device: the abstract says up to "device count times longer" than earlier memory-efficient transformers, without approximations.
+
+Host $i$ keeps query block $i$ for the whole run, and the hosts form a ring. In each step a host computes attention between its queries and the key/value block it holds, while it sends that block to the next host and receives one from the previous host. After $N$ steps every host has seen every block. The partial results are merged with the running maximum and sum of FlashAttention (P10.C4), so the order of blocks does not matter and the result is exact. The transfers overlap with the arithmetic.
+
+<Figure caption="The ring schedule for 3, 4 or 6 hosts: rows are hosts (query blocks), columns are key/value blocks. A schedule, not a run on devices.">
+<LongCtxRing client:visible />
+</Figure>
+
+With a causal mask, host $i$ needs only blocks $1$ to $i$, so with $4$ hosts host $1$ has one product and host $4$ has four. That is a property of the schedule, not a measured cost, and a load-balancing problem: Llama 3's context parallelism cuts the sequence into $2\times$ as many chunks as ranks and gives each rank an early and a late one (Llama Team, 2024).
+
+The transfer hides behind the arithmetic when $n_b\ge F/\text{BW}$, with $n_b$ the block length in tokens, $F$ the FLOPs per second of a device and $\text{BW}$ the link bandwidth: the paper counts $4dn_b^2$ FLOPs for the two products and $4n_bd$ bytes for one key block and one value block (hidden size $d$). With the paper's Table 2 numbers, $F=312$ TFLOPs, $300$ GB/s for A100 NVLink gives $n_b\ge1{,}040$ and $12.5$ GB/s InfiniBand gives $24{,}960$. The memory per host depends on the block length, not on the total length (the paper's Table 1).
+
+Llama 3 did not use a ring (P10.B6): it all-gathers the keys and values, accepting the exposed latency because that is easier with masks such as a document mask and, with grouped-query attention (P10.C3), the keys and values are much smaller than the queries.
+
+## Lost in the middle
+
+A long window that is only partly used is a different failure from the ones above. Liu et al. (2023) tested it with two tasks.
+
+- **Multi-document question answering.** Questions from NaturalQuestions-Open come with $10$, $20$ or $30$ Wikipedia passages, exactly one of which holds the answer, moved to a chosen position. Accuracy means that a correct answer appears in the output (greedy decoding).
+- **Key-value retrieval.** A JSON object holds $75$, $140$ or $300$ random UUID pairs, and the model returns the value of one key.
+
+The models were MPT-30B-Instruct, LongChat-13B (16K), GPT-3.5-Turbo (4K and 16K, the 0613 releases) and Claude-1.3 (8K and 100K): all 2023 models. The tables say nothing about later models.
+
+<Figure caption="Accuracy against the position of the answer document, copied from Tables 1, 5, 6 and 7 of Liu et al. (2023); not re-run here.">
+<LongCtxNeedle show="retrieval" client:visible />
+</Figure>
+
+Choose $20$ documents and GPT-3.5-Turbo. The accuracy is $75.8\%$ with the answer in the first document, $53.8\%$ in the tenth and $63.2\%$ in the twentieth: a spread of $22.0$ points. Closed-book accuracy, with no documents, is $56.1\%$, so with the answer in the tenth document the model does $2.3$ points worse than with no documents at all (the fifteenth, $55.4\%$, also). The paper calls this the "U-shaped" curve: a better start (primacy) and a better end (recency). Other findings, as the authors report them:
+
+- **Not every model has the same shape.** The Llama-2 7B models were recency-biased only; the 13B and 70B models showed the U.
+- **A longer window did not help by itself.** Where an input fits both a model and its extended version (GPT-3.5-Turbo and its 16K version at $10$ and $20$ documents), the two curves are almost the same.
+- **The task format matters.** For key-value retrieval, putting the query before and after the data made every model near-perfect; for question answering it changed little.
+
+The paper does not settle the cause, and neither does this lesson.
+
+## Needles, passkeys and what they test
+
+A **needle-in-a-haystack** test hides one fact at a chosen depth in a long filler text and asks for it. A **passkey** test (Mohtashami and Jaggi, 2023, used by Chen et al.) hides a random five-digit number the same way. They are cheap and easy to score, and the Llama 3 paper used the former to check each longer stage. But they ask for one string. The abstract of RULER (Hsieh et al., 2024) calls this "indicative of only a superficial form of long-context understanding".
+
+RULER adds several needles, multi-hop tracing and aggregation, in $13$ tasks over $17$ models. Its abstract reports that almost all models drop a lot as the context grows, though nearly perfect on the plain needle test. They all claim $32$K tokens or more, but only about half keep satisfactory performance at $32$K by the paper's criterion. So the length in a model's name says what it accepts; only a test on the task of interest says what it can use.
+
+## Try it in NumPy
+
+The cell computes, for $d_k=64$, $L=2{,}048$ and $s=8$, the base $b'$, the logit factor $1/t$, the angle factors of the three methods for six pairs, and the pairs with an unseen angle at position $16{,}000$ (and at $1{,}000$ for plain RoPE).
+
+<Figure caption="Cell 1. Factor θ′/θ for six pairs (1 is unchanged, 0.125 is divided by 8), and the pairs with an unseen angle at position 16,000.">
+<CodeRunner client:visible title="RoPE scaling: angles and unseen pairs" code={`
+import numpy as np
+d, L, s, b = 64, 2048, 8, 10000.0
+i = np.arange(d // 2)
+th = b ** (-2 * i / d)
+lam = 2 * np.pi / th
+bn = b * s ** (d / (d - 2))
+ntk = bn ** (-2 * i / d)
+r = L / lam
+g = np.clip((r - 1) / 31, 0, 1)
+yarn = (1 - g) * th / s + g * th
+new = {"plain": th, "PI": th / s,
+       "NTK": ntk, "YaRN": yarn}
+print("b' =", round(bn, 1))
+u = 0.1 * np.log(s) + 1
+print("1/t =", round(u * u, 3))
+hd = "pair  wave    PI   NTK  YaRN"
+print(hd)
+fmt = "%4d %6.0f %5.3f %5.3f %5.3f"
+names = ("PI", "NTK", "YaRN")
+for k in (0, 8, 16, 20, 24, 31):
+    x = [new[n][k] / th[k]
+         for n in names]
+    print(fmt % (k, lam[k], *x))
+
+def unseen(t, m):
+    a = (m * t) % (2 * np.pi)
+    arc = (L - 1) * th
+    full = arc >= 2 * np.pi
+    return i[~(full | (a <= arc))]
+
+print("inside:", unseen(th, 1000))
+for n, t in new.items():
+    print(n, unseen(t, 16000))
+`} />
+</Figure>
+
+Running the cell prints $b'=85550.4$ and $1/t=1.459$. Pair 0 has a factor of $1$ for the NTK-aware base change and YaRN, and $0.125$ for interpolation. Pair 31 has $0.125$ under all three. In between they differ: at pair 24 the factors are $0.125$ (interpolation), $0.200$ (NTK-aware) and $0.125$ (YaRN). Plain RoPE has unseen pairs $24$ to $26$ and $28$ to $31$ at position $16{,}000$, and none at $1{,}000$.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+**Clock hands again.** Each pair is a clock hand. Plain use at a long position reads slow hands at places they never visited in training. **Interpolation** runs every hand slower by the same factor, so the slow hands stay on known ground, but the fast hands move so little between ticks that neighbouring ticks look alike. **NTK-aware** slows the slow hands a lot and the fast ones a little. **YaRN** says it directly: leave hands that turn many times alone, slow the ones that barely turn, blend between. **Ring attention** is readers passing book sections along a table, each reading the section in front of them while the next is handed over.
+
+**Where these break.** The network learned to use particular angles, so a rule that keeps angles in range may still need fine-tuning, and the pass-along picture hides the causal mask, which makes the work uneven.
+
+</Tab>
+<Tab name="Math">
+
+With $\theta_i=b^{-2i/d_k}$, $i=0,\dots,d_k/2-1$, wavelength $\lambda_i=2\pi/\theta_i$, training length $L$, extended length $L'=sL$ and $r_i=L/\lambda_i$:
+
+**Position interpolation:**
+
+$$
+\theta'_i=\theta_i/s .
+$$
+
+**NTK-aware:**
+
+$$
+\begin{aligned}
+b'&=b\,s^{\,d_k/(d_k-2)},\\
+\theta'_i&=b'^{-2i/d_k}\\
+&=\theta_i\,s^{-2i/(d_k-2)}.
+\end{aligned}
+$$
+
+**YaRN:**
+
+$$
+\begin{aligned}
+\theta'_i&=(1-\gamma_i)\frac{\theta_i}{s}+\gamma_i\,\theta_i,\\
+\gamma_i&=\operatorname{clip}\!\Big(\frac{r_i-\alpha}{\beta-\alpha},\,0,\,1\Big).
+\end{aligned}
+$$
+
+The base change comes from asking that the last pair gets the factor of interpolation: $b'^{(d_k-2)/d_k}=s\,b^{(d_k-2)/d_k}$. The YaRN logit factor is $1/t=(0.1\ln s+1)^2$, with $\alpha=1$ and $\beta=32$ for Llama models.
+
+Cache: $c\,T$ bytes (P10.C2). Pair work per block: $4T^2d$ FLOPs (P7.12). Ring attention overlaps when $n_b\ge F/\text{BW}$. A window $W$ over $k$ layers reaches up to $kW$ tokens back.
+
+</Tab>
+<Tab name="Code">
+
+The merge that makes ring attention exact is the online softmax of P10.C4. This NumPy check runs the ring for $12$ tokens and $3$ hosts, with a causal mask, and compares with plain attention. The output was computed on the machine used for this lesson:
+
+```python
+import numpy as np
+r = np.random.default_rng(0)
+T, d, N = 12, 4, 3
+q, k, v = r.normal(size=(3,T,d))
+ok = np.tril(np.ones((T, T))) > 0
+S = q @ k.T / d**.5
+S[~ok] = -np.inf
+P = np.exp(S - S.max(1)[:, None])
+P /= P.sum(1)[:, None]
+full = P @ v
+
+c = T // N
+out = np.zeros((T, d))
+for h in range(N):
+    a = slice(h*c, h*c + c)
+    m = np.full(c, -np.inf)
+    z, o = np.zeros(c), 0 * q[a]
+    for t in range(N):
+        j = (h - t) % N
+        if j > h:
+            continue
+        b = slice(j*c, j*c + c)
+        s = q[a] @ k[b].T / d**.5
+        s[~ok[a, b]] = -np.inf
+        u = s.max(1)
+        n = np.maximum(m, u)
+        s -= n[:, None]
+        w = np.exp(s)
+        f = np.exp(m - n)
+        z = z * f + w.sum(1)
+        o *= f[:, None]
+        o += w @ v[b]
+        m = n
+    out[a] = o / z[:, None]
+print(np.allclose(out, full))
+print(abs(out - full).max())
+```
+
+```text
+True
+1.1102230246251565e-16
+```
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+“Dividing the positions by $s$ just stretches the window, so no further training is needed.” Interpolation keeps angles in range but squeezes the fast pairs too ($7.2^\circ$ instead of $57.3^\circ$ per position for pair 0 at $s=8$), and the papers fine-tune after it.
+</Misconception>
+
+<Misconception>
+“A model with a 128K window uses all 128K tokens equally well.” The window says what the model accepts. Liu et al.'s tables show accuracy changing with the position of the answer, and RULER reports satisfactory lengths shorter than the claimed ones.
+</Misconception>
+
+<Misconception>
+“Attention sinks give a model unlimited memory.” StreamingLLM keeps the first and the recent tokens; everything between is gone. The authors say it cannot extend the context length.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A model with $d_k=64$, trained on $2{,}048$ positions, runs plain RoPE at position $16{,}000$. Which pairs most likely show angles outside what they showed in training?',
+    options: [
+      'The slow pairs, because their wavelength exceeds 2,048 positions and they showed only part of a turn',
+      'The fast pairs, because they turn the most per position and reach angles far beyond any seen before',
+      'No pair, because RoPE depends only on the offset between two tokens and so a longer text adds nothing new',
+      'All pairs equally, because every angle is the position times a constant and 16,000 exceeds 2,048',
+    ],
+    answer: 0,
+    explain: 'A pair that turns many times in training has shown every angle, however large the position, so the fast pairs are fine in this sense. A slow pair showed only part of a turn, so a far position gives an angle outside it (7 pairs for plain RoPE at 16,000). The offset argument misses that offsets beyond the training length are themselves new.',
+  },
+  {
+    q: 'Why does StreamingLLM keep the first 4 tokens in the cache along with the recent ones?',
+    options: [
+      'They hold the task description, because every prompt starts with the instructions that later tokens follow',
+      'They get large attention weights even with little meaning, because softmax weights must sum to 1',
+      'They summarise the dropped middle, because later layers read a compressed copy of it from them',
+      'They add four positions of memory, because the sink tokens widen the effective window of the model',
+    ],
+    answer: 1,
+    explain: 'The authors found that trained models put a large share of attention on the first tokens, so dropping them disturbs the attention weights (perplexity 5158 against 5.40). Newline tokens in their place also work, so the content is not the reason. The sinks add no memory and summarise nothing; the method cannot extend the context.',
+  },
+  {
+    q: 'In ring attention, what is passed from host to host, and why can the result be exact?',
+    options: [
+      'Finished attention outputs, because each host can attend to its own block alone and the results are averaged',
+      'Blocks of queries, because each host holds all keys and values and only needs questions from other hosts',
+      'Blocks of keys and values, because attention over blocks merges in any order using a running max and sum',
+      'Compressed summaries of old blocks, because exact attention over all tokens would not fit on any one device',
+    ],
+    answer: 2,
+    explain: 'Each host keeps its query block and receives key and value blocks in turn. The softmax statistics of the blocks combine in any order, so the result equals plain attention. Averaging separate outputs would be wrong, the queries stay put, and nothing is compressed or approximated.',
+  },
+  {
+    q: 'Table 6 of Liu et al. (2023) gives GPT-3.5-Turbo, 20 documents: $75.8\\%$ (1st), $57.2\\%$ (5th), $53.8\\%$ (10th), $55.4\\%$ (15th), $63.2\\%$ (20th), and $56.1\\%$ with no documents. Which statement does it support?',
+    options: [
+      'Accuracy rises steadily with the position of the answer, so the twentieth document gives the best result',
+      'The first position is best and the tenth is worst, and the tenth is even below the no-document result',
+      'Accuracy is within one point at all five positions, so the order of the documents has no effect on it',
+      'The middle position gives the best accuracy, so the centre of a long text is weighted most heavily',
+    ],
+    answer: 1,
+    explain: 'The numbers are highest at the first position (75.8), lowest at the tenth (53.8), and the tenth is 2.3 points under the closed-book 56.1. The twentieth (63.2) is second best, the spread is 22.0 points and the middle is the lowest. The table does not say why.',
+  },
+]} />
+
+## Exercises
+
+1. A model has $d_k=64$ and base $10{,}000$ and was trained on $L=2{,}048$ positions. It is extended by position interpolation to $L'=8{,}192$. What is $s$, which position does $6{,}000$ become, and what is the angle of pair 31 there? How does it compare with the plain angle at position $6{,}000$ and the trained arc? <Answer>$s=8192/2048=4$. Position $6{,}000$ becomes $1{,}500$, and the angle of pair 31 is $1500\cdot0.0001334=0.200$ radian. The plain angle at $6{,}000$ is $0.800$ radian, outside the trained arc of $0.273$ radian. The interpolated angle $0.200$ is inside it.</Answer>
+2. For the same model, compute the NTK-aware base for $s=4$ and the YaRN scale factor $\theta'_i/\theta_i$ of pair 12 with $s=8$ ($\alpha=1$, $\beta=32$). <Answer>$b'=10000\cdot4^{64/62}=41{,}829.4$. For pair 12 the wavelength is $2\pi\cdot10000^{24/64}=198.69$, so $r=2048/198.69=10.31$ and $\gamma=(10.31-1)/31=0.300$. The factor is $(1-0.300)/8+0.300=0.388$.</Answer>
+3. Eight hosts run ring attention with a causal mask. How many key/value blocks does host 3 use, and how many block products are done in all, out of how many? <Answer>Host 3 uses blocks $1$ to $3$, so $3$ products. In all $1+2+\dots+8=36$ of $64$.</Answer>
+**Next:** P10.C7 covers state space models and other designs that keep a fixed-size state instead of a growing cache, and P10.C8 reads a whole config and model file line by line. P10.E5 covers retrieval-augmented generation, which decides what goes into a long window, and P10.G1 covers how models are evaluated.
