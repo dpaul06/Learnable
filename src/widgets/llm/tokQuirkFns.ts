@@ -23,7 +23,7 @@ export const TOKENIZER_NOTE: Record<string, string> = {
   gpt2: 'GPT-2 (2019), the tiktoken encoding gpt2 (also called r50k_base). Byte-level BPE.',
   cl100k: 'The tiktoken encoding cl100k_base, published by OpenAI for GPT-3.5 and GPT-4. Byte-level BPE.',
   o200k: 'The tiktoken encoding o200k_base, published by OpenAI for GPT-4o. Byte-level BPE.',
-  mistral: 'The tokenizer of the open-weight Mistral-7B-v0.1 (Apache-2.0). A SentencePiece-style BPE with byte fallback; it adds a ▁ marker at the start of the text.',
+  mistral: 'The tokenizer of the open-weight Mistral-7B-v0.1 (Apache-2.0). A SentencePiece-style BPE with byte fallback; it adds a ▁ marker at the start of any text (drawn as ▁, not as the space dot).',
   qwen: 'The tokenizer of the open-weight Qwen2.5 models (Apache-2.0). Byte-level BPE.',
 };
 
@@ -33,13 +33,14 @@ export type Shown = { text: string; partial: boolean };
 
 /** What to print inside a token box. Spaces, newlines and tabs get visible symbols; a token that is only part of a
  *  character shows its raw bytes in hex. */
-export function show(t: Tok): Shown {
+export function show(t: Tok, startMarker = false): Shown {
   if (typeof t !== 'string') {
     const bytes = t.b.match(/../g) ?? [];
     return { text: bytes.join(' '), partial: true };
   }
   let s = '';
   for (const ch of t) {
+    if (startMarker && s === '' && ch === ' ') { s += '\u2581'; continue; }
     if (ch === ' ') s += '·';
     else if (ch === '\n') s += '↵';
     else if (ch === '\t') s += '⇥';

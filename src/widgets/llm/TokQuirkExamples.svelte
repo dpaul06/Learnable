@@ -3,6 +3,7 @@
   // cut by the same 5 real tokenizers as the first widget. Token IDs can be shown under every box.
   import { TOKENIZERS, TOKENIZER_NOTE, QUIRKS, show, showText, fmtInt } from './tokQuirkFns';
 
+  const NOTE: Record<string, string> = { 'caf\u00e9': '(é as one character)', 'cafe\u0301': '(e + accent)' };
   let gi = $state(0);
   let tid = $state('cl100k');
   let ids = $state(false);
@@ -36,12 +37,12 @@
       {@const z = it.tok[tid]}
       <li data-testid="tqe-item">
         <div class="head">
-          <code class="src">{showText(it.text)}</code>
+          <code class="src">{showText(it.text)}{#if NOTE[it.text]} <span class="nt">{NOTE[it.text]}</span>{/if}</code>
           <span class="cnt" data-testid="tqe-count">{z.t.length} {z.t.length === 1 ? 'token' : 'tokens'}</span>
         </div>
         <div class="strip">
           {#each z.t as t, i (i)}
-            {@const s = show(t)}
+            {@const s = show(t, tid === 'mistral' && i === 0)}
             <span class="cell">
               <span class="tk" class:alt={i % 2 === 1} class:partial={s.partial} data-testid="tqe-token">{s.text}</span>
               {#if ids && z.i}<span class="id" data-testid="tqe-id">{z.i[i]}</span>{/if}
@@ -63,6 +64,7 @@
   .items { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.5rem; }
   .items li { padding: 0.4rem 0.5rem; background: var(--bg-sunken); border-radius: var(--radius-sm); }
   .head { display: flex; justify-content: space-between; align-items: baseline; gap: 0.5rem; }
+  .nt { color: var(--text-muted); font-family: inherit; }
   .src { font-size: 0.85rem; overflow-wrap: anywhere; color: var(--text); background: transparent; padding: 0; }
   .cnt { font-size: 0.82rem; font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; }
   .strip { display: flex; flex-wrap: wrap; gap: 3px 2px; margin-top: 0.3rem; line-height: 1.35; }

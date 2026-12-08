@@ -37,11 +37,11 @@
   </div>
   <p class="note" data-testid="tcl-note">{TOKENIZER_NOTE[tid]} Vocabulary: {fmtInt(info.vocab)} entries.</p>
 
-  <p class="sent" lang={lang.code} data-testid="tcl-sentence">{lang.text}</p>
+  <p class="sent" lang={lang.code} dir={lang.code === 'ar' ? 'rtl' : 'ltr'} data-testid="tcl-sentence">{lang.text}</p>
 
-  <div class="strip" aria-label={`${n} tokens`} data-testid="tcl-strip">
+  <div class="strip" dir={lang.code === 'ar' ? 'rtl' : 'ltr'} aria-label={`${n} tokens`} data-testid="tcl-strip">
     {#each toks as t, i (i)}
-      {@const s = show(t)}
+      {@const s = show(t, tid === 'mistral' && i === 0)}
       <span class="tk" class:alt={i % 2 === 1} class:partial={s.partial} data-testid="tcl-token">{s.text}</span>
     {/each}
   </div>
@@ -72,7 +72,7 @@
       </button>
     {/each}
   </div>
-  <p class="widget-hint">One short sentence per language, so the ratios are only illustrative. The English sentence is “{LANGUAGES[EN].text}” and the other fifteen were written for this lesson as plain translations.</p>
+  <p class="widget-hint">One short sentence per language, so the ratios are only illustrative. The English sentence is “{LANGUAGES[EN].text}” and the other fifteen were written for this lesson as plain translations. They were not checked by native speakers, so the wording may be unnatural, which can change token counts a little.</p>
 </div>
 
 <style>
