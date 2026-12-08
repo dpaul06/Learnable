@@ -52,6 +52,15 @@ test('P9.9: the numbers in the text come from the reference script', () => {
   expect(x.dpg.a_new).toBeCloseTo(0.52, 12);
   expect(x.dpg.Q_after).toBeCloseTo(-0.0064, 10);
   expect(x.td3_target.y_min).toBeCloseTo(4.73, 10);
+  const L = x.lesson;
+  expect([L.td3_min, L.td3_max, L.td3_mean, L.td3_nodisc].map((v: number) => +v.toFixed(2))).toEqual([2.3, 2.5, 2.4, 3.6]);
+  expect(L['V_star_alpha0.5']).toBeCloseTo(2.0715, 4);
+  expect(L.ex1_soft_value).toBeCloseTo(1.770, 3);
+  expect(L['backup_pi0.25']).toBeCloseTo(2.5495, 4);
+  expect(L['backup_pi0.5']).toBeCloseTo(2.4248, 4);
+  expect(L.backup_density4).toBeCloseTo(2.0505, 4);
+  expect(L.quiz_chain).toBeCloseTo(-0.06, 12);
+  expect(L.ex3_grad).toBe(-2);
   expect(x.smoothing.a_tilde).toBeCloseTo(0.8, 12);
   expect(x.bandit.H_nats).toBeCloseTo(1.0397, 4);
   expect(x.bandit['opt_alpha1.0'].V).toBeCloseTo(2.4076, 4);

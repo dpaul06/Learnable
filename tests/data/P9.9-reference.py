@@ -142,6 +142,15 @@ def text_numbers():
                           "sigma_for_minus1": math.exp(-1 - 0.5 * math.log(2 * math.pi * math.e))}
     # temperature update direction: J(alpha) = alpha (H - Hbar); dJ/dalpha = H - Hbar
     t["alpha_grad"] = {"H": 0.5, "Hbar": -1.0, "dJ_dalpha": 1.5, "H2": -2.0, "dJ_dalpha2": -1.0}
+    # numbers of the lesson text, quiz and exercises
+    se = lambda al, lp: 0.5 + 0.9 * (2 - al * lp)
+    t["lesson"] = {
+        "td3_min": 1 + 0.5 * min(3.0, 2.6), "td3_max": 1 + 0.5 * 3.0, "td3_mean": 1 + 0.5 * 2.8, "td3_nodisc": 1 + 2.6,
+        "V_star_alpha0.5": 0.5 * math.log(math.exp(4) + math.exp(2) + 1),
+        "ex1_soft_value": 1.25 + 0.5 * H,
+        "backup_pi0.25": se(0.2, math.log(0.25)), "backup_pi0.5": se(0.2, math.log(0.5)), "backup_density4": se(0.2, math.log(4)),
+        "quiz_chain": 0.1 * 0.4 * (-1.5), "ex3_grad": -3 - (-1),
+    }
     return t
 
 
@@ -191,12 +200,17 @@ def one_seed(seed):
     q2 = (feats(a1) @ w2)[0]
     t1 = reward(a1)
     a2 = actor([w1, w2])
+    m2 = min((feats(a2) @ w)[0]
+             for w in (w1, w2))
     return (q1 - t1, min(q1, q2) - t1,
-            t1, reward(a2))
+            t1, reward(a2),
+            m2 - reward(a2))
 
 n = 300
 rows = np.array([one_seed(s)
                  for s in range(n)])
+
+S = "{:+.3f}"
 
 def show(name, k, f="{:.3f}"):
     x = rows[:, k]
@@ -205,13 +219,13 @@ def show(name, k, f="{:.3f}"):
           "+-", f"{se:.3f}")
 
 print("300 seeds, 40 samples each")
-print("bias = critic - true value")
-print("at the action the actor chose")
-show("one critic    :", 0, "{:+.3f}")
-show("min of two    :", 1, "{:+.3f}")
-print("true value of chosen action")
-show("follows one critic:", 2)
-show("follows the min   :", 3)
+print("estimate minus true value:")
+show("critic 1, own best :", 0, S)
+show("min, critic 1's best:", 1, S)
+show("min, min's own best :", 4, S)
+print("true value of the action")
+show("best of critic 1:", 2)
+show("best of the min :", 3)
 print("best possible: 1.000")
 '''
 

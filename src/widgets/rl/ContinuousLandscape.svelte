@@ -61,12 +61,12 @@
     let note = '';
     if (mode !== 'exact' && gap > 0.15) note = ` The critic is too high by ${fmt(gap, 2)}: the actor is climbing an error.`;
     else if (mode !== 'exact' && gap < -0.05) note = ` The critic is below the truth by ${fmt(-gap, 2)}.`;
-    else if (Math.abs(grad) < 0.01) note = ' The slope is about zero: the actor has stopped on a peak.';
+    else if (Math.abs(grad) < 0.01) note = mode === 'exact' && qhat < 0.95 ? ' The slope is about zero: the actor has stopped on a local peak, and a higher hill is elsewhere.' : ' The slope is about zero: the actor has stopped on a peak of the critic.';
     return where + val + note;
   });
 
   const lab = (e: PointerEvent, s: { toData: (e: PointerEvent) => { x: number; y: number } }) => pickStart(Math.round(s.toData(e).x * 20) / 20);
-  const darr = $derived(Math.max(-0.5, Math.min(0.5, eta * grad)));
+  const darr = $derived(Math.max(-0.5, Math.min(0.5, 4 * eta * grad)));
 </script>
 
 <div class="widget cl" role="group" aria-label="Q landscape with the actor climbing it"
@@ -112,7 +112,8 @@
     <li><svg width="26" height="10" aria-hidden="true"><path d="M0 5H26" class="crit" /></svg>critic</li>
     <li><svg width="26" height="10" aria-hidden="true"><path d="M0 5H26" class="tru" /></svg>true Q</li>
     <li><svg width="14" height="14" aria-hidden="true"><circle cx="7" cy="7" r="6" class="actor" /></svg>actor</li>
-    <li><svg width="26" height="10" aria-hidden="true"><path d="M0 5H20" class="garrow" /><path d="M26 5l-8 -5v10Z" class="ghead" /></svg>step ηg</li>
+    {#if mode === 'twin'}<li>dotted: critic 1 (blue), critic 2 (pink)</li>{/if}
+    <li><svg width="26" height="10" aria-hidden="true"><path d="M0 5H20" class="garrow" /><path d="M26 5l-8 -5v10Z" class="ghead" /></svg>step ηg (drawn 4× longer)</li>
     {#if sigma > 0}<li><svg width="14" height="14" aria-hidden="true"><path d="M7 1l5 6l-5 6l-5 -6Z" class="exp" /></svg>noisy actions</li>{/if}
   </ul>
 
@@ -151,7 +152,7 @@
   .gapline { stroke: var(--c-bad); stroke-width: 2.4; }
   .garrow { stroke: var(--cg); stroke-width: 3.4; fill: none; }
   .ghead { fill: var(--cg); }
-  .exp { fill: var(--c-second); stroke: var(--bg); stroke-width: 0.8; }
+  .exp { fill: var(--c-good); stroke: var(--bg); stroke-width: 0.8; }
   .tag { fill: var(--text-muted); font-size: 11.5px; }
   .legend { list-style: none; margin: 0.3rem 0.25rem 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0.15rem 1rem; font-size: 0.86rem; }
   .legend li { display: flex; align-items: center; gap: 0.4rem; }
