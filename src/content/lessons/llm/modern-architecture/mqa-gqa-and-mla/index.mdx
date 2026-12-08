@@ -1,0 +1,441 @@
+---
+id: P10.C3
+title: MQA, GQA and MLA
+description: Why large language models share keys and values between attention heads, or store a small latent instead. Multi-query attention (Shazeer, 2019), grouped-query attention and uptraining (Ainslie et al., 2023), multi-head latent attention of DeepSeek-V2 with its decoupled RoPE key, the cache size per token of published models computed from their config files, and what the reported results do and do not show.
+minutes: 40
+difficulty: 3
+prerequisites: [P7.5, P7.12, P10.B4, P10.C2]
+whyItMatters:
+  summary: "Every attention head keeps its own keys and values for every earlier token, and that cache grows with each token written. Sharing keys and values between heads, or storing a small latent they are rebuilt from, shrinks the cache and the memory read at each step."
+  uses:
+    - text: "The KV cache holds the keys and values of all earlier tokens, so its size per token is the number these designs reduce."
+      lesson: P10.C2
+    - text: "A server with many conversations on one GPU is limited by cache memory and by the bytes read at each step."
+      lesson: P10.F3
+    - text: "Long contexts multiply the cache size by the number of tokens, so a smaller cache per token makes them affordable."
+      lesson: P10.C6
+objectives:
+  - Compute the KV-cache bytes per token and for a context length for MHA, GQA, MQA and MLA, from layers, head counts and head size
+  - Explain why writing one token at a time is limited by bytes read, and why sharing keys and values among query heads helps
+  - Describe how MQA and GQA change the key and value projections, and how a multi-head checkpoint is uptrained into GQA
+  - Describe multi-head latent attention (latent, absorbed matrices, decoupled RoPE key) and read DeepSeek-V2's reported figures
+summary:
+  - "The cache stores keys and values, not queries. Its size per token is $2\\,L_{\\text{layers}}\\,n_{kv}\\,d_k\\,b$ bytes for $n_{kv}$ key-value heads of size $d_k$ and $b$ bytes per number. Multi-head attention has $n_{kv}=h$, grouped-query attention has $1<n_{kv}=g<h$, multi-query attention has $n_{kv}=1$."
+  - "Generating one token reads the whole cache and does little arithmetic per number read: about $2h/n_{kv}$ floating-point operations per cached number, so the step waits for memory. Sharing keys and values among query heads cuts the bytes read and held. Training and prompt processing handle many tokens at once and are less affected."
+  - "Multi-query attention (Shazeer, 2019) uses one key-value head for all query heads. In the paper's translation task, the decoder time per output token, averaged over a batch, fell from $46$ to $3.8$ microseconds, with a small loss in quality. Grouped-query attention (Ainslie et al., 2023) uses $g$ groups; it was uptrained from multi-head checkpoints by averaging the key and value projections in each group and training further for 5% of the original steps."
+  - "Multi-head latent attention (DeepSeek-V2) keeps $h$ distinct keys and values per token but computes them from a stored latent of $d_c$ numbers. Matrix products let the up-projections be absorbed into the query and output matrices. RoPE rotations break this, so a small shared RoPE key of $d_R$ numbers is cached too: $(d_c+d_R)\\,L_{\\text{layers}}$ numbers per token."
+  - "From published configs, 16-bit, one sequence: Falcon-7B (multi-query) $8{,}192$ bytes per token, Mistral-7B v0.3 (8 groups) $131{,}072$, Qwen2.5-7B (4 groups) $57{,}344$, DeepSeek-V2 (latent) $69{,}120$. Results come from the authors' own experiments, and a DeepSeek ablation found multi-head attention better than grouped-query and multi-query attention on hard benchmarks."
+reviewed: 2026-12-09
+---
+import KvSharingDiagram from '../../../../../widgets/llm/KvSharingDiagram.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+Suppose Mistral-7B v0.3 used plain multi-head attention with its other sizes unchanged. For every token in a conversation it would keep $512$ KiB of keys and values. The real model keeps $128$ KiB. At $32{,}768$ tokens that is $16$ GiB against $4$ GiB, for one conversation, before a second user arrives. The difference is one number in its config file: the model has $32$ query heads but only $8$ key-value heads.
+
+<KeyIdea>
+The cache holds keys and values, and queries are not cached. So the heads that ask can stay as they are, while the keys and values they read are shared between heads, or are rebuilt from a small stored vector.
+</KeyIdea>
+
+## Three ways to shrink the cache
+
+P7.5 gave every head its own query, key and value matrices. That is **multi-head attention** (MHA). The three designs of this lesson change only the keys and values.
+
+- **Multi-query attention (MQA):** all query heads read one shared key head and one shared value head.
+- **Grouped-query attention (GQA):** the query heads are split into $g$ groups, and each group shares one key head and one value head. MHA and MQA are the two ends: $g=h$ and $g=1$.
+- **Multi-head latent attention (MLA):** every head still gets its own keys and values, but they are computed from one small stored vector, the latent.
+
+Try them on the shapes of real models first. The drawing is schematic (8 query heads), and the meter below it is computed from the model's real numbers.
+
+<Figure caption="Pick a model shape and an attention type. The drawing shows which query heads share which key-value head (MLA: the stored latent), and the meter gives the cache size per token from the formula. A design the model was not trained with is a what-if.">
+<KvSharingDiagram client:visible />
+</Figure>
+
+The rest of the lesson explains what the widget computes. It starts with a pointer back to the cache.
+
+## The cache, in one formula
+
+P10.C2 teaches how the cache works: why the keys and values of earlier tokens are kept, and how it grows token by token. This lesson needs only its size (P10.C2 writes the same formula with $b$ for the batch and $\beta$ for the bytes per number). For a decoder with $L_{\text{layers}}$ layers, $n_{kv}$ key-value heads of size $d_k$ and $b$ bytes per number, one token adds
+
+$$
+2\,L_{\text{layers}}\,n_{kv}\,d_k\,b \text{ bytes}
+$$
+
+to the cache. The $2$ counts keys and values. In MHA, $n_{kv}=h$, so $n_{kv}d_k=d_{\text{model}}$ when $d_k=d_{\text{model}}/h$, and this is the $2\,L\,T\,d\,b$ bytes for $T$ tokens of P7.12 and P10.B4. GPT-2 small ($12$ layers, $12$ heads of size $64$) in 16 bits: $2\cdot12\cdot12\cdot64\cdot2=36{,}864$ bytes per token.
+
+The factor to attack is $n_{kv}$. Nothing in the formula needs $n_{kv}=h$.
+
+## Why writing text is limited by memory
+
+P7.12 counted FLOPs. For the cache, count the bytes as well. When the model writes one token for one sequence, each layer does this for the new token:
+
+1. Every query head compares its query with all $T$ cached keys: $T\,d_k$ multiply-adds.
+2. It then mixes the $T$ cached values with the weights: another $T\,d_k$ multiply-adds.
+
+That is $2Td_k$ plus $2Td_k$ floating-point operations per head (a multiply-add counts as 2, as in P10.B4), so $4\,T\,h\,d_k$ per layer. To do it, the chip has to read the $2\,T\,n_{kv}\,d_k$ numbers of the cache. Dividing,
+
+$$
+\frac{4\,T\,h\,d_k}{2\,T\,n_{kv}\,d_k}=\frac{2h}{n_{kv}}
+$$
+
+operations per cached number read.
+
+With MHA this is $2$: each number is loaded, used in one multiply-add, and then not needed until the next token. A GPU can do far more arithmetic than that in the time it takes to load a number (P10.B8 gives the figures; Shazeer, 2019, says the computational capacity can be two orders of magnitude higher than the memory bandwidth). So the arithmetic units wait. If $8$ query heads share each key-value head, one loaded number serves $8$ heads and the ratio is $16$, while the bytes read and held are $8$ times smaller.
+
+Training and prompt processing handle many tokens at once and reuse each key, so this is mainly an inference story. A batch shares the weights but not the cache (P10.C2).
+
+## Multi-query attention
+
+Shazeer (2019, arXiv 1911.02150) proposed that **all query heads share one key head and one value head**. The queries keep their $h$ heads. In the shapes of P7.5, $\mathbf{W}_K$ and $\mathbf{W}_V$ shrink from $(d_{\text{model}},h\,d_k)$ to $(d_{\text{model}},d_k)$. The cache is $h$ times smaller.
+
+Shazeer's experiments were small: translation models (WMT14 English to German) of $211$ million parameters and language models (Billion-Word benchmark) of $192$ million. To keep the parameter count equal, the feed-forward width of the multi-query models was raised (from $4{,}096$ to $5{,}440$ for translation, Section 4.1). The paper reports (Tables 1 to 3):
+
+- **Quality, translation (dev set):** multi-head $\ln(\text{perplexity})=1.424$, BLEU $26.7$; multi-query $1.439$ and $26.5$. Test set, beam width 4: BLEU $28.4$ against $28.5$ (multi-query slightly higher).
+- **Quality, language model:** dev perplexity $29.9$ against $30.2$. Cutting the cache with fewer or smaller heads instead was worse than multi-query attention at equal parameters.
+- **Speed (TPUv2 microseconds per output token, length 128):** training $13.2$ and $13.0$. The decoder in incremental inference: $46$ for multi-head, $3.8$ for multi-query, about $12$ times less. These are averages per token over a batch of $1{,}024$ sequences, not the delay one user sees.
+
+The paper summarises this as "much faster to decode" with "only minor quality degradation". The speed-up is large because its decoder step was dominated by loading keys and values. Other models and hardware give other numbers.
+
+## Grouped-query attention
+
+Ainslie et al. (2023, arXiv 2305.13245) noted two problems with MQA. It can lose quality and can make training unstable. And for a large model with many heads, going from $h$ key-value heads to one is a very sharp cut. Their proposal, **grouped-query attention**, divides the $h$ query heads into $g$ groups of $h/g$ heads, and each group shares one key head and one value head. GQA-$1$ is MQA, and GQA-$h$ is MHA. The cache is $h/g$ times smaller than for MHA.
+
+$g$ must divide $h$. This is why the widget turns GQA off for Falcon-7B: it has $71$ heads, a prime number, so only $g=1$ or $g=71$ divide them evenly.
+
+**Uptraining.** The paper also shows how to get a GQA model without training one from scratch. It has two steps.
+
+1. **Convert the checkpoint.** In each group, average the key projection matrices of its heads into one matrix, and do the same for the value matrices (mean pooling). The paper found this better than keeping one head of the group, and better than starting the new heads at random (its Figure 4, on T5-Large).
+2. **Train a little more.** Continue pretraining with the original recipe for a fraction $\alpha$ of the original steps. For $\alpha=0.05$ (5%) of T5-XXL this took about $600$ TPUv3 chip-days.
+
+What the paper reports for T5-XXL, an encoder-decoder model (Table 1; the average is of the dev-set scores on summarization, translation and question-answering tasks; time is seconds per sample per TPUv4 chip):
+
+- Multi-head: average $47.2$, $1.51$ s.
+- MQA, 5% uptrained: average $46.6$, $0.24$ s.
+- GQA with $8$ groups, 5% uptrained: average $47.1$, $0.28$ s.
+
+The authors conclude that uptrained GQA reaches quality close to multi-head attention at a speed close to multi-query attention. This was tested on T5 models, with GQA in the decoder's self-attention and cross-attention but not in the encoder.
+
+**A different result.** The DeepSeek-V2 paper (Appendix D.1) trained three dense $7$B models from scratch on $1.33$ trillion tokens, identical except for the attention type (layers adjusted to give roughly $7$B each: $7.1$B, $6.9$B, $6.9$B). On hard benchmarks multi-head attention scored best: MMLU $45.2$ with MHA, $41.2$ with GQA ($8$ groups), $37.9$ with MQA. So "GQA loses almost nothing" is a finding about uptrained T5 models, not a law; the layer counts differ, so the gap is not all due to the attention type.
+
+Going from $1$ to $8$ groups added only modest inference time in the paper's Figure 6, and more groups cost more. PaLM uses MQA (as the GQA paper notes), and Llama 3 8B has $8$ key-value heads (P10.C1). In open configs: Mistral-7B v0.3 ($32$ query heads, $8$ key-value heads), Qwen2.5-7B ($28$ and $4$), Falcon-40B ($128$ and $8$). Falcon-7B's config sets `multi_query` to true, which is MQA.
+
+## Three attention types in NumPy
+
+The cell below runs attention with $h=4$ query heads of size $2$ on $5$ tokens (causal mask, P7.8). It compares a plain loop of MHA, in which every head has its own keys and values (P7.5), with a function that has $g$ key-value heads and repeats each one for $h/g$ query heads.
+
+<Figure caption="Cell 1. The two ends of GQA are the two older designs: with g equal to h the output equals MHA, and with g equal to 1 it equals an MHA whose heads were all given the same key and value matrices. The cache holds 2 times T times g times d numbers: 2 times 5 tokens times 4 groups times 2 gives 80, then 40, then 20.">
+<CodeRunner client:visible title="MHA, GQA and MQA on tiny shapes" code={`
+import numpy as np
+r = np.random.default_rng(0)
+T, D, h, d = 5, 8, 4, 2
+X = r.normal(size=(T, D))
+Wq = r.normal(size=(D, h*d))
+Wk = r.normal(size=(D, h*d))
+Wv = r.normal(size=(D, h*d))
+M = np.triu(-1e9*np.ones((T, T)), 1)
+
+def sm(s):
+    s = s - s.max(-1, keepdims=1)
+    e = np.exp(s)
+    return e / e.sum(-1, keepdims=1)
+
+def gqa(Wk, Wv, g):
+    q = (X @ Wq).reshape(T, h, d)
+    k = (X @ Wk).reshape(T, g, d)
+    v = (X @ Wv).reshape(T, g, d)
+    ke = np.repeat(k, h//g, axis=1)
+    ve = np.repeat(v, h//g, axis=1)
+    s = np.einsum('thd,uhd->htu',
+                  q, ke) / d**.5
+    w = sm(s + M)
+    o = np.einsum('htu,uhd->thd',
+                  w, ve)
+    n = 2 * k.size
+    return o.reshape(T, -1), n
+
+# plain MHA: a loop over the heads
+outs = []
+for i in range(h):
+    c = slice(i*d, (i+1)*d)
+    q = X @ Wq[:, c]
+    k = X @ Wk[:, c]
+    v = X @ Wv[:, c]
+    w = sm(q @ k.T / d**.5 + M)
+    outs.append(w @ v)
+mha = np.hstack(outs)
+
+o4, n4 = gqa(Wk, Wv, 4)
+print("g=4 equals MHA:",
+      np.allclose(o4, mha))
+a, b = Wk[:, :4], Wv[:, :4]
+o2, n2 = gqa(a, b, 2)
+a, b = Wk[:, :2], Wv[:, :2]
+o1, n1 = gqa(a, b, 1)
+print("cache numbers g=4,2,1:")
+print(n4, n2, n1)
+
+# MQA: every head gets the same K, V
+Wk1 = np.tile(Wk[:, :2], (1, h))
+Wv1 = np.tile(Wv[:, :2], (1, h))
+o1b, _ = gqa(Wk1, Wv1, h)
+print("MQA = shared MHA:",
+      np.allclose(o1, o1b))
+`} />
+</Figure>
+
+## Multi-head latent attention
+
+GQA and MQA have fewer distinct key and value heads, which can cost quality. DeepSeek-V2 (arXiv 2405.04434, Section 2.1) took another route, **multi-head latent attention (MLA)**: keep $h$ distinct keys and values, but make them out of a small vector.
+
+**The latent.** For the input $\mathbf{x}_t$ of a layer at token $t$ (the paper calls it $\mathbf{h}_t$; here $h$ is the number of heads), the layer computes
+
+$$
+\begin{aligned}
+\mathbf{c}_t&=\mathbf{W}^{DKV}\mathbf{x}_t,\\
+\mathbf{k}_t&=\mathbf{W}^{UK}\mathbf{c}_t,\\
+\mathbf{v}_t&=\mathbf{W}^{UV}\mathbf{c}_t .
+\end{aligned}
+$$
+
+The vector $\mathbf{c}_t$ has $d_c$ numbers, much fewer than $h\,d_k$. The **down-projection** $\mathbf{W}^{DKV}$ makes it, and the **up-projections** $\mathbf{W}^{UK}$ and $\mathbf{W}^{UV}$ turn it into the keys and values of all $h$ heads (each of size $d_k$; the paper writes $d_h$). Only $\mathbf{c}_t$ needs to be cached: $d_c$ numbers per layer instead of $2\,h\,d_k$. In linear algebra terms the keys of all heads lie in a space of at most $d_c$ dimensions, a low-rank constraint (P1.B7 covers rank).
+
+An analogy: the latent is a short recipe card, and each head cooks its own dish from it with its own up-projection. It breaks here: a card summarises a dish that exists, but MLA is trained with the card as the only source. It is a design to train, not a way to compress a finished MHA model.
+
+**Absorbing the matrices.** At inference there is no need to rebuild the keys. For head $i$, the score between the query of the new token $t$ and the key of an earlier token $j$ is
+
+$$
+\begin{aligned}
+\mathbf{q}_{t,i}^\top\mathbf{k}_{j,i}
+&=\big(\mathbf{W}^{Q}_i\mathbf{x}_t\big)^\top\mathbf{W}^{UK}_i\mathbf{c}_j\\
+&=\Big(\big(\mathbf{W}^{UK}_i\big)^\top\mathbf{W}^{Q}_i\mathbf{x}_t\Big)^\top\mathbf{c}_j .
+\end{aligned}
+$$
+
+The bracket on the right depends only on the new token, so it is computed once, and each stored $\mathbf{c}_j$ is compared with it directly. The values work the same way. The output of head $i$ is $\sum_j a_{ij}\,\mathbf{W}^{UV}_i\mathbf{c}_j=\mathbf{W}^{UV}_i\sum_j a_{ij}\mathbf{c}_j$, and $\mathbf{W}^{UV}_i$ can be multiplied into the output matrix of that head ($\mathbf{W}^O$ of P7.5). The paper states that $\mathbf{W}^{UK}$ is absorbed into $\mathbf{W}^{Q}$ and $\mathbf{W}^{UV}$ into $\mathbf{W}^{O}$ (Section 2.1.2 and Appendix C). The dot products are now taken between vectors of length $d_c$ (and $d_R$) rather than $d_k$. For DeepSeek-V2's shapes each head does $576+512=1{,}088$ multiply-adds per cached token for scores and values, against $128+128=256$ for MHA, about $4.3$ times as many. So MLA reads far fewer numbers but does more arithmetic; it does not save FLOPs.
+
+<Figure caption="Cell 2. A toy layer with 2 heads of size 3 and a latent of size 4. The same output is computed twice: by rebuilding the keys and values from the latent, and by absorbing the up-projections. The cache holds 4 numbers per token against 2 times 2 times 3, which is 12, for MHA.">
+<CodeRunner client:visible title="MLA: rebuilt or absorbed" code={`
+import numpy as np
+r = np.random.default_rng(1)
+D, h, d, c, T = 8, 2, 3, 4, 6
+X = r.normal(size=(T, D))
+Wq = r.normal(size=(h, D, d))
+Wdkv = r.normal(size=(D, c))
+Wuk = r.normal(size=(h, c, d))
+Wuv = r.normal(size=(h, c, d))
+Wo = r.normal(size=(h, d, D))
+
+C = X @ Wdkv
+print("cache per token:", c)
+print("MHA would store:", 2*h*d)
+
+def sm(s):
+    e = np.exp(s - s.max())
+    return e / e.sum()
+
+t = T - 1
+a = np.zeros(D)
+b = np.zeros(D)
+for i in range(h):
+    q = X[t] @ Wq[i]
+    # naive: rebuild keys and values
+    K = C @ Wuk[i]
+    V = C @ Wuv[i]
+    w = sm(K @ q / d**.5)
+    a += (w @ V) @ Wo[i]
+    # absorbed: stay in the latent
+    qc = Wuk[i] @ q
+    w2 = sm(C @ qc / d**.5)
+    Wov = Wuv[i] @ Wo[i]
+    b += (w2 @ C) @ Wov
+print("same output:",
+      np.allclose(a, b))
+`} />
+</Figure>
+
+**The RoPE problem.** RoPE (P7.14; P10.C1 puts it in the modern block) rotates the query and the key by angles that depend on their positions. For MLA, the rotation of the key would sit between $\mathbf{W}^{Q}_i$ and $\mathbf{W}^{UK}_i$ in the formula above, and a rotation that depends on the distance $t-j$ cannot be multiplied into one fixed matrix. Matrix products do not commute. Without a fix, the keys of all earlier tokens would have to be rebuilt at every step (Section 2.1.3).
+
+The paper's **decoupled RoPE** fix gives each head an extra query $\mathbf{q}^R_{t,i}$ of $d_R$ numbers, and each token a single extra key $\mathbf{k}^R_t$ of $d_R$ numbers shared by all heads. These carry the position through RoPE. The score of a head is the sum of the content score (through the latent, as above) and the RoPE score. The shared key $\mathbf{k}^R_t$ has to be cached, so the cache per token is
+
+$$
+(d_c+d_R)\,L_{\text{layers}}
+$$
+
+numbers, against $2\,h\,d_k\,L_{\text{layers}}$ for MHA.
+
+**DeepSeek-V2's numbers.** The paper (Section 3.1.2) gives $60$ layers, $h=128$ heads of size $d_k=128$, $d_c=512$ and $d_R=64$. So $d_c=4\,d_k$ and $d_R=d_k/2$. This is $576$ numbers per layer, where MHA of the same $h$ and $d_k$ would hold $2\cdot128\cdot128=32{,}768$, which is $56.9$ times as many. The paper's Table 1 notes that $(d_c+d_R)=\tfrac{9}{2}d_k$ equals GQA with $2.25$ groups, since $2\cdot2.25\,d_k=\tfrac92 d_k$. Per token that is $576\cdot60=34{,}560$ numbers, or $69{,}120$ bytes in 16 bits.
+
+The abstract reports that DeepSeek-V2 "reduces the KV cache by 93.3%" compared with DeepSeek 67B. Read this with care. DeepSeek 67B is not an MHA model: its config has $95$ layers, $64$ query heads and $8$ key-value heads of size $128$, which is GQA, so it holds $2\cdot8\cdot128\cdot95=194{,}560$ numbers per token. Against that, $34{,}560$ numbers is a reduction of $82.2\%$. The paper also says (Section 3.2.3) that the deployed DeepSeek-V2 compresses each cache element to $6$ bits on average. With $6$ bits instead of $16$, $1-\frac{34{,}560\cdot6}{194{,}560\cdot16}=93.3\%$, which matches the headline. The paper does not show this calculation, so it is a reconstruction. P10.F1 covers cache quantization.
+
+For quality, Table 9 of the paper compares MoE models with MLA and with MHA, trained by the authors: at two scales ($16$B total parameters on $1.33$T tokens, and $250$B on $420$B tokens) MMLU is higher with MLA ($50.0$ against $48.7$, and $59.0$ against $57.5$), with a cache of $34.6$K numbers per token against $860.2$K at the large scale. The models differ in size (at the large scale $21.5$B against $25.0$B activated parameters) and C-Eval is mixed. All are the authors' own runs.
+
+MLA has costs: the model has to be trained with it (the paper does not describe converting an MHA model), and the implementation is more complicated. Mixture-of-experts, the other half of DeepSeek-V2, is P10.C5.
+
+## Real shapes, in bytes
+
+The widget computes this for five shapes (GPT-2 small: $36{,}864$; Qwen2.5-7B: $57{,}344$, $7$ times less than MHA). Three of them, for 16-bit numbers and one sequence, from the config files:
+
+- **Falcon-7B** (MQA, $71$ query heads of size $64$): $8{,}192$, which is $71$ times less than MHA.
+- **Mistral-7B v0.3** (GQA, $8$ of $32$ heads): $131{,}072$, which is $4.00$ GiB at $32{,}768$ tokens (MHA: $524{,}288$).
+- **DeepSeek-V2** (MLA): $69{,}120$. With MHA of $128$ heads of size $128$: $3{,}932{,}160$, which would be $120$ GiB at $32{,}768$ tokens.
+
+## Worked example: when does the cache outweigh the weights?
+
+Take the shape of Mistral-7B v0.3. Its weights are about $14.5$ GB in 16 bits ($7{,}248{,}023{,}552$ parameters counted from the config; its vocabulary is $32{,}768$, so slightly more weights than Mistral 7B v0.1 in P10.C2, which gives $110{,}500$ below). In the MHA version of this shape the key and value matrices would be $4096\times4096$ instead of $4096\times1024$, giving $805{,}306{,}368$ more weights ($16.1$ GB in all).
+
+When the model writes one token for a batch of $B$ sequences, each of $T$ tokens, a step reads the weights once and the caches of all sequences, roughly
+
+$$
+\begin{aligned}
+\text{read per step}&\approx14.5\text{ GB}\\
+&\quad+B\,T\cdot131{,}072\text{ B}
+\end{aligned}
+$$
+
+The cache read equals the weight read when $B\,T\approx110{,}600$ tokens in total, for example $8$ sequences of about $13{,}800$ tokens. For the MHA version ($524{,}288$ bytes per token, $16.1$ GB of weights) it happens at $B\,T\approx30{,}700$, for example $8$ sequences of about $3{,}800$. So GQA with $8$ groups moves that point about $3.6$ times further out, and the same memory holds $4$ times as many tokens of cache. This counts bytes only. Activations, hardware details and the cache layout are left out (P10.F3, P10.B8).
+
+## Try it
+
+1. In the widget, choose Mistral-7B v0.3 and MHA, then GQA with $8$ groups, and MQA. How many times smaller is each than MHA? How does the line of the drawing change between them?
+2. Choose Falcon-7B and look at the GQA button. Why is it off?
+3. Choose DeepSeek-V2, and switch from MLA to GQA with $2$ groups. Compare with the MLA figure and the paper's remark about $2.25$ groups.
+
+<Depth>
+<Tab name="Intuition">
+
+Students (query heads) with notebooks (keys and values): in MHA each has a private one, in MQA the class shares one, in GQA each study group shares one. In MLA all read one compressed recording (the latent) in their own way. The analogy breaks at MLA: each head still has its own keys.
+
+</Tab>
+<Tab name="Math">
+
+Bytes per token per layer, with $b$ bytes per number:
+
+| Design | Numbers per token per layer |
+|---|---|
+| MHA | $2\,h\,d_k$ |
+| GQA, $g$ groups | $2\,g\,d_k$ |
+| MQA | $2\,d_k$ |
+| MLA | $d_c+d_R$ |
+
+(Table 1 of the DeepSeek-V2 paper, with $d_k$ for its $d_h$.) The cache of $T$ tokens is $T\,L_{\text{layers}}\,b$ times this. For GQA the group of query head $i$ (counting from $0$) is $\lfloor i/(h/g)\rfloor$, which is how `repeat_interleave` and `np.repeat` lay it out.
+
+Operations per cached number: $2h/n_{kv}$, so MHA gives $2$, GQA $2h/g$, MQA $2h$.
+
+</Tab>
+<Tab name="Code">
+
+PyTorch has GQA built in. The function from P7.4 takes `enable_gqa=True` when the keys and values have fewer heads than the queries. This checks it against repeating the heads by hand (the heads are grouped in order, as in cell 1).
+
+```python
+import torch
+from torch.nn.functional import (
+    scaled_dot_product_attention)
+f = scaled_dot_product_attention
+torch.manual_seed(0)
+q = torch.randn(1, 8, 5, 16)
+k = torch.randn(1, 2, 5, 16)
+v = torch.randn(1, 2, 5, 16)
+kk = k.repeat_interleave(4, 1)
+vv = v.repeat_interleave(4, 1)
+a = f(q, k, v, is_causal=True,
+      enable_gqa=True)
+b = f(q, kk, vv, is_causal=True)
+print(a.shape)
+print(torch.allclose(
+    a, b, atol=1e-6))
+```
+
+```text
+torch.Size([1, 8, 5, 16])
+True
+```
+
+</Tab>
+</Depth>
+
+<GoDeeper title="Cache traffic in larger models, and the sharding problem of MQA">
+
+Ainslie et al. make two further points (Section 2.2). The cache grows with the model width, but the weights and FLOPs grow with its square, so memory traffic from the cache is a smaller share of a larger model. And when a large model is split over several chips, the usual layout copies a single MQA key-value head onto every chip that holds query heads, so MQA wastes memory. GQA removes that waste, the paper says. This is a statement about their setup, in which the heads are split over chips (P10.B6 covers splitting a model over GPUs).
+
+</GoDeeper>
+
+## Common mistakes
+
+<Misconception>
+“Sharing keys and values means fewer attention heads.” The number of query heads does not change. Each query head has its own queries, still compares them with all earlier positions, and can still produce its own weights. Only the vectors it compares against are shared. Because the queries differ, shared keys can still give different attention patterns for different heads. What gets less capacity is the set of distinct keys and values.
+</Misconception>
+
+<Misconception>
+“MQA and GQA make attention cheaper to compute.” Both reduce the cache and the bytes read, which matters when writing text one token at a time. The score matrix of every query head is still computed, so the FLOPs of the attention products stay the same. The key and value matrices are smaller, so there are fewer weights (about $0.8$ billion fewer in the Mistral shape above), and models must be compared at equal size, as Shazeer did.
+</Misconception>
+
+<Misconception>
+“MLA is GQA with a clever name, or a way to squeeze a finished MHA model.” In MLA every head has its own keys and values. Their number does not fall; they come from a small stored vector. The match with GQA is only in the size of the cache (the paper's $2.25$ groups). The model also has to be trained with the latent, and the RoPE key is a separate, cached part.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A decoder writes one token for one sequence. Why does letting query heads share keys and values speed up this step?',
+    options: [
+      'It reduces the bytes read per step, because each loaded key and value is reused by several query heads',
+      'It reduces the arithmetic of the scores, because there are fewer key vectors to multiply with each query',
+      'It shortens the softmax, because the number of cached positions falls by the group size',
+      'It lowers the precision of the cache, because shared heads can safely be stored in 8 bits',
+    ],
+    answer: 0,
+    explain: 'The step is limited by reading the cache, and sharing cuts the cache and the bytes read by the group size. The scores are still computed for every query head, so the arithmetic does not fall. The number of cached positions is the number of tokens and does not change. The numbers keep their format.',
+  },
+  {
+    q: 'What does grouped-query attention with $g=h$ groups give?',
+    options: [
+      'Multi-head attention, because each query head then has its own key head and value head',
+      'Multi-query attention, because each group of query heads has a key head and a value head',
+      'Latent attention, because every group is then rebuilt from a small stored vector',
+      'Cross-attention, because the keys and values then come from a second sequence',
+    ],
+    answer: 0,
+    explain: 'With $h$ groups of $h/h=1$ query head, each head has its own keys and values, which is MHA. MQA is the other end, $g=1$. The groups of GQA share cached heads and are not rebuilt from a latent. Cross-attention is about where the keys and values come from (P7.9), not how many there are.',
+  },
+  {
+    q: 'What does multi-head latent attention store in the cache for each token and layer?',
+    options: [
+      'The latent and one RoPE key, because the keys and values are rebuilt from the latent',
+      'The latent vector alone, because the RoPE key can be recomputed from it at almost no cost',
+      'All $h$ keys and values, because the latent is only used to save memory while the model trains',
+      'The queries of all heads, because the keys and values are recomputed from the weights again',
+    ],
+    answer: 0,
+    explain: 'The cache holds $d_c+d_R$ numbers: the latent and the key that carries the RoPE rotation, which is shared by all heads. The RoPE key is not a function of the latent, since it is computed from the layer input with its own matrix. The saving is at inference, and queries are not cached in any of these designs.',
+  },
+  {
+    q: 'How does the GQA paper turn a multi-head checkpoint into a grouped-query one?',
+    options: [
+      'It averages the key and value matrices in each group, because this kept the most information',
+      'It keeps the first head of each group and drops the rest, because the first head was found to be the best',
+      'It starts the new key and value heads at random values, because the old ones no longer fit the new shapes',
+      'It averages the query matrices of each group, because queries must be shared for the keys to be shared',
+    ],
+    answer: 0,
+    explain: 'Mean pooling of the key and value projections, followed by further pretraining of 5% of the original steps. In the paper’s comparison, mean pooling did better than selecting one head, and selecting one did better than random initialisation. The queries keep all their heads.',
+  },
+  {
+    q: 'Why does MLA need a separate small key for RoPE?',
+    options: [
+      'A position-dependent rotation blocks the merging, because it sits between the query and up-projection matrices',
+      'RoPE needs keys of a different size from the content keys, because rotations only work on vectors of 64 numbers',
+      'RoPE also rotates the values, because the weighted sum of the values has to carry the position of each token',
+      'The shared key replaces the latent in long texts, because RoPE is only switched on beyond 4,096 tokens',
+    ],
+    answer: 0,
+    explain: 'Without the extra key, the up-projection could not be absorbed into the query matrix, and the keys of all earlier tokens would have to be rebuilt at each step. The sizes are a choice of the paper, not a rule of RoPE. RoPE rotates only queries and keys, not values, and it is not switched on at a certain length.',
+  },
+]} />
+
+## Exercises
+
+1. A model has $40$ layers, $40$ query heads of size $128$ and 16-bit numbers. How many bytes per token does the cache need with MHA, with GQA of $8$ groups and with MQA? <Answer>MHA: $2\cdot40\cdot40\cdot128\cdot2=819{,}200$ bytes. GQA with $8$ groups: $2\cdot40\cdot8\cdot128\cdot2=163{,}840$, which is $5$ times smaller ($40/8$). MQA: $2\cdot40\cdot1\cdot128\cdot2=20{,}480$, which is $40$ times smaller.</Answer>
+2. An MLA layer has $h=32$ heads of size $d_k=64$, $d_c=4d_k$ and $d_R=d_k/2$. How many numbers per token per layer does it cache, how many would MHA cache, and how many groups of GQA is that equivalent to? <Answer>$d_c=256$ and $d_R=32$, so $288$ numbers. MHA: $2\cdot32\cdot64=4{,}096$, which is $14.2$ times more. GQA with $g$ groups caches $2\cdot g\cdot64$, and $128\,g=288$ gives $g=2.25$, the paper's figure.</Answer>
+3. In a decoding step, how many floating-point operations are done per cached number for $h=32$ query heads, with MHA and with $8$ key-value heads? <Answer>$2h/n_{kv}$: with MHA, $2\cdot32/32=2$. With $8$ key-value heads, $2\cdot32/8=8$. Each loaded key and value is used by $4$ query heads and each use is a multiply-add of $2$ operations.</Answer>
+
+**Next:** P10.C4 shows how FlashAttention computes the attention products without writing the score matrix to memory, P10.C5 covers mixture-of-experts layers (the other half of DeepSeek-V2), P10.C6 covers long contexts, where the cache size per token matters most, and P10.F1 and P10.F3 cover quantizing the cache and serving many conversations at once.
