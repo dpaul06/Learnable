@@ -73,26 +73,15 @@
   });
 
   // measured points (RTX 3050 Ti Laptop), x = ideal-traffic intensity, y = achieved FLOP/s
-  type M = { shape: 'diamond' | 'tri' | 'sq' | 'circ'; x: number; y: number; label: string };
+  type M = { shape: 'diamond' | 'tri' | 'circ'; x: number; y: number; label: string };
   const meas = $derived.by<M[]>(() => {
     const out: M[] = [];
     for (const r of measured.matmul) {
       if (r.n < 128) continue;
       out.push({ shape: r.dtype === 'fp32' ? 'diamond' : 'tri', x: px(lg(r.ai)), y: py(lg(r.gflops * 1e9)), label: `${r.dtype} ${r.n}` });
     }
-    for (const r of measured.ops) out.push({ shape: 'sq', x: px(lg(r.ai)), y: py(lg(r.gflops * 1e9)), label: r.op });
-    const add = measured.elementwise[measured.elementwise.length - 2];
-    out.push({ shape: 'sq', x: px(lg(add.ai)), y: py(lg(add.ai * add.gbs * 1e9)), label: 'add' });
     for (const r of measured.decode) out.push({ shape: 'circ', x: px(lg(r.ai)), y: py(lg(r.gflops * 1e9)), label: `decode ${r.B}` });
     return out;
-  });
-  const MBW = 19.5; // measured GB/s (large elementwise add)
-  const MPEAK = 8.51e12; // best measured rate, FP16 product n = 512
-  const mroof = $derived.by(() => {
-    const ridgeI = MPEAK / (MBW * 1e9);
-    const x0 = 10 ** XR[0];
-    const x1 = 10 ** XR[1];
-    return [[x0, MBW * 1e9 * x0], [ridgeI, MPEAK], [x1, MPEAK]].map(([i, f]) => `${px(lg(i)).toFixed(1)},${py(lg(f)).toFixed(1)}`).join(' ');
   });
   const measOnPlot = $derived(isMeasuredDev && showMeas);
 
@@ -105,7 +94,7 @@
   <p class="widget-title">Roofline: which operations wait for memory?</p>
   <div class="widget-row" role="group" aria-label="Device">
     {#each DEVICES as d (d.id)}
-      <button type="button" class="btn btn-small" class:active={devId === d.id} aria-pressed={devId === d.id} data-testid={`rfl-dev-${d.id}`} onclick={() => pickDev(d.id)}>{d.id === 'a100' ? 'A100' : d.id === 'h100' ? 'H100' : d.id === 'tpu' ? 'TPU v5p' : d.id === 'rtx4090' ? 'RTX 4090' : '3050 Ti (this machine)'}</button>
+      <button type="button" class="btn btn-small" class:active={devId === d.id} aria-pressed={devId === d.id} data-testid={`rfl-dev-${d.id}`} onclick={() => pickDev(d.id)}>{d.id === 'a100' ? 'A100' : d.id === 'h100' ? 'H100' : d.id === 'tpu' ? 'TPU v5p' : d.id === 'rtx4090' ? 'RTX 4090' : '3050 Ti (author\'s laptop)'}</button>
     {/each}
   </div>
   <div class="widget-row" role="group" aria-label="Number format">
@@ -139,7 +128,6 @@
         <line class="ridge-line" x1={px(lg(rg))} x2={px(lg(rg))} y1={P.t} y2={H - P.b} />
         <polyline class="roof" points={roof} data-testid="rfl-roof" />
         {#if measOnPlot}
-          <polyline class="mroof" points={mroof} data-testid="rfl-mroof" />
           {#each meas as m, i (i)}
             {#if m.shape === 'diamond'}
               <path class="meas" d={`M ${m.x} ${m.y - 5} l 5 5 l -5 5 l -5 -5 z`} />
@@ -147,8 +135,6 @@
               <circle class="meas" cx={m.x} cy={m.y} r="4.5" />
             {:else if m.shape === 'tri'}
               <path class="meas" d={`M ${m.x} ${m.y - 5.5} l 5.5 10 l -11 0 z`} />
-            {:else}
-              <rect class="meas" x={m.x - 4} y={m.y - 4} width="8" height="8" />
             {/if}
           {/each}
         {/if}
@@ -161,13 +147,14 @@
           <text class="dnum" x={d.x} y={d.y + 4} text-anchor="middle">{d.num}</text>
         {/each}
       </g>
+      {#if measOnPlot}<text class="mtag" x={cw - P.r - 4} y={P.t + 14} text-anchor="end">measured: author's laptop</text>{/if}
     </svg>
   </div>
-  <p class="widget-hint"><span class="k-cmp" aria-hidden="true">●</span> compute-bound, <span class="k-mem" aria-hidden="true">■</span> memory-bound. Numbers match the table. Overlapping dots are nudged down a little.
-    {#if measOnPlot}<span class="k-meas" aria-hidden="true">◇ △ □ ○</span> hollow shapes are <b>measured</b> on this machine (◇ FP32 product, △ FP16 product, □ memory-bound operations, ○ decode step in FP16). The dashed line is a roof drawn from the measured numbers: 19.5 GB/s and 8.5 TFLOP/s.{/if}</p>
+  <p class="widget-hint"><span class="k-cmp" aria-hidden="true">●</span> compute-bound, <span class="k-mem" aria-hidden="true">■</span> memory-bound. Numbers match the table. Overlapping dots are nudged down a little. Ceiling: the most the roof allows, as a share of peak; real kernels reach less.
+    {#if measOnPlot}<span class="k-meas" aria-hidden="true">◇ △ ○</span> hollow shapes are <b>measured</b> on the author's laptop (◇ FP32 product, △ FP16 product, ○ decode step in FP16). That laptop ran far below its own spec, so read the shapes, not the levels.{/if}</p>
 
   <table class="ops" data-testid="rfl-table">
-    <thead><tr><th>#</th><th>operation</th><th>FLOPs/byte</th><th>of peak</th><th>limit</th></tr></thead>
+    <thead><tr><th>#</th><th>operation</th><th>FLOP/B</th><th>ceiling</th><th>limit</th></tr></thead>
     <tbody>
       {#each points as p, i (p.key)}
         <tr data-testid={`rfl-row-${p.key}`} data-i={p.I} data-bound={dots[i].mem ? 'memory' : 'compute'}>
@@ -201,12 +188,12 @@
   .dot.cmp { fill: var(--c-good); }
   .dnum { fill: #fff; font-size: 11px; font-weight: 700; pointer-events: none; }
   .meas { fill: none; stroke: var(--text); stroke-width: 1.8; }
-  .mroof { fill: none; stroke: var(--text); stroke-width: 1.4; stroke-dasharray: 5 4; opacity: 0.7; }
+  .mtag { fill: var(--text); font-size: 11px; font-weight: 700; }
   .k-mem { color: var(--c-second); font-weight: 600; }
   .k-cmp { color: var(--c-good); font-weight: 600; }
   .k-meas { font-weight: 700; color: var(--text); }
-  .ops { width: 100%; border-collapse: collapse; margin: 0.6rem 0 0; font-size: 0.82rem; font-variant-numeric: tabular-nums; }
-  .ops th, .ops td { padding: 0.25rem 0.3rem; text-align: left; border-bottom: 1px solid var(--border); }
+  .ops { width: 100%; border-collapse: collapse; margin: 0.6rem 0 0; font-size: 0.8rem; font-variant-numeric: tabular-nums; }
+  .ops th, .ops td { padding: 0.25rem 0.2rem; text-align: left; border-bottom: 1px solid var(--border); }
   .ops thead th { font-size: 0.78rem; }
   .ops th[scope='row'] { font-weight: 600; background: transparent; }
   .ops td.num { text-align: right; font-family: var(--font-mono); }

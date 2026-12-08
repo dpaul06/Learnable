@@ -42,7 +42,7 @@ export const DEVICES: Device[] = [
     note: 'BF16 is the dense tensor rate with FP32 accumulation (165.2; 330.4 with sparsity). FP32 is the non-tensor rate.',
   },
   {
-    id: 'rtx3050ti', name: 'RTX 3050 Ti Laptop (this machine)', bw: 192, memGB: 4,
+    id: 'rtx3050ti', name: 'RTX 3050 Ti Laptop (author laptop)', bw: 192, memGB: 4,
     peaks: { fp32: 8.68 },
     source: 'NVIDIA laptop compare page (2,560 CUDA cores, boost 1,035 to 1,695 MHz, 4 GB, 128-bit); the rest is derived',
     note: 'Derived, not published: FP32 peak = 2 x 2,560 cores x 1.695 GHz = 8.68 TFLOP/s (5.30 at the 1,035 MHz end); bandwidth = 128 bits x 12 Gbps / 8 = 192 GB/s (the 12 Gbps data rate is from press reports). Laptop clocks depend on the power limit.',

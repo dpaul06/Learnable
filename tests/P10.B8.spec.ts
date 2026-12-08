@@ -1,6 +1,9 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { DEVICES, ops, ridge, attainable, peakOf } from '../src/widgets/llm/RooflineMath';
 
+const measured = JSON.parse(readFileSync(join(process.cwd(), 'src/widgets/llm/rooflineMeasured.json'), 'utf8'));
 const URL = '/llm/pretraining/hardware-for-deep-learning/';
 
 async function ready(w: Locator) {
@@ -103,4 +106,19 @@ test('P10.B8 widget: update time stays small', async ({ page }) => {
     return (performance.now() - t0) / 9;
   });
   expect(ms).toBeLessThan(150);
+});
+
+test('P10.B8 measured data: the decode claims in the lesson match the shipped JSON', () => {
+  const dec = (B: number) => measured.decode.find((r: any) => r.B === B)!;
+  expect(dec(1).us / 1000).toBeCloseTo(1.73, 2);
+  expect(dec(256).us / 1000).toBeCloseTo(1.99, 2);
+  expect(dec(256).us / dec(1).us).toBeCloseTo(1.15, 2);
+  expect(dec(256).gflops / dec(1).gflops).toBeGreaterThan(200);
+  expect(dec(32).us / 1000).toBeCloseTo(2.59, 2);
+  expect(dec(512).us / 1000).toBeCloseTo(7.86, 2);
+  expect(dec(512).us / 512).toBeGreaterThan(dec(256).us / 256);
+  const mm = (dt: string, n: number) => measured.matmul.find((r: any) => r.dtype === dt && r.n === n)!;
+  expect(mm('fp32', 6144).gflops / 1000).toBeCloseTo(2.4, 1);
+  expect(mm('fp16', 4096).gflops / mm('fp32', 4096).gflops).toBeCloseTo(2.3, 1);
+  expect(mm('fp32', 64).ms * 1000).toBeLessThan(10);
 });
