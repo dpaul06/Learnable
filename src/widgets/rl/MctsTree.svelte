@@ -138,7 +138,7 @@
   </div>
 
   <div class="tree" data-testid="mt-tree">
-    <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={treeLabel}>
+    <svg viewBox={`0 0 ${W} ${dots.length ? H : 34}`} role="img" aria-label={treeLabel}>
       <g class="edges">
         {#each dots as d (d.id)}
           <line x1={d.px} y1={d.py} x2={d.x} y2={d.y} class="edge" class:on={d.on} />
