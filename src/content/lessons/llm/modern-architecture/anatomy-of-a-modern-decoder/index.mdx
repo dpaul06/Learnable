@@ -1,0 +1,440 @@
+---
+id: P10.C1
+title: Anatomy of a modern decoder
+description: The 2017 transformer block turned into the Llama-style decoder block, one change at a time. Pre-norm and a final norm, RMSNorm, a SwiGLU MLP of width 2/3 of 4d, rotary positions inside attention, no biases, tied or separate embedding tables and grouped key-value heads. Parameter counts at four widths, the evidence in the original papers, and a real config.json read line by line.
+minutes: 40
+difficulty: 3
+prerequisites: [P7.7, P7.14, P4.19, P10.A4]
+whyItMatters:
+  summary: "Open-weight language models are published as a short config of numbers and a block with a few standard parts. Knowing what each part replaced, and what it does to the parameter count, lets you read any such config and know what the model is."
+  uses:
+    - text: "Reading a model's config.json and code line by line, with every field explained, is the lab that builds on this block."
+      lesson: P10.C8
+    - text: "The number of key and value heads in a config decides how large the key-value cache grows while a model writes text."
+      lesson: P10.C2
+    - text: "Grouped-query attention is the last change of this lesson, taught in full with the memory it saves."
+      lesson: P10.C3
+    - text: "The base of the rotary angles, rope_theta, is one of the numbers that long-context methods change."
+      lesson: P10.C6
+objectives:
+  - Name the changes from the 2017 block to a Llama-style block and, for each one, say what it replaces and which paper it comes from
+  - Count the parameters of one block at a chosen width for the 2017 recipe and the modern recipe, and explain why the SwiGLU hidden size is 2/3 of 4d
+  - Compute LayerNorm and RMSNorm of a vector by hand and say when they give the same result
+  - Read hidden_size, intermediate_size, num_key_value_heads, rms_norm_eps, rope_theta and tie_word_embeddings in a config.json and rebuild the model's parameter count from them
+summary:
+  - "A Llama-style decoder block keeps the skeleton of the 2017 block, a residual stream with attention and an MLP that each add to it, and changes the parts: pre-norm with a final norm, RMSNorm, a SwiGLU MLP, rotary positions inside attention, no biases and, in larger models, grouped key-value heads."
+  - "RMSNorm divides by the root mean square and skips the mean and the shift. LayerNorm of a vector equals RMSNorm of the same vector with its mean subtracted, so the two agree when the mean is 0. A norm drops from $2d$ to $d$ parameters."
+  - "SwiGLU uses three matrices, $(\\mathrm{SiLU}(\\mathbf{x}\\mathbf{W}_{\\text{gate}})\\odot\\mathbf{x}\\mathbf{W}_{\\text{up}})\\mathbf{W}_{\\text{down}}$, so its hidden size is $\\tfrac23\\cdot4d$ to keep the weights about equal to the two-matrix MLP. Shazeer 2020 reports lower perplexity at equal size and offers no explanation for why."
+  - "Rotary positions add no parameters and no input vector; no biases is about training stability (PaLM), not size: in GPT-2 small the biases are 0.08% of the parameters."
+  - "A config.json holds enough numbers to rebuild the parameter count: for TinyLlama they give 1,100,048,384. Real models differ in the details, for example in the MLP ratio, in tied embeddings and in whether q, k and v have biases."
+reviewed: 2026-12-08
+---
+import DecoderDiff from '../../../../../widgets/llm/DecoderDiff.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+Open the file `config.json` of the open model TinyLlama-1.1B-Chat. It has a dozen numbers that describe the whole network: `hidden_size` 2048, `intermediate_size` 5632, `num_key_value_heads` 4, `rms_norm_eps` 1e-05, `rope_theta` 10000.0, `tie_word_embeddings` false. Not one of these names is in the 2017 paper that introduced the transformer block. This lesson explains each one by turning the 2017 block into this model’s block in seven small steps.
+
+<KeyIdea>
+A modern decoder block is the 2017 block with its parts swapped, not a new design. The residual stream and the two sub-layers stay. The norm, the MLP, the positions, the biases and the key-value heads are replaced, each for a reason published in a paper.
+</KeyIdea>
+
+## The block we start from
+
+[P7.7](/transformers/the-transformer-block/) built the 2017 block. In one line each:
+
+- **Order.** Post-norm: $\mathbf{x}\leftarrow\mathrm{LN}(\mathbf{x}+\mathrm{Attn}(\mathbf{x}))$, then $\mathbf{x}\leftarrow\mathrm{LN}(\mathbf{x}+\mathrm{MLP}(\mathbf{x}))$.
+- **Norm.** LayerNorm, with a gain and a shift of $d_{\text{model}}$ numbers each.
+- **MLP.** $\max(0,\mathbf{x}\mathbf{W}_1+\mathbf{b}_1)\mathbf{W}_2+\mathbf{b}_2$ with hidden size $4d_{\text{model}}$.
+- **Positions.** Sinusoidal vectors added to the input once (P7.6).
+- **Biases.** The baseline here has a bias in every linear layer, as the P7.7 count does.
+
+At $d_{\text{model}}=512$ one block has $3{,}152{,}384$ parameters (P7.7). To keep the page short, $d$ stands for $d_{\text{model}}$ from here on.
+
+The LLaMA paper (Touvron et al., 2023) collects changes that earlier models had already tried, and credits GPT-3 for pre-normalization, PaLM for SwiGLU and GPT-Neo for rotary embeddings. Llama 2 states that it will “adopt most of the pretraining setting and model architecture from Llama 1”, and the Llama 3 paper says its architecture “does not deviate significantly” from those two (Touvron et al., 2023b; Dubey et al., 2024). So the block below is a family recipe, not one model.
+
+## Seven changes, one at a time
+
+Each step changes one part of the block. The picture shows the block after the step, with the part that changed outlined in pink. The numbers are computed for the width you pick: the parameters of one block now, the change from the step before, and the share held by each kind of parameter. Step 0 is the 2017 block.
+
+<Figure caption="The 2017 block turned into a modern decoder block, one change per step. Pick a width and press Next or Play. The panel under the picture gives the reason and the source of each change, and the parameter count of one block at that width. At width 512 the first row is the 3,152,384 of P7.7.">
+  <DecoderDiff client:visible />
+</Figure>
+
+Try width 768 and go to the end. Two things stand out at width 768. Most steps change the count by a few thousand numbers at most, and the only large changes are the third matrix of SwiGLU and the grouped key-value heads. The biases are far too small to see in the bar.
+
+## Pre-norm and the final norm
+
+P7.7 already reports the evidence for pre-norm: Xiong et al. (2020) show that at initialization the gradients of a pre-norm transformer are well behaved and that, in their experiments, pre-norm models without a warm-up stage reached results comparable with post-norm baselines. “Comparable” is their word. The LLaMA paper gives training stability as the reason it normalizes the input of each sub-layer.
+
+Pre-norm has one consequence that post-norm does not. In post-norm the last operation of a block is a norm, so the stream that leaves the last block is normalized. In pre-norm no norm ever touches the stream itself ([P10.A4](/llm/building-blocks/the-residual-stream-view/)), so its size can grow with depth. Reading the output straight off it would be sensitive to that size, so models put one more norm before the unembedding. GPT-2 does this (`ln_f` in its code) and so does the LLaMA code (`self.norm`). The final norm sits outside the blocks, so it is counted once, not once per block.
+
+## RMSNorm: LayerNorm without the mean
+
+LayerNorm ([P4.19](/neural-networks/normalization-layers/)) subtracts the mean of a vector, divides by its standard deviation, then scales by a gain $\mathbf{g}$ and adds a shift $\mathbf{b}$. **RMSNorm** (Zhang and Sennrich, 2019) skips the mean and the shift. It divides by the **root mean square** of the numbers:
+
+$$
+\begin{aligned}
+r&=\sqrt{\tfrac1d\textstyle\sum_{j=1}^{d}x_j^2+\epsilon},\\
+\mathrm{RMSNorm}(\mathbf{x})_i&=\frac{x_i}{r}\,g_i .
+\end{aligned}
+$$
+
+The paper writes the formula without $\epsilon$. Implementations add a small $\epsilon$, the `rms_norm_eps` of a config, inside the root so that a zero vector does not divide by zero. The authors suppose that the re-centering of LayerNorm is not needed. They report comparable performance on their tasks with running time reduced by 7% to 64%, depending on the model. This lesson makes no claim about the saving in a large transformer. A norm now has $d$ parameters, the gain, instead of $2d$.
+
+**By hand.** Take $\mathbf{x}=(2,4,6,8)$, ignoring $\epsilon$.
+
+- LayerNorm: mean $5$, variance $5$, standard deviation $2.236$. The result is $(-1.342,-0.447,0.447,1.342)$.
+- RMSNorm: mean of squares $(4+16+36+64)/4=30$, root mean square $5.477$. The result is $(0.365,0.730,1.095,1.461)$.
+
+The two differ because $\mathbf{x}$ has a mean of $5$, which RMSNorm keeps. Subtract the mean first, $\mathbf{x}-5=(-3,-1,1,3)$, and the root mean square of that vector is $\sqrt5=2.236$, which is exactly the standard deviation of $\mathbf{x}$. So LayerNorm of $\mathbf{x}$ equals RMSNorm of $\mathbf{x}$ with its mean subtracted, and the two give the same result whenever the mean is $0$.
+
+<Figure caption="LayerNorm and RMSNorm of the vector above and of its mean-subtracted copy. The last two lines are equal.">
+<CodeRunner client:visible title="LayerNorm and RMSNorm" code={`
+import numpy as np
+np.set_printoptions(precision=3,
+                    suppress=True)
+eps = 1e-5
+
+def layer_norm(x):
+    c = x - x.mean()
+    v = (c ** 2).mean()
+    return c / np.sqrt(v + eps)
+
+def rms_norm(x):
+    ms = (x ** 2).mean()
+    return x / np.sqrt(ms + eps)
+
+x = np.array([2., 4., 6., 8.])
+print("x   ", x)
+print("LN  ", layer_norm(x))
+print("RMS ", rms_norm(x))
+z = np.array([-3., -1., 1., 3.])
+print("z   ", z)
+print("LN  ", layer_norm(z))
+print("RMS ", rms_norm(z))
+`} />
+</Figure>
+
+## SwiGLU: a gated MLP of width 2/3 of 4d
+
+The 2017 MLP has two matrices and an activation: $\max(0,\mathbf{x}\mathbf{W}_1)\mathbf{W}_2$. The new MLP has three matrices (Shazeer, 2020; the papers write the vector $\mathbf{x}$ as a row):
+
+$$
+\begin{aligned}
+\mathbf{g}&=\mathrm{SiLU}(\mathbf{x}\mathbf{W}_{\text{gate}}),\\
+\mathbf{u}&=\mathbf{x}\mathbf{W}_{\text{up}},\\
+\mathrm{MLP}(\mathbf{x})&=(\mathbf{g}\odot\mathbf{u})\,\mathbf{W}_{\text{down}},\\
+\mathrm{SiLU}(a)&=a\,\sigma(a).
+\end{aligned}
+$$
+
+Two maps read the same $\mathbf{x}$ and make two vectors of the hidden size $h$. One goes through SiLU ([P4.4](/neural-networks/activation-functions/)) and the other does not. They are multiplied number by number ($\odot$), and $\mathbf{W}_{\text{down}}$ maps the product back to $d$ numbers. The first branch is called the gate because it scales the second one; SiLU is a soft switch that can also go slightly negative. Shazeer calls this FFN$_{\text{SwiGLU}}$, from the GLU family, with $\mathrm{Swish}_1$, which is SiLU. He omits the biases.
+
+**The 2/3 rule.** Three matrices of size $d\times h$ would hold $3dh$ weights, against $2\cdot d\cdot4d=8d^2$ for the 2017 MLP. To keep the parameters and the computation equal, Shazeer reduces the hidden size by a factor of $\tfrac23$. Setting $3dh=8d^2$ gives
+
+$$
+h=\tfrac83\,d=\tfrac23\cdot4d .
+$$
+
+The LLaMA paper uses “a dimension of $\tfrac23 4d$ instead of $4d$”. At $d=768$ this is exactly $2048$, and the weights are equal: $3\cdot768\cdot2048=8\cdot768^2=4{,}718{,}592$. At most widths $\tfrac83d$ is not a whole number. The reference LLaMA code rounds $\tfrac23\cdot4d$ down to a whole number and then up to a multiple of 256. That gives $1536$ at $d=512$ (weights $12.5\%$ above the 2017 MLP), $5632$ at $d=2048$ ($3.1\%$ above) and $11008$ at $d=4096$ ($0.8\%$ above). The widget uses this rule.
+
+**A toy forward pass.** Take $d=2$, $h=3$ and $\mathbf{x}=(1,2)$. The cell below uses small whole-number matrices. The gate branch gives $\mathrm{SiLU}(1,2,-1)=(0.731,1.762,-0.269)$ and the up branch gives $(1,3,4)$. Their product is $(0.731,5.285,-1.076)$, and the down map turns it into $(-0.345,4.209)$.
+
+<Figure caption="One SwiGLU forward pass with a width of 2 and a hidden size of 3. The third hidden unit has a negative gate, so it pushes the output down.">
+<CodeRunner client:visible title="A SwiGLU forward pass" code={`
+import numpy as np
+np.set_printoptions(precision=3,
+                    suppress=True)
+
+def silu(a):
+    return a / (1 + np.exp(-a))
+
+x = np.array([1., 2.])
+Wg = np.array([[1., 0., -1.],
+               [0., 1., 0.]])
+Wu = np.array([[1., 1., 0.],
+               [0., 1., 2.]])
+Wd = np.array([[1., 0.],
+               [0., 1.],
+               [1., 1.]])
+gate = silu(x @ Wg)
+up = x @ Wu
+h = gate * up
+print("gate", gate)
+print("up  ", up)
+print("h   ", h)
+print("out ", h @ Wd)
+`} />
+</Figure>
+
+**The evidence.** Shazeer tested the variants in a T5 model with matched parameters and computation, and reports the held-out log-perplexity of a span-filling task: $1.997$ for the ReLU baseline and $1.944$ for SwiGLU after 65,536 training steps, and $1.677$ and $1.636$ after 524,288 steps (his Table 1). He also reports better results on many downstream tasks, with noisy differences. These are results for an encoder-decoder model on one setup. His conclusion about the reason is “We offer no explanation as to why these architectures seem to work; we attribute their success, as all else, to divine benevolence.” No explanation of why gating works is claimed here either.
+
+Real models do not all follow the $\tfrac83$ rule. Its ratio $h/d$ is $2.75$ for TinyLlama ($5632/2048$), $3.5$ for Llama 3 8B ($14336/4096$, from Table 3 of the Llama 3 paper) and about $5.43$ for Qwen2.5-0.5B ($4864/896$). The rule is the equal-size starting point of the papers. A model's designers can choose $h$ freely.
+
+## RoPE: positions move inside attention
+
+The 2017 block adds a position vector to the input, once, before the first block. A modern block adds nothing at the input. Instead, in every attention layer, each query and key is turned by an angle that depends on its position, and the dot product then depends on how far apart the two positions are. The value vectors and the stream are not turned. [P7.14](/transformers/modern-positional-methods-rope-and-alibi/) teaches the rotation, the angles $\theta_i$ and the worked example, and they are not repeated here. Three facts matter for the block.
+
+- **No parameters.** The angles come from a formula with one chosen number, the base. A learned position table, such as GPT-2's $1024\times768=786{,}432$ numbers ($0.63\%$ of its parameters), is not needed, and the block's count does not change.
+- **Every layer.** The LLaMA paper adds rotary embeddings “at each layer of the network” (Section 2.2), not once at the input.
+- **The base is a config number.** It is `rope_theta`. P7.14 uses $10{,}000$, and so does TinyLlama's config. The Llama 3 paper uses $500{,}000$ “to better support longer contexts”, and the Qwen2.5-0.5B config says $1{,}000{,}000$. Why a larger base helps with long texts, and how it is changed after training, is P10.C6.
+
+Because a rotated key depends only on its own position, it can be saved and reused when the model writes the next token. That is the key-value cache of P10.C2.
+
+## No biases
+
+The 2017 recipe adds a bias vector after the linear maps. PaLM (Chowdhery et al., 2022, Section 2) writes “No biases were used in any of the dense kernels or layer norms” and says they found this “to result in increased training stability for large models”. The LLaMA reference code builds its linear layers with `bias=False`, and a Hugging Face Llama config has an `attention_bias` field, false for TinyLlama.
+
+The reason is stability, not size. In GPT-2 small the biases of the linear layers are $82{,}944$ numbers and the shifts of its LayerNorms are $19{,}200$ more, together $102{,}144$ of its $124{,}439{,}808$ parameters, or $0.08\%$. Dropping them removes almost nothing from the model.
+
+## Tied or separate embedding tables
+
+A language model has two tables of $V\times d$ numbers, where $V$ is the vocabulary size: the embedding that turns a token into a vector, and the unembedding that turns the final stream into one score per token (P10.A4). Tying the weights makes them one table. The 2017 paper shares the matrix between the embeddings and the pre-softmax layer (Section 3.4), GPT-2 and PaLM share it, and a config says it with `tie_word_embeddings`.
+
+The size of the saving depends on the model:
+
+- GPT-2 small shares one table of $38{,}597{,}376$ numbers, $31\%$ of its parameters.
+- Qwen2.5-0.5B shares one table of $136{,}134{,}656$ numbers, $28\%$ of its $494{,}032{,}768$.
+- TinyLlama keeps two tables of $65{,}536{,}000$ numbers each, together $12\%$ of its parameters. For Llama 3 8B, with a vocabulary of $128{,}000$ and width $4096$, one table has $524{,}288{,}000$ numbers, a small share of the 8 billion.
+
+In a small model a table is a large share, so tying saves much. In a large model it is a small share, and designers can afford two tables. Tying is a choice of each model, not a part of the recipe.
+
+## Grouped key-value heads, named
+
+Multi-head attention has the same number of query, key and value heads. In **grouped-query attention** (GQA) the keys and values have fewer heads, and a group of query heads shares each one. TinyLlama has $32$ query heads and $4$ key-value heads, so $8$ query heads share each. Only $\mathbf{W}_K$ and $\mathbf{W}_V$ get smaller: at width $2048$ the attention weights of a block fall from $16{,}777{,}216$ to $9{,}437{,}184$. Llama 2 uses GQA in its 34B and 70B models (Touvron et al., 2023b, Table 1), and Llama 3 uses it with $8$ key-value heads in every size (Dubey et al., 2024, Section 3.2). The paper's stated aim is faster inference and a smaller key-value cache. The memory saving and the variants (multi-query attention, MLA) are P10.C3, and the cache itself is P10.C2.
+
+## The same stream, different parts
+
+Put the changes together. For every block, with $\mathbf{x}$ the stream at one position:
+
+$$
+\begin{aligned}
+\mathbf{x}&\leftarrow\mathbf{x}+\mathrm{Attn}\big(\mathrm{N}(\mathbf{x})\big),\\
+\mathbf{x}&\leftarrow\mathbf{x}+\mathrm{MLP}\big(\mathrm{N}(\mathbf{x})\big),
+\end{aligned}
+$$
+
+where $\mathrm{N}$ is RMSNorm, $\mathrm{Attn}$ has RoPE and grouped key-value heads and $\mathrm{MLP}$ is SwiGLU. After the last block, $\text{scores}=\mathbf{E}\,\mathrm{RMSNorm}(\mathbf{x}_{\text{final}})$ with $\mathbf{E}$ the unembedding. This is the pre-norm stream of P10.A4 with the parts swapped. The stream is still the embedding plus the sum of the writes, and each block still adds two writes, so a model with $L_{\text{layers}}$ blocks has $1+2L_{\text{layers}}$ writes: $25$ for GPT-2 small, $45$ for TinyLlama's $22$ blocks. The one difference at the bottom is that the first write is the token embedding alone, with no position vector.
+
+How large is the change in a whole model? Keep the shape of GPT-2 small, $12$ blocks of width $768$ with $12$ heads, and swap the recipe. The weights stay equal because $768$ is exactly the width where the $\tfrac23$ rule needs no rounding. What changes is $786{,}432$ numbers of the position table, the biases and the LayerNorm shifts. GPT-2 small has $124{,}439{,}808$ parameters, and the same shape with the modern recipe has $123{,}551{,}232$, a difference of $888{,}576$, which is $0.71\%$. The cell computes this and the block counts of the widget.
+
+<Figure caption="Parameter counts, computed from the sizes. The columns are the 2017 block, the modern block with full attention, and the modern block with grouped key-value heads. The rows of the widget at the four widths come from the same formulas.">
+<CodeRunner client:visible title="Count the parameters of a block" code={`
+def hidden(d):       # LLaMA's rule
+    h = 2 * (4 * d) // 3
+    return 256 * -(-h // 256)
+
+def old(d):          # 2017 block
+    attn = 4 * d * d + 4 * d
+    mlp = 8 * d * d + 5 * d
+    return attn + mlp + 4 * d
+
+def new(d, heads, kv, dh):
+    h = hidden(d)
+    q = d * d + d * heads * dh
+    kv_w = 2 * d * kv * dh
+    attn = q + kv_w
+    return attn + 3 * d * h + 2 * d
+
+print("d   old  MHA  GQA")
+shapes = [(512, 8, 2, 64),
+          (768, 12, 4, 64),
+          (2048, 32, 4, 64),
+          (4096, 32, 8, 128)]
+for d, hd, kv, dh in shapes:
+    a = new(d, hd, hd, dh)
+    b = new(d, hd, kv, dh)
+    print(d, old(d), a, b)
+
+d, L, V = 768, 12, 50257
+gpt2 = (L * old(d) + 2 * d
+        + V * d + 1024 * d)
+mod = L * new(d, 12, 12, 64)
+mod += d + V * d
+print("GPT-2 small", gpt2)
+print("modern shape", mod)
+print("difference", mod - gpt2)
+`} />
+</Figure>
+
+The cell prints the totals above and the block counts of the widget: for width $2048$, the modern block with $4$ key-value heads has $44{,}044{,}288$ parameters, the block of TinyLlama. The key-value head counts at widths $512$ and $768$ are demo choices.
+
+## Read a real config
+
+Here is the TinyLlama config, with what each field means. TinyLlama-1.1B-Chat-v1.0 is published under the Apache 2.0 licence, and only its small `config.json` was read for this lesson.
+
+- `hidden_size` is 2048: the width $d$
+- `intermediate_size` is 5632: the SwiGLU hidden size $h$
+- `num_hidden_layers` is 22: number of blocks
+- `num_attention_heads` is 32: query heads, of size $2048/32=64$
+- `num_key_value_heads` is 4: key-value heads (GQA)
+- `hidden_act` is silu: activation of the gate
+- `rms_norm_eps` is 1e-05: $\epsilon$ in RMSNorm
+- `rope_theta` is 10000.0: base of the rotary angles
+- `tie_word_embeddings` is false: two separate tables
+- `attention_bias` is false: no biases in q, k, v, o
+- `vocab_size` is 32000: rows of each table
+- `max_position_embeddings` is 2048: longest sequence the config allows
+
+These numbers are enough to rebuild the parameter count. A key or value projection has $4\cdot64=256$ outputs, so one block has
+
+$$
+\begin{aligned}
+&2\cdot2048^2+2\cdot2048\cdot256\\
+&\quad+3\cdot2048\cdot5632+2\cdot2048\\
+&=44{,}044{,}288
+\end{aligned}
+$$
+
+parameters. Twenty-two blocks give $968{,}974{,}336$, the two tables add $2\cdot65{,}536{,}000$ and the final norm adds $2048$. The total is $1{,}100{,}048{,}384$, the same as the total the Hugging Face Hub reports for this model and as the count of the `transformers` code run on the config without weights.
+
+Two other open configs show how far the recipe bends. The Llama 3 paper's Table 3 gives, for the 8B model, $32$ layers, width $4096$, FFN dimension $14{,}336$, $32$ attention heads, $8$ key-value heads, vocabulary $128{,}000$ and RoPE $\theta=500{,}000$. Qwen2.5-0.5B (Apache 2.0) has width $896$, $24$ layers, $14$ heads, $2$ key-value heads, `rms_norm_eps` $10^{-6}$, `rope_theta` $1{,}000{,}000$ and tied tables, and its `transformers` code gives biases to the q, k and v projections. That is a model of the same family with a different choice: counting those biases is what makes the parameters add up to the published $494{,}032{,}768$.
+
+<GoDeeper title="Names of the parts in Hugging Face code">
+When you read the code of a Llama-style model in the `transformers` library, the parts of this lesson have these names: `q_proj`, `k_proj`, `v_proj`, `o_proj` for the four attention maps; `gate_proj`, `up_proj`, `down_proj` for the three MLP matrices; `input_layernorm` for the norm before attention and `post_attention_layernorm` for the norm before the MLP, although both are RMSNorm; `model.norm` for the final norm; `embed_tokens` and `lm_head` for the two tables. A weight of shape `(out, in)` is stored with the output size first, so `k_proj` of TinyLlama is `(256, 2048)`. P10.C8 reads such code line by line.
+</GoDeeper>
+
+<GoDeeper title="How much do the papers prove?">
+Each change comes with evidence from a different setting: Xiong et al. study translation and BERT pre-training, Zhang and Sennrich test several tasks and network types, Shazeer studies T5, and PaLM reports an observation about stability. The LLaMA paper lists its changes in Section 2.2 and gives no comparison of them there. So “the modern block is the best block” is not something these sources show. They show that each change was tried, reported to work in its setting, and then adopted. Whether a given change matters at a model's size is a question that only an ablation of that model can answer.
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+The 2017 block already has the right skeleton: a stream, an attention layer that mixes positions and an MLP that works on one position. The modern block keeps it and polishes the parts. The norm sits where it cannot disturb the stream, loses its mean subtraction and its shift, the MLP gets a gate, positions are put where attention uses them, and the extra bias vectors are removed. Where an analogy helps: a recipe where the dish stays the same and the ingredients are swapped one at a time. It breaks because, unlike a recipe, no paper claims that these swaps are the best possible set.
+
+</Tab>
+<Tab name="Math">
+
+One block, in row-vector form, with $\mathrm{N}$ for RMSNorm:
+
+$$
+\begin{aligned}
+\mathbf{y}&=\mathbf{x}+\mathrm{Attn}\big(\mathrm{N}(\mathbf{x})\big),\\
+\mathbf{n}&=\mathrm{N}(\mathbf{y}),\\
+\mathbf{x}'&=\mathbf{y}+\big(\mathrm{SiLU}(\mathbf{n}\mathbf{W}_{\text{gate}})\\
+&\qquad\odot\,\mathbf{n}\mathbf{W}_{\text{up}}\big)\mathbf{W}_{\text{down}}.
+\end{aligned}
+$$
+
+Parameters per block with $n$ query heads of size $d_h$, $g$ key-value heads, hidden size $h$ and no biases: $2d^2+2d\,g\,d_h+3dh+2d$. The 2017 block with all biases and $4d$ hidden size has $12d^2+13d$ (P7.7). With $h=\tfrac83d$ the weights of the MLP are $8d^2$, as before.
+
+</Tab>
+<Tab name="Code">
+
+This code reads a config and counts parameters without downloading weights. It needs PyTorch and `transformers`, and the config is a few KB. On the machine used for this lesson it printed the lines below.
+
+```python
+import torch
+from transformers import (
+    AutoConfig as Cfg,
+    AutoModelForCausalLM as LM)
+
+repo = "TinyLlama/TinyLlama-"
+repo += "1.1B-Chat-v1.0"
+cfg = Cfg.from_pretrained(repo)
+for k in ["hidden_size",
+          "intermediate_size",
+          "num_hidden_layers",
+          "num_attention_heads",
+          "num_key_value_heads",
+          "rms_norm_eps",
+          "rope_theta",
+          "tie_word_embeddings",
+          "attention_bias"]:
+    print(k, getattr(cfg, k))
+
+with torch.device("meta"):
+    m = LM.from_config(cfg)
+n = sum(p.numel()
+        for p in m.parameters())
+print("parameters", f"{n:,}")
+for k, p in m.named_parameters():
+    if ".layers.0." in k:
+        s = k.split("0.", 1)[1]
+        t = tuple(p.shape)
+        print(s[:-7], t)
+```
+
+```text
+hidden_size 2048
+intermediate_size 5632
+num_hidden_layers 22
+num_attention_heads 32
+num_key_value_heads 4
+rms_norm_eps 1e-05
+rope_theta 10000.0
+tie_word_embeddings False
+attention_bias False
+parameters 1,100,048,384
+self_attn.q_proj (2048, 2048)
+self_attn.k_proj (256, 2048)
+self_attn.v_proj (256, 2048)
+self_attn.o_proj (2048, 2048)
+mlp.gate_proj (5632, 2048)
+mlp.up_proj (5632, 2048)
+mlp.down_proj (2048, 5632)
+input_layernorm (2048,)
+post_attention_layernorm (2048,)
+```
+
+No line ends in `bias`: the block has weights and norm gains only.
+
+</Tab>
+</Depth>
+
+## Try it
+
+1. In the widget choose width 768 and step through. At which step does the block count change by the most, and at which does it not change at all? Repeat at 512 and say why SwiGLU adds many more numbers there.
+2. Choose width 2048, go to the last step and compare the total with $44{,}044{,}288$, then multiply by the $22$ blocks of TinyLlama.
+3. In the first cell, change $\mathbf{x}$ to $(1,1,1,1)$. What does each norm give, and why?
+
+## Common mistakes
+
+<Misconception>
+“SwiGLU has three matrices, so the MLP of a modern model is a third bigger.” The third matrix is paid for by a smaller hidden layer. With $h=\tfrac23\cdot4d$ the weights equal those of the 2017 MLP, exactly at $d=768$ and within a few percent when $h$ is rounded to a multiple of 256, as the widget shows at $2048$ and $4096$.
+</Misconception>
+
+<Misconception>
+“Every Llama-style model has exactly this block.” The papers fix a family recipe and each model chooses its numbers. Llama 3 8B has an FFN ratio of $3.5$, not $\tfrac83$; Qwen2.5-0.5B ties its tables and gives biases to q, k and v; TinyLlama and Llama 3 differ in the base of RoPE. Read the config of the model in front of you.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'Why is the SwiGLU hidden size $\\tfrac23\\cdot4d$ and not $4d$?',
+    options: ['To keep the weights about equal, because the MLP has three matrices instead of two', 'To make the gate smaller than the up map, because the gate only scales the other branch', 'To shrink the key-value cache, because the cache stores the MLP hidden layer', 'To match the head size, because the hidden layer is split across the attention heads'],
+    answer: 0,
+    explain: 'Three matrices of size $d\\times h$ hold $3dh$ weights, and setting that equal to the $8d^2$ of the two-matrix MLP gives $h=\\tfrac83d$. The gate does not drop a third of the numbers; it scales them. The cache stores keys and values, not the MLP hidden layer. SiLU can give negative values, but that does not change how many weights the layer needs.'
+  },
+  {
+    q: 'What do LayerNorm and RMSNorm give for the vector $(-3,-1,1,3)$, ignoring $\\epsilon$?',
+    options: ['The same result, because the mean is 0 and subtracting it changes nothing', 'Different results, because RMSNorm keeps the shift that LayerNorm removes', 'The same result, because both divide by the largest absolute value in the vector', 'Different results, because LayerNorm uses the mean of squares in its denominator'],
+    answer: 0,
+    explain: 'LayerNorm divides the mean-subtracted vector by the standard deviation, and RMSNorm divides the vector by the root mean square. With a mean of 0 the two denominators are both $\\sqrt5$ and the numerators are equal. RMSNorm has no shift at all. Neither divides by the largest value. The mean of squares belongs to RMSNorm, while LayerNorm uses the variance, which is the mean of squares only when the mean is 0.'
+  },
+  {
+    q: 'A pre-norm decoder has a final norm before the unembedding. What is that norm for?',
+    options: ['To normalize the last stream, because no sub-layer norm acts on the stream itself', 'To remove the position vector, because the last block still holds the input positions', 'To replace the norm of the last block, because that block has none of its own', 'To set the number of key-value heads, because the output must match the cache'],
+    answer: 0,
+    explain: 'In pre-norm every norm acts on what a layer reads, so the stream can grow with depth and nothing normalizes it before the output. Position vectors are not removed by it, and a modern model has none at the input. Every block, the final one included, has its own two norms. The number of key-value heads is set by the attention layers.'
+  },
+  {
+    q: 'A config has `num_attention_heads` 32 and `num_key_value_heads` 4. What does it say?',
+    options: ['Each key-value head is shared by 8 query heads, because 32 divided by 4 is 8', 'Four of the 32 heads use rotary positions, because the other 28 use no positions', 'The model has 4 layers of attention, because each layer has 32 heads', 'The keys have 4 numbers per head, because the queries have 32 numbers per head'],
+    answer: 0,
+    explain: 'In grouped-query attention the number of query heads is a multiple of the number of key-value heads, and each key-value head serves a group of $32/4=8$ query heads. Rotary positions are applied to all queries and keys. The number of layers is `num_hidden_layers`. Queries and keys have the same head size so that their dot product is defined.'
+  },
+]} />
+
+## Exercises
+
+1. Compute the SwiGLU hidden size that the LLaMA rule gives for $d=1024$, and the weights of the MLP against $8d^2$. <Answer>$\tfrac23\cdot4096=2730.67$, rounded down to $2730$ and up to a multiple of 256 gives $2816$. The weights are $3\cdot1024\cdot2816=8{,}650{,}752$ against $8\cdot1024^2=8{,}388{,}608$, which is $3.1\%$ more.</Answer>
+2. Compute LayerNorm and RMSNorm of $(3,4)$, ignoring $\epsilon$. <Answer>LayerNorm: mean $3.5$, variance $0.25$, so $(-1,1)$. RMSNorm: mean of squares $12.5$, root $3.536$, so $(0.849,1.131)$. They differ because the mean is $3.5$.</Answer>
+3. How many weights does a block of TinyLlama save by using $4$ key-value heads of size $64$ instead of $32$? <Answer>Full attention has $4\cdot2048^2=16{,}777{,}216$ weights. With $4$ key-value heads, $\mathbf{W}_K$ and $\mathbf{W}_V$ are $2048\times256$, so the total is $2\cdot2048^2+2\cdot2048\cdot256=9{,}437{,}184$. The saving is $7{,}340{,}032$ weights per block.</Answer>
+4. A GPT-2 small block has linear layers with biases of $2304$, $768$, $3072$ and $768$ numbers. What share of the model's $124{,}439{,}808$ parameters are the biases of all $12$ blocks? <Answer>$6912$ per block, $12\cdot6912=82{,}944$ in all, which is $0.067\%$. The LayerNorm shifts add $19{,}200$, giving $102{,}144$ and $0.082\%$.</Answer>
+
+**Next:** P10.C2 explains the key-value cache, the memory that keys and values of past tokens take while a model writes, and P10.C3 shows how grouped-query attention and its relatives shrink it. P10.C6 returns to the rotary base for long contexts, and P10.C8 reads a whole config and model file line by line.
