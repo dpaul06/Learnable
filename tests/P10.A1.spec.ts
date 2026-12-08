@@ -164,3 +164,23 @@ test('P10.A1: the viewer works by keyboard and keeps focus on a usable control',
   const vw = page.viewportSize()!.width;
   expect(box!.x + box!.width).toBeLessThanOrEqual(vw + 1);
 });
+
+test('P10.A1: focus stays on a usable control after picking rows, also at the branch end', async ({ page }) => {
+  await page.goto(URL);
+  const w = root(page);
+  await ready(w);
+  const rows = t(w, 'tp-row');
+  await rows.nth(3).focus();
+  await page.keyboard.press('Enter');
+  for (let k = 0; k < 3; k++) {
+    await expect(t(w, 'tp-best')).toBeFocused();
+    await rows.nth(1).focus();
+    await page.keyboard.press('Enter');
+  }
+  // the branch has ended: all rows and the best button are disabled, so focus is on Undo
+  await expect(t(w, 'tp-end')).toBeVisible();
+  await expect(t(w, 'tp-undo')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(t(w, 'tp-end')).toHaveCount(0);
+  await expect(t(w, 'tp-undo')).toBeFocused();
+});

@@ -2,6 +2,7 @@
   // P10.A1 signature widget: the real next-token probabilities of GPT-2 small, precomputed offline.
   // The reader picks a prompt and then adds tokens one at a time. Only the 4 best tokens at each of the first 4
   // steps, and the greedy path (16 tokens), were precomputed; a token outside that tree is shown but cannot be added.
+  import { tick } from 'svelte';
   import { loadTokenProbData, nodeAt, restMass, showTok, sayTok, fmtP, fmtPct, VOCAB_SIZE, type TpData } from './tokenProbFns';
 
   let data = $state<TpData | null>(null);
@@ -41,25 +42,25 @@
   function pick(id: number) {
     if (!hasChild(id)) return;
     path = [...path, id];
+    tick().then(() => (bestBtn && !bestBtn.disabled ? bestBtn : undoBtn)?.focus());
   }
   function best() {
     if (node && canBest) pick(node.i[0]);
-    bestBtn?.focus();
   }
   function undo() {
     path = path.slice(0, -1);
-    (path.length > 0 ? undoBtn : bestBtn)?.focus();
+    tick().then(() => (path.length > 0 ? undoBtn : bestBtn)?.focus());
   }
   function reset() {
     path = [];
-    bestBtn?.focus();
+    tick().then(() => bestBtn?.focus());
   }
   const promptTail = $derived(prompt ? prompt.text.replace(/\n/g, '↵') : '');
 </script>
 
 <div class="widget tp" data-testid="tp-root" data-ready={data ? 1 : 0} data-prompt={prompt?.id ?? ''} data-path={path.join(',')} data-added={added}>
   {#if err}<p class="err" role="alert">{err}</p>{/if}
-  {#if !data && !err}<p class="note" data-testid="tp-loading">Loading the probabilities (about 90 KB after compression)…</p>{/if}
+  {#if !data && !err}<p class="note" data-testid="tp-loading">Loading the probabilities (about 100 KB after compression)…</p>{/if}
 
   {#if data && prompt && node}
     <div class="widget-row" role="group" aria-label="Choose a prompt">
@@ -89,14 +90,14 @@
         <span class="wd">…</span><span class="restlab">all other tokens</span><span class="pv">{fmtP(rest)}</span>
       </div>
     </div>
-    <p class="read" data-testid="tp-read">The other {(VOCAB_SIZE - node.i.length).toLocaleString('en-US')} tokens share {fmtPct(rest)}. Spread over the whole vocabulary, this is as uncertain as a fair choice among about <b data-testid="tp-eff">{effective.toLocaleString('en-US')}</b> tokens (entropy {node.h.toFixed(2)} nats).</p>
+    <p class="read" data-testid="tp-read" aria-live="polite">The other {(VOCAB_SIZE - node.i.length).toLocaleString('en-US')} tokens share {fmtPct(rest)}. Spread over the whole vocabulary, this is as uncertain as a fair choice among about <b data-testid="tp-eff">{effective.toLocaleString('en-US')}</b> tokens (entropy {node.h.toFixed(2)} nats).</p>
     {#if lastP}
       <p class="read" data-testid="tp-last">Last token added: <b class="mono">{showTok(tokStr(path[path.length - 1]))}</b>, probability {fmtP(lastP.p)} (number {lastP.rank} in the list), so its surprise is {(-Math.log(lastP.p)).toFixed(2)} nats.</p>
     {/if}
     {#if atEnd}
       <p class="note" role="status" data-testid="tp-end">This branch ends here: only the first 4 steps of a branch, and the most-likely path, were precomputed. Press Undo, or pick another prompt.</p>
     {/if}
-    <p class="widget-hint">Bars are scaled to the longest of the 8 bars of each step. ␣ is a space, ↵ a new line.</p>
+    <p class="widget-hint">Bars are scaled to the longest of the 8 bars of each step. Grey rows have no precomputed next step. ␣ is a space, ↵ a new line.</p>
   {/if}
 </div>
 
