@@ -105,9 +105,11 @@ test('P9.10: every number quoted in the lesson text is in the reference data', (
   expect(REF.A.run1.counts_bc.flat().filter((v: number) => v > 0).length).toBe(6);
   has(`reaches the goal in ${pc(bc.goal[0])} of test episodes, falls into the pit in ${pc(bc.pit[0])}`);
   has(`$${pm(bc.ret)}$`);
-  has(`spends ${pc(bc.unseen[0])} of its steps`);
+  expect(Math.round(bc.unseen[0] * 100)).toBe(21);
+  has('spends about 21% of its steps');
   has(`goal ${pc(ideal.goal[0])}, pit ${pc(ideal.pit[0])}, return $${pm(ideal.ret)}$`);
-  has(`goal ${pc(d5.goal[0])}, pit ${pc(d5.pit[0])}, return $${pm(d5.ret)}$, and ${pc(d5.unseen[0])} of steps`);
+  has(`goal ${pc(d5.goal[0])}, pit ${pc(d5.pit[0])}, return $${pm(d5.ret)}$, and about 3% of steps`);
+  expect(Math.round(d5.unseen[0] * 100)).toBe(3);
   has(`from ${bc.labelled.toFixed(0)} to about ${d5.labelled.toFixed(0)} labelled steps`);
   // clean demonstrations: 11 episodes label the same cells and give identical numbers
   for (const f of ['goal', 'pit', 'ret', 'unseen']) expect(bc11[f][0]).toBeCloseTo(bc[f][0], 12);
@@ -123,18 +125,19 @@ test('P9.10: every number quoted in the lesson text is in the reference data', (
   const B = REF.B;
   expect(B.behaviour_value).toBeCloseTo(0.309, 3);
   expect(B.qstar_start).toBeCloseTo(0.4729, 4);
-  expect(B.transitions[0]).toBeCloseTo(512.4, 1);
-  expect(B.pairs_seen[0]).toBeCloseTo(42.7, 1);
+  expect(B.transitions[0]).toBeCloseTo(514.9, 1);
+  expect(B.pairs_seen[0]).toBeCloseTo(42.6, 1);
+  has('about 515 transitions');
+  has('on average 42.6 of them appear');
   const f3 = (m: number[]) => `${m[0].toFixed(3)}\\pm${m[1].toFixed(3)}`;
   has(`expects $${f3(B.mean.naive.pred)}$, gets $${f3(B.mean.naive.true)}$`);
-  expect(Math.round(B.share_naive_worse_than_data * 100)).toBe(46);
-  has('In 46 of the 100 datasets');
+  has(`In ${Math.round(B.share_naive_worse_than_data * 500)} of the 500 datasets`);
   has(`in ${(B.naive_unseen_share[0] * 100).toFixed(1)}% of the cells that have data`);
   has(`expects $${f3(B.mean.max.pred)}$, gets $${f3(B.mean.max.true)}$`);
   has(`expects $${B.mean['iql0.5'].pred[0].toFixed(3)}$, $${B.mean['iql0.7'].pred[0].toFixed(3)}$, $${B.mean['iql0.9'].pred[0].toFixed(3)}$`);
   has(`gets $${f3(B.mean['iql0.5'].true)}$, $${f3(B.mean['iql0.7'].true)}$ and $${f3(B.mean['iql0.9'].true)}$`);
   has(`gets $${B.mean.bc.true[0].toFixed(3)}\\pm${B.mean.bc.true[1].toFixed(4)}$`);
-  has(`the naive method gets $${B.sigma['0.0'].true[0].toFixed(3)}$, $${B.sigma['0.2'].true[0].toFixed(3)}$, $${B.sigma['0.5'].true[0].toFixed(3)}$ and $${B.sigma['1.0'].true[0].toFixed(3)}$`);
+  has(`Over 500 datasets, with $\\sigma=0$, $0.2$, $0.5$ and $1.0$ the naive method gets $${B.sigma['0.0'].true[0].toFixed(3)}$, $${B.sigma['0.2'].true[0].toFixed(3)}$, $${B.sigma['0.5'].true[0].toFixed(3)}$ and $${B.sigma['1.0'].true[0].toFixed(3)}$`);
   has(`it expects $${B.sigma['1.0'].pred[0].toFixed(3)}$`);
   expect(B.sigma['0.0'].true[0]).toBeCloseTo(B.mean.max.true[0], 2);
   // dataset B: the behaviour policy has a habit (R at the start), 25 episodes, 40% random
@@ -142,14 +145,18 @@ test('P9.10: every number quoted in the lesson text is in the reference data', (
   expect(B2.settings).toEqual({ episodes: 25, eps: 0.4, first: 1 });
   expect(B2.behaviour_value).toBeCloseTo(0.157, 3);
   has('Its own value is only $0.157$');
-  expect(B2.transitions[0]).toBeCloseTo(295, 0);
-  has('(about 295 transitions)');
-  has(`and gets $${f3(B2.mean.bc.true)}$ (100 datasets)`);
-  has(`gets $${f3(B2.mean.max.true)}$, IQL with $\\tau=0.5$, $0.7$ and $0.9$ gets $${f3(B2.mean['iql0.5'].true)}$, $${f3(B2.mean['iql0.7'].true)}$ and $${f3(B2.mean['iql0.9'].true)}$, and the naive method $${f3(B2.mean.naive.true)}$`);
-  has(`beats copying in ${Math.round(B2.share_copy_worse_than_max * 100)} of the 100 datasets and loses in ${Math.round(B2.share_copy_better_than_max * 100)}`);
+  expect(Math.round(B2.transitions[0] / 10) * 10).toBe(300);
+  has('(about 300 transitions)');
+  has(`and gets $${f3(B2.mean.bc.true)}$ (500 datasets)`);
+  has(`gets $${f3(B2.mean.max.true)}$, IQL with $\\tau=0.5$, $0.7$ and $0.9$ gets $${f3(B2.mean['iql0.5'].true)}$, $${f3(B2.mean['iql0.7'].true)}$ and $${f3(B2.mean['iql0.9'].true)}$, and the naive method only $${f3(B2.mean.naive.true)}$`);
+  expect(B2.share_copy_worse_than_max).toBeGreaterThan(0.6);
+  expect(B2.share_copy_worse_than_max).toBeLessThan(0.72);
+  has(`beats copying in about two datasets out of three (${Math.round(B2.share_copy_worse_than_max * 500)} of 500) and loses in ${Math.round(B2.share_copy_better_than_max * 500)}`);
+  expect(B2.mean['iql0.7'].true[0] - B2.mean.bc.true[0]).toBeCloseTo(0.03, 1);
+  expect(B2.mean.max.true[0] - B2.mean.bc.true[0]).toBeCloseTo(0.02, 1);
   const V1 = B.variants['50ep_eps0.5_R'], V2 = B.variants['25ep_eps0.4_plan'];
   has(`the naive method does better ($${f3(V1.naive)}$)`);
-  has(`copying wins again ($${f3(V2.bc)}$, against $${f3(V2.max)}$ for the max)`);
+  has(`copying wins again ($${V2.bc[0].toFixed(3)}$, against $${f3(V2.max)}$ for the max)`);
   // IQL at tau = 0.5 evaluates the behaviour policy
   expect(B.mean['iql0.5'].pred[0]).toBeCloseTo(B.behaviour_value, 2);
   expect(B2.mean['iql0.5'].pred[0]).toBeCloseTo(B2.behaviour_value, 2);

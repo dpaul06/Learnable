@@ -265,7 +265,7 @@ def max_min_count(ns, k, n_seeds):
     return mean_se(vals)
 
 
-def part_b(n_seeds=100):
+def part_b(n_seeds=500):
     ns, report = load_cell()
     out = {'report_seed1': report}
     plan = ns['plan']
