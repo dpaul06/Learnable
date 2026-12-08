@@ -1,0 +1,417 @@
+---
+id: P8.14
+title: Video, audio and 3D generation
+description: An overview of how the image recipe of P8.7 to P8.12 is stretched to a time axis, to sound and to three-dimensional scenes. Per-frame generation flickers, so video models add temporal layers or use space-time tokens. Audio is turned into a few discrete codec tokens and generated like text, or generated as a spectrogram by diffusion. A scene is stored as a NeRF or as 3D Gaussians and drawn by one blending sum along each ray, which a widget lets you change. A short animation shows the shared recipe, and three NumPy cells check the sizes and the sums.
+minutes: 40
+difficulty: 2
+prerequisites: [P8.7, P8.11, P7.15, P6.13]
+whyItMatters:
+  summary: "Video, speech and music, and 3D scenes are the media where generative models are most costly and most easily misused, so you need the sizes involved, the three tricks that make them tractable (shared noise or time layers, codec tokens, a differentiable renderer), and the limits of each."
+  uses:
+    - text: "Judging a video or audio generator needs metrics built for those media and for variety as well as sharpness, not only a picture-quality score."
+      lesson: P8.15
+    - text: "Synthetic voices, faces and clips raise questions of consent, watermarking and copyright that depend on how these systems are built."
+      lesson: P8.16
+    - text: "Speech systems split sound into spectrogram frames, the same input that audio generators work with."
+      lesson: P11.2
+objectives:
+  - "Compute how many numbers a clip of video or audio contains, and how many tokens remain after compression, for given compression factors"
+  - "Explain why generating video frame by frame flickers, and describe two fixes: temporal layers added to an image model and space-time tokens"
+  - "Describe a neural audio codec with residual vector quantisation, compute its bitrate, and say how a language model or a diffusion model generates audio with it"
+  - "Compute one pixel by volume rendering along a ray, and say how NeRF and Gaussian splatting differ and why neither alone generates a scene from text"
+summary:
+  - "A video is a tensor $(T, C, H, W)$: an image with a time axis. Sampling every frame separately from an image model gives frames that do not agree (**flicker**), so video models connect the frames: **temporal layers**, or attention over **space-time tokens**."
+  - "Attention over every space-time token costs about $(THW)^2$ pairs. Splitting it into space-only and time-only attention costs $T(HW)^2+HW\\,T^2$. In the lesson's example (1,024 tokens) that is about $3.9$ times fewer pairs."
+  - "Audio has $16{,}000$ to $44{,}100$ samples per second. A **neural codec** shrinks it to about $75$ steps per second, each stored as a few integers by **residual vector quantisation**. A transformer can then generate those integers like text (AudioLM), or a latent diffusion model can generate a spectrogram latent (AudioLDM)."
+  - "A **NeRF** is an MLP from a 3D position and a viewing direction to a colour and a density. A pixel's colour is one sum along its ray: $\\sum_i w_i\\mathbf{c}_i$ with $w_i=T_i(1-e^{-\\sigma_i\\delta_i})$, where the transmittance $T_i$ is the share of light that reaches sample $i$."
+  - "**3D Gaussian splatting** stores millions of coloured, semi-transparent 3D Gaussians and draws them by projecting each to the image, sorting by depth and blending with the same kind of sum."
+  - "NeRF and Gaussian splatting **fit one scene to its photos**. Text-to-3D needs a prior, for example DreamFusion's trick of optimising a NeRF until its renders look right to a 2D diffusion model."
+reviewed: 2026-12-07
+---
+import RayRenderer from '../../../../widgets/generative/RayRenderer.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+import { withBase } from '../../../../lib/base';
+
+Part 8 so far made pictures. The same ideas reach much further. A video generator has to keep a person the same person for 100 frames. An audio generator has to produce at least 16,000 numbers for every second of speech. A 3D generator has to look right from every side. This **overview** explains the main mechanism of each medium with real numbers and leaves the details to the papers.
+
+Notation follows P8.7 to P8.12. A video is $(T, C, H, W)$: frames, channels, height, width (PyTorch's 3D convolution layers expect $(N, C, T, H, W)$ with the batch first).
+
+## First, how big are these things?
+
+Before any model, count. The cell uses a clip of 16 frames of $256\times256$ colour pixels, and raw 16-bit mono audio.
+
+<CodeRunner client:visible title="Sizes of video, audio and tokens" code={`
+import numpy as np
+
+T, C, H, W = 16, 3, 256, 256
+video = np.zeros((T, C, H, W), dtype=np.uint8)
+print("video shape:", video.shape)
+print("numbers:", video.size)
+print("one image:", C * H * W)
+
+for sr in (16000, 24000, 44100):
+    print(sr, "Hz:", sr * 16 / 1000, "kbps")
+
+# assumed: 8x smaller in space, 4x in time,
+# then 2 x 2 patches
+f, h, w = T // 4, H // 8 // 2, W // 8 // 2
+n = f * h * w
+print("tokens:", f, "x", h, "x", w, "=", n)
+full = n * n
+split = f * (h * w) ** 2 + h * w * f * f
+print("pairs, full:", full)
+print("pairs, split:", split)
+print("ratio:", round(full / split, 2))
+`} />
+
+It prints the shape $(16, 3, 256, 256)$ and $3{,}145{,}728$ numbers, 16 times one image's $196{,}608$. Raw audio is $256$, $384$ or $705.6$ kilobits per second at 16, 24 and 44.1 kHz. The last lines belong to the video section. Their compression factors are **made up for the arithmetic**; they are not those of any real system.
+
+## Part A. Video
+
+### Why frame-by-frame generation flickers
+
+The simplest video generator runs an image generator once per frame. It fails for a plain reason: each run starts from fresh noise, and **independent samples differ in every detail**. Nothing tells frame $t+1$ that the object in frame $t$ was blue, or where it stood. Keeping objects, colours and motion steady across frames is called **temporal consistency**.
+
+Here is a toy "generator" (made with NumPy, not a trained model). It turns three noise numbers into a $32\times32$ picture of a soft blob whose position and size depend on the noise. In the top row every frame gets fresh noise. In the bottom row one noise draw is used for all frames and the scene moves one pixel per frame.
+
+<Figure caption="Toy example made with NumPy, not a trained model. Top row: new noise for every frame, so the blob jumps and changes size. Bottom row: one noise draw for all frames, with the blob moving one pixel to the right per frame. Six frames per row.">
+<img src={withBase('/media/P8.14-flicker/flicker.png')} alt="Two rows of six small dark pictures, each with a soft blue blob. In the top row the blob is at a different place and size in every picture. In the bottom row the blob keeps its size and moves slowly to the right." width="810" height="274" loading="lazy" style={{ maxWidth: '100%', height: 'auto' }} />
+</Figure>
+
+The mean change between neighbouring frames is $0.095$ in the top row and $0.018$ in the bottom row, about 5 times smaller. Sharing noise is only a trick: it does not keep an object's shape when it turns or passes behind something. For that, the model has to **look at the other frames while it denoises**. Two designs do this.
+
+### Design 1: connect the frames with temporal layers
+
+**Video diffusion models** (Ho and others, 2022, Section 3) change the image denoiser of P8.7 so that it denoises a block of a fixed number of frames at once:
+
+- Every 2D convolution becomes a space-only 3D convolution: a $3\times3$ kernel becomes $1\times3\times3$. The $1$ means the kernel does not reach into other frames.
+- The spatial attention blocks stay attention over space, with the frames acting as a batch (P7.3). **After each one, a temporal attention block is inserted.** It attends over the frame axis, with the spatial positions as the batch, so each pixel position can look at itself in the other frames. Relative position embeddings give it the frame order.
+
+**Why split the attention?** Attention over every position of every frame compares $THW$ positions with each other: $(THW)^2$ pairs (P7.12). The split version needs $T(HW)^2 + HW\,T^2$ pairs. For the made-up token grid $4\times16\times16$ the cell above counts $1{,}048{,}576$ against $266{,}240$.
+
+**Align your latents** (Blattmann and others, 2023, Section 3.1) starts from an already trained **latent** image diffusion model (P8.11), keeps its weights fixed and inserts new temporal layers. The image layers see $B\cdot T$ separate frames, the temporal layers regroup them into videos, and their output $\mathbf{z}'$ is mixed with the image layer's output $\mathbf{z}$ as $\alpha\mathbf{z}+(1-\alpha)\mathbf{z}'$ with a learned $\alpha$. Only the temporal layers are trained, on video; $\alpha=1$ returns the image model.
+
+### Design 2: tokens that are small blocks of space and time
+
+The second design cuts a **compressed** video into tokens and lets a transformer attend among all of them (P7.15 showed ViViT's tubelets). OpenAI's technical report on Sora (15 February 2024, “Video generation models as world simulators”) says: “At a high level, we turn videos into patches by first compressing videos into a lower-dimensional latent space.” And: “Given a compressed input video, we extract a sequence of spacetime patches which act as transformer tokens.” And: “Importantly, Sora is a diffusion transformer.” (DiT is P8.12.) Sora is a closed model, and this lesson says only what that report says.
+
+The compression matters. With the made-up factors of the cell, the clip becomes $4\times16\times16=1{,}024$ tokens. Attention over its raw pixel positions would need $(16\cdot256\cdot256)^2\approx1.1\times10^{12}$ pairs, about $10^6$ times more. Ho and others also report FVD, the video counterpart of FID (P8.15).
+
+## Part B. Audio
+
+### Waveforms and spectrograms
+
+Sound is a list of **samples**, air-pressure readings at a fixed rate: 16,000 per second for common speech models, 24,000 for the codec below, 44,100 for CD-quality music. A **spectrogram** cuts the signal into short windows and shows how much energy each frequency has in each one: an image with time along one axis and frequency along the other (a **mel** spectrogram spaces frequency the way hearing does). P7.15 showed Whisper reading one, and P11.2 teaches how it is computed. It does not contain the exact waveform, so a **vocoder** model turns a spectrogram back into sound.
+
+### Route 1: one sample at a time (WaveNet)
+
+**WaveNet** (van den Oord and others, 2016; taught in P6.13) predicts each sample from the ones before it, as one of **256 values** after a mu-law companding with $\mu=255$ (Section 2.2). That needs **one network pass per sample**: $16{,}000$ in order for one second of 16 kHz audio. Most newer systems avoid this.
+
+### Route 2: audio as a few integers per step (codecs)
+
+A **neural audio codec** turns audio into a short sequence of integers and back. SoundStream (Zeghidour and others, 2021) and EnCodec (Défossez and others, 2022) share three parts, trained together with reconstruction and adversarial losses:
+
+1. An **encoder** of strided convolutions (P5.4) that shrinks time. EnCodec's strides $2$, $4$, $5$, $8$ (Section 3.1) shrink $320$ samples to one step: 24 kHz audio gives $24000/320=75$ steps per second.
+2. A **residual vector quantiser** (RVQ). Quantising replaces a vector by the nearest entry of a **codebook** (a table of vectors). RVQ then takes the **residual**, the part left over, and quantises that with a second codebook, then the next residual with a third, and so on. Each step is stored as one integer per codebook.
+3. A **decoder** that rebuilds the waveform from the sum of the chosen entries.
+
+EnCodec's codebooks have 1,024 entries, so an integer is $\log_2 1024=10$ bits, and it uses up to 32 codebooks at 24 kHz (Section 3.2):
+
+$$\text{bits per second}=75\times N_q\times10.$$
+
+With $N_q=32$ this is $24{,}000$ bits per second, the paper's 24 kbps setting. The paper's lowest setting, 1.5 kbps, is $N_q=2$ by this formula. Raw 24 kHz audio is $384$ kbps, so the codec is $16$ times smaller at 24 kbps and $256$ times smaller at 1.5 kbps.
+
+<CodeRunner client:visible title="Residual vector quantisation, in 2D" code={`
+import numpy as np
+
+v = np.array([0.9, 0.3])
+book1 = np.array([[1, 0], [0, 1], [-1, 0], [0, -1]], float)
+book2 = np.array([[0, .25], [0, -.25], [.25, 0], [-.25, 0]])
+
+def nearest(x, book):
+    return int(np.argmin(((book - x) ** 2).sum(axis=1)))
+
+i1 = nearest(v, book1)
+r1 = v - book1[i1]                # residual 1
+i2 = nearest(r1, book2)
+r2 = r1 - book2[i2]               # residual 2
+print("codes:", i1, i2)
+print("level 1 error:", np.round(np.linalg.norm(r1), 3))
+print("level 2 error:", np.round(np.linalg.norm(r2), 3))
+print("decoded:", book1[i1] + book2[i2])
+
+for q in (2, 32):                 # EnCodec: 75 steps/s
+    print(q, "codebooks:", 75 * q * 10, "bps")
+`} />
+
+The vector $(0.9, 0.3)$ is first replaced by $(1, 0)$, leaving an error of length $0.316$. The second codebook replaces the leftover $(-0.1, 0.3)$ by $(0, 0.25)$ and the error drops to $0.112$. The decoder adds the two entries: $(1, 0.25)$. (These codebooks are invented; real ones are learned and much larger.)
+
+### Generating the tokens
+
+Integers in a sequence look like text, so a **language model** can generate them (P7.11). **AudioLM** (Borsos and others, 2022) uses two kinds. **Semantic tokens** come from a self-supervised speech model (w2v-BERT) whose features are grouped with $k$-means; they carry what is said and the long-range structure but reconstruct poorly. **Acoustic tokens** come from a SoundStream codec and carry the fine detail. A language model generates semantic tokens first, then coarse acoustic tokens, then fine ones. In its example (Section III-A) the codec makes 50 steps per second from 16 kHz audio with $Q=4$ codebooks of 1,024 entries: $50\cdot4\cdot10=2{,}000$ bits per second, or $200$ integers per second.
+
+**Diffusion** is the other route. **AudioLDM** (Liu and others, 2023) compresses a mel spectrogram into a latent with a variational autoencoder (P8.3), runs latent diffusion there (P8.11), decodes to a spectrogram, and a vocoder (HiFi-GAN) makes the waveform. The text condition comes from CLAP, a model that places audio and text in one embedding space, as CLIP does for images (P8.13); the diffusion model is trained with **audio** embeddings and sampled with the **text** embedding. **Text-to-speech** uses the same families of model; this lesson only names it (P11.2).
+
+## Part C. 3D
+
+### Ways to store a 3D thing
+
+A **mesh** is corner points joined into triangles. A **point cloud** is a list of $(x,y,z)$ points. A **voxel grid** is a 3D array of cells, and grows fast: $256^3=16{,}777{,}216$ cells. An **implicit field** is a function from a position to what is there. NeRF uses the last; Gaussian splatting uses a cloud of blobs.
+
+### NeRF: a scene as a function
+
+A **neural radiance field** (Mildenhall and others, 2020) is a multilayer perceptron that maps a 3D position $\mathbf{x}$ and a viewing direction $\mathbf{d}$ (two angles, which the paper writes as a 3D unit vector), five numbers in all, to a colour $\mathbf{c}$ and a **density** $\sigma$ (Section 3). Density says how strongly a point blocks light: $0$ is empty air, a large value is a solid surface. The density depends on the position only, and the colour on position and direction, so shiny surfaces can change with the viewpoint.
+
+**To draw one pixel**, send a ray from the camera through it, take sample points along it, ask the network for $(\mathbf{c}_i,\sigma_i)$ at each, and combine them. The paper's rule (Equation 3, Section 4) is
+
+$$\begin{aligned}\hat{\mathbf{C}}&=\sum_{i=1}^{N}T_i\,\bigl(1-e^{-\sigma_i\delta_i}\bigr)\,\mathbf{c}_i,\\ T_i&=\exp\Bigl(-\sum_{j<i}\sigma_j\delta_j\Bigr),\end{aligned}$$
+
+where $\delta_i$ is the distance between neighbouring samples. In words:
+
+- $\alpha_i=1-e^{-\sigma_i\delta_i}$ is the **opacity** of sample $i$, the fraction of light it blocks: $0$ for $\sigma_i=0$, close to $1$ for a large $\sigma_i\delta_i$.
+- $T_i$ is the **transmittance**: the fraction of light that reaches sample $i$ past the samples in front of it. Equivalently $T_i=\prod_{j<i}(1-\alpha_j)$.
+- $w_i=T_i\alpha_i$ is the **weight** of sample $i$, how much of the pixel it supplies. The pixel is $\sum_i w_i\mathbf{c}_i$. This is ordinary alpha compositing, as in stacking partly transparent layers.
+
+**A worked example.** Four samples, $\delta=0.5$, densities $0.1$, $0.4$, $2$ and $3$, colours blue $(0.2,0.4,0.9)$, yellow $(0.9,0.9,0.2)$, red $(0.9,0.1,0.1)$ and green $(0.1,0.7,0.2)$ as red-green-blue triples:
+
+| Sample | $\alpha_i$ | $T_i$ | $w_i$ |
+|---|---|---|---|
+| 1 (blue) | $0.049$ | $1.000$ | $0.049$ |
+| 2 (yellow) | $0.181$ | $0.951$ | $0.172$ |
+| 3 (red) | $0.632$ | $0.779$ | $0.492$ |
+| 4 (green) | $0.777$ | $0.287$ | $0.223$ |
+
+The weights add to $0.936$. The left-over light, $e^{-\sum\sigma_j\delta_j}=0.064$, reaches the end of the ray and counts as black. Adding weight times colour gives red $0.630$, green $0.380$ and blue $0.172$, a brownish orange. Red sample 3 contributes most although green sample 4 is denser, because $0.779$ of the light reaches sample 3 but only $0.287$ reaches sample 4: **what is in front hides what is behind**.
+
+<Figure caption="One camera ray with six samples; the camera is at sample 1. Move the density sliders and change the colours: blue bars show how much light reaches each sample, green bars show each sample's weight, and the swatch is the sum of weight times colour. The first preset is the worked example (samples 5 and 6 empty).">
+<RayRenderer client:visible />
+</Figure>
+
+Try this: press **Empty, then a red wall** (the empty samples get weight 0, the wall about $0.95$). Then press **Green sheet in front**: the red wall behind it gets almost nothing, and lowering the green density brings the red back.
+
+**Training.** Every step is differentiable. Take photos of one scene from known camera positions, render some of their pixels through the network, and minimise the squared error against the true pixel colours (Section 5.3). A separate network is trained for every scene.
+
+**Positional encoding.** A plain MLP renders blurry results, so each input number $p$ is mapped to $2L$ numbers (Equation 4, Section 5.1):
+
+$$\begin{aligned}\gamma(p)=\bigl(&\sin(2^0\pi p),\\ &\cos(2^0\pi p),\\ &\dots,\\ &\sin(2^{L-1}\pi p),\\ &\cos(2^{L-1}\pi p)\bigr)\end{aligned}$$
+
+with $L=10$ for each coordinate of $\mathbf{x}$ and $L=4$ for each component of $\mathbf{d}$: $3\cdot20=60$ numbers for the position and $3\cdot8=24$ for the direction. This is the sine and cosine encoding of P7.6, applied to continuous coordinates.
+
+<CodeRunner client:visible title="Volume rendering and positional encoding" code={`
+import numpy as np
+
+sigma = np.array([0.1, 0.4, 2.0, 3.0])
+delta = 0.5
+rgb = np.array([[0.2, 0.4, 0.9],
+                [0.9, 0.9, 0.2],
+                [0.9, 0.1, 0.1],
+                [0.1, 0.7, 0.2]])
+
+alpha = 1 - np.exp(-sigma * delta)
+acc = np.cumsum(sigma * delta)
+T = np.exp(-np.concatenate([[0], acc[:-1]]))
+w = T * alpha
+print("alpha:", np.round(alpha, 3))
+print("T:    ", np.round(T, 3))
+print("w:    ", np.round(w, 3))
+print("colour:", np.round(w @ rgb, 3))
+print("left over:", round(float(1 - w.sum()), 3))
+
+def gamma(p, L):
+    k = 2.0 ** np.arange(L) * np.pi * p
+    return np.stack([np.sin(k), np.cos(k)], 1).ravel()
+
+print("x, L=10:", 3 * gamma(0.3, 10).size)
+print("d, L=4:", 3 * gamma(0.3, 4).size)
+`} />
+
+<GoDeeper title="Why the weights and the left-over light add to one">
+
+Since $e^{-\sigma_j\delta_j}=1-\alpha_j$, the transmittance is a product, $T_i=\prod_{j<i}(1-\alpha_j)$. Then
+
+$$\begin{aligned}T_i-T_{i+1}&=T_i-T_i(1-\alpha_i)\\&=T_i\alpha_i=w_i.\end{aligned}$$
+
+The weight of a sample is exactly the light that the sample removes from the ray. Adding up from the first sample, the terms cancel in pairs (a telescoping sum):
+
+$$\begin{aligned}\sum_{i=1}^{N}w_i&=T_1-T_{N+1}\\&=1-T_{N+1}.\end{aligned}$$
+
+So the weights and the left-over $T_{N+1}$ always add to $1$, as the widget's readouts show. In the worked example $0.936+0.064=1$.
+
+</GoDeeper>
+
+### 3D Gaussian splatting: draw blobs instead of asking a network
+
+A NeRF needs many network calls for every pixel. **3D Gaussian splatting** (Kerbl and others, 2023) stores the scene as a large set of explicit **3D Gaussians**: soft, semi-transparent blobs, each stretched into its own ellipsoid. The paper reports 1 to 5 million of them for the scenes it tested. Each Gaussian stores:
+
+- a **position** (3 numbers);
+- a **shape**: a scale along each of three axes (3 numbers) and a rotation (a quaternion, 4 numbers), which give the covariance $\boldsymbol\Sigma$ (Equation 6, below). The paper uses this form because gradient descent cannot be trusted to keep a raw covariance matrix valid;
+- an **opacity** $\alpha$ (1 number);
+- a **colour that depends on the viewing direction**, stored as spherical-harmonic coefficients: 4 bands hold $1$, $3$, $5$ and $7$ coefficients, 16 for each of red, green and blue, so 48 numbers.
+
+With a scaling matrix $\mathbf{S}$ and a rotation matrix $\mathbf{R}$,
+
+$$\boldsymbol\Sigma=\mathbf{R}\mathbf{S}\mathbf{S}^\top\mathbf{R}^\top.$$
+
+That is $3+3+4+1+48=59$ numbers per Gaussian (our count from the paper's list). To draw an image, each Gaussian is **projected** to a 2D ellipse (Equation 5), the splats are **sorted by depth**, and each pixel blends the splats that cover it from front to back:
+
+$$C=\sum_{i}\mathbf{c}_i\,\alpha_i\prod_{j<i}(1-\alpha_j)$$
+
+(Equation 3, Section 2.3). This is the NeRF sum again, with the same transmittance product, but $\alpha_i$ now comes from the Gaussian's opacity times its value at the pixel, and the splats come from a sorted list instead of sample points along a ray. There is no network query per sample, and the paper's abstract reports real-time rendering, at least 30 frames per second at $1080$p (its goal; Section 7 gives measured speeds). The widget's six samples can stand for six sorted splats. To fit a scene, the method renders, compares with the photos and takes gradient steps on every Gaussian, adding or removing Gaussians where needed (Section 5).
+
+<GoDeeper title="Spherical harmonics, in one paragraph">
+
+A spherical harmonic is a smooth pattern on the surface of a sphere, the way a sine wave is a pattern on a line. Band 0 is constant: the same colour from every direction. Higher bands add patterns that change with direction, so a Gaussian can look different from different sides, as glossy surfaces do. The paper first fits only band 0 and adds one band every 1,000 iterations, because fitting all of them at once goes wrong when some directions were never photographed (Section 7.1).
+
+</GoDeeper>
+
+### These methods are not text-to-3D generators
+
+A NeRF or a Gaussian splat is **fitted to one scene**, from many photos of that scene. It can show that scene from new angles. It cannot make a new chair from the words “a wooden chair”: it has seen no other chair, so it has no idea what chairs look like. New 3D objects need a **prior**. **DreamFusion** (Poole and others, 2022) borrows one from a 2D text-to-image diffusion model: its abstract describes optimising a randomly initialised NeRF by gradient descent so that its renderings from random angles achieve a low loss, with no 3D training data. In short, it adjusts a NeRF until its renders look right to a 2D diffusion model. The loss is called score distillation sampling and is beyond this overview.
+
+## The shared recipe
+
+Three media, one plan.
+
+<AnimLoop
+  src="/media/P8.14-shared-recipe/P8.14-shared-recipe.mp4"
+  webm="/media/P8.14-shared-recipe/P8.14-shared-recipe.webm"
+  poster="/media/P8.14-shared-recipe/P8.14-shared-recipe.jpg"
+  sizeMB={0.5}
+  description="A 29-second loop: four boxes in a row, shown three times. Video: one image becomes a stack of frames, is compressed to a small grid of latent tokens, the tokens are refined step by step, and frames come out. Audio: a waveform is compressed to a grid of codec tokens (four rows, one per quantiser level), the tokens are filled in one column at a time from left to right, and a waveform comes out. 3D: photos become coloured, semi-transparent Gaussians, a ray blends four of them front to back into one pixel colour, and a new view comes out. A note says that fitting a scene to photos is reconstruction, not text-to-3D generation."
+/>
+
+1. **Compress** the signal: a latent from an autoencoder (P8.3, P8.11), the space-time patches of a video, codec tokens, or Gaussians.
+2. **Generate** in that small space: diffusion or flow matching (P8.8 to P8.12), or an autoregressive transformer over tokens (P7.11).
+3. **Decode** back to frames, a waveform or an image: with the decoder of step 1, a vocoder, or a renderer.
+
+For 3D from photos, step 2 becomes **fitting**: no dataset of scenes, only the photos of one scene. More tokens mean the quadratic attention cost of P7.12. How to judge the results is P8.15, and what can go wrong when anyone can make a convincing voice or video is P8.16.
+
+## Depth
+
+<Depth>
+<Tab name="Intuition">
+
+**A flip-book, a tape and a place.** A video is a stack of pictures; to make it steady, the pictures must talk to each other. Audio is a long tape; a codec writes it as a short list of numbers per instant so that a language model can read it. A 3D scene is a place you can walk through: you store the place and draw it from wherever the camera is.
+
+</Tab>
+<Tab name="Math">
+
+Video: tensor $(T,C,H,W)$. Full attention: $(THW)^2$ pairs. Split: $T(HW)^2+HW\,T^2$.
+
+Audio: bitrate $=f_{\text{step}}\cdot N_q\cdot\log_2 K$ for $K$ codebook entries. RVQ: $\mathbf{r}_0=\mathbf{v}$, $q_m=\arg\min_k\lVert\mathbf{r}_{m-1}-\mathbf{e}^{(m)}_k\rVert$, $\mathbf{r}_m=\mathbf{r}_{m-1}-\mathbf{e}^{(m)}_{q_m}$, and the decoded vector is $\sum_m\mathbf{e}^{(m)}_{q_m}$.
+
+3D: $\alpha_i=1-e^{-\sigma_i\delta_i}$, $T_i=\prod_{j<i}(1-\alpha_j)$, $w_i=T_i\alpha_i$, $\hat{\mathbf{C}}=\sum_iw_i\mathbf{c}_i$, $\sum_iw_i=1-T_{N+1}$.
+
+</Tab>
+<Tab name="Code">
+
+PyTorch is not available in the browser, so this block shows real output from a local run (PyTorch 2.9.1).
+
+```python
+import torch
+import torch.nn as nn
+
+x = torch.zeros(2, 3, 16, 32, 32)
+# N, C, T, H, W
+space = nn.Conv3d(3, 8, (1, 3, 3),
+                  padding=(0, 1, 1))
+full = nn.Conv3d(3, 8, 3, padding=1)
+y = space(x)
+print(tuple(y.shape))
+print(sum(p.numel()
+      for p in space.parameters()))
+print(sum(p.numel()
+      for p in full.parameters()))
+
+N, C, T, H, W = y.shape
+z = y.permute(0, 3, 4, 2, 1)
+z = z.reshape(N * H * W, T, C)
+# one 16-frame clip per pixel
+att = nn.MultiheadAttention(
+    C, 2, batch_first=True)
+out, w = att(z, z, z)
+print(tuple(z.shape))
+print(tuple(w.shape))
+```
+
+```text
+(2, 8, 16, 32, 32)
+224
+656
+(2048, 16, 8)
+(2048, 16, 16)
+```
+
+The space-only kernel $1\times3\times3$ has $224$ parameters (a $3\times3\times3$ kernel would have $656$). The temporal attention treats each of the $2\cdot32\cdot32=2{,}048$ pixel positions as its own sequence of 16 frames.
+
+</Tab>
+</Depth>
+
+## Where to look
+
+The original NeRF page is [matthewtancik.com/nerf](https://www.matthewtancik.com/nerf), and the Gaussian splatting authors' page is [repo-sam.inria.fr/fungraph/3d-gaussian-splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/). Evaluation is P8.15 and misuse is P8.16.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that **NeRF and Gaussian splatting generate 3D objects**. They reconstruct: photos of one scene go in, a representation of that scene comes out. With no photos, there is nothing to fit. A new object from a prompt needs a prior, such as a 2D diffusion model (DreamFusion) or a model trained on many 3D objects.
+</Misconception>
+
+<Misconception>
+It is tempting to think that **a video model is an image model run once per frame**. That is the design that flickers. Video models connect the frames inside the network, with temporal attention or 3D layers, or with attention over space-time tokens. Starting from a trained image model saves training cost, but the new layers that connect the frames are what make it a video model.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'An audio codec turns 16 kHz audio into 25 steps per second, and each step is stored with 6 codebooks of 1,024 entries. What is its bitrate?',
+    options: [
+      '1,500 bits per second, because there are 25 times 6 integers every second and each one needs 10 bits',
+      '150 bits per second, because 25 steps times 6 codebooks is the number of integers and each is one bit',
+      '6,144 bits per second, because 6 codebooks times 1,024 entries is the number of values stored per second',
+      '96,000 bits per second, because the codec still stores every 16-bit sample of the original audio'
+    ],
+    answer: 0,
+    explain: 'An integer from a 1,024-entry codebook needs $\\log_2 1024=10$ bits, and there are $25\\cdot6=150$ integers per second: $1{,}500$ bits per second. Counting one bit per integer forgets the 10 bits, the product 6 times 1,024 mixes the codebook size into a rate, and $96{,}000$ is the raw rate of the 16 kHz audio that the codec replaces.'
+  },
+  {
+    q: 'A ray has four samples with spacing 1 and densities 0, 0, 5 and 5, in that order from the camera. How are the weights spread?',
+    options: [
+      'Samples 3 and 4 both count, but sample 3 takes nearly all of it, because it blocks the light before sample 4',
+      'Samples 3 and 4 get equal weight, because they have equal density and equal opacity, so each takes half',
+      'Only sample 4 counts, because the pixel colour comes from the last point on the ray, after the light has passed through everything',
+      'Samples 1 and 2 get the most weight, because they are nearest to the camera, whatever their density is'
+    ],
+    answer: 0,
+    explain: 'Samples 1 and 2 have density 0, so their opacity and weight are 0. Sample 3 has opacity $1-e^{-5}\\approx0.993$ and full light, so its weight is about $0.993$. Only about $0.007$ of the light reaches sample 4, so its weight is about $0.007$. Equal density does not give equal weight, because transmittance falls along the ray.'
+  },
+  {
+    q: 'Gaussian splatting can render a new view much faster than a NeRF. What is the main reason?',
+    options: [
+      'It stores the photos themselves and shows the nearest one, so no blending of any kind is needed for a new view',
+      'It projects stored Gaussians, sorts and blends them, so no network call is needed at each sample along each ray',
+      'It drops opacity, so the splats can be drawn in any order, and the depth sort that a NeRF needs is not required',
+      'It uses far fewer parameters than a NeRF, so its whole scene fits in a few thousand numbers that a phone can read'
+    ],
+    answer: 1,
+    explain: 'The scene is an explicit list of Gaussians, so drawing means projecting, sorting by depth and blending; the cost of a neural network per sample is gone. It does not store and swap photos, it does need opacity and depth order (the blend depends on both), and its scene has millions of Gaussians, about 59 numbers each, not a few thousand numbers.'
+  },
+  {
+    q: 'A NeRF is trained on 40 photos of one chair. What can it do?',
+    options: [
+      'Show that chair from new viewpoints, but not invent a different chair from text, since it was fitted to these photos only',
+      'Produce any chair a user describes in words, because the network learns what chairs look like from the 40 photos',
+      'Show that chair from new viewpoints and from a text prompt, because the density and colour outputs are conditioned on words',
+      'Show only the 40 viewpoints that were photographed, because it can only replay images that it was trained on'
+    ],
+    answer: 0,
+    explain: 'A NeRF is a function of position and direction, fitted to one scene. It interpolates new views of that scene, but it has no text input and no knowledge of chairs in general. It is more than a replay of the 40 photos: smooth new views are the point of the method.'
+  }
+]} />
+
+## Exercises
+
+1. A clip has $T=8$ frames, and each frame is $16\times16$ tokens. How many token pairs does full space-time attention compare, and how many does the split version (space-only attention plus time-only attention) compare? <Answer>There are $8\cdot256=2048$ tokens, so full attention compares $2048^2=4{,}194{,}304$ pairs. The split version needs $T(HW)^2+HW\,T^2=8\cdot256^2+256\cdot8^2=524{,}288+16{,}384=540{,}672$ pairs, about $7.8$ times fewer.</Answer>
+2. A ray has three samples with spacing $\delta=1$ and densities $0.5$, $1.5$ and $3$. Find the weights and the left-over light. <Answer>The opacities are $0.3935$, $0.7769$ and $0.9502$. The transmittances are $1$, $e^{-0.5}=0.6065$ and $e^{-2}=0.1353$. The weights are $0.3935$, $0.4712$ and $0.1286$. They add to $0.9933$, and the left-over light is $e^{-5}=0.0067$.</Answer>
+3. Ten seconds of 16 kHz audio go through a made-up codec that outputs 75 steps per second with 4 codebooks. How many raw samples are there, and how many integers does the codec produce? <Answer>The raw audio has $10\cdot16000=160{,}000$ samples. The codec gives $10\cdot75\cdot4=3{,}000$ integers.</Answer>
