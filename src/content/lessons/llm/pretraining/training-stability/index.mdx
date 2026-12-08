@@ -1,0 +1,331 @@
+---
+id: P10.B7
+title: Training stability
+description: Why a long language-model run can jump, stall or turn to NaN, and what the standard tools do about it. Loss spikes in the published PaLM, OPT and BLOOM runs; gradient clipping, learning-rate warmup, QK-norm, z-loss and 16-bit precision. A gallery of real curves from small runs shows each failure and its fix, and a lab lets you switch each fix on and off.
+minutes: 40
+difficulty: 3
+prerequisites: [P10.B2, P4.14, P4.16, P7.7]
+whyItMatters:
+  summary: "A large training run costs weeks of compute, and one loss spike or one NaN can waste days of it. Stability tools keep a long run on track, so the compute buys a model and not a crash."
+  uses:
+    - text: "Learning-rate warmup is part of the published recipes of the large models whose settings are public."
+      lesson: P4.14
+    - text: "Attention scores that grow too large make the softmax one-hot, which is why some models normalise queries and keys."
+      lesson: P7.4
+    - text: "Running in 16-bit numbers saves memory and time, but a value above the format's range turns the loss into NaN."
+      lesson: P10.B5
+objectives:
+  - Tell a spike, a stall, a slow start and a NaN apart from the loss curve and a few logged numbers
+  - Say what clipping, warmup, QK-norm and z-loss each change, and which failure each is aimed at
+  - Say what the PaLM, OPT-175B and BLOOM reports describe, and why no fix is a guarantee
+  - Choose what to log in a long run
+summary:
+  - "A loss spike is a sudden jump of the training loss above its recent values. It may recover, leave the run at a worse level, or end in NaN (not a number), after which nothing recovers. PaLM reports about 20 spikes for its largest model, with gradient clipping on, and none for the smaller ones."
+  - "Clipping by global norm caps the size of one step and keeps its direction (P4.16). Large runs use a limit of 1.0 (GPT-3, PaLM, OPT) and log the norm before clipping. It limits one huge gradient and does not cure a cause: PaLM spiked with clipping on."
+  - "Warmup raises the learning rate from near zero over the first steps. Adam moves every weight by about the learning rate on its first step whatever the gradient size (a step of $10^{-2}$ against weights of size $0.02$). Published explanations point to Adam's early second-moment estimate (Liu et al., 2019) and to large early gradients in post-LN models (Xiong et al., 2020)."
+  - "QK-norm applies LayerNorm to queries and keys, which stops attention scores from growing without bound (Dehghani et al., 2023). Z-loss adds a small penalty on $\\log^2 Z$, with $Z$ the softmax normaliser, which keeps the output logits from drifting (PaLM: coefficient $10^{-4}$). The router z-loss of ST-MoE is a different penalty on a different layer."
+  - "Other levers: Adam's $\\beta_2$ and $\\epsilon$, weight decay, pre-LN, bf16 instead of fp16 (P10.B5), an embedding LayerNorm (BLOOM), a lower learning rate, restarting from an earlier checkpoint and skipping data (PaLM), and watching the right numbers while the run is going."
+reviewed: 2026-12-08
+---
+import SpikeGallery from '../../../../../widgets/llm/SpikeGallery.svelte';
+import StabilityLab from '../../../../../widgets/llm/StabilityLab.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+The PaLM paper (Chowdhery et al., 2022) reports that its largest model had loss spikes about 20 times, "despite the fact that gradient clipping was enabled". What its team did about it is below. A run that cannot recover costs the compute spent since its last good checkpoint. This lesson shows the failures that can happen, what the usual tools change, and what the published large runs reported, with real curves from small runs trained on one small GPU for this lesson.
+
+## What can go wrong
+
+P10.B2 shows a healthy curve: a fast early fall, then a slow, noisy descent. A run leaves that shape in four ways.
+
+- **A loss spike.** The training loss suddenly jumps well above its recent values. It may **recover** within some steps or leave the run at a **worse level** for good.
+- **A stall.** The loss stops falling early, at a level that a much simpler model would reach.
+- **A slow start.** The loss falls, but far slower than it should.
+- **NaN.** The loss, and soon every weight, becomes NaN (not a number). One NaN spreads through every later calculation, so only a restart from a checkpoint helps (P1.G2 shows how operations such as $\infty-\infty$ create NaN).
+
+## What the published runs report
+
+- **PaLM** (Chowdhery et al., 2022, Section 5.1). About 20 spikes in the largest model, with clipping on, none in the smaller ones. The mitigation was a restart about 100 steps before the spike, skipping 200 to 500 batches. The authors do not think the spikes were caused by bad data alone: the batches around a spike, trained from a different earlier checkpoint, gave no spike. A spike seems to need a particular combination of data batches and parameter state.
+- **OPT-175B** (Zhang et al., 2022, Section 2.5). Lowering the learning rate and restarting from an earlier checkpoint let the run continue after divergences. Around them the dynamic loss scalar of their 16-bit training had crashed to 0 and the norm of the final layer's activations had spiked, so they picked restart points where those numbers looked healthy. Lowering the clipping limit from 1.0 to 0.3 early in the run also helped. (They report at least 35 manual restarts for hardware failures: a restart is not always a stability event.)
+- **BLOOM** (Le Scao et al., 2022). Training 104-billion-parameter models in float16 gave "numerical instabilities that caused irreversible training divergences". The final model used bfloat16 (P10.B5) and an extra LayerNorm after the embedding layer, which "significantly improved training stability". They hypothesise that float16 caused the divergences, report that bfloat16 solved them, and note that it may have removed the need for that LayerNorm.
+
+Why would larger runs be more exposed? No single answer is established. Wortsman et al. (2023) reproduced two published instabilities in small models. Without QK-norm the sensitivity of the final loss to the learning rate grew with model size; QK-norm lowered it. Dehghani et al. (2023) saw an 8-billion-parameter vision transformer diverge at a learning rate of 1e-3, a rate used for smaller vision transformers.
+
+## The signature visual: the spike gallery
+
+To see failures happen, a small GPT was trained (about 0.82 million parameters: 4 layers, width 128, 4 heads, characters as tokens) on the public-domain Shakespeare text of P7.11, with AdamW and batches of 64 windows of 64 characters. Then **one setting was pushed too far**, so that in minutes it fails the way a big run fails in weeks, and repeated the run with one fix. A learning rate of 0.003 trains this model well (loss 1.53 after 1,500 steps); the failing runs use 0.01 to 0.1. Every curve is recorded, and none is drawn by hand. Each curve is one run with one random seed; a repeat could differ. All tiles use Adam with beta2 = 0.95 except tile 1, which uses 0.999.
+
+<Figure caption="The spike gallery. Six tiles, each a failing run in red dashes and the same run with one fix in green, with a number, the cause and the fix. The curves are the training loss of small GPTs trained for this lesson, as the mean of every 10 steps (tile 1: every single step of the first 60). A vertical line marks the step where a run became NaN.">
+  <SpikeGallery client:visible />
+</Figure>
+
+What the gallery cannot show is the failure that opened this lesson: **a PaLM-style spike**, where a run that was falling well jumps up for a long stretch. None appeared at this size. Tile 1 is the closest, a single bad step in the first 60, and it does not show what caused it. Such spikes may need larger models and longer runs, but these runs give no evidence either way. Small models do not show how often a large run fails.
+
+## Gradient clipping: tile 1
+
+P4.16 teaches the rule. What a language-model run adds:
+
+- **The limit comes from the logs.** GPT-3, PaLM and OPT-175B all clip the global norm at 1.0 (Brown et al., 2020; Chowdhery et al., 2022; Zhang et al., 2022). In the healthy run (learning rate 0.003) the gradient norm was above 1 in 51 of 1,500 steps (3.4%), all in the first 294 steps, and after step 500 the largest norm was 0.77. A limit just above the usual norm touches only the odd steps.
+- **Clipping caps one step. It does not cure a cause.** PaLM spiked with a limit of 1.0. PaLM does not say why; one possible reason is a build-up over many steps that each stay below the limit.
+- **Adam and the scale of the gradient.** Adam divides by the root of an average of squared gradients, so with Adam, clipping every step by the same factor would change almost nothing (up to $\epsilon$; the cell at the end checks the first step). Clipping matters for a step whose gradient is far larger than its recent neighbours.
+
+**What tile 1 shows, and does not show.** Both runs use a peak learning rate of 0.03, reached after a 100-step warmup (about 0.003 at step 9), and Adam with $\beta_2=0.999$. Without clipping, the loss on step 9 was 6.30 after 3.35 and then 3.38 again: a spike that recovers, at the scale of one step. The gradient measured on that same step was large (norm 5.4, against about 1 around it). Loss and gradient of a step come from the same pass, so the large gradient came *with* the jump and did not cause it; what did is not shown. In the clipped run the loss also rose on step 7, from 3.52 to 3.73, with a gradient of norm 28.6 measured on that step. Clipping can only limit the update taken after such a gradient, so neither run shows it preventing a jump. Both ended at the same loss (1.74, last 100 of 1,500 steps): these runs cannot show that clipping helped.
+
+## Warmup: tiles 2 and 3
+
+**Warmup** raises the learning rate from almost zero to its peak over the first steps (P4.14 gives the schedules). One mechanism that fits these runs: Adam divides the average gradient by the root of the average squared gradient. At step 1 both come from one gradient, so every weight-matrix entry moves by the learning rate $\eta$ times the sign of its gradient, whatever the gradient's size (the cell at the end checks it: gradients of $3$ and $0.003$ give the same first step). With $\eta=10^{-2}$ and starting weights of size $0.02$, as in this small model, the first step changes every weight-matrix entry by about half its size. Warmup keeps those steps small while the statistics are poor. Whether this is why the tiles fail was not tested.
+
+Three explanations have support, and they do not exclude one another:
+
+- Liu et al. (2019): the variance of Adam's adaptive step is very large in the first steps, and warmup reduces it (P4.14; an explanation with evidence, not a closed question).
+- Xiong et al. (2020): in post-LN Transformers the expected gradients near the output layer are large at initialisation, so a large learning rate is unstable, and warmup helps. Pre-LN Transformers have well-behaved gradients and can be trained without warmup with comparable results (P7.7 teaches both layouts).
+- Wortsman et al. (2023): a longer warmup makes the final loss less sensitive to the learning rate, most clearly in the larger models they tested.
+
+The tiles use a learning rate of 0.01, well above what this model needs.
+
+- **Tile 2**, pre-LN: without warmup the loss falls but slowly, averaging 1.79 over the last 100 steps against 1.58 with a 100-step warmup. This is a **slow start**.
+- **Tile 3**, post-LN (the 2017 layout): without warmup the loss falls to about 3.3 in the first steps and stays there for all 1,500 (3.33 over the last 100). That is the level of a model that only knows how often each character occurs (3.32 nats on the training text), far above the 1.63 reached with a 100-step warmup. This is a **stall**. In the lab's gradient-norm view the stalled model's gradients are small, which this run does not explain.
+
+Warmup does not fix a learning rate that is too large for the whole run. It protects the first steps, when the model and the optimiser's statistics are both untrained.
+
+## QK-norm: tile 4
+
+Attention scores are $\mathbf{q}\cdot\mathbf{k}/\sqrt{d_k}$ (P7.4), and nothing bounds them. If $\mathbf{W}_Q$ and $\mathbf{W}_K$ grow, the scores grow like the product of the two scales. A softmax over scores in the thousands is one-hot: each token attends to one other token, and the gradient through it is almost zero (P7.4). In the cell below, with random queries and keys, a scale of 10 gives a largest score of about 322 and an attention entropy of about 0 (uniform over 8 tokens is 2.08).
+
+Dehghani et al. (2023) met this in a vision transformer of about 8 billion parameters: the loss diverged after a few thousand steps, with attention scores over 50,000. They fixed it by normalising **queries and keys** before the dot product, called **QK-norm** (they use LayerNorm):
+
+$$
+\text{score}_{ij}=\frac{\mathrm{LN}(\mathbf{q}_i)\cdot\mathrm{LN}(\mathbf{k}_j)}{\sqrt{d_k}} .
+$$
+
+Each normalised vector has length $\sqrt{d_k}$ times its LayerNorm gain, so $|\text{score}|\le\sqrt{d_k}\,g_Q g_K$ with $g_Q$ and $g_K$ the largest gains. The scores can still grow, but only through those gains. In the cell, the same queries and keys scaled by 1, 10 and 100 give the same largest score, $2.98$, after normalising (no gain).
+
+Wortsman et al. (2023) reproduced the effect in small models: QK-norm let them train across three orders of magnitude of learning rate, and with scores forced up by hand the loss was worse than a model without attention at $10^{4}$. **Tile 4** is the same effect at a learning rate of 0.1, about 30 times a sensible one. Without QK-norm the largest score reaches 33,918 and the loss stays at 2.89, worse than a model that only knows the previous character (2.49 on the training text). With QK-norm the largest score stays at 21.5 or below and the loss ends at 1.92.
+
+## NaN and 16-bit numbers: tile 5
+
+An $\infty$ in a loss or a gradient turns into NaN at the next subtraction or division, and the run is over. Float16 stores numbers only up to 65,504 (P1.G1; the cell prints $60000+60000=\infty$). BLOOM's team hypothesised that float16 caused its irreversible divergences and found that bfloat16 solved them, and OPT's logbook shows a loss scalar that crashed to 0 around its divergences. P10.B5 teaches the formats and loss scaling.
+
+**Tile 5** is a real NaN: the same small model with QK-norm and a learning rate of 0.1, run with float16 matrix multiplications and no loss scaling. The loss had stopped improving by step 200, rose from about 3.0 to 3.4 and became NaN at step 442. The activations had grown to tens of thousands (the largest value leaving a block was between 22,000 and 142,000 in the last two steps, measured in float32 residual streams, so this shows growth and not overflow). The failing operation was not found. Overflow is one candidate; float16 without loss scaling can also lose small gradients (P10.B5). With bfloat16 the same run goes on to step 1,500 and ends at 1.91. This is one run.
+
+## Z-loss: tile 6
+
+The model's output is a vector of logits $\mathbf{z}$, turned into probabilities by $p_i=e^{z_i}/Z$ with $Z=\sum_j e^{z_j}$. Adding a constant to every logit changes neither the probabilities nor the cross-entropy, so the loss gives the optimiser no reason to keep the logits' overall level near zero, and it can drift. **Z-loss** adds a small penalty on that level. PaLM (Section 5) uses
+
+$$
+\mathcal{L}_{z}=10^{-4}\,\log^{2}Z
+$$
+
+per token, "to encourage the softmax normalizer $\log Z$ to be close to 0", which the authors found increases the stability of training. In the first part of the cell, the logits $(2,1,0)$ and $(12,11,10)$ have the same probabilities and cross-entropy $0.408$, but $\log Z$ is $2.408$ and $12.408$, and the penalties are $0.00058$ and $0.01539$.
+
+Wortsman et al. (2023) call the failure it targets **output logit divergence**: the logits become very negative late in training. They found it in models with no weight decay at any scale, and z-loss resolved it. The **router z-loss** of ST-MoE (Zoph et al., 2022) is a different penalty: it acts on the logits going *into the router* of a mixture-of-experts layer (P10.C5), with coefficient $10^{-3}$.
+
+Output-logit divergence did not happen in a few minutes of training: the losses with and without z-loss ended within 0.004 of each other (1.655 and 1.659). **Tile 6** is therefore not a failure, and its loss curves coincide. What the penalty controls is $\log^2 Z$ averaged over a batch's tokens, which the lab's diagnostic view plots: in this model without weight decay, over the last 100 steps, it averages 50.4 without the penalty (so $\log Z\approx7$) and 21.8 with it, at almost the same loss.
+
+## Other levers, briefly
+
+- **Adam's $\beta_2$ and $\epsilon$.** GPT-3 and OPT use $\beta_2=0.95$ rather than the common default $0.999$. PaLM (which used Adafactor) used a $\beta_2$ that grows with the step number, $1-k^{-0.8}$, which the authors found more stable than $0.99$ because rare tokens in the embeddings have poorly estimated second moments over a short window. Wortsman et al. found that gradients shrink with model size until they approach the default $\epsilon=10^{-8}$, where a layer may stop learning, and that lowering $\epsilon$ helped a 4.8-billion-parameter model.
+- **Weight decay, pre-LN and an embedding LayerNorm.** Weight decay reduced output-logit divergence in Wortsman et al.'s larger models. Pre-LN (P7.7) and BLOOM's embedding LayerNorm are covered above. The starting weight scale and µP are named here only.
+- **Data.** OPT left out Pile subsets that caused gradient-norm spikes in a 1.3-billion-parameter test.
+
+## When a run goes wrong
+
+1. **Find where it started.** Log the loss, the gradient norm before clipping (`clip_grad_norm_` returns it, P4.16), the loss scale, the largest attention score and $\log Z$. They tend to move before the loss does. Find the first step with a NaN or $\infty$ (per-layer norms, or PyTorch's anomaly detection).
+2. **Tell a number-format problem from an optimisation problem.** An overflow or a loss scale that keeps falling points to the format (P10.B5). A spike with healthy numbers points to optimisation.
+3. **Lower the learning rate and restart from an earlier checkpoint** (OPT). Keep checkpoints frequent: PaLM restarted about 100 steps before a spike.
+4. **Skip the batches around the spike** (PaLM), and try QK-norm, z-loss, a longer warmup or bfloat16 if the logs point to them.
+5. **If skips or restarts keep happening,** something is wrong that clipping and restarts do not fix.
+
+## Try it: switch the fix on and off
+
+<Figure caption="The stability lab. Pick one of the six failures, switch its fix on and off, and choose what to plot: the loss, the failure's own diagnostic number (for example the largest attention score) or the largest gradient norm in each bin of steps. Failing run in red dashes, fixed run in green. Below the chart: the cause, the fix, and what large published runs report.">
+  <StabilityLab client:visible />
+</Figure>
+
+Things to try:
+
+1. **Tile 4, largest attention score.** The failing run's score reaches about 34,000 and the fixed run's stays below 22. Then switch to the loss: the score and the loss move together.
+2. **Tile 3, gradient norm.** The stalled run's largest gradient norm per 10 steps settled at about 0.1 to 0.2, against 0.4 to 0.6 for the run that learns. In this run the stalled model's gradients were small; why was not tested, and it does not test Xiong et al.'s point about gradients at the start.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Training is walking downhill in fog with a step size you choose: a big step is fine in a smooth valley and throws you far uphill near a cliff. Warmup takes short steps while you do not know the ground, and clipping never takes a step longer than a limit. QK-norm and z-loss keep two numbers from drifting.
+
+</Tab>
+<Tab name="Math">
+
+Adam's update for a weight with gradient $g_t$ is $\Delta_t=-\eta\,\hat m_t/(\sqrt{\hat v_t}+\epsilon)$, with $m_t=\beta_1m_{t-1}+(1-\beta_1)g_t$, $v_t=\beta_2v_{t-1}+(1-\beta_2)g_t^2$, $\hat m_t=m_t/(1-\beta_1^t)$ and $\hat v_t=v_t/(1-\beta_2^t)$. At $t=1$: $\hat m_1=g_1$ and $\hat v_1=g_1^2$, so $\Delta_1=-\eta\,g_1/(|g_1|+\epsilon)\approx-\eta\,\mathrm{sign}(g_1)$. Replacing every $g_t$ by $s\,g_t$ for a constant $s>0$ gives $\Delta_t\to-\eta\,s\hat m_t/(s\sqrt{\hat v_t}+\epsilon)$, which equals the old update when $\epsilon$ is negligible.
+
+QK-norm: with $\hat{\mathbf{q}}=\mathrm{LN}(\mathbf{q})$ having zero mean and unit variance over its $d_k$ entries (gain 1, bias 0), $\lVert\hat{\mathbf{q}}\rVert=\sqrt{d_k}$, so $|\hat{\mathbf{q}}\cdot\hat{\mathbf{k}}|\le d_k$ by Cauchy–Schwarz and the score after dividing by $\sqrt{d_k}$ is at most $\sqrt{d_k}$. For $d_k=32$ that is $5.66$.
+
+Z-loss: the gradient of $\log^2Z$ with respect to logit $z_i$ is $2\log Z\cdot p_i$, so it pushes all logits down in proportion to their probabilities when $\log Z>0$ and up when $\log Z<0$. It is zero when $\log Z=0$.
+
+</Tab>
+<Tab name="Code">
+
+QK-norm and z-loss in PyTorch, the lines of each that our small model used (a static block: it needs PyTorch, and was run locally).
+
+```python
+# QK-norm: LayerNorm on queries
+# and keys, per head
+q = self.qn(q)
+k = self.kn(k)
+sc = q @ k.transpose(-2, -1)
+sc = sc / math.sqrt(d_k)
+
+# z-loss: penalise log Z
+logz = torch.logsumexp(
+    logits, dim=-1)
+loss = ce + 1e-4 * (
+    logz ** 2).mean()
+```
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The first part of the cell shows that adding a constant to the logits leaves the loss unchanged and moves $\log Z$. The second part scales random queries and keys by 1, 10 and 100, with and without normalising. The third shows the first step of Adam for three gradients, and what float16 does to 60000 plus 60000. All the numbers are computed in the cell, and none comes from a training run.
+
+<CodeRunner client:visible title="z-loss, QK-norm, Adam's first step" code={`
+# 1. z-loss
+import numpy as np
+
+def softmax(z):
+    e = np.exp(z - z.max())
+    return e / e.sum()
+
+def logZ(z):
+    m = z.max()
+    s = np.exp(z - m).sum()
+    return m + np.log(s)
+
+a = np.array([2.0, 1.0, 0.0])
+for z in (a, a + 10):
+    p = softmax(z)
+    ce = -np.log(p[0])  # target 0
+    lz = logZ(z)
+    print("probs", p.round(3))
+    print(f"cross-entropy {ce:.3f}")
+    print(f"log Z {lz:.3f}")
+    zl = 1e-4 * lz**2
+    print(f"z-loss {zl:.5f}")
+
+# 2. QK-norm
+np.set_printoptions(precision=2,
+                    suppress=True)
+rng = np.random.default_rng(0)
+dk = 32
+q = rng.normal(size=(8, dk))
+k = rng.normal(size=(8, dk))
+
+def row0(q, k):
+    s = (q @ k.T) / np.sqrt(dk)
+    p = np.exp(s[0] - s[0].max())
+    p = p / p.sum()
+    h = -(p * np.log(p + 1e-30))
+    return np.array([abs(s).max(),
+                     abs(h.sum())])
+
+def qk_norm(x):  # no learned gain
+    x = x - x.mean(-1, keepdims=1)
+    return x / x.std(-1, keepdims=1)
+
+print("scale: [max logit, entropy]")
+for g in (1, 10, 100):
+    print(g, row0(g * q, g * k))
+    a = qk_norm(g * q)
+    b = qk_norm(g * k)
+    print("  QK-norm", row0(a, b))
+u = np.log(8)
+print("uniform:", round(u, 2))
+
+# 3. Adam's first step and float16
+b1, b2, eps = 0.9, 0.95, 1e-8
+lr = 1e-2
+
+def first_step(g):
+    m = (1 - b1) * g
+    v = (1 - b2) * g * g
+    mh = m / (1 - b1)
+    vh = v / (1 - b2)
+    d = np.sqrt(vh) + eps
+    return lr * mh / d
+
+print("gradient: first step")
+for g in (3.0, 0.003, -0.5):
+    s = first_step(g)
+    print(f"g {g:6.3f}: {s:+.4f}")
+print("step / weight:", lr / 0.02)
+mx = np.finfo(np.float16).max
+print("fp16 max:", int(mx))
+x = np.float16(60000)
+with np.errstate(over="ignore"):
+    y = x + x
+print("60000 + 60000:", y)
+`} />
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that gradient clipping prevents loss spikes, or that a spike means the data had a bad batch. PaLM clipped the global norm at 1.0 and still saw about 20 spikes in its largest model, and its authors saw no spike when they ran the same batches from an earlier checkpoint. Clipping caps one step; PaLM does not say why it was not enough. The authors conclude that a spike needs a particular batch and a particular model state together, so skipping the batches is a patch and not a diagnosis.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A large run has clipping at 1.0 switched on, and its loss still spikes. Which statement about clipping is correct?',
+    options: [
+      'Clipping caps the size of one step, so it cannot stop a build-up over many steps that stay below the limit',
+      'Clipping only rescales the embedding gradients, so the attention and feed-forward weights are not protected',
+      'Clipping changes the direction of the gradient, so each clipped step can push the loss up on purpose',
+      'Clipping runs after the optimizer step, so the weights have already moved when the norm is checked',
+    ],
+    answer: 0,
+    explain: 'Clipping by global norm limits the length of one gradient and keeps its direction, so it bounds a single step but not a drift over many steps that each stay below the limit. PaLM saw about 20 spikes with a limit of 1.0 and does not say why; a build-up is one possible reason. It rescales the gradients of all parameters, not only the embeddings. Its factor is the same for every entry, so the direction does not change. In the usual code the call sits between the backward pass and the optimizer step, so the weights have not moved yet.',
+  },
+  {
+    q: 'With a learning rate of $10^{-2}$, Adam\'s very first step is taken for two weights, one with gradient $5$ and one with gradient $0.005$. How do the two steps compare?',
+    options: [
+      'Both steps are about $10^{-2}$ in size, because the update divides the gradient by its own size',
+      'The first step is about $5\\times10^{-2}$ and the second about $5\\times10^{-5}$, because a step is the rate times the gradient',
+      'The first step is about $10^{-2}$ and the second about $10^{-5}$, because only large gradients are rescaled',
+      'Both steps are about $10^{-4}$, because the squared gradient is divided by the learning rate',
+    ],
+    answer: 0,
+    explain: 'On step 1 the average of the gradient is $g$ and the root of the average of squares is $|g|$, so the update is $\\eta\\,g/|g|=\\pm\\eta$ whatever the gradient size. The step "rate times gradient" is plain SGD, not Adam. Adam rescales small gradients too, not only large ones. And nothing divides by the learning rate. This is why a rate that is too big moves every weight at once in the first steps, and why warmup keeps them small.',
+  },
+  {
+    q: 'Adding 10 to every output logit of a language model changes what?',
+    options: [
+      'Only $\\log Z$ and the z-loss, because a common factor cancels in the softmax',
+      'The probabilities of all tokens, because each logit is larger and its exponential is larger',
+      'The cross-entropy loss, because the target token\'s logit is larger and the loss falls by 10',
+      'Nothing at all, because the softmax is unchanged and the z-loss only looks at the probabilities',
+    ],
+    answer: 0,
+    explain: 'The softmax divides every $e^{z_i}$ by their sum, so a common factor $e^{10}$ cancels: probabilities and cross-entropy are unchanged. But $\\log Z$ rises by exactly 10, so the z-loss $10^{-4}\\log^{2}Z$ changes, and that is the point of it: it gives the optimizer a reason to keep the overall level near 0. The z-loss reads $\\log Z$, not the probabilities.',
+  },
+  {
+    q: 'A float16 run turns to NaN where a bfloat16 run of the same model finishes. Which difference between the formats can contribute?',
+    options: [
+      'Float16 cannot store values above 65,504, while bfloat16 has the range of float32',
+      'Float16 has fewer digits than bfloat16, so its rounding errors added up until the loss became NaN',
+      'Float16 needs a warmup and bfloat16 does not, because only bfloat16 can start at a high rate',
+      'Float16 cannot represent negative numbers, so the gradients of the loss lost their sign',
+    ],
+    answer: 0,
+    explain: 'Float16 tops out at 65,504, and a larger value becomes $\\infty$ and then NaN. This is one possible contributor, not a proven cause of any single run. Bfloat16 keeps the 8-bit exponent of float32, so the same value is stored, with fewer digits. Float16 actually has more digits than bfloat16, so rounding is not the explanation. Neither format removes the need for warmup, and float16 represents negative numbers.',
+  },
+]} />
+
+## Exercises
+
+1. The logits of one token are $(3,1,0)$. Find $\log Z$ and the z-loss with coefficient $10^{-4}$. Then add 10 to every logit and find them again. Do the probabilities change? <Answer>$Z=e^{3}+e^{1}+e^{0}=23.80$, so $\log Z=3.170$ and the z-loss is $10^{-4}\times3.170^{2}=0.0010$. After adding 10, $\log Z=13.170$ and the z-loss is $10^{-4}\times13.170^{2}=0.0173$. The probabilities are the same, because $e^{10}$ cancels in the softmax.</Answer>
+2. A head has $d_k=64$. After QK-norm with LayerNorm gains of 1, what is the largest possible attention score? What if both gains grew to 2? <Answer>The bound is $\sqrt{d_k}\,g_Qg_K$. With gains of 1 it is $\sqrt{64}=8$. With both gains 2 it is $8\times2\times2=32$. The scores can still grow, only through the gains.</Answer>
+3. A pre-LN model has starting weights of size about $0.02$. Adam's first step is about the learning rate. How big is that step, as a share of a weight, for $\eta=3\times10^{-4}$ and for $\eta=10^{-2}$? Which is the safer start, and what does warmup do for the second? <Answer>$3\times10^{-4}/0.02=0.015$, a 1.5% change, and $10^{-2}/0.02=0.5$, a 50% change. The first is safe. With warmup, the second rate is reached step by step, so the first steps are as small as the first case.</Answer>
+
+**Next:** P10.B8 asks what hardware turns these operations into time. P10.B5 teaches the number formats that decide whether a run overflows, and P10.C5 introduces the router whose own z-loss this lesson only named.
