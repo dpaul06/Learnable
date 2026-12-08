@@ -16,7 +16,7 @@
         <StabilityChart scenario={s} steps={s.view?.steps ?? D.steps} bin={s.view?.bin ?? D.bin} id={`sg-${s.id}`} height={120} />
         <p class="legend"><span class="k-fail">- - -</span> {s.fail.label} <span class="k-fix">&mdash;</span> {s.fixed.label}</p>
         <p class="ends">
-          {s.stat ? s.stat.label : 'Last 100 steps'}: <b class="bad">{s.fail.stoppedAt !== null ? 'NaN' : fmtNum(s.stat ? s.stat.fail : s.fail.finalLoss)}</b> without the fix, <b class="good">{fmtNum(s.stat ? s.stat.fixed : s.fixed.finalLoss)}</b> with it.
+          {#if s.stat}{s.stat.label}: <b class="bad">{fmtNum(s.stat.fail)}</b> ({s.fail.label}), <b class="good">{fmtNum(s.stat.fixed)}</b> ({s.fixed.label}). Different steps, not a test of clipping.{:else}Last 100 steps: <b class="bad">{s.fail.stoppedAt !== null ? 'NaN' : fmtNum(s.fail.finalLoss)}</b> without the fix, <b class="good">{fmtNum(s.fixed.finalLoss)}</b> with it.{/if}
         </p>
         <p class="why"><b>Cause.</b> {s.causeShort}</p>
         <p class="why"><b>Fix.</b> {s.fixShort}</p>
@@ -24,7 +24,7 @@
     {/each}
   </ul>
   <p class="widget-hint">
-    Training loss in nats per character, mean of every {D.bin} steps (tile 1: single steps). Small GPT with {D.model}, one seed per run: these show that a failure can happen and what stops it, not how often.
+    Training loss in nats per character, mean of every {D.bin} steps (tile 1: single steps, beta2 = 0.999). Small GPT with {D.model}, one seed per run: these show that a failure can happen and what stops it, not how often.
   </p>
 </div>
 

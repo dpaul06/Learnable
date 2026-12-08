@@ -13,7 +13,7 @@
   }: { scenario: Scenario; metric?: 'loss' | 'diag' | 'gnorm'; showFix?: boolean; steps: number; bin: number; height?: number; id?: string } = $props();
 
   let cw = $state(320);
-  const P = $derived({ l: metric === 'loss' ? 30 : 38, r: 8, t: 8, b: 30 });
+  const P = $derived({ l: metric === 'loss' ? 30 : 38, r: 8, t: 8, b: 36 });
   const useLog = $derived(metric === 'diag' ? scenario.diagLog : metric === 'gnorm');
   const pick = (r: Scenario['fail']) => (metric === 'loss' ? r.series.loss : metric === 'diag' ? r.series.diag : r.series.gnorm);
   const failV = $derived(pick(scenario.fail));
@@ -48,8 +48,8 @@
     </g>
     <g class="axes">
       {#each yt as v (v)}<text x={P.l - 4} y={sy(v) + 4} text-anchor="end">{fmtNum(v)}</text>{/each}
-      {#each xt as v (v)}<text x={P.l + (v / steps) * (cw - P.l - P.r)} y={height - 14} text-anchor="middle">{v}</text>{/each}
-      <text class="axis-label" x={(cw + P.l - P.r) / 2} y={height - 2} text-anchor="middle">training step</text>
+      {#each xt as v (v)}<text x={P.l + (v / steps) * (cw - P.l - P.r)} y={height - 20} text-anchor={v === steps ? 'end' : 'middle'}>{v}</text>{/each}
+      <text class="axis-label" x={(cw + P.l - P.r) / 2} y={height - 4} text-anchor="middle">training step</text>
     </g>
     <path class="fail" d={pathFor(failV, sx, sy)} data-testid={`${id}-fail`} />
     {#if showFix}<path class="fixed" d={pathFor(fixV, sx, sy)} data-testid={`${id}-fixed`} />{/if}

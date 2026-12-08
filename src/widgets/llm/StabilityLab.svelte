@@ -20,12 +20,12 @@
       ? stopped
         ? `Without the fix the run stops at step ${s.fail.stoppedAt}: the loss became NaN.`
         : s.stat
-          ? `Without the fix: ${s.stat.label.toLowerCase()} is ${fmtNum(s.stat.fail)}.`
+          ? `${s.stat.label}: ${fmtNum(s.stat.fail)} (${s.fail.label}).`
           : `Without the fix the last 100 steps average ${fmtNum(s.fail.finalLoss)} (the largest single-step loss was ${fmtNum(s.fail.peakLoss)}).`
       : stopped
         ? `With the fix the run finishes, ending at ${fmtNum(s.fixed.finalLoss)}. The failing run stopped at step ${s.fail.stoppedAt}.`
         : s.stat
-          ? `With the fix: ${s.stat.label.toLowerCase()} is ${fmtNum(s.stat.fixed)}, against ${fmtNum(s.stat.fail)} without it.`
+          ? `${s.stat.label}: ${fmtNum(s.stat.fixed)} (${s.fixed.label}), ${fmtNum(s.stat.fail)} (${s.fail.label}). Different steps: not a test of clipping.`
           : `With the fix the last 100 steps average ${fmtNum(s.fixed.finalLoss)}, against ${fmtNum(s.fail.finalLoss)} without it.`,
   );
   function choose(i: number) {
