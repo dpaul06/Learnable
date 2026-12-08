@@ -1,0 +1,358 @@
+---
+id: P10.A4
+title: The residual stream view
+description: A transformer as one running vector per token that every attention and MLP layer reads from and adds to. The embedding goes in, the layers write, and the unembedding reads the sum out as next-token scores. A small hand-computed stream, a trained character-level GPT you can step through, the logit lens on GPT-2 small, and the stream as a sum of contributions.
+minutes: 40
+difficulty: 3
+prerequisites: [P7.7, P4.20, P4.21, P7.11]
+whyItMatters:
+  summary: "A transformer is easiest to reason about as one vector per token that the layers read from and add to. Almost every question about what a layer does, or where an answer comes from, becomes a question about what is written into that vector."
+  uses:
+    - text: "Circuit analysis traces which attention heads and MLPs write what, and which later layer reads it, with the stream as the shared channel."
+      lesson: P10.G4
+    - text: "Features, probes and sparse autoencoders are read off the stream, so the stream is where directions with meaning are looked for."
+      lesson: P10.G5
+    - text: "A modern decoder keeps the same stream and changes the pieces that read and write it: the norm, the feed-forward part and the position method."
+      lesson: P10.C1
+    - text: "The vector that the last layer leaves at the final position becomes the scores that decoding turns into the next token."
+      lesson: P10.A5
+objectives:
+  - Describe a decoder-only transformer as an embedding, a stream that each attention and MLP layer reads and adds to, and an unembedding, and say which shapes stay fixed
+  - Compute by hand the stream, the lens read-out and the sum of contributions for a small example
+  - Apply the logit lens, say what it shows and what it cannot show, and read a lens table for GPT-2 small
+  - Say what pre-norm changes about the stream compared with post-norm, and what the final norm hides
+summary:
+  - "Every token has one vector of $d_{\\text{model}}$ numbers, the residual stream. It starts as the embedding plus the position, each attention and MLP layer reads it and adds its output, and a final norm and the unembedding turn it into a score for every token."
+  - "The final stream is the embedding plus the sum of all the writes, and a later layer can read what any earlier layer wrote. Attention is the one layer that reads other positions’ streams, and it writes only into its own."
+  - "The logit lens reads the stream before the end with the final norm and the unembedding. In GPT-2 small it names London after block 10 and Paris after block 11 for ‘The Eiffel Tower is located in the city of’. It is a read-out, not a statement of belief."
+  - "In the small GPT a score splits exactly into one part per write plus a constant, and the parts count only direct pushes to the output."
+  - "Pre-norm keeps the sum exact; post-norm renormalizes the stream after every write. The final norm divides out the stream’s length, so the lens sees only its direction."
+reviewed: 2026-12-08
+---
+import ResidualHighway from '../../../../../widgets/llm/ResidualHighway.svelte';
+import ResidualContributions from '../../../../../widgets/llm/ResidualContributions.svelte';
+import ResidualGpt2Lens from '../../../../../widgets/llm/ResidualGpt2Lens.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+GPT-2 small has 12 blocks. Give it the text “The Eiffel Tower is located in the city of” and ask what comes next. Its final answer is “ Paris”, with probability $0.064$. Where in the 12 blocks does Paris appear? If you read the model’s internal vector after block 8, the best guess is “ Ing”. After block 9 it is “ Rome”, after block 10 “ London”, after block 11 “ Paris”.
+
+That is possible because every layer works on the same vector and only adds to it. This lesson is about that vector.
+
+<KeyIdea>
+Every token has one running vector, the **residual stream**. The embedding is its first value, each layer reads it and adds a vector to it, and the unembedding reads the final value as scores for the next token.
+</KeyIdea>
+
+## A tiny stream, by hand
+
+P7.7 built the transformer block and P4.20 explained the skip connection. Here we use one consequence: because each layer *adds* its output, the vector never leaves the stream and nothing has to be handed from layer to layer.
+
+Take a stream of 4 numbers $(a,b,c,d)$ and three candidate next words: “mat”, “dog” and “roof”. All numbers in this example are invented to be easy to follow.
+
+- **Unembedding.** The score of a word is one entry of the stream: “mat” reads $a$, “dog” reads $b$, “roof” reads $c$. Nothing reads $d$. Scores go through softmax (P3.A8) to give probabilities.
+- **Embedding.** The input word has the stream $\mathbf{x}_0=(2,1,0,0)$.
+- **Layer 1** reads $a$ and $b$ and writes $(-b,\;a,\;0,\;b)$.
+- **Layer 2** reads $a$ and $d$ and writes $(0,\;0,\;\max(0,\,a+3d),\;0)$.
+
+Follow the stream. After each step we read it with the unembedding.
+
+- **Embedding.** Stream $(2,1,0,0)$, scores $2,\,1,\,0$, probabilities $0.665,\,0.245,\,0.090$. Top word: “mat”.
+- **Layer 1** writes $(-1,2,0,1)$. Stream $(1,3,0,1)$, scores $1,\,3,\,0$, probabilities $0.114,\,0.844,\,0.042$. Top word: “dog”.
+- **Layer 2** writes $(0,0,4,0)$. Stream $(1,3,4,1)$, scores $1,\,3,\,4$, probabilities $0.035,\,0.259,\,0.705$. Top word: “roof”.
+
+Four things stand out.
+
+1. **The stream is a sum.** $(1,3,4,1)=(2,1,0,0)+(-1,2,0,1)+(0,0,4,0)$. The reading is linear, so the final scores are the sum of the scores of the parts: $(2,1,0)+(-1,2,0)+(0,0,4)=(1,3,4)$.
+2. **A write can subtract.** Layer 1 lowered $a$ from 2 to 1, which lowered the score of “mat”. A layer can erase what an earlier one left, by writing the opposite.
+3. **A layer reads what earlier layers wrote.** Layer 2 read $d$, which layer 1 wrote. The unembedding ignores $d$, so the lens after layer 1 does not show it, yet layer 2 used it: its write came from $a+3d=1+3=4$. A stream can carry information that the output cannot see yet.
+4. **The answer changed twice.** The top word went from “mat” to “dog” to “roof”. In this example a single write can move the read-out a long way.
+
+<Figure caption="The cell below runs this example. In the real model the layers are attention and MLP with many more numbers, but the bookkeeping is the same: read, add, read the sum.">
+<CodeRunner client:visible title="The tiny stream" code={`
+import numpy as np
+
+U = np.eye(4)[:, :3]   # mat dog roof
+
+def layer1(x):          # reads a, b
+    a, b, c, d = x
+    return np.array([-b, a, 0, b])
+
+def layer2(x):          # reads a, d
+    a, b, c, d = x
+    m = max(0, a + 3*d)
+    return np.array([0, 0, m, 0])
+
+def show(x):
+    s = x @ U
+    p = np.exp(s) / np.exp(s).sum()
+    print("stream", x)
+    print("scores", s)
+    print("probs ", p.round(3))
+
+x = np.array([2, 1, 0, 0.])
+parts = [x]
+show(x)
+for f in (layer1, layer2):
+    w = f(x)
+    print("write ", w)
+    x = x + w
+    parts.append(w)
+    show(x)
+print("sum of scores", sum(p @ U for p in parts))
+`} />
+</Figure>
+
+Running the cell prints the numbers above and ends with `sum of scores [1. 3. 4.]`.
+
+## The highway picture
+
+Now the real thing. Picture the stream as a highway that runs from the bottom of the model to the top. Each layer is an **on-ramp**. A layer looks at the traffic on the highway (it **reads**), computes something, and merges its result into the traffic (it **writes**). No vehicle leaves the highway before the end. At the end, one exit, the unembedding, turns the traffic into scores.
+
+In a decoder-only transformer with pre-norm blocks (the layout of GPT-2, P7.7) the pieces are these, for one position:
+
+- **In.** $\mathbf{x}_0=\mathbf{E}[\text{token}]+\mathbf{p}$: the token’s embedding (P4.21) plus a position vector (P7.6). This is the first write. It has $d_{\text{model}}$ numbers.
+- **Attention layer.** Reads the stream: normalizes it, then applies linear maps that make queries, keys and values (P7.3). It writes by adding $\mathbf{W}_O$ applied to the attention result, a vector of the same $d_{\text{model}}$ numbers.
+- **MLP layer.** Reads the stream: normalizes it, then applies the first linear map of the feed-forward part (P7.7). It writes by adding the output of the second linear map.
+- **Out.** A final norm and the unembedding matrix turn the last stream into one score per vocabulary token. In the model of this lesson, and in GPT-2, the unembedding reuses the embedding table, so the same matrix that looks tokens up also scores them.
+
+As formulas, with $\mathbf{x}_k$ the stream after the $k$-th write and $\mathbf{u}_k$ the $k$-th write ($K$ in all):
+
+$$
+\begin{aligned}
+\mathbf{x}_k&=\mathbf{x}_{k-1}+\mathbf{u}_k,\\
+\mathbf{u}_k&=F_k\big(\mathrm{LN}(\mathbf{x}_{k-1})\big),
+\end{aligned}
+$$
+
+where $F_k$ is an attention layer or an MLP layer, so that
+
+$$
+\begin{aligned}
+\mathbf{x}_{\text{final}}&=\mathbf{x}_0+\mathbf{u}_1+\dots+\mathbf{u}_K,\\
+\text{scores}&=\mathbf{E}\,\mathrm{LN}(\mathbf{x}_{\text{final}}).
+\end{aligned}
+$$
+
+Elhage et al. (2021) describe it in the same way: the residual stream is “simply the sum of the output of all the previous layers and the original embedding”, and attention and MLP layers each “read” from it by a linear projection and “write” to it by adding a linear projection back in. In their words, layers communicate by reading and writing to different subspaces of it. The stream is a shared channel, and each layer picks the part it needs.
+
+Two details about the shape. The stream has the same width $d_{\text{model}}$ at every point, which is what lets layers be stacked in any number (P7.7). And each position has its own stream, a matrix of $T$ rows. A layer that works on one position at a time (the MLP, the norms, the unembedding) reads and writes its own row. **Attention is the only layer that reads other rows**: it takes keys and values from the streams of earlier positions, and writes the result only into the row of its own position.
+
+## See it: a trained model’s stream
+
+The widget runs the small character-level GPT of P7.11 (2 blocks, $d_{\text{model}}=48$, 63,552 numbers, trained on Shakespeare) in your browser. It has five writes: the embedding, then attention and MLP in each of two blocks. Pick a text, press Next, and watch the stream at the last position grow, one write at a time. The strips show the 48 numbers of the stream and of the write; the right edge of the road shows the lens guess after each step.
+
+<Figure caption="The residual stream of the small trained GPT at the last character of the text. The blue road is the stream, filled up to the writes it has received; the pink arrows are the writes. Beside the road is the best next-character guess after each write, read with the final norm and the unembedding. Below, the 48 numbers of the stream and of the current write, their lengths, and the five likeliest next characters. In Lite Mode Play jumps to the last step.">
+  <ResidualHighway client:visible />
+</Figure>
+
+Try “To be, or not to b”. The likeliest next character is “e”, as in “be”, with probability $0.451$ at the end. The five reads along the road are:
+
+| Step | Top guess | Stream length |
+|---|---|---|
+| Embedding | b, $0.957$ | $1.13$ |
+| Attention 1 | b, $0.840$ | $1.73$ |
+| MLP 1 | b, $0.500$ | $3.15$ |
+| Attention 2 | o, $0.262$ | $3.66$ |
+| MLP 2 (the output) | e, $0.451$ | $7.39$ |
+
+Look at the rows. The first read gives back the character that is already there, “b”. The unembedding scores a character by the dot product of its table row with the (normalized) stream, and with a shared table the embedding of “b” is a row of that same table, so a stream that holds mainly the embedding tends to score “b” highest. The same happens for the other texts in the widget: the first guess is a new line after “ROMEO.” and a new line, a space after the text “The king” and its trailing space, and “R” after “JULIET.”, a new line and “O R”. The answer for a new character is written later: the last MLP’s write is the longest, $6.23$ of the final length $7.39$, and it turns “b” into “e”.
+
+## The logit lens
+
+Reading the stream before the end is called the **logit lens** (nostalgebraist, 2020). The idea is plain: the output scores are a function of the final stream, the final norm followed by the unembedding. Apply the same function to the stream at an earlier point. Whatever the result is, it is a distribution over the vocabulary, and you can ask what it says.
+
+$$
+\text{lens}_k=\mathrm{softmax}\big(\mathbf{E}\,\mathrm{LN}(\mathbf{x}_k)\big).
+$$
+
+The last lens, $k=K$, is the model’s output. The earlier ones are what the model *would* output if all later layers were removed and only the final norm and the unembedding were kept. That is a precise statement. It is not a statement about what the model “believes” at that depth, and the later sections are about the limits.
+
+Here it is on a real model. The table was computed once, with PyTorch and Hugging Face Transformers, for GPT-2 small (124,439,808 parameters, 12 blocks, $d_{\text{model}}=768$, MIT licence), at the last token of each text.
+
+<Figure caption="The logit lens on GPT-2 small, at the last token of three texts. Each row applies the final norm and the unembedding to the stream after that many blocks; the first row is the embedding alone and the last row is the model’s actual output. Tap a row or use the buttons to move through the blocks. A leading space is shown as ␣.">
+  <ResidualGpt2Lens client:visible />
+</Figure>
+
+What the data shows, for the Eiffel text:
+
+- Blocks 1 to 4 read “ the” with probability between $0.66$ and $0.82$, and block 5 with $0.32$: a plausible word after “of”, but one that knows nothing about the city.
+- From block 6 the guesses are place names or pieces of them: “ England” (block 6), “ East” (block 7), “ Ing” (block 8), then “ Rome” (block 9), “ London” (block 10) and, from block 11, “ Paris”.
+- The final answer, “ Paris”, has probability $0.064$. Its rivals “ London” and “ Amsterdam” are not far behind: GPT-2 small does not know this strongly. A model that is unsure is not a bug of the lens.
+
+With “The capital of France is”, the lens after block 10 puts “ France” first, with probability $0.62$, and “ Paris” second. In that text the answer is not even the best guess of the last block, “ the”. The lens is a window onto the stream, not a measure of correctness.
+
+**The first rows are not meaningful guesses.** The first row of GPT-2 is “ destro” for all three texts. The lens uses a map that was trained to read the *final* stream. At the input the stream looks very different, and the read-out is whatever the map makes of it. Nostalgebraist’s original post found the same for GPT-2: early guesses are sometimes nonsense and sometimes shallow, and later ones converge to the output.
+
+**The caveat that matters.** The logit lens uses the final layer’s map on all layers and checks nothing else. Belrose et al. (2023) describe it as “often brittle”, and propose the **tuned lens**, which trains a small affine map for each block so that the read-out is better (“more predictive, reliable and unbiased”, in their words). So when a lens shows a word at block 9, it shows what the final read-out makes of that stream, and the stream may hold more than that.
+
+## The length of the stream, and what the final norm hides
+
+The stream gets longer with depth. In GPT-2 small at the last token of the Eiffel text, its length (the L2 norm, P1.B4) is $4.7$ at the embedding, $54.2$ after block 1 and $444.2$ after block 12. In the small GPT it grows from $1.13$ to $7.39$ in the table above. Later writes are bigger than the early ones.
+
+The lens does not see this. LayerNorm subtracts the mean and divides by the standard deviation (P4.19), so multiplying the whole stream by a number does not change its output, apart from the tiny $\epsilon$ in the denominator. In the small GPT, scaling the stream by 3 changes no lens probability by more than $10^{-5}$ (checked for the text “To be, or not to b”). The read-out depends on the *direction* of the stream, and growth in length only tells us how large the later writes are compared with the earlier ones. Because the stream is long, a write of a fixed size changes its direction less late in the model than early.
+
+## The stream as a sum of contributions
+
+Because $\mathbf{x}_{\text{final}}=\sum_k\mathbf{u}_k$ and the unembedding is linear once the norm’s divisor is fixed, the score of every token splits into one part for each write. Write $\sigma$ for the standard deviation that the final norm divides by (the same for all parts), $\boldsymbol{\gamma}$ and $\boldsymbol{\beta}$ for its scale and shift, and $\mathbf{e}_v$ for the table row of token $v$. The score of token $v$ is exactly
+
+$$
+\begin{aligned}
+s_v&=\sum_k c_{v,k}+\mathbf{e}_v\cdot\boldsymbol{\beta},\\
+c_{v,k}&=\tfrac{1}{\sigma}\,\mathbf{e}_v\cdot\big(\boldsymbol{\gamma}\odot(\mathbf{u}_k-\bar u_k)\big),
+\end{aligned}
+$$
+
+where $\bar u_k$ is the mean of the entries of $\mathbf{u}_k$. Each $c_{v,k}$ says how much write $k$ pushes the score of $v$ up or down.
+
+<Figure caption="The score of a character split into the parts that each write contributes, for the small GPT. Choose a character and, if you like, a second character to compare with: the bars then show each write’s share of the lead. The sum of the parts is checked against the model’s own score.">
+  <ResidualContributions client:visible />
+</Figure>
+
+Take “To be, or not to b” again. The model gives “e” $0.451$ and “r” $0.129$, so “e” leads by $\ln(0.451/0.129)=1.25$ in score. Choose “e” and compare with “r”. The parts are $-0.26$ (embedding), $-0.06$ (attention 1), $+0.61$ (MLP 1), $+0.11$ (attention 2) and $+0.40$ (MLP 2), with $+0.45$ from the constant. Together they give $1.25$, and $\exp(1.25)\approx3.5$ matches the ratio $0.451/0.129$. The first MLP does most of the work for this pair; the embedding favours “r”.
+
+Be careful about what this does and does not say. It counts only the **direct** effect of each write on the final scores. The first attention layer also changes what MLP 1 reads, and so changes what MLP 1 writes; that indirect route is credited to MLP 1 here. Tracing those routes is the job of circuit analysis (P10.G4). And the parts are not unique: they depend on how the stream is split into writes, which here is by layer. P10.G5 asks whether the stream should be split by *features* instead.
+
+## Pre-norm and post-norm: what changes for the stream
+
+P7.7 compared the two orders and P4.20 described the skip path. For the stream view, the difference is where the norm acts.
+
+- **Pre-norm** (GPT-2, the small GPT here, and LLaMA, which uses RMSNorm; P10.C1): $\mathbf{x}\leftarrow\mathbf{x}+F(\mathrm{LN}(\mathbf{x}))$. The norm acts only on what a layer reads. The stream is untouched, so the sum formula above is exact. One final norm sits before the unembedding.
+- **Post-norm** (the 2017 transformer, P7.9): $\mathbf{x}\leftarrow\mathrm{LN}(\mathbf{x}+F(\mathbf{x}))$. The norm acts on the stream itself, after each write. Every earlier content is renormalized after every layer, so the final stream is not a plain sum of the writes, and each write’s size is changed by the norms that come after it. You can still talk about reading and writing, but not about a clean sum.
+
+Elhage et al. say plainly that they “ignore layer normalization” and that, up to a variable scaling, it can be merged into adjacent weights; that is a modelling simplification and not a theorem about real models. The scaling is what the section on the length of the stream is about.
+
+The norm itself has newer versions (RMSNorm) and the other pieces have changed too; P10.C1 builds the modern block and shows the same stream with different parts.
+
+<GoDeeper title="No privileged basis">
+The scores use dot products with the table rows. If we pick any invertible change of the stream’s coordinates and change every weight that reads or writes the stream to match, the model’s outputs stay the same, when we leave out the normalization. Elhage et al. say that the residual stream “doesn’t have a ‘privileged basis’”: nothing in the architecture singles out the 48 or 768 coordinate axes. So the meaning of a stream is in directions and subspaces (P1.B7) and not in individual numbers. The layer norm’s scale and shift act on single coordinates and so, strictly, do break this symmetry; the claim is about the architecture without them.
+</GoDeeper>
+
+<GoDeeper title="The unembedding when the embedding table is shared">
+The released GPT-2 code multiplies the final stream by the transpose of the same table `wte` that looks tokens up, so a token’s input vector and its output vector are one row. Some models keep two separate matrices. A shared table saves $V\times d_{\text{model}}$ numbers, which is about 38.6 million of GPT-2 small’s 124.4 million ($50{,}257\times768=38{,}597{,}376$), and it makes the first lens read echo the input token, as in the widget. A model with a separate unembedding does not have to echo.
+</GoDeeper>
+
+<GoDeeper title="Why a tuned lens helps">
+The logit lens assumes the stream at depth $k$ uses the same coordinates, scale and meaning as the stream at the end. The tuned lens of Belrose et al. (2023) removes that assumption: it trains an affine map for each block, so that the read-out of the stream at that block matches the model’s final output as closely as possible, and then applies the same final norm and unembedding. The trained map is the price: it needs a training run per model, while the logit lens needs nothing but the weights.
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A highway with on-ramps. The traffic is the stream, each ramp (a layer) merges its own vehicles in, and one exit at the end turns the traffic into a decision. Where the picture breaks: the stream *sums* the vehicles into one vector, so a later layer reads the total and cannot ask which ramp a part came from. And there is one lane per position: attention is the only ramp that looks at the neighbouring lanes.
+
+</Tab>
+<Tab name="Math">
+
+With the embedding $\mathbf{x}_0$ and writes $\mathbf{u}_1,\dots,\mathbf{u}_K$, pre-norm gives $\mathbf{x}_{\text{final}}=\mathbf{x}_0+\sum_k\mathbf{u}_k$. The split of a score is exact because $\mathrm{LN}(\mathbf{x})=\boldsymbol{\gamma}\odot(\mathbf{x}-\bar x)/\sigma+\boldsymbol{\beta}$ is linear in $\mathbf{x}$ once $\sigma$ is fixed. Softmax uses only differences of scores: for the pair of the example, $s_{\text{e}}-s_{\text{r}}=1.251$ and $\exp(1.251)=3.49$.
+
+</Tab>
+<Tab name="Code">
+
+The cell of the first section is the idea in NumPy. The code below, run in Colab or locally (it needs PyTorch and about 500 MB of weights), gets the stream of GPT-2 small. The last entry of `hidden_states` already has the final norm applied, so a hook on the norm gives the raw stream after the last block.
+
+</Tab>
+</Depth>
+
+```python
+import torch
+from transformers import (
+    AutoModelForCausalLM as LM,
+    AutoTokenizer as Tok)
+
+name = "openai-community/gpt2"
+tok = Tok.from_pretrained(name)
+m = LM.from_pretrained(name).eval()
+ln_f = m.transformer.ln_f
+
+text = "The Eiffel Tower is located"
+text += " in the city of"
+ids = tok(text, return_tensors="pt")
+
+raw = {}      # the stream before ln_f
+ln_f.register_forward_hook(
+    lambda _, i, o:
+        raw.update(x=i[0]))
+with torch.no_grad():
+    out = m(**ids,
+            output_hidden_states=True)
+
+# last hidden state has ln_f on it
+streams = list(out.hidden_states[:12])
+streams.append(raw["x"])
+
+for k, s in enumerate(streams):
+    v = s[0, -1]     # last token
+    p = m.lm_head(ln_f(v)).softmax(-1)
+    q, i = p.max(0)
+    print(k, repr(tok.decode(i)),
+          round(q.item(), 3))
+```
+
+Running this on the machine used for this lesson printed these lines (block, top token, probability), among others:
+
+```text
+0 ' destro' 0.67
+5 ' the' 0.318
+8 ' Ing' 0.23
+9 ' Rome' 0.168
+10 ' London' 0.248
+11 ' Paris' 0.165
+12 ' Paris' 0.064
+```
+
+The last line equals the model’s ordinary output.
+
+## Try it
+
+1. In the first widget choose the text “The king” with a trailing space, and press Next five times. After “MLP 2” the likeliest character is “t”. Which write is the longest, and how does the stream’s length compare with the embedding’s?
+2. In the contribution widget choose “ROMEO.” and a new line, pick “I” and compare it with “W”. Which writes favour “W”? Does the sum of the parts match the model’s score difference?
+3. In the GPT-2 table, find the block at which “ London” first becomes the best guess for the Eiffel text, and the block at which “ Paris” does.
+
+## Common mistakes
+
+<Misconception>
+“Each layer passes its output to the next one, like a chain.” With a skip connection around every layer, layer $k$ reads the *sum* of the embedding and all earlier writes, not only the previous layer’s output. In the tiny example, layer 2 used a number that layer 1 had written, together with a number that came from the embedding. A write stays in the stream until some later write cancels it.
+</Misconception>
+
+<Misconception>
+“The logit lens shows what the model believes at that layer.” It shows what the final norm and the unembedding make of the stream at that point. The stream may hold information that the final read-out cannot see, as dimension $d$ did in the tiny example, and a map trained for the last layer can read earlier layers badly (Belrose et al. 2023). The last row alone is the model’s output.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'In the tiny stream, layer 2 reads dimension $d$ and the unembedding ignores it. What does this show?',
+    options: ['A layer can use what the lens cannot show, because it reads through its own weights', 'The lens is wrong, because a number that changes no score should not be in the stream', 'Layer 1 made a mistake, because it wrote to a dimension that no word reads at all', 'Layer 2 is broken, because it reads a dimension that is not part of the output vector'],
+    answer: 0,
+    explain: 'The stream can hold values that the unembedding does not read; later layers use their own weights to read them. Writing to a dimension no word reads is not a mistake, since layer 2 used that value. The lens shows what the unembedding reads and nothing more, so a number it ignores is not an error. Reading a dimension outside the output is how a layer uses information that is stored for later.'
+  },
+  {
+    q: 'In which layout is the final stream exactly the embedding plus the sum of all the writes?',
+    options: ['Pre-norm, because the norm acts on what a layer reads and not on the stream', 'Post-norm, because the norm after each addition keeps the sum at a fixed size', 'Post-norm, because each write is added to the output of the previous norm', 'Pre-norm, because the final norm is applied before the last write is added'],
+    answer: 0,
+    explain: 'In pre-norm each layer adds its output to the stream as it is, so the stream is a plain sum before the final norm. In post-norm the stream is renormalized after every addition, which rescales everything written so far, so the final stream is not a plain sum even though each write is added to a normalized stream. The final norm in pre-norm comes after the last write, not before it.'
+  },
+  {
+    q: 'In GPT-2 small the stream at the last token is more than 90 times longer after block 12 than at the embedding. Multiplying a stream by a constant does not change the lens. Why?',
+    options: ['The final LayerNorm divides by the spread of the stream, so only its direction is read', 'The softmax ignores the size of its inputs, so scaling the scores changes nothing at all', 'The unembedding is a rotation, which keeps the length of the stream and every score the same', 'The embedding table is normalized, so every score is already a cosine similarity'],
+    answer: 0,
+    explain: 'LayerNorm subtracts the mean and divides by the standard deviation, so a scaled stream gives the same normalized vector, up to the small constant in the denominator. Softmax does depend on the size of its inputs: larger scores make it peakier. The unembedding is a general matrix and not a rotation. The embedding rows are not normalized, and the scores are plain dot products.'
+  },
+  {
+    q: 'In the small GPT, MLP 2 contributes $+4.31$ to the score of “e” after “To be, or not to b”. What does that number leave out?',
+    options: ['How earlier writes changed what MLP 2 read, because the part is only a direct push', 'How the final norm changed the score of “e”, because the divisor is not part of the split', 'The sizes of the other writes, because only the largest write is counted in the split', 'The probability of “e”, because the parts are scores and the split gives no probabilities'],
+    answer: 0,
+    explain: 'The part is the direct effect of that write on the output through the unembedding. Whatever MLP 2 read, including earlier writes, is not credited to those earlier writes. The final norm is included: its divisor is shared and its shift is the constant term of the split. All writes are counted, each with its own part. The parts are scores, and a softmax over all scores gives the probability, so the probability can be found from them.'
+  },
+]} />
+
+## Exercises
+
+1. In the tiny example, layer 2 writes $(0,0,\max(0,\,2d),0)$ instead. What are the final stream, the scores and the top word? <Answer>$d=1$, so the write is $(0,0,2,0)$ and the stream is $(1,3,2,1)$. The scores are $1,\,3,\,2$ and the top word is “dog”: this layer no longer reads $a$, and its write is too small to beat “dog”.</Answer>
+2. In GPT-2 small, how many vectors are added into the stream at one position, if the token embedding plus the position vector counts as one write? <Answer>$1+12+12=25$: the embedding, then one attention write and one MLP write in each of the 12 blocks. The final stream is the sum of these 25 vectors.</Answer>
+3. The stream is $(3,1)$ and a layer writes $(1,-1)$. What is the new stream in pre-norm? In post-norm with a LayerNorm that subtracts the mean and divides by the standard deviation (ignore $\epsilon$, and $\boldsymbol{\gamma}=1$, $\boldsymbol{\beta}=0$)? <Answer>Pre-norm: $(3,1)+(1,-1)=(4,0)$. Post-norm: $\mathrm{LN}(4,0)$ has mean $2$ and standard deviation $2$, giving $(1,-1)$. The earlier content $(3,1)$ and the size of the write are no longer separable.</Answer>
+4. The parts of the lead of “e” over “r” are $-0.26$, $-0.06$, $+0.61$, $+0.11$, $+0.40$ and a constant $+0.45$. What is the lead, and what is the ratio of the two probabilities? <Answer>The sum is $1.25$, and the probabilities have the ratio $\exp(1.25)\approx3.5$, which agrees with $0.451/0.129$.</Answer>
+
+**Next:** P10.A5 takes the scores at the end of the stream and turns them into text with greedy search, temperature, top-k and nucleus sampling. P10.C1 builds the modern decoder around the same stream, and P10.G4 and P10.G5 study what the layers write and what directions in the stream mean.
