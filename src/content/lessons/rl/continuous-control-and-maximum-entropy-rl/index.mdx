@@ -1,0 +1,493 @@
+---
+id: P9.9
+title: Continuous control and maximum-entropy RL
+description: "How to learn when an action is a real number, such as a joint torque. Q-learning cannot take a maximum over a continuum, so an actor learns to climb the critic: DDPG, then TD3 with its three fixes for an actor that exploits critic errors, then SAC, which adds an entropy bonus to the objective. A live landscape lets the actor climb a critic with a wrong peak, and a NumPy cell measures the overestimation."
+minutes: 45
+difficulty: 3
+prerequisites: [P9.4, P9.5, P9.6, P9.7, P8.3]
+whyItMatters:
+  summary: "Robots and vehicles are steered by real numbers, and Q-learning needs a maximum over all actions, which is hard for a continuum. Off-policy actor-critics keep DQN’s reuse of old data and handle continuous actions."
+  uses:
+    - text: "Offline RL learns from a fixed log and starts from these actor-critics, repairing a critic that is wrong about actions the log never tried."
+      lesson: P9.10
+    - text: "A KL penalty towards a reference model in language-model RL is a close cousin of the entropy bonus here, since entropy is minus the KL divergence to a uniform policy plus a constant."
+      lesson: P9.11
+objectives:
+  - Explain why a maximum over actions breaks Q-learning for continuous actions
+  - Write the deterministic policy gradient as a chain rule and compute one actor step by hand
+  - Say why an actor that climbs a critic overestimates, and name the three fixes of TD3
+  - Write the maximum-entropy objective and explain the tanh-Gaussian actor and automatic temperature of SAC
+summary:
+  - "With continuous actions the maximum in the Q-learning target is a search at every update. Fix: learn an actor $\\mu_{\\boldsymbol\\theta}(s)$ and replace $\\max_aQ$ by $Q(s,\\mu(s))$."
+  - "The deterministic policy gradient is a chain rule: $\\nabla_{\\boldsymbol\\theta}J=\\mathbb{E}\\bigl[\\nabla_{\\boldsymbol\\theta}\\mu_{\\boldsymbol\\theta}(s)\\,\\nabla_aQ\\bigr]$. DDPG adds replay, soft target updates and exploration noise."
+  - "An actor that climbs a critic finds the critic’s errors. TD3 takes the smaller of two critics, delays actor updates and smooths the target action."
+  - "SAC maximises reward plus $\\alpha$ times entropy, with a reparameterised tanh-Gaussian actor, two critics and a temperature tuned towards a target entropy."
+reviewed: 2026-12-08
+---
+import ContinuousLandscape from '../../../../widgets/rl/ContinuousLandscape.svelte';
+import RlSharedRunner from '../../../../widgets/rl/RlSharedRunner.svelte';
+
+A robot arm has six joints, and each torque is a real number. DQN (P9.5) picks the action with the largest Q value, but there is no list of values to compare. So we add an **actor**, a network that outputs the action, and train it to climb the critic’s hill. The picture is one state, with the action on the horizontal axis and the critic’s value on the vertical axis. Press **+60 steps**, then switch between the three critics.
+
+<Figure caption="Q of one state against a one-dimensional action. Dashed grey: the true value. Blue: what the critic believes. Orange arrow: the actor’s next step, the step size times the slope. Click the plot or use the first slider to set the start. The critics’ errors are bumps we placed by hand. Nothing autoplays.">
+  <ContinuousLandscape client:visible />
+</Figure>
+
+## Why continuous actions break Q-learning
+
+Q-learning (P9.4) and DQN (P9.5) learn $q(s,a)$ and act with $\arg\max_a q(s,a)$. The update target has a maximum too, $r+\gamma\max_{a'}Q(s',a')$. With a few actions the network outputs one value per action and the maximum is a lookup. With a real-valued action a maximum over $a$ is an **optimisation inside every update**: Lillicrap et al. (2016, Section 3) call it too slow to be practical with large unconstrained function approximators.
+
+**Can we discretise?** Cut each joint torque into $10$ levels. A robot with $6$ joints then has $10^6=1{,}000{,}000$ actions, and a network would need one output for each. With $20$ levels it is $20^6=64{,}000{,}000$. The count grows as levels to the power of joints, and coarse levels make jerky control.
+
+**Can we use a policy gradient?** P9.6 showed a Gaussian policy for continuous actions, and P9.7 trains it with a critic, but those methods are on-policy. For real robots and slow simulators every sample is expensive, so we want to **reuse old data from a replay buffer** as DQN does. Learning the critic off-policy is easy, because its Bellman target does not care who chose the action. The new question is only: *who takes the maximum?* Answer: a network that has learned to output the best action.
+
+## Let an actor do the maximising
+
+A **deterministic actor** $\mu_{\boldsymbol\theta}(s)$ is a neural network that maps a state to one action (a vector of torques). The critic $Q_{\mathbf w}(s,a)$ is a network that takes a state and an action and returns a value. We want an actor whose action has a high critic value, so we maximise
+
+$$
+J(\boldsymbol\theta)=\mathbb{E}_s\bigl[Q_{\mathbf w}(s,\mu_{\boldsymbol\theta}(s))\bigr]
+$$
+
+by gradient ascent (P1.F3). The action $a=\mu_{\boldsymbol\theta}(s)$ depends on $\boldsymbol\theta$, and $Q$ depends on $a$, so the **chain rule** (P4.8) gives the gradient. For a one-dimensional action:
+
+$$
+\begin{aligned}
+\nabla_{\boldsymbol\theta}J&=\mathbb{E}\Bigl[\nabla_{\boldsymbol\theta}\mu_{\boldsymbol\theta}(s)\\
+&\qquad\times\frac{\partial Q(s,a)}{\partial a}\Big|_{a=\mu_{\boldsymbol\theta}(s)}\Bigr].
+\end{aligned}
+$$
+
+The first factor says how the action moves when $\boldsymbol\theta$ moves, the second which way is up.
+
+This is the **deterministic policy gradient** of Silver et al. (2014, Theorem 1, Eq. 9). The slope of the critic with respect to the *action* tells the actor which way to move the action, and backpropagation (P4.8) carries it to $\boldsymbol\theta$. Silver et al. prove that this is the true gradient of the performance, without a term for how the state distribution shifts, the same good news as in P9.6. For several action dimensions, $\nabla_{\boldsymbol\theta}\mu$ is a Jacobian matrix (P1.C7) and $\nabla_aQ$ a vector (first Go-deeper box).
+
+### One step by hand
+
+Let the critic of one state be $Q(a)=-(a-0.6)^2$, so the best action is $0.6$. Let the actor be $\mu_\theta(s)=\theta s$, with $s=2$ and $\theta=0.1$.
+
+- The action is $a=0.1\times2=0.2$, and $Q=-0.16$.
+- The slope of the critic is $\partial Q/\partial a=-2(0.2-0.6)=0.8$: more action is better.
+- The action moves with $\theta$ at rate $\partial\mu/\partial\theta=s=2$.
+- Chain rule: $\nabla_\theta J=2\times0.8=1.6$.
+- With step size $\eta=0.1$: $\theta=0.1+0.1\times1.6=0.26$, so $a=0.52$ and $Q=-0.0064$.
+
+One step closed most of the gap to $0.6$. (We write $\eta$ for step sizes in this lesson, because SAC’s papers use $\alpha$ for something else, the temperature.) The widget is the same idea with an actor that is a single number, so $\partial\mu/\partial\theta=1$ and each step is $a\leftarrow a+\eta\,\partial Q/\partial a$.
+
+**The actor does not search.** It climbs the slope where it stands, so it finds a *peak near its start*. With **Exact Q** the widget settles at $-0.55$ (value $1.00$) from a start at $-0.2$, and at $0.50$ (value $0.70$) from $0.4$.
+
+## DDPG: Q-learning with the maximum replaced by the actor
+
+**Deep deterministic policy gradient** (Lillicrap et al., 2016, Algorithm 1) glues the actor to the DQN machinery of P9.5. A target for the critic uses the actor in place of the maximum (their Eq. 3 and 5):
+
+$$
+y=r+\gamma\,Q_{\mathbf w^-}\bigl(s',\mu_{\boldsymbol\theta^-}(s')\bigr).
+$$
+
+For $\gamma=0.9$, $r=0.5$, a target critic value of $2$ at the target actor’s action gives $y=0.5+0.9\times2=2.3$. One step of the loop:
+
+```text
+DDPG step (Lillicrap et al., Alg. 1)
+act:    a = mu(s) + noise
+store:  (s,a,r,s') in the buffer
+sample: a minibatch from the buffer
+critic: y = r + g Q'(s', mu'(s'))
+        minimise (y - Q(s,a))^2
+actor:  ascend Q(s, mu(s)) by the
+        chain rule above
+target: w' <- t w + (1-t) w'
+        th' <- t th + (1-t) th'
+```
+
+- **Replay and soft target updates** are those of P9.5, with the Polyak average $\mathbf w^-\leftarrow\tau\mathbf w+(1-\tau)\mathbf w^-$ at every step ($\tau=0.001$ in the paper). The actor feeds the target, so *both* target networks are needed: the paper found it needed both to train the critic without divergence.
+- **Exploration noise.** The actor is deterministic, so the behaviour policy adds noise, $a_t=\mu_{\boldsymbol\theta}(s_t)+\mathcal{N}$ (their Eq. 7). Exploration is separate from learning because the critic is off-policy. The paper used an Ornstein–Uhlenbeck process (noise correlated from step to step); TD3 (Section 6.1) used plain Gaussian $\mathcal{N}(0,0.1)$, since OU noise brought no benefit. The **Exploration noise** slider shows pink diamonds: the actions the agent would try.
+- **Bounded actions and units.** The actor ends in a $\tanh$, which keeps each action in $(-1,1)$; rescale it to the torque range outside the network. The paper also used batch normalisation (P4.19) on the state, since joint angles and velocities have different units.
+
+DDPG is simple, and Haarnoja et al. (2018, Section 1) call it “notoriously challenging to use due to its extreme brittleness and hyperparameter sensitivity”. The next section shows one reason.
+
+## Where DDPG goes wrong: the actor exploits the critic
+
+Any critic trained on noisy data makes mistakes, and an actor that **climbs the critic is exactly the thing that finds the mistakes**. In P9.4 a maximum over noisy values was too high on average (maximisation bias), and Double DQN (P9.5) split the choosing from the judging. Fujimoto et al. (2018, Section 4.1) show that something similar happens with a deterministic policy gradient: under some assumptions (a small step, and a critic not below the truth on average for the ideal update) the value of the chosen action is on average at least its true value. It feeds back, because a wrong peak is bootstrapped into the next targets.
+
+In the widget, **One critic** is the true Q plus a narrow bump at $a=0.8$, standing in for an approximation error. Start at $0.4$ with step size $0.02$ and press **+60 steps**. The actor drifts up the flank of the true hill and then up the bump. It stops at $a=0.77$ where the critic says $1.20$, more than the best true value anywhere ($1.00$), while the true value there is $0.39$. The red segment is the gap: the critic has created an attractive wrong answer, and the actor went straight to it.
+
+<RlSharedRunner client:visible title="Overestimation, measured: one critic against the minimum of two" code={`
+import numpy as np
+
+def bump(a, m):
+    z = (a - m) ** 2 / 0.125
+    return np.exp(-z)
+
+def reward(a):
+    # true value of each action
+    lo = bump(a, -0.5)
+    hi = 0.7 * bump(a, 0.5)
+    return lo + hi
+
+grid = np.linspace(-1, 1, 201)
+centres = np.linspace(-1, 1, 15)
+width = 2 * 0.12 ** 2
+
+def feats(a):
+    d = np.atleast_1d(a)[:, None]
+    d = (d - centres) ** 2
+    return np.exp(-d / width)
+
+def fit(a, r):
+    X = feats(a)
+    A = X.T @ X + 0.01 * np.eye(15)
+    return np.linalg.solve(A, X.T @ r)
+
+def actor(ws):
+    # best action of the min critic
+    q = [feats(grid) @ w for w in ws]
+    best = np.argmax(np.min(q, 0))
+    return grid[best]
+
+def one_seed(seed):
+    rng = np.random.default_rng(seed)
+    a = rng.uniform(-1, 1, 40)
+    noise = rng.normal(0, 0.3, 40)
+    r = reward(a) + noise
+    i = rng.permutation(40)
+    w1 = fit(a[i[:20]], r[i[:20]])
+    w2 = fit(a[i[20:]], r[i[20:]])
+    a1 = actor([w1])
+    q1 = (feats(a1) @ w1)[0]
+    q2 = (feats(a1) @ w2)[0]
+    t1 = reward(a1)
+    a2 = actor([w1, w2])
+    return (q1 - t1, min(q1, q2) - t1,
+            t1, reward(a2))
+
+n = 300
+rows = np.array([one_seed(s)
+                 for s in range(n)])
+
+def show(name, k, f="{:.3f}"):
+    x = rows[:, k]
+    se = x.std(ddof=1) / np.sqrt(n)
+    print(name, f.format(x.mean()),
+          "+-", f"{se:.3f}")
+
+print("300 seeds, 40 samples each")
+print("bias = critic - true value")
+print("at the action the actor chose")
+show("one critic    :", 0, "{:+.3f}")
+show("min of two    :", 1, "{:+.3f}")
+print("true value of chosen action")
+show("follows one critic:", 2)
+show("follows the min   :", 3)
+print("best possible: 1.000")`} expected={`300 seeds, 40 samples each
+bias = critic - true value
+at the action the actor chose
+one critic    : +0.557 +- 0.028
+min of two    : -0.040 +- 0.019
+true value of chosen action
+follows one critic: 0.779 +- 0.014
+follows the min   : 0.873 +- 0.009
+best possible: 1.000`} />
+
+The cell is a one-step problem with no bootstrapping, so it isolates the actor’s part. The true value of an action is a sum of two hills. Each seed draws $40$ noisy samples and fits two flexible critics (sums of narrow bumps) on different random halves of the data. To keep the cell short, the actor is its ideal self: the best action on a grid of $201$ actions, of critic 1 or of the smaller of the two. The cell compares each critic’s value *at the action chosen* with the true value there. Over $300$ seeds (mean $\pm$ standard error):
+
+- One critic is too high by $+0.557\pm0.028$: the best action of one critic sits on its luckiest error.
+- The minimum of the two critics is $-0.040\pm0.019$: about right, slightly low. Underestimating is safer, because the actor is not drawn to actions that look worse than they are (Fujimoto et al., Section 4.2).
+- The action chosen by the minimum is also better: true value $0.873\pm0.009$ against $0.779\pm0.014$ for one critic (the best possible is $1.000$).
+
+The two halves of the data are our stand-in for two critics that make different errors. Real critics share a replay buffer and are not fully independent (Fujimoto et al. say so), and a real actor climbs a slope instead of searching a grid, as the widget does.
+
+## TD3: three fixes, each for one problem
+
+**Twin delayed deep deterministic policy gradient** (Fujimoto, van Hoof and Meger, 2018) changes DDPG in three ways (their Algorithm 1). Each answers one problem.
+
+**1. Overestimation: clipped double Q-learning** (Section 4.2). Learn two critics, $Q_1$ and $Q_2$, each with its own target network, and use the *smaller* target value (Eq. 10 and 15):
+
+$$
+y=r+\gamma\min_{i=1,2}Q_{\mathbf w_i^-}\bigl(s',\tilde a\bigr).
+$$
+
+With $\gamma=0.5$, $r=1$, and target values $3.0$ and $2.6$ at $\tilde a$, we get $y=1+0.5\times2.6=2.3$ (the larger would give $2.5$). If one critic has made a wrong peak, the other may not have, and then the minimum cuts it. Double DQN’s trick (P9.5) was not enough here: the actor changes so slowly that the online and target networks are too similar to be independent (Section 4.2). The actor follows only $Q_1$.
+
+**2. Errors that pile up: delayed policy updates** (Section 5.2). A bad critic gives a bad actor and a bad actor gives bad targets. TD3 updates the actor, and the target networks, only every $d$-th critic update, so the actor follows a critic that has had time to settle. The paper used $d=2$.
+
+**3. Narrow peaks: target policy smoothing** (Section 5.3). A deterministic actor can overfit to a narrow spike of the critic. TD3 adds clipped noise to the *target* action, $\tilde a=\mu_{\boldsymbol\theta^-}(s')+\epsilon$ with $\epsilon\sim\mathrm{clip}(\mathcal{N}(0,\sigma),-c,c)$, so the target averages the critic over a small neighbourhood. “Similar actions should have similar values.” With $\mu_{\boldsymbol\theta^-}(s')=0.30$ and a draw $\epsilon=0.71$, clipping at $c=0.5$ gives $\epsilon=0.5$ and $\tilde a=0.80$. The paper used $\sigma=0.2$ and $c=0.5$. This noise is separate from the exploration noise of acting.
+
+The actor update itself is unchanged: ascend $Q_1$ with the chain rule above. In the ablation of Section 6.2 the effect of each part varied by task, and the full algorithm usually did best.
+
+## Maximum-entropy RL
+
+So far a good policy was one with a high return. **Maximum-entropy RL** asks for more: high return *and* as random as possible while still earning it. The objective of Haarnoja et al. (2018, Eq. 1) adds the policy’s entropy (P1.E2) to every reward:
+
+$$
+\begin{aligned}
+J(\pi)&=\sum_t\mathbb{E}\bigl[r(s_t,a_t)\\
+&\qquad+\alpha\,H(\pi(\cdot\mid s_t))\bigr].
+\end{aligned}
+$$
+
+The **temperature** $\alpha\ge0$ sets how much entropy is worth; $\alpha\to0$ gives the usual objective back. This differs from the entropy bonus of P9.6 and P9.7, a small extra term in the *policy loss*: here entropy is part of the *value*. A state that leads to places where more good options remain is worth more. The idea goes back to Ziebart and co-workers (2008, 2010). The SAC paper lists advantages (Sections 1 and 3.2): the policy explores more widely while giving up on clearly unpromising directions; it keeps several near-equal options, spreading probability over equally good actions; and it learned faster than methods with the usual objective in the paper’s experiments. Maximum-entropy policies are, the authors write, robust to model and estimation errors.
+
+### Soft values by hand
+
+The soft value of a state, for a policy $\pi$, is $V(s)=\mathbb{E}_{a\sim\pi}[Q(s,a)-\alpha\ln\pi(a\mid s)]$. Take a one-state problem with three actions and $Q=(2,1,0)$ (the bandit of P9.6), and $\pi=(0.5,0.25,0.25)$.
+
+- Hard value: $\mathbb{E}[Q]=1.25$.
+- Entropy: $H=1.040$ nats (P1.E2). With $\alpha=0.5$, the soft value is $1.25+0.5\times1.040=1.770$.
+
+Which policy is best for the soft objective? Setting each probability to $\propto e^{Q/\alpha}$ (the SAC paper’s policy improvement step, Eq. 4) and putting it back into $V$ gives $V^*=\alpha\ln\sum_ae^{Q(a)/\alpha}$.
+
+- $\alpha=0.1$: policy $(1.000,\,0.000,\,0.000)$, $V^*=2.000$
+- $\alpha=1$: policy $(0.665,\,0.245,\,0.090)$, $V^*=2.408$
+- $\alpha=10$: policy $(0.367,\,0.332,\,0.301)$, $V^*=12.019$
+
+A small $\alpha$ is the usual greedy choice, and a large $\alpha$ almost ignores the rewards. Two actions with equal $Q$ get equal probability, the multimodal point above: at $\alpha=1$ the values $(1,1,0)$ give $(0.422,0.422,0.155)$.
+
+**The soft Bellman backup** adds the same term to the target (Eq. 2 and 3 of the SAC paper): a transition’s target is $y=r+\gamma\bigl(Q(s',a')-\alpha\ln\pi(a'\mid s')\bigr)$, with $a'$ drawn from the *current* policy. With $r=0.5$, $\gamma=0.9$, $Q(s',a')=2.0$, $\alpha=0.2$ and a probability $\pi(a'\mid s')=0.25$, we get $y=0.5+0.9\,(2+0.2\times1.386)=2.550$, against $2.3$ with no entropy. For a *continuous* action $\pi$ is a density, which can exceed $1$, and then $-\ln\pi$ is negative: a very narrow policy is charged, not paid (Exercise 2).
+
+## Soft Actor-Critic
+
+**Soft actor-critic** (Haarnoja et al., 2018; the practical version is in “Soft Actor-Critic Algorithms and Applications”) is an off-policy actor-critic for this objective. Its parts:
+
+**Two soft critics**, $Q_{\mathbf w_1}$ and $Q_{\mathbf w_2}$, with target networks (soft updates, $\tau=0.005$ in the paper), and the minimum of the two in both the critic target and the actor loss, as in TD3. Their target is
+
+$$
+\begin{aligned}
+y&=r+\gamma\Bigl(\min_iQ_{\mathbf w_i^-}(s',a')\\
+&\qquad-\alpha\ln\pi_{\boldsymbol\theta}(a'\mid s')\Bigr),
+\end{aligned}
+$$
+
+with $a'$ drawn from $\pi_{\boldsymbol\theta}(\cdot\mid s')$.
+
+There is no target actor and no target-policy noise: the policy’s own randomness plays that part.
+
+**A stochastic actor.** The network outputs the mean and spread of a Gaussian (P9.6’s Go-deeper), and a $\tanh$ squashes the action into bounds.
+
+**The reparameterisation trick.** The actor’s loss needs the gradient of $Q(s,a)$ through a random action, as in DDPG. The VAE lesson (P8.3) showed the trick: write the sample as a deterministic function of the parameters and an independent noise $\epsilon$. Here,
+
+$$
+\begin{aligned}
+a&=\tanh\bigl(\mu_{\boldsymbol\theta}(s)+\sigma_{\boldsymbol\theta}(s)\,\epsilon\bigr),\\
+\epsilon&\sim\mathcal{N}(0,1).
+\end{aligned}
+$$
+
+The gradient now flows through $a$ into $Q$, as in DDPG, with a lower variance than the score-function estimator of P9.6 (the paper’s Section 4.2). The actor minimises
+
+$$
+\begin{aligned}
+J_\pi(\boldsymbol\theta)=\mathbb{E}\Bigl[&\alpha\ln\pi_{\boldsymbol\theta}(a\mid s)\\
+&-\min_iQ_{\mathbf w_i}(s,a)\Bigr]
+\end{aligned}
+$$
+
+(their Eq. 9). Read it as **DDPG’s loss $-Q(s,\mu(s))$ with two changes**: the action is a noisy sample, and a penalty $\alpha\ln\pi$ rewards a spread-out policy. With $\alpha=0$ and no noise, it is DDPG’s loss. The $\tanh$ needs a correction to $\ln\pi$ (Go-deeper below).
+
+**Automatic temperature.** The best $\alpha$ differs between tasks and changes during training. The paper replaces it by a **target entropy** $\bar H$: keep the policy’s average entropy at least $\bar H$. The dual problem gives a loss for $\alpha$ (Eq. 18),
+
+$$
+\begin{aligned}
+J(\alpha)&=\mathbb{E}\bigl[-\alpha\ln\pi(a\mid s)-\alpha\bar H\bigr]\\
+&=\alpha\,(H-\bar H),
+\end{aligned}
+$$
+
+where $H$ is the current average entropy. Gradient descent on $\alpha$ lowers it when $H>\bar H$ (a policy random enough, so it may concentrate) and raises it when $H<\bar H$. With $H=0.5$ and $\bar H=-1$, the gradient is $+1.5$, so $\alpha$ shrinks; with $H=-2$ it is $-1$, so $\alpha$ grows. The paper’s rule of thumb is $\bar H=-\dim(A)$, for example $-6$ for HalfCheetah, whose action has six numbers. These entropies are differential entropies of densities (P1.E2), which can be negative. For a plain Gaussian, $H=\tfrac12\ln(2\pi e\sigma^2)$ is $1.419$ for $\sigma=1$ and $-1$ for $\sigma\approx0.089$. So $-1$ per dimension asks for a narrow policy, and the squashing changes the number a little. Many implementations update $\ln\alpha$ instead of $\alpha$ to keep it positive; that is an implementation detail, not in the paper’s equations.
+
+
+In this box `T` is the temperature $\alpha$.
+
+```text
+SAC step (Haarnoja et al., Alg. 1)
+act:    a ~ pi(.|s); store (s,a,r,s')
+sample: a minibatch from the buffer
+critic: y = r + g (min Q'(s',a')
+                  - T log pi(a'|s'))
+        a' ~ pi(.|s'); fit both Q
+actor:  minimise T log pi(a|s)
+        - min Q(s,a), a reparam.
+alpha:  step on T (H - target)
+target: soft update of both critics
+```
+
+
+## Practical notes
+
+**On-policy or off-policy?** PPO (P9.7) uses each batch once: stable, but it needs many samples. The SAC authors say on-policy methods “require new samples to be collected for each gradient step” and report SAC learning considerably faster than PPO on their continuous-control benchmarks (Section 5.1). The price is more parts, a buffer to size, and an estimate that can be wrong (the widget). For a fast simulator PPO is often simpler; for a slow one, such as a real robot, reusing data matters most.
+
+**Replay ratio** is the number of gradient steps per environment step: $1$ in the papers (TD3 trains one minibatch per step; SAC’s Table 1 lists one gradient step). More updates use the data harder but can amplify the critic’s errors. Real actuators have **bounds**, hence the $\tanh$ and its correction below, and badly scaled rewards or observations make the critic’s job harder.
+
+TD3 (deterministic, with added noise) and SAC (stochastic, with a self-tuning temperature) are widely used off-policy baselines for simulated robot control. SAC’s authors report very similar performance across random seeds; neither is a guarantee on a new task.
+
+<GoDeeper title="The deterministic policy gradient theorem, and its link to P9.6">
+
+Silver et al. (2014, Section 3.2) define $J(\mu_{\boldsymbol\theta})=\mathbb{E}[r_1^\gamma\mid\mu]$ and the discounted state distribution $\rho^\mu(s)$. Theorem 1 states that, under conditions that make the derivatives exist,
+
+$$
+\small\begin{aligned}
+\nabla_{\boldsymbol\theta}J&=\mathbb{E}_{s\sim\rho^\mu}\Bigl[\nabla_{\boldsymbol\theta}\mu_{\boldsymbol\theta}(s)\\
+&\quad\times\nabla_aQ^\mu(s,a)\big|_{a=\mu_{\boldsymbol\theta}(s)}\Bigr].
+\end{aligned}
+$$
+
+With $m$ action dimensions and $n$ parameters, $\nabla_{\boldsymbol\theta}\mu$ is an $n\times m$ Jacobian and $\nabla_aQ$ a vector of length $m$. As in P9.6, the derivative of the state distribution does not appear. The *off-policy* version (Eq. 15) averages over the states of a different behaviour policy $\beta$ and drops one term, so it is an approximation, which they justify as in earlier off-policy work. Theorem 2 shows that, for a stochastic policy built from $\mu_{\boldsymbol\theta}$ with spread $\sigma$, the ordinary policy gradient of P9.6 tends to this one as $\sigma\to0$. So it is a limit of P9.6, not a different idea.  In their experiments, deterministic algorithms outperformed their stochastic counterparts in high-dimensional action spaces.
+
+</GoDeeper>
+
+<GoDeeper title="Why tanh needs a correction to the log-probability">
+
+The Gaussian sample is $u=\mu+\sigma\epsilon$ and the action is $a=\tanh u$. The density of $a$ is the density of $u$ divided by how much $\tanh$ stretches (the change of variables of P8.6; Appendix C of the 2018 “Algorithms and Applications” paper, Eq. 25 and 26):
+
+$$
+\small\begin{aligned}
+\ln\pi(a\mid s)&=\ln\mathcal{N}(u;\mu,\sigma)\\
+&\quad-\sum_{i=1}^{D}\ln\bigl(1-\tanh^2u_i\bigr).
+\end{aligned}
+$$
+
+Take $\mu=0.3$, $\sigma=0.5$, $\epsilon=0.8$ in one dimension. Then $u=0.7$, $a=\tanh0.7=0.6044$, $\ln\mathcal{N}(0.7;0.3,0.5)=-0.5458$ and $1-\tanh^2(0.7)=0.6347$, so $-\ln(0.6347)=+0.4545$ and $\ln\pi(a)=-0.0913$. The correction is the larger the closer $|u|$ is to a bound: for $u=2$, $1-\tanh^2u=0.0707$ and the term is $+2.65$. Squeezing a wide range of $u$ into a small range near $\pm1$ piles up density there, so $\ln\pi$ must be higher. Leaving the correction out makes the entropy penalty wrong. In PyTorch you subtract `torch.log(1 - a**2)` from the Normal’s `log_prob` (many implementations add a small constant inside the log for stability).
+
+</GoDeeper>
+
+<GoDeeper title="Settings the original papers report">
+
+These are settings as the papers state them, shown for scale. They are not tuned for your task.
+
+- **DDPG** (Lillicrap et al., supplement, Section 7): Adam, step size $10^{-4}$ for the actor and $10^{-3}$ for the critic, weight decay $10^{-2}$ on the critic, $\gamma=0.99$, $\tau=0.001$, two hidden layers of $400$ and $300$ units, minibatch $64$, buffer $10^6$, Ornstein–Uhlenbeck noise with $\theta=0.15$ and $\sigma=0.2$.
+- **TD3** (Fujimoto et al., Section 6.1 and Table 3): Adam with $10^{-3}$, minibatch $100$, $\tau=0.005$, $d=2$, target noise $\mathcal{N}(0,0.2)$ clipped to $(-0.5,0.5)$, exploration noise $\mathcal{N}(0,0.1)$, purely random actions for the first $1{,}000$ steps ($10{,}000$ for HalfCheetah and Ant).
+- **SAC** (“Algorithms and Applications”, Table 1): Adam with $3\times10^{-4}$, $\gamma=0.99$, buffer $10^6$, two hidden layers of $256$ units, minibatch $256$, target entropy $-\dim(A)$, $\tau=0.005$, one gradient step per environment step.
+
+The benchmark tasks (HalfCheetah, Hopper, Walker2d, Ant, Humanoid) are simulated robots in the MuJoCo physics engine. This lesson quotes no scores: they depend on versions and seeds, and the notebooks of P9.5 and P9.7 show how to measure your own.
+
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A hiker in fog (the actor) feels only the slope underfoot (the critic’s gradient) and walks uphill. If the map (the critic) has a smudge that looks like a summit, the hiker walks there. TD3 asks two map-makers and trusts the lower height at each spot. SAC adds a rule: do not commit to one path while another is almost as good. The picture breaks in that the map is redrawn from the hiker’s own trips, so errors can feed on each other.
+
+</Tab>
+<Tab name="Math">
+
+- DPG: $\nabla_{\boldsymbol\theta}J=\mathbb{E}\bigl[\nabla_{\boldsymbol\theta}\mu_{\boldsymbol\theta}(s)\,\nabla_aQ(s,a)|_{a=\mu(s)}\bigr]$
+- DDPG target: $y=r+\gamma Q_{\mathbf w^-}(s',\mu_{\boldsymbol\theta^-}(s'))$; soft update $\mathbf w^-\leftarrow\tau\mathbf w+(1-\tau)\mathbf w^-$
+- TD3 target: $y=r+\gamma\min_iQ_{\mathbf w_i^-}(s',\tilde a)$, $\tilde a=\mu_{\boldsymbol\theta^-}(s')+\mathrm{clip}(\epsilon,-c,c)$
+- SAC: $J=\sum_t\mathbb{E}[r+\alpha H(\pi)]$, $y=r+\gamma(\min_iQ_i^--\alpha\ln\pi(a'|s'))$, $J_\pi=\mathbb{E}[\alpha\ln\pi(a|s)-\min_iQ_i(s,a)]$, $J(\alpha)=\alpha(H-\bar H)$
+
+</Tab>
+<Tab name="Code">
+
+The one-step actor update of this page, with PyTorch doing the chain rule, and the tanh-corrected log-probability of the Go-deeper box (a local run):
+
+```python
+import torch
+theta = torch.tensor(
+    0.1, requires_grad=True)
+a = theta * 2.0      # mu(s), s=2
+Q = -(a - 0.6) ** 2   # critic
+(-Q).backward()       # loss = -Q
+print(theta.grad.item())  # -1.6
+
+mu, sigma, eps = 0.3, 0.5, 0.8
+u = torch.tensor(mu + sigma*eps)
+a = torch.tanh(u)
+n = torch.distributions.Normal(
+    mu, sigma)
+logp = n.log_prob(u)
+logp = logp - torch.log(1 - a**2)
+print(round(a.item(), 4),
+      round(logp.item(), 4))
+# 0.6044 -0.0913
+```
+
+The first output is $-1.6$: the gradient of the *loss* $-Q$ is minus the gradient of $J$, so descent adds $0.1\times1.6=0.16$ to $\theta$, as in the step by hand.
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that DDPG finds the best action, because “it maximises $Q$”. It follows the critic’s slope from where it stands, so it will climb a wrong peak of the critic just as readily as a true one.
+</Misconception>
+
+<Misconception>
+It is tempting to think that a maximum-entropy agent acts randomly forever. The entropy term is a bonus inside the objective, and the temperature is tuned so the entropy stays near a target, not at its maximum. For $\alpha=0.1$ in the list above, the best policy is almost deterministic, and at test time SAC uses the mean action (Section 5 of the first paper).
+</Misconception>
+
+## Try it
+
+1. In the widget, choose **One critic**, start at $0.4$ and press **+60 steps**. Then press **Reset** and set the step size to $0.2$ and press **+10 steps**. Where does the actor go? Does the step size change which peak it ends on?
+2. Choose **Min of two critics** and run the same two cases. Where does it stop, and what do the critic and the true value say there? Look at the two dotted lines: why does the minimum remove both bumps?
+3. Choose **Exact Q**, start at $-0.2$ and then at $0.4$. Which hill does it find? Why can a better action at $-0.55$ be missed?
+4. In the cell, change `0.3` (the noise of the rewards) to `0.1` and to `0.6`. What happens to the bias of one critic?
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: "A robot’s action is a vector of three real-valued joint torques. Why can the DQN update not be used unchanged for it?",
+    options: [
+      "The target needs a maximum over all actions, which is a search at every update, not a lookup over output units",
+      "The replay buffer cannot hold real numbers, because it stores the index of the chosen action in each transition",
+      "The Bellman equation stops holding for real-valued actions, because the sum over actions turns into an integral",
+      "The target network cannot be copied, because a continuous output layer has no fixed set of weights to copy",
+    ],
+    answer: 0,
+    explain: "With a few actions, $\\max_{a'}Q(s',a')$ is a lookup over output units. With real-valued actions it is an optimisation to be solved inside every update. A buffer can store real-valued actions, the Bellman equation still holds with an integral, and a network with a continuous output layer can be copied like any other.",
+  },
+  {
+    q: "At the actor’s action the critic’s slope is $\\partial Q/\\partial a=-1.5$, and the action changes with a parameter at rate $\\partial\\mu/\\partial\\theta=0.4$. With step size $0.1$, how does one ascent step change $\\theta$?",
+    options: [
+      "By $-0.06$, because the change is the step size times the rate times the critic’s slope",
+      "By $+0.06$, because ascent always makes the parameter larger, whatever the sign of the slope",
+      "By $-0.15$, because only the critic’s slope and the step size matter for the parameter",
+      "By $-0.6$, because the slope and the rate multiply and no step size is needed in ascent",
+    ],
+    answer: 0,
+    explain: "The chain rule gives $\\nabla_\\theta J=0.4\\times(-1.5)=-0.6$, and the step multiplies it by $0.1$: $-0.06$. The negative slope means the critic prefers a smaller action, so $\\theta$ falls. Leaving out the rate gives $-0.15$, and leaving out the step size gives $-0.6$.",
+  },
+  {
+    q: "Two target critics give $3.0$ and $2.6$ at the target action, with reward $1$ and discount $0.5$. Which target does TD3 use, and why?",
+    options: [
+      "$2.5$, because the larger value keeps the estimate optimistic about unexplored actions",
+      "$2.4$, because the average of the two critics cancels their independent errors",
+      "$2.3$, because the smaller value cuts the overestimation an actor-critic builds up",
+      "$3.6$, because the smaller value is used and the discount is applied only to the reward",
+    ],
+    answer: 2,
+    explain: "TD3 takes the minimum: $1+0.5\\times2.6=2.3$. The larger value would give $2.5$ and keeps the upward bias, the average gives $2.4$ and halves it at best, and the discount applies to the whole next-state value, so the smaller value without discount is not the target.",
+  },
+  {
+    q: "A SAC agent’s average entropy has fallen below its target. What does the temperature update do, and what follows?",
+    options: [
+      "It lowers $\\alpha$, because a policy this concentrated has no need of an entropy bonus",
+      "It raises $\\alpha$, so entropy is worth more and the policy spreads out again, as intended",
+      "It lowers $\\alpha$, because the critics are trusted more and the policy can then sharpen",
+      "It keeps $\\alpha$ as it is, because the target entropy only matters at the start of training",
+    ],
+    answer: 1,
+    explain: "The loss $\\alpha(H-\\bar H)$ has slope $H-\\bar H<0$ in $\\alpha$ here, so gradient descent raises $\\alpha$, which makes the entropy bonus worth more and spreads the policy out. Lowering $\\alpha$ would let the policy sharpen further, and the update runs throughout training, not only at the start.",
+  },
+  {
+    q: "Why can SAC train on old transitions from a replay buffer, while REINFORCE cannot?",
+    options: [
+      "Its entropy bonus keeps the policy near the old one, so stored transitions still count as fresh samples",
+      "Its clipped update cannot move the policy away from the stored data, as in PPO, so old data stays valid",
+      "Its critic target holds for any action taken, and its actor uses stored states with fresh actions",
+      "Its minimum over two critics corrects the stored data for the change of policy since the data was gathered",
+    ],
+    answer: 2,
+    explain: "The critic’s target is valid for any action that was taken, and the actor loss uses stored states with actions drawn fresh from the current policy, so nothing in the update needs the old policy’s probabilities. The entropy bonus does not keep the policy close to old data, SAC has no clipped objective, and the minimum of two critics addresses overestimation, not a change of policy.",
+  },
+]} />
+
+## Exercises
+
+1. A policy over three actions is $(0.5,0.25,0.25)$ and $Q=(2,1,0)$. What is the soft value for $\alpha=0.5$, and is it above or below the best-policy value $V^*$ for that $\alpha$? <Answer>$1.25+0.5\times1.040=1.770$. The best policy for $\alpha=0.5$ has $V^*=0.5\ln(e^4+e^2+1)=2.072$, larger, since $(0.5,0.25,0.25)$ is not the best soft policy.</Answer>
+2. Redo the soft backup of the text ($r=0.5$, $\gamma=0.9$, $Q=2$, $\alpha=0.2$) for $\pi(a'\mid s')=0.5$ and for a density $\pi(a'\mid s')=4$. What does the second tell you? <Answer>For $0.5$: $y=0.5+0.9(2+0.2\times0.693)=2.425$. For density $4$: $y=0.5+0.9(2-0.2\times1.386)=2.051$. A density above $1$ has a positive $\ln\pi$, so the “entropy bonus” becomes a charge: a very narrow policy is penalised.</Answer>
+3. The entropy of the policy is $H=-3$, and the target is $\bar H=-1$. Which way does the gradient step move $\alpha$, and why does it make sense? <Answer>$\partial J/\partial\alpha=H-\bar H=-2$, so descent increases $\alpha$. The policy is more concentrated than the target, and a larger $\alpha$ makes the entropy bonus worth more, which pushes the policy to spread out again.</Answer>
+
+**Next:** P9.10 asks what happens when the buffer is all you have: learning from a fixed log without new interaction, where the critic’s wrong peaks of this lesson cannot be checked by trying them. P9.11 returns to PPO for language models.
