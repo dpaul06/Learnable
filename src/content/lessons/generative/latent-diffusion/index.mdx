@@ -1,0 +1,415 @@
+---
+id: P8.11
+title: "Latent diffusion (Stable Diffusion)"
+description: "Run diffusion on a small learned code of the picture instead of on its pixels. See why that is far cheaper, how the autoencoder and the denoising U-Net fit together, how a text prompt reaches the denoiser through cross-attention, and what one Stable Diffusion v1 image costs. Step through the whole pipeline with a toy model trained for this lesson."
+minutes: 40
+difficulty: 2
+prerequisites: [P8.2, P8.3, P8.7, P8.8, P7.9, P5.13]
+whyItMatters:
+  summary: "Latent diffusion runs the denoising steps on a small learned code of the picture, so every step is far cheaper than a step on pixels. This helps explain how Stable Diffusion could be released as open weights that run on a single GPU."
+  uses:
+    - text: "Stable Diffusion runs its denoiser on latents and reads the prompt through cross-attention; classifier-free guidance steers it at every step."
+      lesson: P8.10
+    - text: "The text side of the pipeline is a separate pretrained encoder; Stable Diffusion v1 uses the text half of CLIP."
+      lesson: P8.13
+    - text: "Diffusion Transformers keep the latent space and replace the U-Net by a transformer."
+      lesson: P8.12
+objectives:
+  - "Explain why diffusion on pixels is expensive and why running it on a learned latent code cuts the cost, using the numbers of Stable Diffusion v1"
+  - "Describe the two stages: an autoencoder trained once with a perceptual loss, an adversarial loss and a slight KL penalty, then a denoiser trained on its latents, and say what the downsampling factor trades"
+  - "Say how a prompt reaches the denoiser: a frozen text encoder gives 77 vectors, and cross-attention takes queries from the picture and keys and values from the text"
+  - "Trace the whole inference pipeline of Stable Diffusion v1 with the tensor shape at every stage, and count the network passes for one image"
+summary:
+  - "Most numbers of a picture carry detail that people cannot see. Latent diffusion (Rombach and co-authors, 2022) first learns an autoencoder that removes that detail ($\\mathbf{z}=\\mathcal{E}(\\mathbf{x})$, $\\tilde{\\mathbf{x}}=\\mathcal{D}(\\mathbf{z})$), then trains the diffusion model on the codes $\\mathbf{z}$ only. The autoencoder is trained once and then frozen."
+  - "Stable Diffusion v1 uses a downsampling factor $f=8$ and $4$ latent channels: a $3\\times512\\times512$ picture ($786{,}432$ numbers) becomes a $4\\times64\\times64$ latent ($16{,}384$ numbers), $48$ times fewer numbers and $64$ times fewer positions for the U-Net to cover. Too little compression is slow to train; too much caps the quality."
+  - "The loss is the noise-prediction loss of P8.7 on latents, with a time-conditional U-Net. A prompt is encoded by $\\tau_\\theta(y)$ and enters the U-Net through cross-attention: queries from the picture, keys and values from the text."
+  - "Stable Diffusion v1 uses a frozen CLIP ViT-L/14 text encoder ($77$ tokens, $768$ numbers each) and a U-Net of about $860$M numbers. Sampling starts from noise of shape $4\\times64\\times64$, loops a sampler, and decodes once."
+  - "One image costs the number of sampler steps times the passes per step: the reference script's $50$ steps with guidance are $100$ U-Net passes, plus two text-encoder passes (prompt and empty prompt) and one decoder pass. Latent diffusion makes each pass cheaper; it does not remove the loop."
+reviewed: 2026-12-07
+---
+import LatentDiffusionPipeline from '../../../../widgets/generative/LatentDiffusionPipeline.svelte';
+import MlpDataRunner from '../../../../widgets/neural-networks/MlpDataRunner.svelte';
+
+Type a sentence, wait a few seconds, and a $512\times512$ picture appears. Behind it, the denoising network of P8.7 runs tens of times. If every run had to look at all $786{,}432$ numbers of the picture, it would be slow and expensive.
+
+**Latent diffusion** (Rombach, Blattmann, Lorenz, Esser and Ommer, 2022) avoids this with one idea: do the denoising in a much smaller space, and turn the result back into a picture only once, at the end. **Stable Diffusion** is the best-known model built this way. This lesson takes its pipeline apart: why the small space is cheaper, what the autoencoder does, how the text gets in, and what one picture costs. Diffusion itself is P8.7 to P8.9, guidance is P8.10 and CLIP is P8.13; here they only show where they sit.
+
+## Why not diffuse the pixels?
+
+A diffusion model (P8.7) removes noise step by step, and every step is one pass of a network over the **whole** picture: $512\times512\times3=786{,}432$ numbers. Sampling repeats the pass for every step, and training repeats it for every training example. The paper's introduction puts the cost of the pixel-space models of its time at hundreds of GPU days for training (it cites $150$ to $1000$ V100 days for one of them) and about $5$ days on one A100 GPU to produce $50{,}000$ samples.
+
+Most of those numbers carry detail that people cannot see. The paper names two parts of learning:
+
+- **Perceptual compression**: remove the high-frequency details, which still teaches little about what is in the picture.
+- **Semantic compression**: learn the meaning and the layout, which objects are there and how they fit together.
+
+A pixel-space model does both at once and pays for the first with every pass. The paper's answer is to find "a perceptually equivalent, but computationally more suitable space", with far fewer numbers, and to let the diffusion model do only the second part.
+
+## Two stages
+
+1. **Stage 1: an autoencoder** (P8.2), trained once on pictures. The encoder $\mathcal{E}$ turns a picture $\mathbf{x}$ into a small code $\mathbf{z}=\mathcal{E}(\mathbf{x})$, and the decoder $\mathcal{D}$ turns it back: $\tilde{\mathbf{x}}=\mathcal{D}(\mathbf{z})$. Afterwards both are **frozen**.
+2. **Stage 2: a diffusion model on the codes.** Every training picture is first turned into $\mathbf{z}_0=\mathcal{E}(\mathbf{x})$, and the diffusion model of P8.7 and P8.8 is trained on these codes, never on pixels.
+
+To generate, sample a latent $\mathbf{z}_0$ from the diffusion model, then decode it **once**: $\mathbf{x}=\mathcal{D}(\mathbf{z}_0)$. (The letters follow the paper: $\mathcal{D}$ is the decoder, not the discriminator of P8.4, and $f$ below is not the encoder $f$ of P8.2.)
+
+### Stage 1: the autoencoder
+
+The encoder maps a picture $\mathbf{x}\in\mathbb{R}^{H\times W\times3}$ to a code $\mathbf{z}\in\mathbb{R}^{h\times w\times c}$, shrinking height and width by the **downsampling factor**
+
+$$
+f=H/h=W/w,
+$$
+
+a power of two (the paper tries $f=1,2,4,8,16,32$). **The code stays a grid**: it has a height and a width, like a small picture with $c$ channels. The denoiser can then be a convolutional U-Net (P5.13), which is good at spatial structure. (Earlier two-stage models flattened the code to a 1-D sequence and lost that structure.)
+
+**How it is trained.** A plain squared-error loss on pixels favours blur (P8.3). The paper's autoencoder uses a **perceptual loss** (it compares deep features of the two pictures, not raw pixels) and a **patch-based adversarial objective** (a discriminator judges small patches, as in P8.4). Together they enforce local realism.
+
+**A slight regulariser.** Without a rule, the latent could take "arbitrarily high-variance" values. The paper tries **KL-reg**, "a slight KL-penalty towards a standard normal on the learned latent, similar to a VAE" (P8.3), and **VQ-reg**, a vector-quantization layer inside the decoder. Stable Diffusion v1 uses the KL version. The penalty is slight because the aim is a good decoder, not a latent that is exactly $\mathcal{N}(\mathbf{0},\mathbf{I})$.
+
+If the autoencoder is a VAE, why not decode draws of $\mathcal{N}(\mathbf{0},\mathbf{I})$ (P8.3) and skip the diffusion model? Even a full KL penalty leaves gaps: in the toy model below, which uses P8.3's VAE with the full penalty, $3.6\%$ of $1000$ draws from $\mathcal{N}(\mathbf{0},\mathbf{I})$ lie farther than $0.5$ from every training code, against $0.4\%$ of $1000$ unconditional latents from its diffusion model. In Stable Diffusion the penalty is slight, so the latents are far from $\mathcal{N}(\mathbf{0},\mathbf{I})$ and only a model of their real distribution can sample them; the scale factor in the Go-deeper box below compensates for this.
+
+**The numbers.** Stable Diffusion v1 uses $f=8$ and $c=4$: a $512\times512\times3$ picture becomes a $64\times64\times4$ latent. The run below does the arithmetic, and also for the six models of the paper's Table 12.
+
+<MlpDataRunner client:visible title="Step 1: how much smaller is the latent?" expected={`SD v1 numbers: 786432 -> 16384 (48x)
+positions: 262144 -> 4096 (64x)
+attention pairs N*N: 4096 x more
+paper, 256x256x3 images:
+ f  z shape      numbers ratio
+ 1  256x256x3    196608    1x
+ 2  128x128x2     32768    6x
+ 4    64x64x3     12288   16x
+ 8    32x32x4      4096   48x
+16    16x16x8      2048   96x
+32     8x8x32      2048   96x`} code={`import numpy as np
+pix = 512 * 512 * 3
+lat = 64 * 64 * 4                 # SD v1: f = 8, 4 channels
+print("SD v1 numbers:", pix, "->", lat, f"({pix // lat}x)")
+print("positions:", 512 ** 2, "->", 64 ** 2, f"({512 ** 2 // 64 ** 2}x)")
+print("attention pairs N*N:", (512 ** 2) ** 2 // (64 ** 2) ** 2, "x more")
+
+# the six models of the paper (Table 12), 256x256x3 images
+print("paper, 256x256x3 images:")
+print(" f  z shape      numbers ratio")
+for f, h, c in [(1, 256, 3), (2, 128, 2), (4, 64, 3),
+                (8, 32, 4), (16, 16, 8), (32, 8, 32)]:
+    n = h * h * c
+    print(f"{f:2d}  {f'{h}x{h}x{c}':>9}  {n:8d} {196608 // n:4d}x")`} />
+
+The numbers fall by a factor of $48$ and the positions by $f^2=64$. Counts, not timings: if self-attention ran at every position, its table of $N^2$ entries (P7.12) would be $4096$ times bigger at $512\times512$ (real pixel models attend only at coarse levels, so this is not their actual cost), and the real speed-up is smaller (see the costs below).
+
+**What $f$ trades.** The paper's Section 4.1 compares $f=1,2,4,8,16,32$ with the same budget, steps and parameter count. Small factors ($1$ and $2$) train slowly, because most of the perceptual compression is left to the diffusion model. Very large factors stall at a lower quality, because the compression throws away what the decoder cannot bring back. Factors $4$ to $16$ balance the two. The paper reports an FID (P8.15) gap of $38$ between pixel-based diffusion ($f=1$) and $f=8$ after $2$ million training steps, and finds $f=4$ and $f=8$ best.
+
+### Stage 2: diffusion on the latents
+
+Nothing new is needed. Take the noise-prediction loss of P8.7 and P8.8, and replace the picture by its code. The paper's Equation 2 is
+
+$$
+L_{\text{LDM}}=\mathbb{E}\Bigl[\bigl\lVert\boldsymbol\epsilon-\boldsymbol\epsilon_\theta(\mathbf{z}_t,t)\bigr\rVert_2^2\Bigr],
+$$
+
+where the expectation is over pictures (through $\mathcal{E}(\mathbf{x})$), noise $\boldsymbol\epsilon\sim\mathcal{N}(\mathbf{0},\mathbf{I})$ and the step $t$, with $\mathbf{z}_t=\sqrt{\bar\alpha_t}\,\mathbf{z}_0+\sqrt{1-\bar\alpha_t}\,\boldsymbol\epsilon$. A training step: encode a picture, pick a random $t$, add noise to the **code**, ask the network for the noise. The network is a **time-conditional U-Net** (P5.13). The decoder is not used in training at all.
+
+<GoDeeper title="The scale of the latent, and why the code is sampled">
+
+The same noise hides a latent with large values less than one with small values (P8.7: the signal-to-noise ratio is what counts), so the schedule only works if the latents have about the expected size. The paper notes (Sections 4.3.2 and D.1) that the latent's scale changes the signal-to-noise ratio and, in its high-resolution experiments, the result. In the Stable Diffusion repository the encoder gives a Gaussian, the training code draws a sample from it and multiplies it by a fixed **scale factor**, $0.18215$ in the v1 config. The code also has an option that sets the factor to one over the standard deviation of the first batch of latents. In this lesson's toy the latents already have spreads $0.95$ and $0.98$, so no factor is used (Step 2 rescales by hand), and the diffusion model is trained on the encoder means, not on samples.
+
+</GoDeeper>
+
+### Putting the prompt in: cross-attention
+
+For text-to-image the denoiser also needs the prompt $y$. The paper's mechanism (Section 3.3):
+
+1. A **domain-specific encoder** $\tau_\theta$ turns $y$ into a table of vectors, $\tau_\theta(y)\in\mathbb{R}^{M\times d_\tau}$: $M$ tokens of $d_\tau$ numbers each.
+2. **Cross-attention** layers inside the U-Net read that table. As in P7.9, queries come from one sequence and keys and values from another. Here the queries come from the U-Net's features of the noisy latent (one per position), the keys and values from the text:
+
+$$
+\begin{aligned}
+Q&=W_Q\,\varphi(\mathbf{z}_t),\\
+K&=W_K\,\tau_\theta(y),\\
+V&=W_V\,\tau_\theta(y),\\
+\mathrm{Attn}&=\mathrm{softmax}\!\bigl(QK^{\top}/\sqrt d\bigr)V.
+\end{aligned}
+$$
+
+3. The conditional model is trained with the same loss plus the prompt (Equation 3; the expectation now also runs over prompts $y$):
+
+$$
+\begin{aligned}
+L_{\text{LDM}}=\mathbb{E}\Bigl[\bigl\lVert&\boldsymbol\epsilon\\
+&-\boldsymbol\epsilon_\theta\bigl(\mathbf{z}_t,t,\tau_\theta(y)\bigr)\bigr\rVert_2^2\Bigr].
+\end{aligned}
+$$
+
+Each latent position asks "which words matter for me?" and gets back a mixture of the word vectors. The weight table of one head has shape $(N,M)$, one row per position, each adding up to $1$ (P7.9). In the paper's own text-to-image model, $\tau_\theta$ is a transformer trained with the U-Net (Equation 3: both are "jointly optimized"); Stable Diffusion v1 chose differently. Making the model follow the prompt more strongly is the job of classifier-free guidance (P8.10).
+
+## Stable Diffusion v1
+
+**Stable Diffusion v1** is one configuration of this design, trained by the CompVis group with compute from Stability AI and support from LAION. The facts below come from the repository README, the v1 model card and the v1 config file:
+
+| Part | Stable Diffusion v1 |
+|---|---|
+| Autoencoder | KL-regularised, $f=8$, $4$ latent channels |
+| Latent for $512\times512$ | $4\times64\times64$ |
+| Text encoder | frozen CLIP ViT-L/14 text encoder, about $123$M numbers |
+| Text embedding | $77$ tokens, $768$ numbers each |
+| Denoiser | U-Net, about $860$M numbers, cross-attention on the text |
+| Training steps $T$ | $1000$ |
+| Training pictures | $256\times256$ first, then $512\times512$ |
+| Licence | CreativeML OpenRAIL‑M (README) |
+
+- **The text encoder is frozen.** Stable Diffusion v1 does not train a language model. It takes the text half of a pretrained CLIP (P8.13) and uses its per-token output, "the non-pooled output of the text encoder", as $\tau_\theta(y)$. Only the U-Net learns in stage 2.
+- **The data.** Mainly subsets of LAION-2B(en), web images with captions (model card). The last two checkpoints (v1-3 and v1-4) dropped the text for $10\%$ of the training, so the network also works without a prompt, which guidance needs (P8.10). The card lists limits: mostly English captions, biases, adult material in the source data, and memorisation of images that appear many times. P8.16 covers data, consent and copyright.
+- **Only v1.** Later Stable Diffusion releases changed parts of this design; this lesson describes v1.
+
+## The whole pipeline, with shapes
+
+One run of the repository's **reference sampling script** draws a $512\times512$ picture with $50$ steps and a guidance scale of $7.5$. Shapes are for one picture; a batch of $N$ adds a leading $N$, as in PyTorch's $(N,C,H,W)$.
+
+1. **Tokenize.** The prompt becomes $77$ token ids (cut or padded to $77$).
+2. **Encode the text.** The frozen text encoder turns the ids into a $77\times768$ table. For guidance, the empty prompt is encoded the same way.
+3. **Draw the start.** $\mathbf{z}_T\sim\mathcal{N}(\mathbf{0},\mathbf{I})$ of shape $4\times64\times64$.
+4. **Loop** over the sampler steps. The U-Net takes $(\mathbf{z}_t,t)$ and the text table and returns a noise guess of shape $4\times64\times64$. With guidance it runs **twice**, with the prompt and with the empty prompt, and the guesses are combined (P8.10). A sampler uses the result to compute $\mathbf{z}_{t-1}$: DDIM (P8.9) is the script's default, and PLMS is another sampler it offers. With $50$ steps that is about $100$ U-Net passes.
+5. **Decode.** One pass of $\mathcal{D}$ turns $\mathbf{z}_0$ into a $3\times512\times512$ picture.
+
+### See it: the full pipeline
+
+The widget has these six stages. Each box shows the tensor shape for Stable Diffusion v1 (solid chip) and for the toy of this page (dashed chip). **Step** moves one stage at a time (text, start noise, each denoising step, decoder); **Play** runs it and the slider scrubs it. Pick a digit as the prompt, switch guidance on and off, and watch the latent plane.
+
+**What was trained (not Stable Diffusion; nothing is downloaded).**
+
+- **Stage 1** is the VAE of P8.3 (a $2$-D latent for $8\times8$ digits, trained on $1437$ of scikit-learn's $1797$ digits, a copy of the test part of the UCI data set “Optical Recognition of Handwritten Digits”, E. Alpaydin and C. Kaynak, CC BY 4.0).
+- **Stage 2** is a network of $20{,}442$ numbers trained for this lesson on the $2$-D codes (encoder means) of the same digits. Its inputs are the latent, $17$ time features and an $8$-number learned embedding of the prompt, so a lookup table and concatenation stand in for CLIP and cross-attention. The prompt is a digit, or "empty" (for $10\%$ of the training steps, as in Stable Diffusion). It runs $100$ steps with the P8.7 widget's schedule; the weights are 8-bit integers ($28$ KB download). Script: `scripts/p8-11-latent-diffusion.py` (about a minute on a CPU).
+- **Guidance** uses $s=3$ (the script's default is $7.5$; P8.10).
+
+<Figure caption="The latent-diffusion pipeline for a toy model trained for this lesson (a 2-D latent for 8 by 8 digits), with the tensor shapes of Stable Diffusion v1 and of the toy. Plot and clean-latent guess are clamped to ±3.2 for display. In Lite Mode only Step and the slider move it.">
+  <LatentDiffusionPipeline client:visible />
+</Figure>
+
+**What to look at.**
+
+1. **Watch the plane.** The path starts at a random point and drifts towards the region of the prompt's digit (bold), with small wiggles from the fresh noise. The right-hand picture is the decoder's view of the network's guess of the clean latent; early guesses are blurry, as in P8.7.
+2. **Compare guidance.** On the machine used for this lesson, a logistic-regression classifier ($98.1\%$ accurate on real held-out digits) said decoded samples matched the prompt $73.7\%$ of the time without guidance and $86.9\%$ with $s=3$ (over $1000$ samples, prompts $0$ to $9$ in turn). It gets only $72.5\%$ right on the decoder's own reconstructions of real held-out digits: a $2$-D latent is tiny, so many pictures stay blurry (**Make 8 digits** shows eight in order, none picked). Guidance pushes samples towards each class's typical look, so agreement with the prompt is not the same as quality or diversity.
+
+## Beyond a text prompt, and what it costs
+
+**Image to image.** Encode an existing picture, add noise to the **code** up to some step, and run only the remaining steps (the README credits this "diffusion-denoising mechanism" to SDEdit). The script's `strength` between $0$ and $1$ sets the noise: it runs $\lfloor\text{strength}\times\text{steps}\rfloor$ denoising steps, and values near $1$ may break the link to the input. **Inpainting** (filling a masked region) is in the paper's Section 4.5.
+
+**Passes.** With the reference script's defaults, $50$ steps $\times$ $2$ passes give about $100$ U-Net passes on a $4\times64\times64$ latent ($50$ without guidance), plus two text-encoder passes (prompt and empty prompt) and one decoder pass. The paper's measured speed-ups are smaller than the count of positions suggests: in its inpainting study (Table 6, LDM-1 against LDM-4, same parameter count) the latent model sampled about $3.7$ times faster at $256\times256$ and about $4.9$ times faster at $512\times512$, and trained about $2.9$ times faster, not $f^2=16$ times. Training a model like Stable Diffusion v1 is still heavy: the model card lists $32\times8$ A100 GPUs. The README says the model "runs on a GPU with at least 10GB VRAM".
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+**A sketch, then a rendering.** The diffusion model works on the sketch: the layout, the main shapes, where the window goes. The decoder is the renderer that adds bricks, glass and shadows. Working on the sketch is much faster, and the renderer is the same for every building. The picture breaks in one place: the decoder is not a set of drawing rules but a learned network that invents plausible fine detail.
+
+**Looking up words.** Cross-attention is like every patch of the canvas flipping through the prompt's word cards and taking notes from the ones that matter for it. The picture breaks because the "cards" are vectors from a language model, and the notes are weighted mixtures.
+
+</Tab>
+<Tab name="Math">
+
+Stage 1 (frozen after training):
+
+$$
+\begin{aligned}
+\mathbf{z}&=\mathcal{E}(\mathbf{x})\in\mathbb{R}^{h\times w\times c},\\
+\tilde{\mathbf{x}}&=\mathcal{D}(\mathbf{z}),\\
+f&=\tfrac{H}{h}=\tfrac{W}{w}.
+\end{aligned}
+$$
+
+Stage 2 (Equation 2), with $\mathbf{z}_t=\sqrt{\bar\alpha_t}\,\mathbf{z}_0+\sqrt{1-\bar\alpha_t}\,\boldsymbol\epsilon$:
+
+$$
+L_{\text{LDM}}=\mathbb{E}\bigl[\lVert\boldsymbol\epsilon-\boldsymbol\epsilon_\theta(\mathbf{z}_t,t)\rVert_2^2\bigr].
+$$
+
+The expectation is over pictures, noise and $t$. With a prompt (Equation 3), $\tau_\theta(y)\in\mathbb{R}^{M\times d_\tau}$ enters by cross-attention as above. Shapes for Stable Diffusion v1, one picture: $\mathbf{x}$: $3\times512\times512$; $\mathbf{z}$: $4\times64\times64$; $\tau_\theta(y)$: $77\times768$; at a U-Net level with $N$ positions the weights of one head are $N\times77$ ($N=4096$ at the finest level).
+
+</Tab>
+<Tab name="Code">
+
+PyTorch (not run in the browser): the sampling loop and decoder of this lesson's toy model, with the real output of a local run (PyTorch 2.9.1). `net` is the trained noise predictor, `vae.d` the decoder of P8.3, and `alpha`, `abar`, `beta` the $T=100$ schedule. Stable Diffusion's loop has the same shape, with a $4\times64\times64$ latent, a $77\times768$ prompt table and a sampler of P8.9.
+
+```python
+import math, torch
+
+def generate(y, s=3.0):
+    n = len(y)
+    z = torch.randn(n, 2)
+    null = torch.full_like(y, 10)
+    calls = 0
+    for t in range(T, 0, -1):
+        tt = torch.full((n,), t)
+        e_c = net(z, tt, y)
+        e_u = net(z, tt, null)
+        calls += 2
+        e = e_u + s * (e_c - e_u)
+        a = alpha[t - 1]
+        ab = abar[t - 1]
+        b = beta[t - 1]
+        c = b / math.sqrt(1 - ab)
+        z = z - c * e
+        z = z / math.sqrt(a)
+        if t > 1:
+            w = torch.randn(n, 2)
+            z += math.sqrt(b) * w
+    img = torch.sigmoid(vae.d(z))
+    img = img.view(n, 8, 8)
+    return z, img, calls
+
+y = torch.tensor([0, 3, 7, 9])
+z, img, calls = generate(y)
+print("latents:", z.shape)
+print("pictures:", img.shape)
+print("U-Net calls:", calls)
+```
+
+```text
+latents: torch.Size([4, 2])
+pictures: torch.Size([4, 8, 8])
+U-Net calls: 200
+```
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+Step 1 above counts numbers. Step 2 builds a **complete miniature latent diffusion model** in NumPy: a linear autoencoder (PCA, P8.2) with an $8$-number code, the exact denoiser of P8.7 for a mixture of Gaussians fitted to the codes (one per digit class), $100$ sampling steps in code space, and a decoder at the end. It also prints how the autoencoder's error grows as the code shrinks.
+
+<MlpDataRunner client:visible title="Step 2: a tiny latent diffusion model" expected={`k  size   held-out MSE
+ 2  /32   0.0534
+ 8  /8    0.0247
+32  /2    0.0027
+latent spread before scaling: 0.63
+latent: data std 1.0  samples 0.98
+sample 0 latent: [ 3.2  0.5 -0.5] ...
+decoded sample (8x8):
+      @@@@##::    
+    ::@@..++++    
+    ....  ##::    
+        ##@@::    
+        ::++##..  
+            ++::  
+      ::..  @@++  
+      @@@@####..  
+closest class mean of sample 0: 3`} code={`rows = open("digits-8x8.txt").read().split()
+y = np.array([int(r[0]) for r in rows])
+X = np.array([[int(c, 17) for c in r[1:]] for r in rows]) / 16   # (1797, 64)
+
+# stage 1: a linear autoencoder = PCA (P8.2). E: 64 -> k, D: k -> 64
+rng = np.random.default_rng(0)
+perm = rng.permutation(len(X))
+tr, te = perm[:1437], perm[1437:]
+mean = X[tr].mean(0)
+_, _, Vt = np.linalg.svd(X[tr] - mean, full_matrices=False)
+print("k  size   held-out MSE")
+for k in [2, 8, 32]:
+    V = Vt[:k]
+    rec = (X[te] - mean) @ V.T @ V + mean
+    print(f"{k:2d}  /{64 // k:<2d}   {np.mean((rec - X[te]) ** 2):.4f}")
+
+k = 8
+V = Vt[:k]
+E = lambda x: (x - mean) @ V.T
+D = lambda z: z @ V + mean
+Z = E(X[tr])
+s = Z.std()                       # one scale so the latents have spread 1
+Z = Z / s
+print("latent spread before scaling:", round(s, 2))
+
+# stage 2: diffusion in the 8-D latent; the exact denoiser of a
+# mixture with one Gaussian per class (as P8.7, step 3)
+T = 100
+beta = np.linspace(1e-3, 0.2, T)
+alpha, abar = 1 - beta, np.cumprod(1 - beta)
+mu = np.array([Z[y[tr] == c].mean(0) for c in range(10)])
+cov = np.array([np.cov(Z[y[tr] == c].T) + 1e-3 * np.eye(k) for c in range(10)])
+w = np.bincount(y[tr], minlength=10) / len(tr)
+
+def z0_guess(zt, a):
+    """E[z_0 | z_t] for the mixture; a = abar of this step."""
+    logp, outs = [], []
+    for c in range(10):
+        M = a * cov[c] + (1 - a) * np.eye(k)          # cov of z_t given class c
+        d = zt - np.sqrt(a) * mu[c]
+        Mi = np.linalg.inv(M)
+        logp.append(np.log(w[c]) - 0.5 * np.einsum("ni,ij,nj->n", d, Mi, d)
+                    - 0.5 * np.linalg.slogdet(M)[1])
+        outs.append(mu[c] + np.sqrt(a) * d @ Mi @ cov[c])
+    logp = np.array(logp)
+    r = np.exp(logp - logp.max(0))
+    r /= r.sum(0)                                      # class given z_t
+    return np.einsum("cn,cni->ni", r, np.array(outs))
+
+n = 300
+z = rng.normal(size=(n, k))                            # z_T
+for t in range(T, 0, -1):
+    a, ab = alpha[t - 1], abar[t - 1]
+    eps = (z - np.sqrt(ab) * z0_guess(z, ab)) / np.sqrt(1 - ab)
+    z = (z - beta[t - 1] / np.sqrt(1 - ab) * eps) / np.sqrt(a)
+    if t > 1:
+        z += np.sqrt(beta[t - 1]) * rng.normal(size=z.shape)
+
+# stage 3: decode. D is one pass, after the last step
+img = D(z * s)
+print("latent: data std", round(Z.std(), 2), " samples", round(z.std(), 2))
+print("sample 0 latent:", np.round(z[0, :3], 1), "...")
+print("decoded sample (8x8):")
+for r in img[0].reshape(8, 8):
+    print("  " + "".join(" .:+#@"[int(np.clip(v, 0, 0.999) * 6)] * 2 for v in r))
+near = np.argmin(((img[0] - np.array([X[tr][y[tr] == c].mean(0) for c in range(10)])) ** 2).sum(1))
+print("closest class mean of sample 0:", near)`} />
+
+The error on held-out digits rises as the code gets smaller ($0.0027$ with $32$ numbers, $0.0534$ with $2$), and the chain runs on $8$ numbers per picture instead of $64$. The decoded sample is rough, as expected for a linear decoder with $8$ numbers (its nearest class mean is digit $3$). **Challenges:** change `k = 8` to `k = 2` or `k = 32` and see what happens to the decoded sample; set `T = 20` and see what fewer steps do to the latent spread.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that the decoder simply undoes the encoder, so nothing is lost and latent diffusion is only a faster way to do the same thing. The autoencoder is **lossy**: what the encoder leaves out cannot come back, however good the diffusion model is. That is why the paper finds that a very large factor ($f=32$) limits the quality of all samples.
+</Misconception>
+
+<Misconception>
+It is tempting to think that "latent diffusion", the paper's text-to-image model and Stable Diffusion are the same thing. Latent diffusion is the general recipe. The paper's own text-to-image model used a BERT tokenizer and a transformer trained with the U-Net. Stable Diffusion v1 is a later model with a frozen CLIP text encoder and an $860$M U-Net.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'Why is one denoising step of latent diffusion cheaper than one denoising step on pixels?',
+    options: ['The U-Net covers $64$ times fewer positions, because each side shrinks by $8$', 'The U-Net has far fewer parameters, because latents hold no detail to model', 'The sampler needs far fewer steps, because a latent is nearly a finished picture', 'The noise schedule is shorter, because a small latent needs less noise to hide'],
+    answer: 0,
+    explain: 'The saving comes from the size of what the network processes: a grid with $64$ times fewer positions, and $48$ times fewer numbers. Latent diffusion does not by itself shrink the network, shorten the sampler or change the noise schedule.',
+  },
+  {
+    q: 'Stable Diffusion v1 is trained in two stages. Which weights are updated while the denoiser is trained?',
+    options: ['Only the U-Net, because the autoencoder and text encoder were trained before', 'The U-Net and the autoencoder, because the decoder must match the denoiser', 'The U-Net and the text encoder, because the prompt vectors must fit the codes', 'All three, because the loss on the noise sends gradients through every part'],
+    answer: 0,
+    explain: 'The autoencoder is trained first and then frozen: its encoder only supplies $\\mathbf{z}_0$ and the decoder is not used in this loss at all. In v1 the text encoder is a pretrained CLIP that stays frozen. Training the text encoder together with the U-Net was the paper\'s own text-to-image choice, not the v1 choice.',
+  },
+  {
+    q: 'In a cross-attention layer of the denoiser, where do the queries, keys and values come from?',
+    options: ['Queries from the picture features, keys and values from the text vectors', 'Queries from the prompt text, keys and values from the picture features', 'All three from the picture features, then the text is added to the result', 'All three from the prompt text, then the picture is added to the result later'],
+    answer: 0,
+    explain: 'Each latent position asks a question (a query) and looks it up in the text, so the keys and values are made from the text table $\\tau_\\theta(y)$. The reverse assignment would make each word attend over the picture, and all-from-one-source would be self-attention, not cross-attention. The weight table has one row per position and one column per token.',
+  },
+  {
+    q: 'A user generates one picture with $30$ sampler steps and guidance switched on. How many times does each part run?',
+    options: ['U-Net $60$ times, decoder once, text encoder twice (prompt and empty prompt)', 'U-Net $30$ times, decoder $30$ times, text encoder twice (prompt, empty prompt)', 'U-Net $60$ times, decoder $60$ times, text encoder $30$ times (once per step)', 'U-Net $30$ times, decoder once, text encoder $60$ times (twice per step)'],
+    answer: 0,
+    explain: 'Each step runs the U-Net twice with guidance, with the prompt and with the empty prompt, so $30\\times2=60$ passes. The prompt does not change during sampling, so the text encoder runs once for each of the two prompts. The decoder only turns the final latent into a picture, once.',
+  },
+]} />
+
+
+
+
+## Exercises
+
+1. A latent diffusion model for $512\times512\times3$ pictures uses $f=4$ and $3$ latent channels. Give the latent shape, the compression in numbers and the compression in positions. <Answer>The shape is $3\times128\times128$, which is $49{,}152$ numbers against $786{,}432$: a factor of $16$. The positions go from $262{,}144$ to $128\times128=16{,}384$, also a factor of $16=f^2$. Here the two factors agree; with $f=8$ and $c=4$ they differ ($48$ and $64$).</Answer>
+2. The repository's image-to-image script runs $\lfloor\text{strength}\times\text{steps}\rfloor$ denoising steps. With $50$ steps, strength $0.8$ and guidance on, how many U-Net passes does it use, and how many fewer than text-to-image with the same settings? <Answer>$\lfloor0.8\times50\rfloor=40$ steps, so $40\times2=80$ passes, against $100$ for text-to-image: $20$ fewer. The input picture is encoded once first, so one encoder pass comes on top.</Answer>
+3. At the finest level of the U-Net the latent grid is $64\times64$ and the prompt has $77$ tokens. What shape has the cross-attention weight table of one head, what does each row add up to, and how many entries does it have? <Answer>The queries come from $4096$ positions and the keys from $77$ tokens, so the table is $4096\times77$. Each row, one position, adds up to $1$ because of the softmax over the tokens. It has $4096\times77=315{,}392$ entries, against $4096\times4096$ for self-attention at the same level.</Answer>
+
+**Next:** P8.12 replaces the U-Net by a transformer and straightens the sampling path with flow matching. P8.13 explains the CLIP text encoder, P8.15 shows how generators are measured (FID), and P8.16 returns to the training data, consent and copyright. P8.9 and P8.10 cover the sampler and guidance that run inside this pipeline.

@@ -1,0 +1,531 @@
+---
+id: P8.12
+title: "Diffusion Transformers and flow matching"
+description: "Two changes that modern image generators share. The denoiser becomes a transformer that reads patches of the latent and is told the noise level through adaLN-Zero (the Diffusion Transformer, DiT). The training target becomes a velocity, so that noise is carried to data along nearly straight paths that need few steps (flow matching and rectified flow). Compare curved and straight trajectories on a toy with exact fields, and see one reflow step make a trained model work in a single step."
+minutes: 40
+difficulty: 3
+prerequisites: [P8.8, P8.9, P8.6, P8.11, P7.7, P5.15]
+whyItMatters:
+  summary: "Modern image generators use a transformer on patches as the denoiser, which scales like the models of Part 7, and a velocity as the target, which makes sampling paths straighter and cheaper."
+  uses:
+    - text: "Straighter paths allow fewer network passes per image, one of the speed-ups of P8.9."
+      lesson: P8.9
+    - text: "A transformer denoiser takes the text embedding of a prompt as extra input."
+      lesson: P8.13
+    - text: "The DiT paper judges its models by FID, the score of P8.15."
+      lesson: P8.15
+objectives:
+  - "Cut a latent into patches and compute the tokens $T=(I/p)^2$ and their cost"
+  - "Explain adaLN-Zero and why its gates start at zero"
+  - "Write the flow-matching path, target and loss, and how they change the target of P8.8"
+  - "Explain why straighter flows need fewer Euler steps, and what reflow changes"
+summary:
+  - "A DiT cuts the latent into $p\\times p$ patches ($T=(I/p)^2$ tokens) and runs ViT-style blocks, with the noise-prediction loss of P8.8."
+  - "adaLN-Zero turns $t$ and the class into a shift, scale and gate per sub-layer. The gates start at zero, so each block starts as the identity."
+  - "In the DiT paper, more Gflops goes with lower FID."
+  - "Flow matching regresses the velocity $\\mathbf{x}_{\\text{data}}-\\boldsymbol\\epsilon$ on the straight path from noise to data, then follows the ODE $d\\mathbf{x}/dt=\\mathbf{v}$."
+  - "The learned flow is an average, so it still bends. Reflow retrains on the model’s own pairs and makes it almost straight."
+reviewed: 2026-12-07
+---
+import DitPatchify from '../../../../widgets/generative/DitPatchify.svelte';
+import DitBlockDiagram from '../../../../widgets/generative/DitBlockDiagram.svelte';
+import ConditionalPathsFigure from '../../../../widgets/generative/ConditionalPathsFigure.svelte';
+import FlowMatchingTrajectories from '../../../../widgets/generative/FlowMatchingTrajectories.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+P8.8 ended with a recipe: a network $\boldsymbol\epsilon_{\boldsymbol\theta}(\mathbf{x}_t,t)$, usually a U-Net (P5.13), trained to guess the noise, and about $1000$ network passes per sample. Modern image generators have changed two parts of it. **Part A** replaces the *network*: a transformer reads the picture as patches, as in the Vision Transformer of P5.15. **Part B** replaces the *target*: the network predicts a velocity, and the path from noise to image becomes a straight line.
+
+**Sources** (their table and equation numbers are used). Part A: the DiT paper, Peebles and Xie (ICCV 2023, arXiv 2212.09748). Part B: Lipman et al. (arXiv 2210.02747) and Liu et al., rectified flow (arXiv 2209.03003).
+
+## Part A. Replacing the U-Net with a transformer
+
+The DiT paper changes only the network. The loss is still that of P8.8: the network predicts the noise $\boldsymbol\epsilon$ with the simple squared error (the paper also learns the covariance with the full bound, Section 3.1), on a linear schedule from $10^{-4}$ to $2\times10^{-2}$ over $T=1000$ steps (Section 4). Its FID numbers use $250$ sampling steps.
+
+DiT works on the **latent** of P8.11, not on pixels. A $256\times256$ colour image goes through the autoencoder (the pretrained one of Stable Diffusion), which makes each side $8$ times smaller, and gives a latent of $32\times32\times4$ (Section 4). In PyTorch its shape is $(N,4,32,32)$.
+
+### Cut the latent into patches
+
+This is the step of P5.15. Cut the $I\times I$ latent into non-overlapping squares of $p\times p$ entries, flatten each into a vector of $p\cdot p\cdot4$ numbers, and map it with one linear layer to a token of width $d$. The number of tokens is
+
+$$
+T=\Bigl(\frac{I}{p}\Bigr)^2.
+$$
+
+The paper tries $p=2$, $4$ and $8$: with $I=32$ that is $256$, $64$ and $16$ tokens. It adds the sine-cosine position embeddings of P7.6 (Section 3.2).
+
+<Figure caption="The 32 by 32 by 4 latent cut into patches. Choose the patch size p: the grid, the number of tokens, the numbers in one flattened patch, the size of one attention matrix and the paper’s Gflops for DiT-XL are shown.">
+  <DitPatchify client:visible />
+</Figure>
+
+Cutting loses nothing (tokens times numbers per patch is always $4096$), but halving $p$ gives $4$ times as many tokens, and Table 4 has DiT-XL going from $7.39$ to $29.05$ to $118.64$ Gflops, about $4$ times each time, with the same layers and widths.
+
+**Why so costly?** The linear layers act on every token, so their work grows with $T$, and attention adds a term that grows with $T^2$ (P7.12). That is also why DiT works on the latent: in *pixel* space, $p=2$ on a $256\times256$ image would give $16{,}384$ tokens, $64$ times as many, and an attention matrix with $4096$ times as many entries ($268{,}435{,}456$ against $65{,}536$).
+
+A rough count: per token and block, the linear layers of attention ($4d^2$ weights) and of the MLP ($8d^2$ with the usual factor $4$) take $12d^2$ multiply-adds, and attention adds $2T^2d$ (P7.12 counts FLOPs, twice as many). With $L_{\text{layers}}$ blocks the total is about
+
+$$
+\begin{aligned}
+\text{work}\approx{}&L_{\text{layers}}\\
+&\times\bigl(12\,d^2T+2\,T^2d\bigr).
+\end{aligned}
+$$
+
+<CodeRunner client:visible title="Tokens and Gflops of DiT at three patch sizes" code={`
+I = 32                       # latent side
+print("p  tokens  numbers/patch")
+for p in (2, 4, 8):
+    T = (I // p) ** 2
+    print(f"{p}  {T:6d}  {p*p*4:8d}")
+
+def gflops(L, d, p):         # multiply-adds
+    T = (I // p) ** 2
+    lin = 12 * d * d * T     # qkv, proj, mlp
+    att = 2 * T * T * d      # QK^T and A V
+    return L * (lin + att) / 1e9
+
+print("DiT-XL: 28 layers, width 1152")
+for p, paper in ((8, 7.39), (4, 29.05), (2, 118.64)):
+    print(f"p={p}: {gflops(28, 1152, p):6.2f}"
+          f" (paper {paper})")
+T = 256
+lin, att = 12 * 1152**2 * T, 2 * T**2 * 1152
+print("attention share at p=2: %.1f%%"
+      % (100 * att / (lin + att)))
+`} />
+
+The estimate is within $1\%$ of Table 4 at $p=4$ and $p=2$ (for example $118.38$ against $118.64$ for DiT-XL/2) and $3.2\%$ below it at $p=8$. The paper does not say how it counts Gflops, so this is a comparable estimate, not a reproduction. For DiT-XL/2 the attention term is only about $3.6\%$ of the work: the cost comes mostly from having many tokens.
+
+### Tell every block the noise level and the class
+
+A denoiser must know *how noisy* its input is and, for class-conditional generation, *which class* to draw. The paper compares four ways to tell a block (Section 3.2, Figure 5): extra **in-context** tokens for $t$ and the class; a **cross-attention** layer that reads them (about $15\%$ more Gflops); **adaLN**, where the conditioning sets the scale and shift of the LayerNorm (P4.19; “ada” is for adaptive); and **adaLN-Zero**, which adds a gate on each residual branch that starts at zero. adaLN-Zero gave the lowest FID and used no extra computation: for DiT-XL/2, $118.6$ Gflops against $137.6$ Gflops for cross-attention (Section 5). At $400$K training steps, without guidance, the FIDs were $35.24$ (in-context), $26.14$ (cross-attention), $25.21$ (adaLN) and $19.47$ (adaLN-Zero), as listed in the paper’s results tables. adaLN-Zero is the design of the paper’s main results.
+
+**How it works.** The timestep $t$ becomes a vector (sinusoidal features, P7.6, then a small MLP), the class is looked up in a table, and the two vectors are added to give a **conditioning vector** $\mathbf{c}$ of width $d$. In every block a small layer (a SiLU and a linear layer from $d$ to $6d$) turns $\mathbf{c}$ into six vectors: a shift $\boldsymbol\beta$, a scale $\boldsymbol\gamma$ and a gate $\boldsymbol\alpha$ for the attention part, and the same three for the MLP part. A block of P7.7 adds $\mathrm{Attention}(\mathrm{LN}(\mathbf{x}))$ to $\mathbf{x}$. The adaLN-Zero block is
+
+$$
+\begin{aligned}
+\mathbf{h}_1&=(1+\boldsymbol\gamma_1)\odot\mathrm{LN}(\mathbf{x})+\boldsymbol\beta_1,\\
+\mathbf{x}&\leftarrow\mathbf{x}+\boldsymbol\alpha_1\odot\mathrm{Attention}(\mathbf{h}_1),\\
+\mathbf{h}_2&=(1+\boldsymbol\gamma_2)\odot\mathrm{LN}(\mathbf{x})+\boldsymbol\beta_2,\\
+\mathbf{x}&\leftarrow\mathbf{x}+\boldsymbol\alpha_2\odot\mathrm{MLP}(\mathbf{h}_2),
+\end{aligned}
+$$
+
+where $\odot$ multiplies entry by entry. The LayerNorm has no scale and shift of its own, because $\boldsymbol\gamma$ and $\boldsymbol\beta$ come from $\mathbf{c}$. The paper calls $\boldsymbol\gamma$ the scale; the released code applies it as $1+\boldsymbol\gamma$, as shown here.
+
+<Figure caption="One DiT block with adaLN-Zero. Blue: the usual parts (P7.7). Pink dashed: set by the conditioning vector c; its linear layer starts at zero.">
+  <DitBlockDiagram />
+</Figure>
+
+**Why zero?** The layer that makes the six vectors starts with all weights and biases equal to zero (Section 3.2; the released code does this). Then every gate $\boldsymbol\alpha$ is $0$, both sub-layers add nothing, and the block returns its input unchanged: it **starts as the identity**. Training begins from a stack of identity blocks, and each block learns how much to change the tokens. One entry as an example:
+
+- After LayerNorm the entry is $0.8$. With $\gamma=0.5$ and $\beta=0.1$ the attention input is $0.8\cdot1.5+0.1=1.3$. Say attention returns $2.0$.
+- At the start $\alpha=0$: the block adds $0\cdot2.0=0$, and an input of $1.0$ stays $1.0$.
+- Later, with $\alpha=0.3$: the block adds $0.3\cdot2.0=0.6$ and the output is $1.6$.
+
+The paper says adaLN-Zero “initializes each DiT block as the identity function” (Section 5). The conditioning layer is not small: its $6d^2$ weights are a third of the $18d^2$ weights of each block.
+
+**Output.** The last layer is adaptive too. It maps each token to $p\times p\times2C$ numbers, put back at the patch’s place in the latent: the predicted noise and the learned covariance (Section 3.2).
+
+### What the scaling result says
+
+The paper trains four sizes (Table 1), DiT-S ($12$ layers, width $384$), B ($12$, $768$), L ($24$, $1024$) and XL ($28$, $1152$), each at three patch sizes. At $p=2$ they take $6.06$, $23.01$, $80.71$ and $118.64$ Gflops (Table 4).
+
+The main finding (Section 5): “We find a strong negative correlation between model Gflops and FID-50K.” The more computation a forward pass uses, the lower the FID, whether the Gflops come from a bigger model or from more tokens (a smaller $p$). The paper adds that parameter counts do not uniquely determine the quality of a DiT.
+
+The best model, DiT-XL/2, was trained for $7$ million steps. On class-conditional ImageNet at $256\times256$ the paper’s Table 2 lists an FID of $9.62$ without guidance and $2.27$ with classifier-free guidance at scale $1.50$ ($3.22$ at scale $1.25$), where guidance is applied to the first three latent channels only (Appendix A). Guidance is the subject of P8.10: DiT uses it at sampling time, and the better number comes from using it. FID (P8.15) is a distance between sets of images; lower is better.
+
+**Why a transformer?** A general reason, not a result of the paper: it is the architecture the field knows best how to scale, so the tools of Part 7 carry over. The paper shows that DiTs scale smoothly with compute; that does not mean a transformer beats a U-Net for every problem.
+
+## Part B. Flow matching: a new target
+
+### From a stack of layers to a velocity
+
+P8.6 introduced a **flow**: an invertible map from noise to data, built as a stack of layers whose Jacobian determinants can be computed. Another way to build such a map is to let a point *move*. Give every position $\mathbf{x}$ and time $t$ a **velocity** $\mathbf{v}(\mathbf{x},t)$ and let the point follow the ordinary differential equation (ODE)
+
+$$
+\frac{d\mathbf{x}}{dt}=\mathbf{v}(\mathbf{x},t).
+$$
+
+Following it for one unit of time carries every starting point to an end point. A diffusion model has such an ODE too, the probability-flow ODE of P8.9, derived from the noising process. Flow matching trains a velocity network $\mathbf{v}_{\boldsymbol\theta}(\mathbf{x},t)$ directly, with a simple loss.
+
+**Time convention.** In Part A, $t$ is the step of P8.8. From here on, $t$ runs the other way: both flow-matching papers put the noise at $t=0$ and the data at $t=1$. This lesson keeps their $t\in[0,1]$, but writes the noise as $\boldsymbol\epsilon$ and a data point as $\mathbf{x}_{\text{data}}$ (the papers write $\mathbf{x}_0$ and $\mathbf{x}_1$), so $\mathbf{x}_0$ stays the clean image of P8.8 elsewhere.
+
+### The straight path and the target
+
+Pick noise $\boldsymbol\epsilon\sim\mathcal{N}(\mathbf{0},\mathbf{I})$ and a data point $\mathbf{x}_{\text{data}}$. Join them with a straight line and let a point travel along it at constant speed:
+
+$$
+\mathbf{x}_t=(1-t)\,\boldsymbol\epsilon+t\,\mathbf{x}_{\text{data}}.
+$$
+
+Its velocity is the same all the way, the arrow from the noise to the data, $\mathbf{x}_{\text{data}}-\boldsymbol\epsilon$. **Flow matching** trains the network to output this arrow, given the point and the time. The loss (Liu et al., Eq. 1; Lipman et al., Eq. 9 and Eq. 23 with their $\sigma_{\min}=0$), with $t$ uniform on $[0,1]$, is
+
+$$
+\mathcal{L}=\mathbb{E}\Bigl[\bigl\lVert\mathbf{v}_{\boldsymbol\theta}(\mathbf{x}_t,t)-(\mathbf{x}_{\text{data}}-\boldsymbol\epsilon)\bigr\rVert^2\Bigr].
+$$
+
+Training has the shape of Algorithm 1 in P8.8:
+
+```text
+repeat
+  x_data ~ data
+  eps ~ N(0, I), t ~ U[0, 1]
+  x_t = (1 - t) * eps + t * x_data
+  step down the gradient of
+    || v_theta(x_t, t)
+       - (x_data - eps) ||^2
+until converged
+```
+
+**An example.** Take $\epsilon=-0.5$, $x_{\text{data}}=1.0$ and $t=0.25$. The point is $x_t=0.75\cdot(-0.5)+0.25\cdot1.0=-0.125$ and the target velocity is $1.0-(-0.5)=1.5$. If the network answers $1.2$, the loss is $(1.2-1.5)^2=0.09$. From the point and the velocity both ends can be recovered: $x_t+(1-t)\,v=-0.125+0.75\cdot1.5=1.0$ is the data point and $x_t-t\,v=-0.125-0.25\cdot1.5=-0.5$ is the noise.
+
+**This changes the regression target.** P8.8 trained the network to predict the noise $\boldsymbol\epsilon$ in $\mathbf{x}_t=\sqrt{\bar\alpha_t}\,\mathbf{x}_0+\sqrt{1-\bar\alpha_t}\,\boldsymbol\epsilon$. Flow matching predicts $\mathbf{x}_{\text{data}}-\boldsymbol\epsilon$ in $\mathbf{x}_t=(1-t)\,\boldsymbol\epsilon+t\,\mathbf{x}_{\text{data}}$. Both are one pass and a squared error. Given $\mathbf{x}_t$ and $t$, a guess of the velocity, the noise or the clean image gives the others (the two formulas above), so what changes is the path of the training points and the weighting of the errors.
+
+### Why regressing on single pairs gives one field for all points
+
+Many pairs have paths through the same $\mathbf{x}$ at the same $t$, each with its own arrow, and sampling needs one velocity there. For squared error the best single answer is the average of the arrows (P1.D4), so the field that the loss aims at is
+
+$$
+\mathbf{v}(\mathbf{x},t)=\mathbb{E}\bigl[\mathbf{x}_{\text{data}}-\boldsymbol\epsilon\ \big|\ \mathbf{x}_t=\mathbf{x}\bigr].
+$$
+
+This is Eq. 2 of Liu et al. and the marginal vector field of Lipman et al. (Eq. 8). Lipman et al. show that following it turns the noise distribution into the data distribution: at every $t$ the points are distributed like $\mathbf{x}_t$ made from fresh pairs (Theorem 1), and that regressing on single pairs has the same gradients as regressing on this averaged field (Theorem 2). This lesson states both without proof.
+
+For the straight path the average has a neat form. Solving $\mathbf{x}_t=(1-t)\boldsymbol\epsilon+t\,\mathbf{x}_{\text{data}}$ for the noise gives $\mathbf{x}_{\text{data}}-\boldsymbol\epsilon=(\mathbf{x}_{\text{data}}-\mathbf{x}_t)/(1-t)$, so
+
+$$
+\mathbf{v}(\mathbf{x},t)=\frac{\mathbb{E}[\mathbf{x}_{\text{data}}\mid\mathbf{x}_t=\mathbf{x}]-\mathbf{x}}{1-t}.
+$$
+
+The velocity points from the current position towards the *average* of the data that the position could still become. A tiny case: the data are the two points $-1$ and $+1$ with equal weight, and $x=0.2$ at $t=0.5$. By Bayes’ rule (P1.D6) the point came from $+1$ with probability $0.690$ and from $-1$ with probability $0.310$. The arrows of the two single paths are $(+1-0.2)/0.5=1.6$ and $(-1-0.2)/0.5=-2.4$, and their average is $0.690\cdot1.6+0.310\cdot(-2.4)=0.360$. Near $x=0$ the arrows cancel, so points near the middle hardly move until the noise has lifted enough to tell the data points apart. That is where learned flow lines bend.
+
+<GoDeeper title="The exact velocity for a mixture of Gaussians">
+
+The widget below needs this velocity for data from a mixture $\sum_k\pi_k\,\mathcal{N}(\mathbf{m}_k,s^2\mathbf{I})$ in two dimensions. Given component $k$, $\mathbf{x}_t$ is Gaussian with mean $t\,\mathbf{m}_k$ and variance $V_k=t^2s^2+(1-t)^2$ per coordinate, and $(\mathbf{x}_t,\mathbf{x}_{\text{data}})$ are jointly Gaussian, so
+
+$$
+\begin{aligned}
+\mathbb{E}[\mathbf{x}_{\text{data}}\mid\mathbf{x},k]\\
+&=\mathbf{m}_k\\
+&\quad+\frac{t\,s^2}{V_k}\\
+&\qquad\times(\mathbf{x}-t\,\mathbf{m}_k),\\
+\mathbb{E}[\boldsymbol\epsilon\mid\mathbf{x},k]\\
+&=\frac{1-t}{V_k}\\
+&\quad\times(\mathbf{x}-t\,\mathbf{m}_k).
+\end{aligned}
+$$
+
+The weight of component $k$ given $\mathbf{x}$ is $r_k\propto\pi_k\,V_k^{-1}\exp\bigl(-\lVert\mathbf{x}-t\,\mathbf{m}_k\rVert^2/(2V_k)\bigr)$ (the power $-1$ is $-d/2$ for $d=2$), and $\mathbf{v}=\sum_kr_k\bigl[\mathbf{m}_k+\frac{ts^2-(1-t)}{V_k}(\mathbf{x}-t\,\mathbf{m}_k)\bigr]$. The same posterior gives the exact score of the diffusion in the widget, with $\sqrt{\bar\alpha}$ in place of $t$ and $\sqrt{1-\bar\alpha}$ in place of $1-t$. The TypeScript code was checked against an independent NumPy version of these formulas.
+
+</GoDeeper>
+
+### Diffusion is a special case, with a different path
+
+Write every training path as $\mathbf{x}_t=a_t\,\mathbf{x}_{\text{data}}+\sigma_t\,\boldsymbol\epsilon$, a Gaussian path in the language of Lipman et al. (Section 4). Flow matching uses $a_t=t$ and $\sigma_t=1-t$. A diffusion model uses $a_t=\sqrt{\bar\alpha}$ and $\sigma_t=\sqrt{1-\bar\alpha}$, with $\bar\alpha$ rising from near $0$ at the noise end to $1$ at the data end. Since $a_t^2+\sigma_t^2=1$, a diffusion pair moves along an arc. The Gaussian family “subsumes existing diffusion paths as specific instances” (abstract), and the field of the diffusion path coincides with that of the probability-flow ODE of P8.9 (Section 4.1). So the straight path is a design choice, not the only way to train a velocity.
+
+<Figure caption="Training path of one noise point and one data point, dots 0.1 apart in time. Blue solid: flow matching, a straight line at constant speed. Pink dashed: diffusion noising of the same pair, an arc with dots bunched near the noise end.">
+  <ConditionalPathsFigure />
+</Figure>
+
+Lipman et al. add that sampling under a diffusion path “can ‘overshoot’ the final sample” (Section 4.1). The figure shows paths of training pairs. The paths a *sampler* follows are different, and the next section tests them.
+
+## See it: three samplers on a toy
+
+The widget uses a known distribution, a mixture of three blobs in the plane, so that every field can be written exactly (box above). Nothing is trained. Three samplers start from the same $240$ noise points:
+
+- **Diffusion ODE, Euler:** the probability-flow ODE of a variance-preserving diffusion with the exact score, solved with plain Euler steps. It uses the continuous version of the linear schedule of P8.8, with $\beta$ rising from $0.1$ to $20$ (Song and co-authors, 2021, Appendix C).
+- **Diffusion, DDIM steps:** the same exact score in the DDIM update of P8.9.
+- **Flow matching, Euler:** the exact velocity of the straight path, with steps $\mathbf{x}\leftarrow\mathbf{x}+\Delta t\,\mathbf{v}$.
+
+The slider sets the number of Euler steps (1 to 100). Grey curves are the true ODE paths (200 small steps); coloured lines are the Euler steps actually taken. For every method the table gives **Distance to data** (a sliced Wasserstein distance to a fixed sample of the mixture, lower is better; $240$ fresh data points score between about $0.04$ and $0.22$), **Near a blob** (the share of points within $3$ standard deviations of a blob centre) and **Straightness** $S$. Liu et al. (Eq. 3) define $S=\int_0^1\mathbb{E}\lVert(\mathbf{z}_1-\mathbf{z}_0)-\dot{\mathbf{z}}_t\rVert^2dt$ for a path $\mathbf{z}_t$ from the start $\mathbf{z}_0$ to the end $\mathbf{z}_1$. The table divides it by the average of $\lVert\mathbf{z}_1-\mathbf{z}_0\rVert^2$. $S=0$ means a straight line at constant speed.
+
+<Figure caption="Three samplers on a three-blob mixture with exact fields (no trained network), from the same 240 noise points. Grey: true ODE paths; coloured: the Euler steps taken.">
+  <FlowMatchingTrajectories client:visible />
+</Figure>
+
+What to look for, with the first noise seed (numbers from a NumPy run that the widget was checked against):
+
+1. **One step.** Flow matching and DDIM put *every* point at the average of the data, so $0\%$ are near a blob: the blur of P8.7 again. The diffusion ODE barely moves the points ($5\%$ near a blob), because its drift is almost zero at the noise end.
+2. **Two to four steps.** At $2$ steps $50\%$ of the flow-matching points are near a blob, against $13\%$ for the diffusion ODE and $5\%$ for DDIM. At $4$ steps it is $97\%$ against $52\%$ and $69\%$ (distances $0.208$, $0.292$, $0.287$).
+3. **Many steps.** From $8$ steps on all three score about the same ($97\%$ to $98\%$ near a blob). The gap is in how fast the steps become accurate.
+4. **Straightness.** $S$ is $0.79$ for flow matching and $1.82$ for the diffusion ODE and for DDIM, whatever the number of steps. This is *not* because the diffusion paths are more bent. Path length divided by straight distance is $1.315$ for flow matching, $1.225$ for the diffusion ODE and $1.232$ for DDIM (average over the $60$ points of the $200$-step solutions), so the flow-matching paths bend slightly more. The diffusion points move slowly at first and fast at the end (try **Step** at $8$ steps), and that uneven speed is what makes their $S$ large: re-timed to constant speed along the same paths, $S$ would be $0.46$, $0.23$ and $0.23$.
+5. **Bending.** Flow-matching paths bend too, where a point must choose between blobs: flow lines cannot cross, so they cannot all be the straight pairs of training.
+
+**What this does not show.** The fields are exact (no network error), the toy is two-dimensional, and the diffusion samplers use plain Euler or DDIM steps on an even time grid (other solvers: P8.9). Here the gap is moderate: it shows at $2$ to $4$ steps and closes by $8$.
+
+<CodeRunner client:visible title="One-dimensional two-peak data: flow-matching ODE against the diffusion ODE" code={`
+import numpy as np
+rng = np.random.default_rng(0)
+pi = np.array([0.3, 0.7])
+m = np.array([-1.0, 1.0])
+s = 0.1
+
+def post(x, a, sg):             # weights and E[x0], E[eps]
+    V = a**2 * s**2 + sg**2
+    d = x[:, None] - a * m
+    lp = np.log(pi) - 0.5*np.log(V) - d**2/(2*V)
+    r = np.exp(lp - lp.max(1, keepdims=True))
+    r /= r.sum(1, keepdims=True)
+    ex = (r * (m + a*s**2/V*d)).sum(1)
+    ee = (r * (sg/V*d)).sum(1)
+    return ex, ee
+
+def v_flow(x, t):               # E[x_data - eps | x_t]
+    ex, ee = post(x, t, 1 - t)
+    return ex - ee
+
+def abar(u): return np.exp(-(0.1*u + 9.95*u**2))
+def beta(u): return 0.1 + 19.9*u
+def v_pf(x, u):                 # prob.-flow ODE, u: 0 data, 1 noise
+    ab = abar(u)
+    ex, ee = post(x, np.sqrt(ab), np.sqrt(1 - ab))
+    score = -ee / np.sqrt(1 - ab)
+    return -0.5 * beta(u) * (x + score)
+
+def run(f, e, n, flow):
+    x = e.copy()
+    for i in range(n):
+        x = x + (f(x, i/n) if flow else -f(x, 1 - i/n)) / n
+    return x
+
+ref = np.where(rng.random(200000) < 0.3, -1, 1)
+ref = np.sort(ref + 0.1*rng.normal(size=200000))
+def w1(x):                      # distance to the data
+    k = ((np.arange(len(x)) + 0.5) / len(x) * len(ref)).astype(int)
+    return np.mean(np.abs(np.sort(x) - ref[k]))
+
+e = rng.normal(size=2000)
+print("noise itself: %.3f" % w1(e))
+print("steps  flow(W1, right) | pf")
+for n in (1, 2, 4, 20):
+    f = run(v_flow, e, n, True)
+    p = run(v_pf, e, n, False)
+    print(f"{n:3d}  {w1(f):.3f} {np.mean(f > 0):.2f} |"
+          f" {w1(p):.3f} {np.mean(p > 0):.2f}")
+x = np.where(rng.random(2000) < 0.3, -1, 1)
+x = x + 0.1 * rng.normal(size=2000)
+print("2000 fresh data points: %.3f" % w1(x))
+`} />
+
+The data are the peaks of P8.8 ($30\%$ at $-1$, $70\%$ at $+1$). At $1$ step flow matching puts every point at the data mean $0.4$ (distance $0.840$, worse than the noise’s $0.571$); at $4$ steps it is close ($0.113$) and the diffusion ODE is not yet ($0.307$); at $20$ steps both are within $0.03$.
+
+## Straighter paths, and one step of reflow
+
+Euler’s method moves a point along its current velocity for a time $\Delta t$. If the velocity were the same all along a path, one step would land exactly on the end. So **the closer a flow is to a straight line at constant speed, the fewer steps it needs**, and $S$ measures how far it is. Liu et al. report that their rectified flow gives “nearly straight flows that give high quality results even with a single Euler discretization step”. Lipman et al. report that their straight path needed about $60\%$ of the function evaluations of diffusion paths to reach the same error on ImageNet at $32\times32$ (Section 6.2).
+
+The widget showed that the averaged flow is *not* straight enough for one step: it bends where paths must choose. **Reflow** (Liu et al., Algorithm 1) removes much of the bending:
+
+1. Train a flow-matching model $\mathbf{v}^{(1)}$ as above.
+2. Draw many fresh noise points $\mathbf{z}_0$ and run the ODE of $\mathbf{v}^{(1)}$ with many small steps to get $\mathbf{z}_1$. The pairs $(\mathbf{z}_0,\mathbf{z}_1)$ are a *coupling*: each noise point is paired with the sample that the model makes from it.
+3. Train a new model $\mathbf{v}^{(2)}$ with the same loss, on these pairs instead of random (noise, data) pairs.
+
+In the first training a noise point is paired with a random data point, so the straight paths of different pairs cross and their average bends. After reflow the pairing already follows the flow, so far fewer paths cross. Liu et al. show (Theorem 3.7) that the smallest $S$ over the first $K$ rounds is bounded by a term of order $1/K$, and warn that too many reflows build up estimation error.
+
+A real run on two moons: a small network ($3$ hidden layers of $128$), then one reflow step, scored by the sliced Wasserstein distance to fresh moons (lower is better). The code is in the box below (PyTorch and scikit-learn, so shown with its output from a CPU run of about $30$ seconds, `scripts/p8-12-reflow.py`).
+
+```text
+  n plain reflow
+  1 1.099 0.055
+  2 0.594 0.053
+  4 0.259 0.052
+ 20 0.060 0.052
+```
+
+For scale, the noise is $0.428$ from the data and two fresh data draws are $0.009$ apart. One step of the plain model is worse than the noise ($1.099$); after one reflow, one step gives $0.055$, about as good as $20$. $S$ falls from $1.302$ to $0.001$. The floor of about $0.05$ is the first model’s own error ($0.052$ at $100$ steps), which the second inherits.
+
+<GoDeeper title="The full code of the reflow run">
+
+```python
+import numpy as np, torch
+import torch.nn as nn
+import sklearn.datasets as ds
+torch.manual_seed(0)
+np.random.seed(0)
+h = 128
+
+def data(n):  # two moons, (n, 2)
+    x, _ = ds.make_moons(
+        n, noise=0.06)
+    c = torch.tensor([.5, .25])
+    x = torch.tensor(x).float()
+    return (x - c) * 2
+
+def noise(n):
+    return torch.randn(n, 2)
+
+# input of the network: (x, t)
+make_net = lambda: nn.Sequential(
+    nn.Linear(3, h), nn.SiLU(),
+    nn.Linear(h, h), nn.SiLU(),
+    nn.Linear(h, h), nn.SiLU(),
+    nn.Linear(h, 2))
+
+def vel(net, x, t):
+    z = torch.cat([x, t], 1)
+    return net(z)
+
+def train(pairs, steps=4000):
+    # pairs(n) -> noise, data
+    net = make_net()
+    opt = torch.optim.Adam(
+        net.parameters(), 2e-3)
+    for _ in range(steps):
+        a, b = pairs(512)
+        t = torch.rand(512, 1)
+        xt = (1 - t) * a + t * b
+        v = vel(net, xt, t)
+        err = v - (b - a)
+        loss = (err ** 2).mean()
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    return net
+
+@torch.no_grad()
+def euler(net, x, n):
+    for i in range(n):
+        t = x[:, :1] * 0 + i / n
+        x = x + vel(net, x, t)/n
+    return x
+
+th = torch.arange(64)
+th = th * 3.1416 / 64
+dirs = torch.stack(
+    [th.cos(), th.sin()])
+def dist(a, b):  # sliced W1
+    u = (a @ dirs).sort(0)[0]
+    w = (b @ dirs).sort(0)[0]
+    d = (u - w).abs()
+    return d.mean().item()
+
+def pairs1(n):
+    return noise(n), data(n)
+net1 = train(pairs1)
+
+# reflow: net1's output as data
+N = 40000
+z0 = noise(N)
+z1 = euler(net1, z0, 100)
+def pairs2(n):
+    i = torch.randint(0, N, (n,))
+    return z0[i], z1[i]
+net2 = train(pairs2)
+
+test = noise(4000)
+ref = data(4000)
+print("  n plain reflow")
+row = "%3d %.3f %.3f"
+for n in (1, 2, 4, 20):
+    p1 = euler(net1, test, n)
+    p2 = euler(net2, test, n)
+    a = dist(p1, ref)
+    b = dist(p2, ref)
+    print(row % (n, a, b))
+```
+
+</GoDeeper>
+
+**In practice.** Reflow costs a second round of training on pairs made by solving the first ODE many times. DiT is trained as a DDPM, not with flow matching. Stable Diffusion 3 (Esser et al., 2024, arXiv 2403.03206) combines both ideas: rectified flow with a transformer (MM-DiT) that has separate weights for image and text tokens. The authors report that rectified flow outperformed the diffusion formulations they compared with. The architectures of closed generators are not public, so this lesson does not describe them.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A DiT is a ViT that is told how noisy its input is. Flow matching teaches it to point from the noise towards the data. Straight, steady arrows are the easiest to follow, so they need the fewest steps.
+
+</Tab>
+<Tab name="Math">
+
+Patches: $T=(I/p)^2$ tokens of $p\cdot p\cdot C$ numbers. Block: the four equations with $\boldsymbol\alpha$, $\boldsymbol\gamma$, $\boldsymbol\beta$ from $\mathbf{c}$. Path: $\mathbf{x}_t=(1-t)\boldsymbol\epsilon+t\,\mathbf{x}_{\text{data}}$. Loss: $\mathbb{E}\lVert\mathbf{v}_{\boldsymbol\theta}-(\mathbf{x}_{\text{data}}-\boldsymbol\epsilon)\rVert^2$. Minimiser: $\mathbf{v}=(\mathbb{E}[\mathbf{x}_{\text{data}}\mid\mathbf{x}_t]-\mathbf{x}_t)/(1-t)$. Sampling: $\mathbf{x}\leftarrow\mathbf{x}+\Delta t\,\mathbf{v}_{\boldsymbol\theta}(\mathbf{x},t)$.
+
+</Tab>
+<Tab name="Code">
+
+One adaLN-Zero block in PyTorch, for $64$ tokens (a $p=4$ latent) and a small width. It checks that the block is the identity at the start, and only until the weights change. PyTorch is not available in the browser, so this is shown with its real output from a local run (PyTorch 2.9.1; `scripts/p8-12-dit-block.py`). A real DiT has many such blocks, a patch layer in front and an adaptive output layer behind.
+
+```python
+import torch, torch.nn as nn
+torch.manual_seed(0)
+d = 96
+
+ada = nn.Sequential(
+    nn.SiLU(),
+    nn.Linear(d, 6 * d))
+nn.init.zeros_(ada[1].weight)
+nn.init.zeros_(ada[1].bias)
+ln = nn.LayerNorm(
+    d, elementwise_affine=False)
+attn = nn.MultiheadAttention(
+    d, 4, batch_first=True)
+mlp = nn.Sequential(
+    nn.Linear(d, 4 * d),
+    nn.GELU(),
+    nn.Linear(4 * d, d))
+
+def block(x, c):
+    # x: (B, T, d), c: (B, d)
+    p = ada(c)[:, None]
+    s1, g1, a1, s2, g2, a2 = (
+        p.chunk(6, -1))
+    h = ln(x) * (1 + g1) + s1
+    x = x + a1 * attn(h, h, h)[0]
+    h = ln(x) * (1 + g2) + s2
+    return x + a2 * mlp(h)
+
+x = torch.randn(8, 64, d)
+c = torch.randn(8, d)  # t, class
+same = torch.equal(block(x,c), x)
+print("identity at start:", same)
+
+# pretend some training
+nn.init.normal_(
+    ada[1].weight, std=0.02)
+same = torch.equal(block(x,c), x)
+print("after training:", same)
+```
+
+```text
+identity at start: True
+after training: False
+```
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that because the training paths are straight, one sampling step is enough. The network learns an average over crossing paths, so one step from the noise lands near the data mean. Only after reflow are sampling paths nearly straight.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A DiT works on $384\\times384$ images. The autoencoder makes each side $8$ times smaller, and the patch size is $p=4$. How many tokens does the transformer see?',
+    options: ['$576$, because $48/2=24$, so $24\\times24$ patches', '$144$, because the latent is $48$ wide and $48/4=12$, so $12\\times12$ patches', '$2304$, because the latent has $48\\times48$ positions and each one is a token', '$9216$, because the image side divided by $4$ is $96$, so $96\\times96$ patches'],
+    answer: 1,
+    explain: 'The latent is $384/8=48$ on a side, and $p=4$ gives $48/4=12$ patches per side, so $144$ tokens. A count of $576$ uses $p=2$, a count of $2304$ forgets the cutting into patches, and a count of $9216$ forgets the autoencoder and cuts the pixel image.',
+  },
+  {
+    q: 'In adaLN-Zero the layer that makes the shifts, scales and gates is initialised to zero. What is the effect at the start of training?',
+    options: ['The conditioning is ignored for the whole of training, because a zero layer can never be updated', 'Attention cannot mix tokens in any later step, because its weights start at zero', 'Every block returns its input unchanged, because the zero gates cut both sub-layers off', 'Every token reaches the MLP as the same vector, because the LayerNorm output is multiplied by zero'],
+    answer: 2,
+    explain: 'The gates multiply the outputs of attention and of the MLP, so zero gates add nothing to the residual stream. The zeroed layer is still trained, so the conditioning is used later. The attention weights and the LayerNorm are not zeroed: the gate cuts their output, and training can reopen the gate.',
+  },
+  {
+    q: 'A flow-matching model was trained on straight paths, yet one Euler step from the noise gives poor samples. What is the reason?',
+    options: ['The first step heads for the data mean, because the network learned the average arrow of all pairs', 'The model is undertrained near the start, because few training times $t$ fall close to zero', 'The network ignores the time, because the loss is smallest for a velocity that depends on the position only', 'The target is undefined where paths cross, because two arrows meet there and no step is valid'],
+    answer: 0,
+    explain: 'At the start every noise point has the same data distribution to head for, so the average arrow points towards the mean of the data. The times $t$ are drawn uniformly, a velocity that ignores the time would do worse, and at a crossing the target is the average of the arrows, which is well defined.',
+  },
+]} />
+
+## Exercises
+
+1. A $512\times512$ image goes through the autoencoder (factor $8$). How many tokens does a DiT see with $p=4$ and with $p=2$, and how many entries does one attention matrix have in each case? <Answer>The latent is $64\times64$. With $p=4$: $(64/4)^2=256$ tokens and $256^2=65{,}536$ entries. With $p=2$: $(64/2)^2=1024$ tokens and $1024^2=1{,}048{,}576$ entries, which is $4$ times the tokens and $16$ times the entries.</Answer>
+2. A pair has $\epsilon=-1.2$ and $x_{\text{data}}=0.8$. Find $x_t$ at $t=0.7$ and the target velocity, then recover $x_{\text{data}}$ from $x_t$ and the velocity. <Answer>$x_t=0.3\cdot(-1.2)+0.7\cdot0.8=0.2$ and the velocity is $0.8-(-1.2)=2.0$. Then $x_t+(1-t)\,v=0.2+0.3\cdot2.0=0.8$, the data point.</Answer>
+3. The data are the points $-1$ and $+1$ with equal weight, and the exact velocity is $(\mathbb{E}[x_{\text{data}}\mid x]-x)/(1-t)$. A noise point $\epsilon=0.9$ takes two Euler steps of size $0.5$. At $t=0.5$ the probability of $+1$ is $0.858$ for $x=0.45$. Where does the point end? <Answer>At $t=0$ the average of the data is $0$, so $v=(0-0.9)/1=-0.9$ and the first step gives $x=0.9-0.5\cdot0.9=0.45$. At $t=0.5$, $\mathbb{E}[x_{\text{data}}\mid x]=0.858-0.142=0.716$, so $v=(0.716-0.45)/0.5=0.533$ and the last step gives $0.45+0.5\cdot0.533=0.716$. (A step that ends at $t=1$ always lands on the average of the data given the point.) The point ends at $0.716$, between the data points: two steps are not enough here, and one step would give $0$.</Answer>
+
+**Next:** P8.13 covers CLIP, which links text and images. P8.14 surveys video, audio and 3D generation, and P8.15 shows how to evaluate generative models, including FID.
