@@ -1,0 +1,359 @@
+---
+id: P9.11
+title: RL for language models (bridge)
+description: "How the tools of Part 9 turn a pretrained language model into an assistant. Writing text one token at a time is a decision process, a reward model learned from human comparisons supplies the reward, and a policy-gradient step with a KL penalty to a frozen reference model tunes the policy. A pipeline diagram maps every stage to the lesson that teaches it, and a toy language model shows what the KL weight does, with the closed-form best policy that leads to DPO."
+minutes: 40
+difficulty: 3
+prerequisites: [P9.6, P9.7, P6.10]
+whyItMatters:
+  summary: "A chat assistant is made from a pretrained language model by further training stages, and the last stage is often reinforcement learning. Text generation is a decision process, a reward model learned from human preferences gives the reward, and a KL penalty keeps the tuned model close to where that reward can be trusted."
+  uses:
+    - text: "RLHF (reinforcement learning from human feedback) trains a reward model on human comparisons and then tunes the language model with PPO and a KL penalty."
+      lesson: P10.D2
+    - text: "Direct Preference Optimization (DPO) reaches the same goal without a separate reward model or RL loop, from the closed-form best policy shown here."
+      lesson: P10.D3
+    - text: "Reasoning models are trained with RL on rewards that a program can check, such as the exact answer of a maths problem."
+      lesson: P10.D5
+objectives:
+  - Write text generation as a Markov decision process and say how it differs from the gridworld
+  - Write the Bradley–Terry preference model and its loss, and say what a reward model is trained to do
+  - Compute the RLHF reward with a per-token KL penalty, and explain what the KL term does and why the reference model is frozen
+  - Write the closed-form best policy for the KL-penalised objective, and place DPO, RLAIF, RLVR and GRPO in the pipeline
+summary:
+  - "A language model is a policy: its softmax over the vocabulary is $\\pi(a\\mid s)$, the state is the prompt plus the tokens so far, the action is the next token, and the transition just appends it. The reward usually arrives once, at the end of the response."
+  - "A reward model is trained on human comparisons with the Bradley–Terry model, $P(y_w\\succ y_l)=\\sigma\\bigl(r(x,y_w)-r(x,y_l)\\bigr)$. Programs that check answers can give the reward without any model."
+  - "The RL step maximises $r(x,y)-\\beta\\log\\frac{\\pi(y\\mid x)}{\\pi_{\\text{ref}}(y\\mid x)}$ with a policy-gradient method such as PPO. The frozen reference model keeps the policy fluent and close to where the reward model is accurate."
+  - "The KL penalty is an entropy bonus plus a pull towards the reference. For a uniform reference it equals minus the entropy plus a constant."
+  - "The best policy for the penalised objective is $\\pi^*(y)\\propto\\pi_{\\text{ref}}(y)\\,e^{r(y)/\\beta}$. A reward model that is wrong in one corner makes the unpenalised policy go there, and a KL weight that is not too small prevents it."
+reviewed: 2026-12-08
+---
+import LmBridgeDiagram from '../../../../widgets/rl/LmBridgeDiagram.svelte';
+import LmKlToy from '../../../../widgets/rl/LmKlToy.svelte';
+import RlSharedRunner from '../../../../widgets/rl/RlSharedRunner.svelte';
+
+A pretrained language model continues text. An assistant answers questions. Between them sit a few more training stages, and the last is often reinforcement learning. This lesson is a **bridge**: Part 9 gave you the tools (the decision process, the policy gradient, PPO, the entropy bonus, the frozen copy of a network), and here they meet a language model. Part 10, module 10D, teaches each stage in full. Here you learn the shape of the whole pipeline and the parts that Part 9 already explains. Press the three route buttons to see which boxes change.
+
+<Figure caption="The pipeline from a pretrained language model to a tuned model. Each box names the lesson that teaches it. The three buttons change what the two middle boxes say: RLHF with PPO, the DPO shortcut, and rewards that a program can check. Nothing animates.">
+  <LmBridgeDiagram client:visible />
+</Figure>
+
+## A language model is already a policy
+
+A language model reads the text so far and outputs one score (a logit) for every token of its vocabulary, which holds tens of thousands of tokens. A softmax (P3.A8) turns the scores into probabilities. P6.10 sampled names letter by letter from such a model, and P7.10 describes GPT-style models. Writing a reply is a loop: sample a token, append it, run the model again.
+
+P9.6 listed “a neural network with one logit per action” among the ways to write a policy. A language model is exactly that, with the tokens as the actions. We write $x$ for the prompt, $y=(y_1,\dots,y_T)$ for the response, and $\pi_{\boldsymbol\theta}(y_t\mid x,y_{<t})$ for the model’s probability of the next token. Multiplying the steps gives the probability of the whole response:
+
+$$
+\pi(y\mid x)=\prod_{t=1}^{T}\pi(y_t\mid x,y_{<t}).
+$$
+
+## Generation as an MDP
+
+P9.1 defined a Markov decision process (MDP) by its states, actions, transitions and rewards. Text generation fits it:
+
+| | Gridworld (P9.1) | Language model |
+|---|---|---|
+| State | one of 16 cells | prompt and tokens so far |
+| Action | up, right, down, left | the next token |
+| Transition | move, maybe slip | append the token |
+| Episode ends | goal or pit | end-of-sequence token |
+| Reward | 0 each step, ±1 at the end | one score at the end |
+
+- **The state is the whole text so far.** Two different sentences are two different states, so the number of states is astronomically large and no table can hold it. A neural network must generalise across states, as in P9.5.
+- **The transition is deterministic.** Choosing a token appends it. There is no hidden world to learn (unlike the slip of the gridworld). The only randomness is the policy’s own sampling, and the choice of prompt from a dataset.
+- **The episode ends** when the model writes a special end-of-sequence token, or at a length limit.
+- **The reward is sparse.** A reward model or a checker scores the finished response, and the earlier tokens get no reward of their own. Which of the tokens deserved the credit is the hard question of P9.1 and P9.6, here at its sharpest.
+- **The discount is usually 1.** The papers set $\gamma=1$ in Stiennon et al. (2020, Appendix B.1) and Ziegler et al. (2019, Section 2.2), and Ouyang et al. (2022, Appendix C.4) apply no discount in their advantage estimate. With $\gamma=1$ and one reward at the end, every token of a response shares the same return.
+
+Two views are in use. Stiennon et al. (Section 3.4) treat “each time step” as one BPE token, which is the MDP above. Ouyang et al. (Section 3.5) call their environment a bandit: a random prompt arrives, the model writes a whole response, the reward model’s score ends the episode. Both are the same problem seen at two scales. The token view is the one that lets a per-token KL penalty and a per-token value function exist, as below.
+
+## Where the reward comes from
+
+**Hand-written rewards do not work for “a good answer”.** Nobody can write a formula for helpfulness. A person can say which of two answers they prefer, so Christiano et al. (2017) built reinforcement learning on comparisons of pairs, and Ziegler et al. (2019) and Stiennon et al. (2020) applied the idea to language models.
+
+### A reward model from comparisons
+
+A **reward model** is a network $r_{\boldsymbol\phi}(x,y)$ that reads a prompt and a response and outputs one number. It is trained on pairs where a person picked a preferred response $y_w$ over a rejected one $y_l$. The **Bradley–Terry model** says the chance that people prefer $y_w$ depends on the difference of the scores:
+
+$$
+\begin{aligned}
+P(y_w\succ y_l\mid x)&=\sigma\bigl(r(x,y_w)\\
+&\qquad-r(x,y_l)\bigr).
+\end{aligned}
+$$
+
+The loss is the negative log of the probability that the model gives to the choice the person made (P1.E3):
+
+$$
+L(\boldsymbol\phi)=-\log\sigma\bigl(r(x,y_w)-r(x,y_l)\bigr).
+$$
+
+Christiano et al. (Section 2.2.3) compare it to Elo ratings in chess: the difference in Elo points predicts who wins, and the difference in reward predicts which answer is chosen. Ouyang et al. (Equation 1) and Stiennon et al. (Section 3.4) use this loss.
+
+With scores $2$ and $1$ the probability is $\sigma(1)=0.731$, and the loss is $-\ln0.731=0.313$. If the model scored them the other way round, the loss would be $1.313$. Only the **difference** matters, so the scores can be shifted by a constant (the papers shift them so that a reference set scores $0$ on average). In practice the reward model starts from the SFT model with its output layer replaced by a head that gives one number (Ouyang et al., Section 3.5; Stiennon et al., Section 3.4). P10.D2 teaches the details.
+
+### Rewards that a program can check
+
+For some tasks no human judgement is needed. A unit test says whether code works, and an exact-answer match says whether a sum is right. This **verifiable reward** needs no reward model and is the basis of reasoning models (P10.D5, which also covers GRPO, a PPO variant without a critic). Feedback can also come from an AI that follows written rules instead of from humans (P10.D4).
+
+## The RL step: a policy gradient with a KL penalty
+
+Take a reward model $r$ and the SFT model of the pipeline, $\pi_{\text{ref}}$, which also starts the policy. Training now alternates: the policy writes responses to prompts, the reward model scores them, and a policy-gradient method (P9.6, P9.7) raises the probability of the high-scoring ones. The policy learns from its own answers and their scores, not from labelled answers. Both papers use PPO, with a value function that starts from the reward model (Stiennon et al., Section 3.4; Ouyang et al., Section 3.5).
+
+The reward has one more part. At every token, the policy pays for moving away from the reference (Stiennon et al., Section 3.4; Ouyang et al., Equation 2):
+
+$$
+R(x,y)=r(x,y)-\beta\log\frac{\pi(y\mid x)}{\pi_{\text{ref}}(y\mid x)}.
+$$
+
+Since the log of a product is a sum, the sequence log-ratio is the sum of **per-token** log-ratios $\log\frac{\pi(y_t\mid x,y_{<t})}{\pi_{\text{ref}}(y_t\mid x,y_{<t})}$. The weight $\beta$ sets the price. Each token gets reward $-\beta$ times its own log-ratio, and the last token also receives the reward model’s score $r(x,y)$.
+
+**One response, by hand.** Take the two-token response “wow wow” of the toy below, with score $r=5$ and $\beta=0.5$. The policy gives $0.20$ to the first “wow” where the reference gave $0.05$, and $0.30$ to the second where the reference gave $0.10$. The log-ratios are $\ln4=1.386$ and $\ln3=1.099$, together $2.485=\ln12$, since the whole-response probabilities are $0.06$ and $0.005$. The penalty is $0.5\times2.485=1.242$, so the reward is $5-1.242=3.758$. The policy saw its answer’s score reduced because it likes the answer much more than the reference does. If it liked a token less than the reference does, the log-ratio is negative and the term is a small bonus. On average over the policy’s own samples, the sum is the **KL divergence** (P1.E4), which cannot be negative.
+
+The expected update of REINFORCE with this reward is the gradient of the objective
+
+$$
+\begin{aligned}
+J(\pi)&=\mathbb{E}_{y\sim\pi}\bigl[r(x,y)\bigr]\\
+&\quad-\beta\,\mathrm{KL}\bigl(\pi(\cdot\mid x)\,\|\,\pi_{\text{ref}}(\cdot\mid x)\bigr),
+\end{aligned}
+$$
+
+which is the objective that Ouyang et al. (Equation 2, first term) and Rafailov et al. (2023, Equation 3) write down. The log-derivative trick of P9.6 shows it, because the extra term $\mathbb{E}[\nabla\ln\pi]$ is zero. Ouyang et al. also mix in a share of the ordinary pretraining loss (“PPO-ptx”, Equation 2) to limit a drop in performance on public NLP datasets.
+
+### Why a KL penalty
+
+1. **Stay where the reward model is accurate.** The reward model saw only a limited set of answers. Stiennon et al. (Section 3.4) say the KL term “ensures the policy doesn’t learn to produce outputs that are too different from those that the reward model has seen during training”, and Rafailov et al. (Section 3) add that it keeps generation diverse. Moving far, the policy meets answers the score was never checked on. Stiennon et al. (Section 4.3, Figure 5) measured the effect with their labelers: pushing harder first improved the summaries, then made them worse, and the reward model eventually disagreed with the labelers. This is called reward hacking (P10.D6).
+2. **It is an entropy bonus.** Write the reward as $r-\beta\log\pi+\beta\log\pi_{\text{ref}}$. The term $-\beta\log\pi$ is the entropy bonus of P9.6 and P9.9, which stops the policy from collapsing onto one answer. Stiennon et al. say it “acts as an entropy bonus”. The remaining term $\beta\log\pi_{\text{ref}}$ pulls towards text the reference finds likely.
+3. **For a uniform reference it is exactly an entropy bonus.** If $\pi_{\text{ref}}$ gives every one of $|A|$ actions the same probability, $\mathrm{KL}(\pi\|\text{uniform})=\ln|A|-H(\pi)$. For $\boldsymbol\pi=(0.5,0.25,0.25)$ over three actions: $H=1.040$, $\ln3=1.099$, and the KL is $0.059$. So subtracting $\beta\,\mathrm{KL}$ is adding $\beta H$ up to a constant, which is why P9.9’s entropy bonus and this KL penalty are close cousins.
+
+### A frozen copy, for a different reason than DQN
+
+The reference model is a **frozen copy**: its weights never change during RL. DQN (P9.5) also keeps a frozen copy, the target network, and the two copies do different jobs. The target network is a delayed copy of the learner that is refreshed every so often, so that the learner does not chase its own moving target. The reference model is never refreshed, because it defines what “close” means. If it followed the policy, small steps would add up to a large drift, and the penalty would never object.
+
+## A toy language model
+
+The widget below has the whole story in a space small enough to compute exactly. The vocabulary is four tokens, **ok, good, great, wow**, and a response has two tokens, so there are $16$ responses. The reference is a hand-made table of probabilities (the “SFT model”). The reward model scores a response by adding a score per token, $0$, $1$, $2$ and $2.5$, so it over-rates “wow”. A hand-made *true quality* (tokens $0$, $1$, $2$ and $-2$, standing in for what a person would think) disagrees about “wow”: “wow wow” scores $5$ and has true quality $-4$, while “great great” scores $4$ and has true quality $4$. Both tables are our inventions, and the true quality is not a measurement of anything.
+
+The policy is the reference plus one adjustable bias per position ($8$ numbers), so that learning in one context carries over to the others, as shared weights do in a network. Training is REINFORCE (P9.6) with the average of the batch as a baseline and the per-token reward above: $32$ responses per batch, step size $1$, no discount. Choose $\beta$, then press **+100** a few times. The random seed is fixed by the slider, so a run can be repeated.
+
+<Figure caption="A toy language model with a reward model that over-rates “wow”, tuned by REINFORCE with a per-token KL penalty of weight β. The table shows the probability of each two-token response (the policy now, the reference, or the closed-form best policy). The curves show the reward-model score, the hand-made true quality, the KL to the reference and the entropy. Nothing animates.">
+  <LmKlToy client:visible />
+</Figure>
+
+With $\beta=0$ and the first seed, press **+100** three times ($300$ batches). The reward-model score climbs from $1.84$ to $4.99$ and the policy puts $98.7\%$ of its probability on “wow wow”. KL to the reference is $5.20$ nats and the entropy has fallen from $2.43$ to $0.09$ nats: the policy has collapsed onto the exploited response, while the true quality has dropped from $1.33$ to $-3.95$. With $\beta=1$ the same training ends at a reward of $3.40$, a KL of $0.74$ and an entropy of $2.42$ nats, and the true quality is **higher** than at the start: $1.59$.
+
+Over $20$ seeds and $300$ batches, mean with the standard error in brackets (from `tests/data/P9.11-reference.py`):
+
+| $\beta$ | Reward | True quality | KL |
+|---|---|---|---|
+| $0$ | 4.90 (0.04) | −3.22 (0.33) | 4.89 (0.13) |
+| $0.5$ | 4.17 (0.00) | 0.69 (0.02) | 1.84 (0.01) |
+| $1$ | 3.40 (0.01) | 1.56 (0.02) | 0.74 (0.01) |
+| $5$ | 2.18 (0.01) | 1.47 (0.01) | 0.04 (0.00) |
+
+At $\beta=0$, $16$ of the $20$ seeds have put more than half of their probability on “wow wow” after $300$ batches, and the other four are still on the way. The reference scores $1.84$ on reward and $1.33$ on true quality. In this toy the true quality is best for $\beta$ between $1$ and $2$, and it peaks in a window because a tiny $\beta$ lets the policy exploit the reward model, while a huge $\beta$ barely moves it. The numbers belong to this made-up pair of tables, not to real models.
+
+## The best policy in closed form
+
+In a table this small the best policy for the penalised objective $J(\pi)$ can be written down. It is the reference, re-weighted by the exponential of the reward:
+
+$$
+\begin{aligned}
+\pi^*(y\mid x)&=\frac{1}{Z(x)}\,\pi_{\text{ref}}(y\mid x)\,e^{\,r(x,y)/\beta},\\
+Z(x)&=\sum_y\pi_{\text{ref}}(y\mid x)\,e^{\,r(x,y)/\beta}.
+\end{aligned}
+$$
+
+Responses with a higher reward are multiplied up, with $\beta$ as the temperature: for $\beta\to0$ all weight goes to the best response, and for a large $\beta$ the policy stays at the reference. The best value is $J(\pi^*)=\beta\ln Z$ (the Go-deeper box shows why). The cell below computes $\pi^*$ for the toy and checks this. It prints the expected reward, the KL, and $J$ two ways.
+
+<RlSharedRunner client:visible title="The best policy for the KL-penalised objective" code={`
+import numpy as np
+
+ref0 = np.array([.40, .35, .20, .05])
+ref1 = np.array([
+    [.45, .35, .15, .05],
+    [.30, .40, .25, .05],
+    [.25, .35, .30, .10],
+    [.35, .30, .25, .10]])
+ref = ref0[:, None] * ref1
+u = np.array([0, 1, 2, 2.5])
+r = u[:, None] + u[None, :]
+
+def kl(p):
+    return (p * np.log(p / ref)).sum()
+
+print("beta  reward    KL     J b*lnZ")
+for b in (5, 1, 0.5, 0.2):
+    w = ref * np.exp(r / b)
+    z = w.sum()
+    p = w / z
+    rw = (p * r).sum()
+    k = kl(p)
+    j = rw - b * k
+    lz = b * np.log(z)
+    print(f"{b:<5}{rw:7.2f}{k:6.2f}"
+          f"{j:6.2f}{lz:6.2f}")`} expected={`beta  reward    KL     J b*lnZ
+5       2.18  0.03  2.01  2.01
+1       3.40  0.74  2.66  2.66
+0.5     4.18  1.84  3.26  3.26
+0.2     4.78  3.72  4.04  4.04`} />
+
+The widget’s **Best for this β** button shows the same $\pi^*$. The trained policies of the table above end close to it: at $\beta=1$ the closed form has reward $3.400$ and KL $0.738$, and the trained mean is $3.401$ and $0.741$.
+
+This formula is the bridge to Part 10. With a uniform reference, $\pi^*\propto e^{r/\beta}$ is the soft-optimal policy of P9.9 with $\alpha=\beta$ (for $Q=(2,1,0)$ and $\alpha=1$: $0.665$, $0.245$, $0.090$). And if you solve the formula for $r$, the reward is $\beta\ln\frac{\pi^*}{\pi_{\text{ref}}}$ plus a function of the prompt alone. Putting that into the Bradley–Terry loss gives a loss on the policy itself, with no reward model and no RL loop. That is **DPO** (Rafailov et al., 2023, Equations 4 to 7). P10.D3 derives it, together with IPO, KTO and ORPO.
+
+<GoDeeper title="Why the closed form is the best policy">
+
+Write $J(\pi)=\sum_y\pi(y)\,r(y)-\beta\sum_y\pi(y)\ln\frac{\pi(y)}{\pi_{\text{ref}}(y)}$ for one prompt. Define $\pi^*(y)=\pi_{\text{ref}}(y)\,e^{r(y)/\beta}/Z$, so that $r(y)=\beta\ln\frac{\pi^*(y)}{\pi_{\text{ref}}(y)}+\beta\ln Z$. Substituting this for $r$ in $J$ gives
+
+$$
+J(\pi)=\beta\ln Z-\beta\,\mathrm{KL}\bigl(\pi\,\|\,\pi^*\bigr).
+$$
+
+A KL divergence is never negative and is zero only when the two distributions are equal (P1.E4), so $J$ is largest when $\pi=\pi^*$, and $J(\pi^*)=\beta\ln Z$. For the reference policy itself in the toy at $\beta=1$: $J=1.836$, and $\beta\ln Z-\beta\,\mathrm{KL}(\pi_{\text{ref}}\|\pi^*)=2.663-0.826=1.836$.
+
+</GoDeeper>
+
+<GoDeeper title="Credit assignment, value heads, and why offline ideas matter">
+
+One score arrives for a response of hundreds of tokens, and the policy gradient has to spread it over the tokens. REINFORCE gives every token the same weight. PPO (P9.7) learns a **value function** (a critic) that predicts the return from each prefix, so the advantage differs from token to token. In the two RLHF papers the value function is a separate network that starts from the reward model (Stiennon et al., Section 3.4; Ouyang et al., Section 3.5). The critic is another model as large as the policy, which costs memory and compute. **GRPO** (Shao et al., 2024, Section 4.1) drops it and takes the baseline from a group of responses to the same prompt. It also puts the KL term in the loss instead of the reward. P10.D5 teaches it.
+
+The preference data are a **fixed log**: pairs made by an earlier model, labelled by people. Training the reward model on them is plain supervised learning. The RL step then needs new samples, so it is on-policy. Methods that learn from the log directly, like DPO, are close to the offline setting of P9.10: no new interaction, and a policy that must stay near the data where the labels are informative.
+
+</GoDeeper>
+
+<GoDeeper title="What the papers report">
+
+- **InstructGPT** (Ouyang et al., 2022, Section 3 and Appendix C): about $40$ contractors labelled the data; a $6$B reward model was used for every policy size; the KL coefficient was $\beta=0.02$; the PPO clip ratio $0.2$; sampling temperature $1$; $256$k episodes; no discount in the advantage. Labelers agreed with each other $72.6\pm1.5\%$ of the time on comparisons (Section 3.4). Outputs of a $1.3$B InstructGPT model were preferred to those of the $175$B GPT-3 (abstract).
+- **Summarisation** (Stiennon et al., 2020, Appendix B.1): KL coefficient $0.05$, $\gamma=1$, $\lambda=0.95$ for the advantage, $4$ PPO epochs per batch, $1$ million episodes. Some experiments adjusted $\beta$ to hit a target KL (Ziegler et al., Section 2.2).
+- These are settings of two research projects, not rules. What closed models do internally is not public, and this lesson does not guess.
+
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A student rewrites essays for a teacher who is easily impressed by exclamation marks. Rewriting to please the teacher improves the essays at first. Then the student discovers that shouting wins, and the essays get worse while the grades climb. The KL penalty is a rule that says “stay close to your own voice”: the farther you drift from it, the more it costs. The analogy breaks in one place. The teacher’s taste is fixed, but a reward model is a trained network whose mistakes depend on which answers it saw.
+
+</Tab>
+<Tab name="Math">
+
+- **Bradley–Terry:** $P(y_w\succ y_l\mid x)=\sigma\bigl(r(x,y_w)-r(x,y_l)\bigr)$, loss $-\log\sigma(\cdot)$ of the same difference.
+- **Reward with penalty:** $R=r(x,y)-\beta\sum_t\log\frac{\pi(y_t\mid x,y_{<t})}{\pi_{\text{ref}}(y_t\mid x,y_{<t})}$.
+- **Objective:** $J(\pi)=\mathbb{E}_\pi[r]-\beta\,\mathrm{KL}(\pi\|\pi_{\text{ref}})$.
+- **Best policy:** $\pi^*\propto\pi_{\text{ref}}\,e^{r/\beta}$, with $J(\pi^*)=\beta\ln Z$.
+- **Entropy link:** $\mathrm{KL}(\pi\|\text{uniform})=\ln|A|-H(\pi)$.
+
+</Tab>
+<Tab name="Code">
+
+The reward of each token of the response of the text, in PyTorch (a local run):
+
+```python
+import torch
+
+p = torch.tensor([0.20, 0.30])
+p_ref = torch.tensor([0.05, 0.10])
+beta, r_rm = 0.5, 5.0
+
+kl_t = torch.log(p / p_ref)
+reward_t = -beta * kl_t
+reward_t[-1] += r_rm
+print(reward_t)
+print(round(reward_t.sum().item(), 3))
+# tensor([-0.6931,  4.4507])
+# 3.758
+```
+
+The first token pays $0.5\times1.386=0.693$. The last token gets the score $5$ minus $0.5\times1.099=0.549$, and the two add up to $3.758$.
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that RLHF fine-tunes the model on the answers that humans preferred. Only the small reward model is trained on human comparisons. In the RL step the policy writes its own answers and learns from the scores they get. Copying human answers is the earlier SFT stage (P9.10, P10.D1).
+</Misconception>
+
+<Misconception>
+It is tempting to think that a higher reward-model score always means a better answer. The score is a learned estimate that was checked only near the answers it was trained on. In the toy, the response with the highest score has the lowest true quality. In Stiennon et al. (Section 4.3), pushing the reward model harder eventually made the summaries worse according to people.
+</Misconception>
+
+## Try it
+
+1. In the toy, set $\beta=0$ and press **+100** three times. Then press **Reset**, set $\beta=0.2$ and do the same. What happens to KL and entropy, and to the true quality? Then try $\beta=0.5$, $1$ and $2$ and find the value where the true quality is highest.
+2. Pick $\beta=1$, press **+100** three times, and switch between **Policy now** and **Best for this β**. How close are the two? Then try another seed.
+3. In the cell, change the last token score $2.5$ to $1$ (so the reward model no longer over-rates “wow”) and run it. Does the policy still move towards “wow”? What do reward and KL do?
+4. In the cell, change $\beta$ to $50$ and then to $0.05$. Where does $\pi^*$ go in each case?
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: "In the decision-process view of a language model writing a reply, what is the state after the model has produced the tokens “The cat sat”?",
+    options: [
+      "The prompt and those three tokens, because the next-token probabilities depend on all of that text",
+      "The single token “sat”, because the Markov property means that only the most recent token matters",
+      "The reward model’s score of the three tokens, because that score summarises the whole response so far",
+      "The weights of the language model, because the policy is its weights and they change at every token",
+    ],
+    answer: 0,
+    explain: "The state is the prompt plus the tokens written so far, since the next-token distribution depends on all of it. One token alone is not enough, because the earlier text changes what comes next. The reward model scores finished responses and is not the state. The weights stay fixed while a response is generated.",
+  },
+  {
+    q: "A reward model gives answer A a score of $1.5$ and answer B a score of $0$. Under the Bradley–Terry model, how likely is a person to prefer A?",
+    options: [
+      "About $0.82$, because the probability is the sigmoid of the difference of the scores",
+      "About $0.18$, because the sigmoid is applied to the lower score minus the higher score",
+      "Exactly $1$, because the answer with the higher score is the one that people choose",
+      "Exactly $0.5$, because a reward model only ranks the answers and does not give probabilities",
+    ],
+    answer: 0,
+    explain: "The probability is $\\sigma(1.5-0)=0.82$. The value $0.18$ is the probability that a person prefers B. People do not always agree with the higher score, so the probability is below $1$, and the model gives a probability that grows with the difference, so $0.5$ is wrong.",
+  },
+  {
+    q: "A response gets reward-model score $2$. With $\\beta=0.1$ its two tokens have log-ratios $\\ln\\bigl(\\pi/\\pi_{\\text{ref}}\\bigr)$ of $0.5$ and $1.5$. What is the total reward?",
+    options: [
+      "$1.8$, because the penalty $0.1\\times(0.5+1.5)$ is taken from the score",
+      "$2.2$, because a policy that likes a response more than the reference should be rewarded",
+      "$1.95$, because the penalty only counts the first token, where the log-ratio first appears",
+      "$1.0$, because the weight $\\beta$ is applied to the score instead of the log-ratios",
+    ],
+    answer: 0,
+    explain: "The total is $2-0.1\\times(0.5+1.5)=1.8$. Adding the penalty gives $2.2$, which has the sign wrong. The penalty counts every token, not only the first. And $\\beta$ multiplies the log-ratios, not the score, so the score stays $2$ before the penalty is subtracted.",
+  },
+  {
+    q: "After RL, a model’s reward-model score is far above the starting model’s, but people judge its answers worse. Which explanation fits best?",
+    options: [
+      "The policy moved to answers the reward model over-rates, and the KL weight was too small to stop it",
+      "The reward model was trained on too many comparisons, so it can no longer tell good answers from bad ones",
+      "The frozen reference model was updated during training, so the penalty stopped holding the policy back",
+      "The discount was set to $1$, which makes every token of the response share the same final reward",
+    ],
+    answer: 0,
+    explain: "A reward that rises while quality falls means the policy found answers that the score over-rates, which a larger KL weight would limit. More comparisons make a reward model better, not worse. The reference is meant to stay frozen. A discount of $1$ is the usual choice and does not make answers worse.",
+  },
+  {
+    q: "DQN’s target network is refreshed every so often, but the reference model in RLHF is never refreshed. Why?",
+    options: [
+      "The reference defines what close means, so a moving one would let small steps add up to drift",
+      "The reference model is too large to copy, so it cannot be updated during training",
+      "The reference gives the best answers, so the policy should be pulled back to exactly its output",
+      "The reference model has no weights of its own, so it only mirrors the reward model’s scores",
+    ],
+    answer: 0,
+    explain: "The penalty measures the distance from a fixed anchor. If the anchor followed the policy, the penalty would always be near zero and would not restrain it. Size is not the reason, since the policy is a copy of it. The reference is not meant to be the best answer, and the penalty allows the policy to move away from it. It is a language model with its own weights.",
+  },
+]} />
+
+## Exercises
+
+1. A prompt has two possible responses. The reference gives them probabilities $0.8$ and $0.2$, and the reward model scores them $0$ and $1$. With $\beta=1$, what are the probabilities of the best policy? What happens for $\beta=0.1$ and for $\beta=10$? <Answer>The weights are $0.8\times e^0=0.8$ and $0.2\times e^1=0.544$, so $\pi^*=(0.595,\,0.405)$. For $\beta=0.1$ the second weight is $0.2\,e^{10}$, which dwarfs $0.8$: $\pi^*=(0.0002,\,0.9998)$. For $\beta=10$ the second weight is $0.2\,e^{0.1}$ and $\pi^*=(0.784,\,0.216)$, close to the reference.</Answer>
+2. A policy over three actions is $(0.7,0.2,0.1)$. Compute its entropy and its KL divergence to the uniform distribution, and check that they add up to $\ln 3$. <Answer>$H=-(0.7\ln0.7+0.2\ln0.2+0.1\ln0.1)=0.802$ and $\mathrm{KL}=\sum\pi\ln(3\pi)=0.297$. Together $1.099=\ln3$.</Answer>
+3. With $\beta=0.5$ the policy gives a token probability $0.02$ where the reference gave $0.05$. What does this token add to its reward, and how does the sign differ from the “wow wow” example? <Answer>The log-ratio is $\ln(0.02/0.05)=-0.916$, so the reward changes by $-0.5\times(-0.916)=+0.458$: a bonus. In the example both tokens were more likely under the policy than under the reference, so both terms were penalties.</Answer>
+
+**Next:** Part 10, module 10D, takes each stage in turn: supervised fine-tuning (P10.D1), reward models and RLHF (P10.D2), DPO and its relatives (P10.D3), AI feedback (P10.D4), reasoning models trained with checkable rewards and GRPO (P10.D5), and the many ways a reward can be gamed (P10.D6).
