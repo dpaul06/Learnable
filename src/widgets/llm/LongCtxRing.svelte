@@ -59,7 +59,7 @@
       <button type="button" class="pill wide" aria-pressed={chip === c.id} data-testid={`rg-chip-${c.id}`} onclick={() => (chip = c.id)}>{c.name}</button>
     {/each}
   </div>
-  <p class="note" data-testid="rg-chipnote">{spec.name}: F = {spec.tflops} TFLOPs, B = {spec.gbs} GB/s (values of the paper's Table 2). F / B = {Math.round(minBlock(spec.tflops, spec.gbs)).toLocaleString('en-US')}, so each host needs blocks of at least about that many tokens.</p>
+  <p class="note" data-testid="rg-chipnote">{spec.name}: F = {spec.tflops} TFLOPs, B = {spec.gbs} GB/s (values of the paper's Table 2). F / B = {Math.round(minBlock(spec.tflops, spec.gbs)).toLocaleString('en-US')} (the table prints {spec.id === 'nvlink' ? '1.0K' : '24.5K'}; {spec.gbs} GB/s is one way), so each host needs blocks of at least about that many tokens.</p>
 </div>
 
 <style>
