@@ -112,7 +112,7 @@
         </ul>
       {/if}
       {#if cur.lesson}<p class="les" data-testid="ar-lesson">Taught in {cur.lesson}.</p>{/if}
-      {#if !cur.ex.length}<p class="note" data-testid="ar-nocode">No line of the model code reads this field.</p>{/if}
+      {#if !cur.ex.length}<p class="note" data-testid="ar-nocode">No line of the modelling file reads this field.</p>{/if}
     </div>
   {:else}
     <div class="title">Step <span data-testid="ar-stepno">{step + 1}</span> of {TOUR.length} <span class="sub">(batch 1, {TOKENS} tokens)</span></div>
@@ -171,13 +171,12 @@
   .row.nav { margin-top: 0.4rem; }
   .pill { min-height: 44px; min-width: 44px; padding: 0.2rem 0.6rem; font: 600 0.82rem var(--font-body, inherit); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
   .pill.small { padding-inline: 0.5rem; }
-  .pill[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
+  .pill[aria-pressed='true'], .fld[aria-pressed='true'] { background: color-mix(in srgb, var(--c-value) 24%, var(--bg-elev)); border: 2px solid var(--c-value); color: var(--text); font-weight: 700; }
   .pill:disabled { opacity: 0.45; cursor: not-allowed; }
   .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 0.3rem; }
   .fld { display: flex; flex-direction: column; align-items: flex-start; min-height: 44px; padding: 0.15rem 0.45rem; text-align: left; color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; min-width: 0; }
   .fld.dashed { border-style: dashed; }
   .fld.wide { grid-column: 1 / -1; }
-  .fld[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   .fk { font: 0.66rem var(--font-mono, monospace); overflow-wrap: anywhere; line-height: 1.25; }
   .fv { font: 700 0.8rem var(--font-mono, monospace); overflow-wrap: anywhere; line-height: 1.25; }
   .legend { margin: 0.3rem 0 0; font-size: 0.74rem; color: var(--text-muted); }

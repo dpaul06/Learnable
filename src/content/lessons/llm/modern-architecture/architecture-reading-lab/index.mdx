@@ -30,7 +30,7 @@ reviewed: 2026-12-09
 import ArchReadLab from '../../../../../widgets/llm/ArchReadLab.svelte';
 import CodeRunner from '../../../../../components/CodeRunner.svelte';
 
-The `config.json` of TinyLlama has 22 lines. From eight of them (the six sizes, the tying flag and the data type), a few lines of arithmetic give $1{,}100{,}048{,}384$ parameters, $22{,}528$ bytes of cache for every token of text and $2{,}200{,}096{,}768$ bytes of weights. The first number is the one the Hugging Face Hub lists for the model. Getting there needs no weights and no GPU, only the habit of reading a config together with the code that uses it.
+The `config.json` of TinyLlama has 22 fields. From eight of them (the six sizes, the tying flag and the data type), a few lines of arithmetic give $1{,}100{,}048{,}384$ parameters, $22{,}528$ bytes of cache for every token of text and $2{,}200{,}096{,}768$ bytes of weights. The first number is the one the Hugging Face Hub lists for the model. Getting there needs no weights and no GPU, only the habit of reading a config together with the code that uses it.
 
 This lesson turns that habit into a method and tries it on two real models, TinyLlama 1.1B Chat and Qwen2.5-0.5B (both Apache-2.0), with the code of the Hugging Face `transformers` library, version 4.57.6, read from the machine used for this lesson.
 
@@ -56,7 +56,7 @@ Here are the 22 fields of TinyLlama’s config, grouped by what they do. The wid
 - **Sizes:** `hidden_size`, `intermediate_size`, `num_hidden_layers`, `num_attention_heads`, `num_key_value_heads`, `vocab_size`. Every shape in the model follows from these.
 - **Choices:** `model_type`, `hidden_act`, `tie_word_embeddings`, `attention_bias`, `rope_scaling`, `use_cache`. They switch between variants of the code.
 - **Numbers:** `rms_norm_eps`, `rope_theta`, `max_position_embeddings`.
-- **Bookkeeping:** `architectures`, `torch_dtype`, `bos_token_id`, `eos_token_id`, `initializer_range`, `pretraining_tp`, `transformers_version`. The forward pass does not read any of these. (`torch_dtype` says how the weights were saved; the code does not use it to decide what to compute.)
+- **Bookkeeping (not read by the forward pass; `eos_token_id` is used by `generate`):** `architectures`, `torch_dtype`, `bos_token_id`, `eos_token_id`, `initializer_range`, `pretraining_tp`, `transformers_version`. The model file does not read these during a forward pass; `initializer_range` matters only when weights are created at random. `torch_dtype` says how the weights were saved. The memory at load time depends on the dtype requested when loading, so the $2.2$ GB figure below assumes `bfloat16`.
 
 Two kinds of information are not in the list. A field that is **absent** is replaced by a default in the code: the file has no `head_dim`, so the code uses `hidden_size // num_attention_heads`, which is $64$ here. And a choice may be **written only in the code**: Qwen2.5-0.5B has no `attention_bias` field, and its attention code has `bias=True` for three of the four matrices. The widget marks both with a dashed border.
 
@@ -126,9 +126,9 @@ All four are in `LlamaAttention.forward` (lines 224 to 265) or in the function i
 
 **The cache (P10.C2).** Lines 243 to 246 call `past_key_values.update(key_states, value_states, self.layer_idx, ...)`, which stores the new keys and values of this layer and returns all of them, old and new. If `use_cache` is on and no cache is passed, `LlamaModel.forward` creates a `DynamicCache`. Two facts follow from the *order* of the lines. RoPE comes before `update`, so **the stored keys are already rotated**. A run on a small model confirmed it: the stored keys equal the rotated keys and differ from the unrotated ones. The cache also comes before the repeat of the next paragraph, so it holds `num_key_value_heads` heads, not the number of query heads. After a pass over $5$ tokens the stored keys of TinyLlama have the shape $(1, 4, 5, 64)$: batch, key-value heads, tokens, head size.
 
-**The repeat (P10.C3).** `repeat_kv` expands each key-value head `num_key_value_groups` times ($32/4=8$) so that keys and values match the queries; its docstring says it is the same as `torch.repeat_interleave` on the head axis. The plain `eager` function calls it for the keys and the values. The `sdpa` function calls it only if `use_gqa_in_sdpa` is false, and otherwise passes `enable_gqa=True` to PyTorch’s `scaled_dot_product_attention` (P7.4). On a small random model with PyTorch 2.9.1 on a CPU, `repeat_kv` was called $0$ times with `sdpa` and $4$ times with `eager` (2 layers, keys and values), and the logits of the two were equal.
+**The repeat (P10.C3).** `repeat_kv` expands each key-value head `num_key_value_groups` times ($32/4=8$) so that keys and values match the queries; its docstring says it is the same as `torch.repeat_interleave` on the head axis. The plain `eager` function calls it for the keys and the values. The `sdpa` function calls it only if `use_gqa_in_sdpa` is false, and otherwise passes `enable_gqa=True` to PyTorch’s `scaled_dot_product_attention` (P7.4). In 4.57.6 that function is true on a CPU or CUDA device when no attention mask is passed and PyTorch is 2.5 or newer; with a padded batch or an explicit mask, `sdpa` also calls `repeat_kv`. On a small random model with PyTorch 2.9.1 on a CPU and no mask, `repeat_kv` was called $0$ times with `sdpa` and $4$ times with `eager` (2 layers, keys and values), and the logits of the two were equal.
 
-**The kernel (P10.C4).** Lines 248 to 250 start with the `eager` function of the file and, if `config._attn_implementation` is anything but `"eager"`, replace it by `ALL_ATTENTION_FUNCTIONS[...]`. A model built from either config here reports `sdpa`. This is a load option, not a field of the file: the same weights run with another kernel. The class flags `_supports_sdpa`, `_supports_flash_attn` and `_supports_flex_attn` say which names it accepts. The function named `flash_attention_2` was not run here. The idea behind such kernels is P10.C4.
+**The kernel (P10.C4).** Lines 248 to 250 start with the `eager` function of the file and, if `config._attn_implementation` is anything but `"eager"`, replace it by `ALL_ATTENTION_FUNCTIONS[...]`. A model built from either config here reports `sdpa`; `model.config._attn_implementation` shows which kernel a loaded model uses. This is a load option, set with `attn_implementation=` in `from_pretrained`, not a field of the file: the same weights run with another kernel. The class flags `_supports_sdpa`, `_supports_flash_attn` and `_supports_flex_attn` say which names it accepts. The function named `flash_attention_2` was not run here. The idea behind such kernels is P10.C4.
 
 One more detail ties to P10.B5: the `eager` function and the norm do their softmax and mean of squares in `float32`, even for a `bfloat16` model.
 
@@ -141,7 +141,7 @@ The six size fields fix every shape. For TinyLlama ($d=2048$, $h=5632$, $L_{\tex
 - two norms: $4{,}096$. One layer: $44{,}044{,}288$;
 - $22$ layers: $968{,}974{,}336$. Two tables of $65{,}536{,}000$: $131{,}072{,}000$. The final norm: $2{,}048$.
 
-The total is $1{,}100{,}048{,}384$, the Hub's number for the model. Two more quantities follow. The cache per token (formula of P10.C2) is $2\cdot22\cdot4\cdot64\cdot2=22{,}528$ bytes, so $46{,}137{,}344$ bytes ($44$ MiB) at the $2{,}048$ tokens of its context; with $32$ key-value heads it would be $180{,}224$ bytes per token. The weights take $1{,}100{,}048{,}384\cdot2=2{,}200{,}096{,}768$ bytes in `bfloat16`. The model file is listed by the Hub at $2{,}200{,}119{,}864$ bytes, $23{,}096$ more, which the file format spends on its header.
+The total is $1{,}100{,}048{,}384$, the Hub's number for the model. Two more quantities follow. The cache per token (formula of P10.C2) is $2\cdot22\cdot4\cdot64\cdot2=22{,}528$ bytes, so $46{,}137{,}344$ bytes ($44$ MiB) at the $2{,}048$ tokens of its context; with $32$ key-value heads it would be $180{,}224$ bytes per token. The weights take $1{,}100{,}048{,}384\cdot2=2{,}200{,}096{,}768$ bytes in `bfloat16`. The model file is listed by the Hub at $2{,}200{,}119{,}864$ bytes, $23{,}096$ more: an 8-byte length plus a $23{,}088$-byte JSON header that lists every tensor.
 
 The cell below does this for both models from their config text. It reads the field `model_type` to add the Qwen2 biases, because the code of that family has them and the config does not say so.
 
@@ -222,7 +222,7 @@ The head size is $64$ in both, so TinyLlama and Qwen2.5-0.5B have the same shape
 
 ## Where the mixture of experts sits
 
-A mixture-of-experts config adds two fields. The Mixtral 8x7B file (Apache-2.0) has `num_local_experts` $8$ and `num_experts_per_tok` $2$ on top of the usual sizes. In `modeling_mixtral.py` the decoder layer has the same norms and the same attention, with the same names `q_proj` to `o_proj`, but the line `self.mlp(...)` is replaced by `self.block_sparse_moe(...)` (line 339). That block has a `gate` (a linear layer from the width to $8$ with no bias) and a list of $8$ copies of an MLP written with `w1`, `w2` and `w3`: its forward is `w2(act_fn(w1(x)) * w3(x))`, so `w1` plays the part of `gate_proj`, `w3` of `up_proj` and `w2` of `down_proj`. The router takes a softmax over all $8$ scores, keeps the top $2$ and divides them by their sum. P10.C5 explains what this does and counts the $46{,}702{,}792{,}704$ parameters; the meta-device count of the library gives the same number.
+A mixture-of-experts config adds two fields. The Mixtral 8x7B file (Apache-2.0) has `num_local_experts` $8$ and `num_experts_per_tok` $2$ on top of the usual sizes. In `modeling_mixtral.py` of 4.57.6 the decoder layer has the same norms and the same attention, with the same names `q_proj` to `o_proj`, but the line `self.mlp(...)` is replaced by `self.block_sparse_moe(...)` (line 339). That block has a `gate` (a linear layer from the width to $8$ with no bias) and a list of $8$ copies of an MLP written with `w1`, `w2` and `w3`: its forward is `w2(act_fn(w1(x)) * w3(x))`, so `w1` plays the part of `gate_proj`, `w3` of `up_proj` and `w2` of `down_proj`. The router takes a softmax over all $8$ scores, keeps the top $2$ and divides them by their sum. P10.C5 explains what this does and counts the $46{,}702{,}792{,}704$ parameters; the meta-device count of the library gives the same number.
 
 <GoDeeper title="Reading code that changes between versions">
 This lesson read version 4.57.6. The file `config.json` of TinyLlama says it was saved by version 4.35.0 and Qwen2.5-0.5B by 4.40.1, and both build a model with the code of 4.57.6, so a config is read by whatever code is installed. Names move between versions: in the installed code the argument `past_key_value` is marked deprecated in favour of `past_key_values` by a decorator on the attention and layer methods. When a line quoted in a tutorial is not in the file on your machine, check the version first.
@@ -332,7 +332,7 @@ down (2048, 5632)
 </Misconception>
 
 <Misconception>
-“`max_position_embeddings` is a limit that the model enforces.” In the Llama code the field is only stored by the rotary class. A small random model with the field set to $16$ ran a pass over $32$ tokens without an error. The field says what the model was set up for, and quality beyond it is a different matter (P10.C6).
+“`max_position_embeddings` is a limit that the model enforces.” With `rope_scaling` null (type `default`) the rotary class only stores the field. With `dynamic`, `yarn`, `longrope` or `llama3` scaling the frequencies are computed from it (P10.C6). A small random model with the field set to $16$ ran a pass over $32$ tokens without an error. The field says what the model was set up for, and quality beyond it is a different matter (P10.C6).
 </Misconception>
 
 <Misconception>
@@ -376,7 +376,7 @@ down (2048, 5632)
     explain: 'The Qwen2 class has the value in its code. The Llama code reads `attention_bias`, but the Qwen2 code does not. The dtype and the initial range are not read by the forward pass at all.',
   },
   {
-    q: 'A Llama model has `max_position_embeddings` 2048. A user passes 4,000 tokens. What does the code of this lesson do?',
+    q: 'A Llama model with `rope_scaling` null has `max_position_embeddings` 2048. A user passes 4,000 tokens. What does the code of this lesson do?',
     options: [
       'Runs with no length check, because the rotary class only stores the field as a length',
       'Raises an error at once, because the attention mask is built with exactly 2,048 columns',
@@ -384,7 +384,7 @@ down (2048, 5632)
       'Switches to a sliding window, because the field is the width of the window in the layers',
     ],
     answer: 0,
-    explain: 'The test on a small random model passed twice the field value through the model with no error. The field stores a length in the rotary class (`max_seq_len_cached`). That the pass runs says nothing about whether the model works well there, which is the question of P10.C6.',
+    explain: 'The test on a small random model passed twice the field value through the model with no error. With `rope_scaling` null the field only stores a length in the rotary class (`max_seq_len_cached`). That the pass runs says nothing about whether the model works well there, which is the question of P10.C6.',
   },
 ]} />
 
