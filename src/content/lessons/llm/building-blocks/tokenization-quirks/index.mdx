@@ -1,0 +1,369 @@
+---
+id: P10.A3
+title: Tokenization quirks
+description: What a language model sees is a list of token IDs, not letters or numbers, and that explains a family of odd behaviours. The same sentence costs different numbers of tokens in different languages, digits are cut into groups that ignore place value, a leading space or a capital letter changes the token, and letter counting is hard. Two widgets cut the same texts with five real tokenizers.
+minutes: 40
+difficulty: 2
+prerequisites: [P10.A1, P10.A2]
+whyItMatters:
+  summary: "A language model never sees your text, only the token IDs that a tokenizer cut it into. Cost, context length, arithmetic, spelling and even fair model comparison all depend on where the cuts fall."
+  uses:
+    - text: "Context windows and prices count tokens, so a language that needs more tokens per sentence fits less text into the same window and costs more for the same message."
+      lesson: P10.C6
+    - text: "Every generated token adds an entry to the key-value cache, so a text that needs more tokens uses more memory and time."
+      lesson: P10.C2
+    - text: "Perplexity is measured per token, so two models with different tokenizers can only be compared per byte or per character."
+      lesson: P10.G1
+    - text: "Prompting habits such as spelling a word out or writing numbers with commas work by changing which tokens the model receives."
+      lesson: P10.E1
+objectives:
+  - Read a tokenizer's output for a short string and predict the effect of a leading space, a capital letter, a run of digits or a non-Latin script on the tokens
+  - Explain why the same sentence needs a different number of tokens in different languages, and what that changes for cost, context length and speed
+  - Explain why grouping digits from the left and cutting words into pieces make arithmetic and letter-level tasks hard for a model that reads token IDs
+  - Compare two models with different tokenizers fairly, using bits per byte instead of perplexity per token
+summary:
+  - "A model receives token IDs, not text. Anything that the tokenizer hides, such as the letters inside a token or the place value of a digit, has to be learned from data, and what changes the tokens changes what the model sees."
+  - "The same sentence needs a different number of tokens in each language and tokenizer. In the widget, a Hindi sentence is $55$ tokens with cl100k and $14$ with o200k, and a Tamil one is $228$ tokens with GPT-2 (one per byte) and $28$ with o200k. Cost, context room and speed are counted in tokens."
+  - "Digits are cut by the tokenizer's own rule: GPT-2 in irregular pieces, cl100k and o200k in groups of up to three from the left, Mistral and Qwen2.5 one by one. A group boundary rarely lines up with place value, and commas can force it to."
+  - "A leading space and a capital letter belong to the token, so hello, ␣hello, Hello and ␣Hello are four different tokens. A prompt that ends in a space gives the model a lone space token that normal text rarely has at that point."
+  - "Per-token perplexity depends on how the text is cut. With the same total surprise of $120$ bits for a $139$-byte Hindi sentence, a $84$-token cut gives perplexity $2.69$ and a $14$-token cut gives $380$, while bits per byte is $0.86$ for both."
+reviewed: 2026-12-08
+---
+import TokCompareLanguages from '../../../../../widgets/llm/TokCompareLanguages.svelte';
+import TokQuirkExamples from '../../../../../widgets/llm/TokQuirkExamples.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+The same sentence, “The children are playing in the park because the weather is nice today”, is $14$ tokens in English. Its Hindi translation is $55$ tokens with the cl100k tokenizer, and the Tamil one is $115$. With the newer o200k tokenizer the Hindi sentence is $14$ tokens, the same as English. Nothing about the meaning changed. Only the place where the text is cut did.
+
+This lesson is about what goes wrong, and what gets expensive, when text is cut into tokens. How a tokenizer is built (BPE, WordPiece, Unigram) is P10.A2, and we assume it here. We only look at what comes out, using real tokenizers.
+
+## What the model receives
+
+A language model does not see letters. The tokenizer cuts the text into pieces, looks up each piece's number in its vocabulary, and the model receives only the list of numbers. The first layer of the model turns each number into a vector by a table lookup (P4.21). Everything the model knows about a token's spelling, its digits or its capital letters it has to learn from the text it was trained on, because the ID is just a label.
+
+Two consequences drive the whole lesson:
+
+1. **Whatever the cut hides, the model cannot see directly.** The letters inside a token and the place value of a digit are not in the ID.
+2. **Whatever the cut multiplies, you pay for.** A text that needs more tokens uses more of the context window, more memory and more time, and costs more where a service charges per token.
+
+Here are the five tokenizers used below. Three are the published encodings of the tiktoken library: GPT-2's (about $50{,}000$ entries), cl100k and o200k (about $100{,}000$ and $200{,}000$). Two come from open-weight models whose licence is Apache-2.0: Mistral-7B-v0.1 ($32{,}000$ entries) and Qwen2.5 (about $151{,}000$). The tokenizations were computed once for this lesson and ship with the page.
+
+## One sentence, sixteen languages
+
+In the widget, pick a language and a tokenizer. The sentence is cut into token boxes that alternate in colour, and the bars compare all sixteen languages under the tokenizer you chose.
+
+<Figure caption="The same sentence in 16 languages cut by 5 real tokenizers. Boxes are tokens (alternating colours; a dashed box holds only part of a character, shown as bytes in hex). Bars: the token count of every language under the chosen tokenizer, a dashed line at the English count and a dark tick at the number of UTF-8 bytes. Tap a bar to show that language.">
+  <TokCompareLanguages client:visible />
+</Figure>
+
+Things to try, with the numbers the widget shows:
+
+- **English costs $14$ tokens in all five tokenizers.** It is the baseline.
+- **GPT-2 on Tamil gives $228$ tokens, the same as its $228$ UTF-8 bytes.** Almost every box is dashed: the tokenizer has no piece for these characters, so it falls back to single bytes. With cl100k the count is $115$, with Mistral $95$ and with o200k $28$.
+- **Hindi: $84$ tokens with GPT-2, $55$ with cl100k, $14$ with o200k.** The newer tokenizer closes the gap on this sentence.
+- **A ratio below $1$ is possible.** Chinese is $11$ tokens with Qwen2.5, less than English, because one Chinese character carries a lot of meaning and the vocabulary has many of them.
+
+### Why the counts differ
+
+A BPE vocabulary gives long pieces to what is common in its training text and leaves the rest as short pieces or single bytes (P10.A2). The published encodings list the pieces but not that text, so the widget shows what the vocabularies do, not why.
+
+The second ingredient is how characters are stored. In UTF-8, the encoding used for text, a letter of the English alphabet takes $1$ byte, a Cyrillic or Arabic letter takes $2$, a Devanagari, Tamil, Thai, Chinese or Korean character takes $3$, and an emoji takes $4$. The Hindi sentence has $53$ characters and $139$ bytes. A byte-level tokenizer (P10.A2) does not need more tokens than bytes, so for the tokenizers here the dark ticks are the worst case that a language can reach. Some boxes are dashed because a token can hold only part of a character: its bytes alone are not valid text.
+
+### What the research says
+
+Petrov, La Malfa, Torr and Bibi (NeurIPS 2023) measured this at scale on FLORES-200, a set of the same $2{,}000$ sentences translated by people into $200$ languages. They call the ratio of two token counts the **premium**, and report that tokenization lengths for the same text differ by up to $15$ times in some languages (for example Shan with the ChatGPT/GPT-4 tokenizer), and that the gap persists even for tokenizers built for several languages. For the tokenizer of ChatGPT and GPT-4 (cl100k) they report, for example, a premium of $3.04$ for Standard Arabic and $1.55$ for Spanish relative to English, and for GPT-2 $4.40$ and $1.99$. Our single short sentence gives $2.29$ and $1.0$ for cl100k, and $3.36$ and $1.64$ for GPT-2. The order of the languages is the same, but the sizes differ, because one sentence is a small sample and the figures of the paper are the better guide.
+
+They also report a counterexample. MuRIL, a model made for Indian languages, has a tokenizer with premiums relative to English of $1.01$ for Bengali, $1.06$ for Tamil and $1.16$ for Hindi, and at most $1.75$ for the Indian languages in their table. A large premium is a property of how a tokenizer was built, not of the language.
+
+The paper names three costs of a high premium: a service that charges per token charges more for the same content, more tokens take more time, and a fixed context window holds less text.
+
+### Comparing models with different tokenizers
+
+There is a fourth consequence, and it sits in the evaluation of models. Perplexity (P1.E5) is the exponential of the average loss **per token**, and the number of tokens depends on the cut.
+
+A worked example. Suppose two models, one with GPT-2's tokenizer and one with o200k's, both give the Hindi sentence a total surprise of $S=120$ bits (a probability of $2^{-120}$; the number is made up to show the effect). The sentence has $139$ bytes. GPT-2 cuts it into $84$ tokens, o200k into $14$:
+
+- GPT-2 cut: per-token perplexity $2^{120/84}=2.69$.
+- o200k cut: per-token perplexity $2^{120/14}=380$.
+- Per byte, for both: $120/139=0.86$ bits per byte, a perplexity of $2^{0.86}=1.82$ per byte.
+
+Same text, same total surprise, and the per-token perplexity differs by a factor of $141$. This is the point of P1.E5, now with real token counts. Bits per byte (or per character) divides the same total by something that does not depend on the tokenizer, so it can compare two models.
+
+## Numbers
+
+Number tokens are where the cut interacts with arithmetic. Open the widget on **Numbers** and try the five tokenizers.
+
+<Figure caption="Short strings cut by 5 real tokenizers. Choose a kind of string and a tokenizer; use Show token IDs to see the numbers the model receives. A dot is a space, an arrow a new line. Start with Numbers, then Spaces and capitals and Spelling.">
+  <TokQuirkExamples client:visible />
+</Figure>
+
+Three ways of cutting digits appear:
+
+- **Irregular (GPT-2).** The digits are cut by whatever pieces the vocabulary has. Among the $9{,}000$ numbers from $1000$ to $9999$, GPT-2 cuts $5{,}807$ as two pairs ($12|34$), $2{,}538$ as one digit then three, $538$ as three digits then one, $88$ as one four-digit token (for example $2019$) and $29$ as $1|2|1$. The same length of number is cut in five different ways.
+- **Groups of up to three from the left (cl100k and o200k).** $1234567$ becomes $123|456|7$, and every number from $1000$ to $9999$ becomes three digits and one. Each of the numbers from $0$ to $999$ is a single token. The lone $7$ at the end is the units digit.
+- **One digit per token (Mistral and Qwen2.5).** $1234567$ is seven tokens in Qwen2.5, one per digit, and eight in Mistral, whose tokenizer adds a ▁ marker at the start of any text (shown in the widget), so a leading space is not visible there and its numbers get one extra token.
+
+### Why arithmetic suffers
+
+Adding two numbers on paper means lining up the units, then the tens, then the hundreds. Take $1234567+89$ with cl100k. The first number is $123|456|7$ and the second is the single token $89$. To add $89$, its $8$ and $9$ must line up with the $6$ and the $7$ of $1234567$, but those digits sit in two different tokens, $456$ and $7$. For $234567$ the cut is $234|567$, so the same digit position falls in a different group. The model has to learn that a three-digit token such as $456$ stands for four hundred fifty-six at one place value, and that it pairs with different neighbours depending on how long the numbers are. And each group is its own vector, so the model learns about $1{,}000$ three-digit tokens one by one.
+
+There is a simple experiment on this. Singh and Strouse (2024) asked GPT-3.5 and GPT-4 (the March 2023 versions) to add numbers of $7$ to $9$ digits, and forced the cut from the right by writing the numbers with commas, as in $8{,}302{,}080$, so that the tokens became $8$, a comma, $302$, a comma and $080$. Performance improved a lot, and by their analysis the gain comes from the tokens of the addends and the answer lining up. The paper reports the exact figures, and one task on two models is a small result, but it shows the direction.
+
+One digit per token fixes the alignment and costs length: $1234567$ is seven tokens instead of three. It does not remove the work either, since a carry still has to be learned. Both choices are trade-offs, and neither makes a model into a calculator, and a common remedy for exact arithmetic is to give the model a calculator tool (P10.E6).
+
+Two more number effects from the widget:
+
+- **Decimals are cut into two integers.** cl100k cuts $9.11$ as $9$, a dot and $11$, and $9.9$ as $9$, a dot and $9$. To compare them the model has to know that the part after the dot is a fraction, not the whole number eleven.
+- **A number and its space.** In cl100k and o200k the space before a number is a token of its own: $100 + 25 = 125$ is seven tokens, where GPT-2 has five because it keeps the space inside the token “␣25”.
+
+<GoDeeper title="Where the digit rules come from">
+
+Before the vocabulary is applied, tiktoken first splits the text with a regular expression. For GPT-2 the part for numbers is, in simplified form, ` ?\p{N}+`: a run of digits, with an optional space in front, becomes one piece, and BPE then cuts inside it by the merges it has, which gives the irregular cuts. In cl100k and o200k it is `\p{N}{1,3}`: at most three digits, taken from the left, and no space attached. These patterns are in the source of tiktoken 0.12.0, which is the version used here. The open-weight tokenizers of Mistral and Qwen2.5 split every digit. P10.A2 describes how a pre-split fits into BPE.
+
+</GoDeeper>
+
+## Spaces and capital letters
+
+Switch the widget to **Spaces and capitals**, and press Show token IDs. In cl100k the string hello is one token, and so are ␣hello, Hello and ␣Hello, with four different IDs. The tokenizer attaches the space in front of a word to the word. The same word at the start of a sentence, in the middle of one and in capitals is therefore a different token each time. Capitals cost more when a word is not in the vocabulary in that form: HELLO is two tokens in cl100k and three in GPT-2.
+
+Each ID has its own row in the embedding table (P4.21), and a row is trained only where its token occurs. A spelling that is rare in the training text gets little training, and the model has to build the word from pieces instead.
+
+### The prompt boundary
+
+Look at the last two rows of the group. “The capital of France is” is five tokens, ending in ␣is. Add one space at the end and a sixth token appears: a lone space, ID $220$ in cl100k.
+
+In normal text the space goes inside the next word: “is Paris” is ␣is and ␣Paris. A lone space token appears in other situations, such as before a number in the widget. A prompt that ends in a space therefore ends in a token that is probably rare at that point, and the continuation is then a token without a leading space, a combination that is probably rare in the training text too. This is why the usual advice is to end a prompt without a trailing space. Some software repairs the boundary by backing up one token and forcing the continuation to start with its text, an idea sometimes called token healing.
+
+<GoDeeper title="IDs belong to one tokenizer">
+
+Switch tokenizers with the IDs shown. The word Hello is $15496$ in GPT-2, $9906$ in cl100k, $13225$ in o200k and $9707$ in Qwen2.5. An ID is an index into one vocabulary, and a model's embedding table was trained for exactly one. Feeding it the IDs of another tokenizer gives it a different word at every position. A model has to be run with its own tokenizer, and token counts for a budget have to be computed with that tokenizer too.
+
+</GoDeeper>
+
+## Spelling and counting letters
+
+Open **Spelling**. “strawberry” is $3$ tokens in cl100k: str, aw and berry. The model receives $496$, $675$ and $15717$.
+
+Counting the letter r takes a look inside each token: str has one, aw has none and berry has two, and the total is three. The IDs do not say that. What a model knows about the spelling of str has to come from text where the word is spelled or discussed, and from the contexts the token appears in. A model can learn a great deal of this, and how well a given model does is an empirical question. Letter counting and reversing are still a typical place to see errors.
+
+The widget shows two more views:
+
+- **Spelled out.** “s t r a w b e r r y” is ten tokens in every tokenizer, one per letter with its space. When the letters are separate tokens, the spelling is in the input, and that is why a prompt that asks for the letters first changes the task (P10.E1).
+- **Reversed.** “yrrebwarts” is yr, reb and warts in cl100k. None of the tokens of the word are in the reversed text, so the model cannot reverse the token list. It has to know the spelling of every token.
+
+## Code, accents and emoji
+
+Open **Code and whitespace**. The two lines `def f(x):` and `return x + 1`, with a four-space indent, are $13$ tokens in GPT-2 and $10$ in cl100k. GPT-2 uses a token for almost every space of an indent, and with eight spaces the difference is larger ($14$ against $8$ tokens): the later encodings put a run of spaces into one token. That is a large saving in code, where deep indents are common. Small whitespace differences also change the tokens: in cl100k `x=1;y=2` is $6$ tokens and `x = 1; y = 2` is $9$.
+
+Open **Accents and emoji**. The word café can be stored with é as one character ($5$ bytes) or as e plus a combining accent ($6$ bytes). They look the same and are different strings, and cl100k gives $2$ tokens for the first and $3$ for the second. Normalizing text to one form first avoids this (text as data, P6.1).
+
+An emoji can be several things. 😀 is $1$ token in o200k and Qwen2.5, and $2$ in GPT-2 and cl100k, where neither token is a whole character. The family emoji, made of three people joined by two invisible joiners (ZWJ) and $5$ Unicode characters in all, is $7$ to $15$ tokens in the five tokenizers.
+
+<GoDeeper title="Tokens that are half a character, and glitch tokens">
+
+**Partial characters.** In the widget, a dashed box is a token whose bytes are not valid text alone. A program that prints a model's output token by token has to keep the bytes until they form a whole character, or it shows broken symbols.
+
+**Glitch tokens.** The vocabulary is built before the model is trained, from a different text, and a piece can end up in the vocabulary although it hardly occurs in the text the model learned from. Rumbelow and Watkins (2023, a blog post that was not peer reviewed) reported strange model behaviour on tokens such as ␣SolidGoldMagikarp. Land and Bartolo (2024) call such tokens under-trained: in the vocabulary but nearly or entirely absent during model training. They built methods to find them and report them in a diverse set of models, among them fragments of usernames. The widget group **Rare tokens** shows the starting point: ␣SolidGoldMagikarp is a single token in the GPT-2 encoding (ID $43453$) and five or six in the others (five in cl100k, o200k and Qwen2.5, six in Mistral). An under-trained token has a vector that the model has barely learned, and an input that contains one can lead to unexpected output. The explanation of how each token got into a vocabulary is a hypothesis, not something that the encoding files record.
+
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A tokenizer is a **set of stamps** bought for one shop. The shop mostly prints English, so the set has stamps for common English words and endings, and only a few for other scripts. English is stamped in a few big presses. Tamil has to be built from small stamps, and where there is no stamp, from single strokes (bytes). The printer (the model) only sees the sequence of stamps used, not the letters underneath.
+
+The picture breaks in one place. A set of stamps is bought, but a vocabulary is learned from text, so the shop's English tilt is a property of the data, and a new set made from different text can change it, as the move from cl100k to o200k shows on these sentences.
+
+</Tab>
+<Tab name="Math">
+
+Write $t(s)$ for the list of tokens of a sentence $s$ and $|t(s)|$ for its length. The **premium** of language $A$ relative to $B$ is
+
+$$
+\text{premium}=\frac{|t(s_A)|}{|t(s_B)|},
+$$
+
+for a sentence $s_A$ and its translation $s_B$ (Petrov et al.). For byte-level tokenizers each token holds at least one byte, so $|t(s)|\le N_{\text{bytes}}(s)$.
+
+If a model gives a text a total surprise of $S=-\log_2 p(\text{text})$ bits (P1.E1), then with $N_{\text{tok}}$ tokens and $N_{\text{bytes}}$ bytes,
+
+$$
+\begin{aligned}
+\mathrm{PPL}_{\text{tok}}&=2^{S/N_{\text{tok}}},\\
+\text{bits per byte}&=\frac{S}{N_{\text{bytes}}}.
+\end{aligned}
+$$
+
+The first changes with $N_{\text{tok}}$ and so with the tokenizer; the second changes only if $S$ does. The sketch ignores that one text can be cut in several ways.
+
+</Tab>
+<Tab name="Code">
+
+The tokenizers of this lesson are used with the `tiktoken` library (`pip install tiktoken`). It is not available in the browser, so this block is static, with the output of a local run.
+
+```python
+import tiktoken
+
+enc = tiktoken.get_encoding(
+    "cl100k_base")
+words = ["Hello", " Hello",
+         "HELLO", "1234567",
+         "strawberry"]
+for s in words:
+    ids = enc.encode(s)
+    parts = [enc.decode([i])
+             for i in ids]
+    print(len(ids), parts)
+print(enc.encode("Hello"),
+      enc.encode(" Hello"))
+```
+
+Output from a local run with tiktoken 0.12.0:
+
+```text
+1 ['Hello']
+1 [' Hello']
+2 ['HEL', 'LO']
+3 ['123', '456', '7']
+3 ['str', 'aw', 'berry']
+[9906] [22691]
+```
+
+`enc.decode([i])` turns one ID back into its piece. A piece that is half a character cannot be decoded alone, and `enc.decode_single_token_bytes(i)` returns its raw bytes instead.
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The first cell cuts numbers by the two rules of this lesson, from the left in groups of three (cl100k's rule) and from the right (what commas force), and prints the comma form that Python builds with a format code. The second recomputes the worked example of the perplexity and the bytes per character of the Hindi sentence.
+
+<CodeRunner client:visible title="Digit groups from the left and from the right" code={`
+import re
+
+def left(n):
+    p = r"\\d{1,3}"
+    return re.findall(p, str(n))
+
+def right(n):
+    s = str(n)
+    k = len(s) % 3 or 3
+    p = r"\\d{3}"
+    g = re.findall(p, s[k:])
+    return [s[:k]] + g
+
+for n in (1234567, 8302080, 89):
+    print(f"{n:,}")
+    print(" left ", left(n))
+    print(" right", right(n))
+`} />
+
+Running the cell shows that $1234567$ is $123|456|7$ from the left and $1|234|567$ from the right, and that $8302080$ is $830|208|0$ and $8|302|080$. The comma form $1{,}234{,}567$ gives the right-hand groups. Only the right-hand cut keeps the group of the units in the same position, whatever the length. A number with up to three digits, such as $89$, is one group.
+
+<CodeRunner client:visible title="Perplexity per token, per byte and bytes per character" code={`
+S = 120  # assumed, in bits
+text = ("बच्चे पार्क में "
+        "खेल रहे हैं क्योंकि "
+        "आज मौसम अच्छा है।")
+nb = len(text.encode())
+nc = len(text)
+print(nc, "chars,", nb, "bytes")
+bpc = nb / nc
+print("bytes/char", round(bpc, 2))
+for name, k in (("GPT-2", 84),
+                ("o200k", 14)):
+    ppl = 2 ** (S / k)
+    print(name, k, round(ppl, 2))
+bpb = S / nb
+print("bits/byte", round(bpb, 3))
+ppb = 2 ** bpb
+print("ppl/byte", round(ppb, 2))
+w = "नमस्ते"
+print(len(w), len(w.encode()))
+`} />
+
+Running the cell gives $53$ characters (chars) and $139$ bytes ($2.62$ bytes per character), a perplexity of $2.69$ for the $84$-token cut (the line GPT-2) and $380.41$ for the $14$-token cut (the line o200k), $0.863$ bits per byte and a perplexity of $1.82$ per byte. The last line shows that the Hindi word नमस्ते has $6$ characters and $18$ bytes. The $84$ and $14$ are the token counts that the widget shows, and $S$ is assumed.
+
+Try changing `S` and the token counts. The per-byte numbers move only when `S` moves.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that a token is about four letters, or about three quarters of a word, in every language. Such rules are measured on English text with English-heavy tokenizers. In the widget the same sentence is $14$ tokens in English and $115$ in Tamil with cl100k, and $28$ with o200k, so a token count has to be computed with the tokenizer of the model in question, and a rule from one language is not a rule for another.
+</Misconception>
+
+<Misconception>
+It is tempting to think that the model sees the letters of a word, as we do, and that a letter-counting error is just carelessness. The model receives token IDs, and the letters inside a token are something it has to have learned. “strawberry” arrives as three numbers.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'The cl100k encoding cuts “Hello” and “ Hello” (with a space in front). Which statement is correct?',
+    options: [
+      'Two different tokens, because the space belongs to the second one',
+      'The same token, because the tokenizer strips spaces before it looks up',
+      'Two tokens in a row, because every space is a token of its own',
+      'The same token, because a vocabulary ignores spaces and capitals',
+    ],
+    answer: 0,
+    explain: 'The tokenizer attaches the space in front of a word to the word, so “Hello” (ID 9906) and “ Hello” (ID 22691) are two entries of the vocabulary. The space is not stripped, and it is not a separate token here: a lone space token appears in other places, such as the end of a prompt. A vocabulary does not ignore capital letters either, since hello, Hello and HELLO are cut differently.',
+  },
+  {
+    q: 'With cl100k the same sentence is 14 tokens in English and 115 in Tamil. What does this change most directly?',
+    options: [
+      'The room it uses and the price, because both are counted in tokens',
+      'The meaning, because more tokens give a more precise meaning',
+      'The spelling, because tokens are single letters of the sentence',
+      'The grammar of the answer, because longer input needs longer grammar',
+    ],
+    answer: 0,
+    explain: 'The window size, the memory, the time and the price of a service are counted in tokens, so a sentence of 115 tokens uses about 8.2 times the room of one of 14 tokens. The meaning does not change with the cut. Tokens are pieces of text, not single letters, and the grammar of the answer does not depend on the length of the input.',
+  },
+  {
+    q: 'Writing a number as 8,302,080 instead of 8302080 gave better addition in the study of Singh and Strouse. What is the main reason they give?',
+    options: [
+      'The tokens line up with place value, because each comma ends a group of three',
+      'The text gets shorter, because the commas replace digits that carry no information',
+      'The model learns which number is larger, because commas mark the big digits',
+      'The numbers become text, because the model treats a comma as a number word',
+    ],
+    answer: 0,
+    explain: 'With a comma after each group of three digits the tokens become 8, 302 and 080, so the groups of the two addends and of the answer are aligned from the units. The commas make the text longer, not shorter, and they do not say which number is larger. The model does not receive a number object in any case, only tokens.',
+  },
+  {
+    q: '“strawberry” reaches the model as three token IDs. Why is counting its letter r not a simple lookup?',
+    options: [
+      'The IDs carry no letters, because the spelling must be learned from text',
+      'The tokenizer deletes repeated letters, because the model needs short words',
+      'The model reads one token per letter, because it counts tokens and not letters',
+      'Only whole-word tokens can be counted, because a split word loses its letters',
+    ],
+    answer: 0,
+    explain: 'An ID is only a label for a row of the embedding table, so the spelling of str, aw and berry is knowledge that the model has to have picked up from training text. Nothing is deleted. The letters are not separate tokens in this word (they are when it is spelled with spaces), and a word cut into pieces can be counted by a model that knows the spelling of its pieces.',
+  },
+  {
+    q: 'Two models give the same text the same total probability, but cut it into 84 and 14 tokens. How do their numbers compare?',
+    options: [
+      'Only perplexity per token differs, because bytes do not depend on the cut',
+      'Both are equal, because the total probability of the text is the same in both',
+      'The 84-token model is better, because a lower perplexity means a better model',
+      'Bits per byte differs, because the number of bytes depends on the tokenizer used',
+    ],
+    answer: 0,
+    explain: 'The per-token perplexity is the total surprise divided by the number of tokens and then exponentiated, so a different cut gives a different number. Bits per byte divides the same total by the number of bytes, which depends on the text and not on the cut. The lower perplexity of the finer cut comes only from the cut and does not make that model better.',
+  },
+]} />
+
+
+## Exercises
+
+1. A service charges per token. With cl100k the English sentence of this lesson is $14$ tokens and the Tamil one is $115$. How many times more does the Tamil message cost, to one decimal? What is the same ratio for o200k, where the counts are $14$ and $28$? <Answer>$115/14=8.2$ times with cl100k and $28/14=2.0$ times with o200k. These are ratios for one sentence, so they show the direction and not an average.</Answer>
+2. A model gives a $71$-byte English sentence a total surprise of $100$ bits. Its tokenizer cuts the sentence into $14$ tokens. Find the perplexity per token and the bits per byte. <Answer>The perplexity is $2^{100/14}=2^{7.14}\approx141$ per token, and the bits per byte are $100/71=1.41$.</Answer>
+3. Cut $8302080$ into groups of up to three digits from the left, and from the right. Which cut puts the units digit with two others? <Answer>From the left: $830|208|0$. From the right: $8|302|080$. In the first cut the units digit $0$ is alone; in the second it is in the group $080$, the same position as in every long number.</Answer>
+4. cl100k cuts “strawberry” into str, aw and berry. How many r does each piece contain, and why does a model need more than the three token IDs to answer “how many r?” <Answer>$1$, $0$ and $2$, which is $3$ in all. The IDs are labels, so the model has to know from training what the pieces are spelled like.</Answer>
+5. Explain why “The capital of France is ” (with a trailing space) is a worse prompt than the one without the space. <Answer>The space becomes a token of its own (ID $220$ in cl100k), but in ordinary text the space is inside the next word’s token (␣Paris). The prompt then ends in a token that is uncommon at that point, and the next token would have to be one without a leading space.</Answer>
+6. The Hindi word नमस्ते has $6$ characters. How many bytes does it need in UTF-8, and what is the most tokens a byte-level tokenizer can need for a text of that many bytes? <Answer>$18$ bytes, since each of these characters takes $3$ bytes, and a byte-level tokenizer can need at most $18$ tokens, one per byte, as GPT-2 does for the Tamil sentence.</Answer>
