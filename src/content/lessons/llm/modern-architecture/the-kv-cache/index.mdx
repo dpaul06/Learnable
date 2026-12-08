@@ -1,0 +1,392 @@
+---
+id: P10.C2
+title: The KV cache
+description: Why a language model that writes one token at a time keeps the keys and values of every earlier token, how much arithmetic this saves (a factor equal to the length of the text), how much memory it costs per token, and why writing text is limited by memory traffic and not by arithmetic.
+minutes: 40
+difficulty: 2
+prerequisites: [P7.3, P7.8, P7.11, P7.12, P10.A1]
+whyItMatters:
+  summary: "A language model writes text one token per pass. Keeping the keys and values of earlier tokens makes every pass cost the same small amount of arithmetic, and the price is memory that grows with every token and every user."
+  uses:
+    - text: "Grouped-query attention and related designs keep fewer keys and values per token, because the cache decides how many users one GPU can serve."
+      lesson: P10.C3
+    - text: "Serving systems batch many users and manage cache memory in blocks, because with long texts the cache, not the weights, fills the GPU."
+      lesson: P10.F3
+    - text: "Long-context models are limited by the cache, which grows with every token the model keeps in view, so long-context methods change what is kept."
+      lesson: P10.C6
+    - text: "Beam search keeps a separate set of stored keys and values for each beam, which is part of its cost."
+      lesson: P10.A5
+objectives:
+  - Explain why the keys and values of earlier tokens do not change when a token is added, and why the queries of earlier tokens are not stored
+  - Describe prefill and decode, and say which one is limited by memory traffic
+  - Count the FLOPs of one writing step with and without a cache, and see that the saving per step equals the length of the text
+  - Compute the size of the cache from the number of layers, key/value heads, head size, length, batch and bytes per number, and read these from a model's config file
+summary:
+  - "Because of the causal mask, adding a token changes nothing at earlier positions. The keys and values of earlier tokens in every layer can be stored (the KV cache) and used again. The queries of earlier tokens are not needed again, so they are not stored."
+  - "Generation has two phases. Prefill runs the whole prompt in one parallel pass and fills the cache. Decode runs one new token per pass, appends its key and value to each layer's cache, and compares its query with all stored keys."
+  - "For a model with $L_{\\text{layers}}$ blocks of width $d$, one step at length $s$ costs $L_{\\text{layers}}(24sd^2+4s^2d)$ FLOPs without a cache and $L_{\\text{layers}}(24d^2+4sd)$ with one: exactly $s$ times fewer. The outputs are the same."
+  - "The cache holds $2\\,L_{\\text{layers}}\\,n_{\\text{kv}}\\,d_{\\text{head}}\\,s\\,b\\,\\beta$ bytes. For Mistral 7B v0.1 (from its config file) that is $128$ KiB per token in 16 bits, $537$ MB for one text of $4{,}096$ tokens."
+  - "At batch size 1 a decode step reads all the weights and the cache and does about one FLOP per byte read, so it is limited by memory bandwidth, not by arithmetic. Users in a batch share the weights but not the cache."
+reviewed: 2026-12-08
+---
+import KvCacheGrowth from '../../../../../widgets/llm/KvCacheGrowth.svelte';
+import KvCacheMeasured from '../../../../../widgets/llm/KvCacheMeasured.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+On the machine used for this lesson, GPT-2 small wrote 200 tokens in 8.2 seconds with a cache and 24.9 seconds without one. The two runs wrote exactly the same tokens. The only difference is that the fast run **kept** some numbers from one step to the next, and the slow run computed them again every time.
+
+This lesson explains what is kept, why keeping it is safe, how much work it saves, and what it costs in memory.
+
+## The loop that repeats itself
+
+A language model writes text in a loop (P7.11, P10.A1): run the model on the text so far, take the scores at the last position, choose a token (P10.A5), add it to the text, and run again. Take the three-token start “the cat sat”. The model chooses “on”, and then runs on four tokens. It chooses “the”, and then runs on five.
+
+Look at the second run. Three of its four positions are “the cat sat” again, with the same weights, in the same positions. The model computes them again, and gets the same numbers as before. Only the last position is new. P7.12 counted what this repetition costs: the work for $n$ tokens grows like $n^2$ in the weight-matrix part and like $n^3$ in the attention part.
+
+Step through the picture below. Each row is one step and each column is one token position. Blue cells are new work, hatched cells repeat work from an earlier step, and pale cells are numbers read from the cache instead.
+
+<Figure caption="Generation step by step, with a KV cache (top) and without (bottom). Rows are steps (the first is the prefill), columns are token positions. Pick a model shape, the number format and the prompt length, then step with the buttons or the slider.">
+<KvCacheGrowth client:visible />
+</Figure>
+
+Things to try, after you have read the next sections:
+
+1. At step 8 with GPT-2 small, compare the two panels. The step without a cache costs as many times more as the context has tokens.
+2. Switch to Mistral 7B v0.1, then to 32-bit numbers, and watch the cache.
+3. In the bottom box, go from 1,024 to 32,768 tokens. The cache grows 32 times. The cached step grows less, because the attention part grows with the length. Where does it overtake the weight part?
+
+## Why earlier keys and values stay the same
+
+You met the causal mask in P7.8: the row of a token may read only the positions up to itself. Follow what this means through the whole model.
+
+- In layer 1, the output at position $i$ is a mix of the values at positions $1,\dots,i$. It does not depend on any later token.
+- In layer 2, the input at position $i$ is that output, and it again reads only positions up to $i$. So it too depends only on tokens $1,\dots,i$.
+- By the same argument, in every layer the state at position $i$ depends only on tokens $1,\dots,i$ (the residual stream of P10.A4 at that position).
+
+So when a new token arrives at position $s+1$, **nothing at positions $1,\dots,s$ changes**. The keys and values of a position are computed from its state with $\mathbf{W}_K$ and $\mathbf{W}_V$ (P7.3). They stay exactly the same. That is what makes them safe to store. P7.8 named this idea; here it is used.
+
+**Why store keys and values but not queries?** A query is used once: to compute its own position's output. The outputs of earlier positions were needed to produce the earlier tokens, and those tokens have been chosen. At each step the model needs only the **newest position's** output, to get the scores for the next token. So only the newest query matters. Old keys and values are different. Every new query must be compared with them.
+
+**Why does every layer have its own cache?** The keys of layer 2 are computed from the output of layer 1, not from the token itself. A layer-2 key cannot be rebuilt from a layer-1 key. So each layer stores its own keys and values for every position.
+
+<KeyIdea>
+The cache is not an approximation. It stores numbers that would be computed again with the same value. A model that uses it chooses the same tokens as one that does not, up to rounding in floating-point arithmetic.
+</KeyIdea>
+
+## Prefill and decode
+
+With the cache, generation has two phases.
+
+1. **Prefill.** The whole prompt of $P$ tokens goes through the model in one pass, as in training, with the causal mask. In every layer, the $P$ keys and $P$ values are saved. The last position's output gives the first new token.
+2. **Decode**, repeated once per new token:
+   - embed only the newest token;
+   - in each layer, compute its query, key and value (rotated by its position if the model uses RoPE, P7.14);
+   - **append** its key and value to that layer's cache;
+   - compare its query with all stored keys, mix the stored values, and continue through the layer;
+   - the last layer's output gives the scores for the next token, which is chosen (P10.A5).
+
+The two phases are very different. Prefill has many rows in each matrix product, so the work can run in parallel, and it takes time **to the first token**. Decode has one row. It cannot run in parallel over time, because the input of each step is the token chosen in the step before (P7.1). Its speed is the **time for each further token**. Speculative decoding, a trick that changes this, is P10.F3.
+
+## Counting what the cache saves
+
+P7.12 counted the work of one block for a pass over $s$ tokens, in FLOPs (one multiply and one add count as two): $24sd^2$ for the weight matrices and $4s^2d$ for the attention table, where $d$ is the width. (P7.12 writes $T$ for the length. This lesson writes $s$, as P10.B4 does.) With $L_{\text{layers}}$ blocks:
+
+- **No cache:** the step runs all $s$ positions: $L_{\text{layers}}\,(24sd^2+4s^2d)$.
+- **With a cache:** the step runs one position: $24d^2$ for the weight matrices, and $4sd$ for its query against $s$ stored keys and the weighted sum of $s$ values: $L_{\text{layers}}\,(24d^2+4sd)$.
+
+Compare the two. The first is $s$ times the second:
+
+$$
+\begin{aligned}
+&L_{\text{layers}}(24sd^2+4s^2d)\\
+&=s\cdot L_{\text{layers}}(24d^2+4sd).
+\end{aligned}
+$$
+
+**The saving in each step equals the number of tokens in the text.** It is 2 times at $s=2$ and 1,000 times at $s=1{,}000$. Over a whole run the total saving is smaller, since the early steps save little (P7.12 summed this: $n^3$ against $n^2$ for the attention part, and $n^2$ against $n$ for the rest).
+
+Counting with PyTorch (`FlopCounterMode`, which counts every matrix product that runs) for the blocks of GPT-2 small ($L_{\text{layers}}=12$, $d=768$) gives the same numbers as the formulas, to the last digit:
+
+| Tokens $s$ | No cache | With cache |
+|---|---|---|
+| 1 | 170 MFLOPs | 170 MFLOPs |
+| 10 | 1.70 GFLOPs | 170 MFLOPs |
+| 100 | 17.4 GFLOPs | 174 MFLOPs |
+| 1,000 | 207 GFLOPs | 207 MFLOPs |
+
+With a cache, the cost of a step grows slowly with $s$: $24d^2L_{\text{layers}}$ is $170$ MFLOPs, about $2$ FLOPs for each of the $85$ million weights in the blocks (the $2N$ rule of P10.B4), and attention adds only $4sd$ per layer. The attention part overtakes the weight part only when $4sd>24d^2$, that is at $s>6d$, the same crossover as in P7.12. For GPT-2 small that is about 4,600 tokens.
+
+Counting is not timing. The output layer (a further $2dV=77$ MFLOPs per position for GPT-2), softmax, layer norms and memory moves are left out here and in the widget. Real time follows later.
+
+## How big is the cache?
+
+Each token adds, in each layer, one key vector and one value vector. A key has $n_{\text{kv}}$ heads of $d_{\text{head}}$ numbers each (the keys and values of one head have the size of the head, P7.5). So one sequence of $s$ tokens, with $b$ sequences in a batch and $\beta$ bytes per number, takes
+
+$$
+\boxed{2\,L_{\text{layers}}\,n_{\text{kv}}\,d_{\text{head}}\,s\,b\,\beta}\ \text{bytes.}
+$$
+
+The leading 2 is for keys and values. In ordinary multi-head attention every head has its own keys and values, so $n_{\text{kv}}d_{\text{head}}=d$, the width. This gives the formula of P10.B4, $2L_{\text{layers}}\,d\,s\,b\cdot2$ in 16 bits (P10.B4 writes the width as $h$), and of P7.12, $2LTd\,b$ (where $b$ is bytes per number). The cache grows **linearly** with the length $s$ in tokens, so a tokenizer that cuts the same text into more tokens (P10.A2) makes it larger.
+
+Three real examples. The first is measured; the second comes from a published config file; the third is the shape used in P10.B4.
+
+- **GPT-2 small**, 32-bit numbers, as measured below: after a prompt of 16 tokens and 200 steps, the cache holds 215 tokens. Each of the 12 layers holds a key and a value tensor of shape $(1, 12, 215, 64)$: batch, heads, tokens, head size. In total that is $15{,}851{,}520$ bytes, which is $2\cdot12\cdot768\cdot4=73{,}728$ bytes per token times 215. In 16 bits it is $36{,}864$ bytes per token, $37.7$ MB at $1{,}024$ tokens (the number of P7.12).
+- **Mistral 7B v0.1**, from its published `config.json` (Apache 2.0 licence): 32 layers, width 4,096, 32 query heads, **8** key/value heads, so $d_{\text{head}}=4096/32=128$. In 16 bits one token takes $2\cdot32\cdot8\cdot128\cdot2=131{,}072$ bytes, which is 128 KiB. One text of 4,096 tokens takes $537$ MB, and one of 32,768 tokens takes $4.29$ GB. Having 8 key/value heads for 32 query heads is grouped-query attention (P10.C3): with a key and value for every query head the cache would be 4 times larger.
+- **The GPT-3 shape** of P10.B4 (96 layers, width 12,288), 2,048 tokens, 16 bits: $9.66$ GB, next to $349$ GB of weights.
+
+The cache is also multiplied by the number of texts in a batch. For Mistral 7B v0.1 the 16-bit weights are $14.5$ GB ($7.24$ billion parameters, counted from the config). The cache of the batch equals the weights when $b\cdot s\approx110{,}500$ tokens, for example 27 users at 4,096 tokens each. Kwon et al. (2023) show the same effect for a 13B model on a 40 GB A100: about 65% of memory holds weights (26 GB) and close to 30% holds the cache (their Figure 1). The details of serving many users are P10.F3.
+
+## Writing is limited by memory traffic
+
+A **decode step** at batch size 1 has to read every weight of a dense model, once, from memory (a mixture of experts, P10.C5, reads fewer). It also reads the whole cache, and writes one new key and value to each layer. In return it does only about $2N$ FLOPs (P10.B4, with $N$ the number of parameters), one multiply and one add for every weight. In 16 bits the weights are $2N$ bytes. So the step does about **one FLOP for each byte it reads**.
+
+A GPU or CPU can do many more FLOPs than that for each byte it brings from memory (P10.B8 explains the roofline and the actual numbers). The arithmetic units mostly wait. A lower bound on the time of a step is then
+
+$$
+\text{time}\ \ge\ \frac{\text{bytes read per step}}{\text{memory bandwidth}}.
+$$
+
+Take Mistral 7B v0.1 and a **made-up** chip with 1 TB/s of memory bandwidth. The weights are $14.48$ GB, so a step takes at least $14.5$ ms, at most 69 tokens per second. A 4,096-token cache adds $0.54$ GB, $3.7\%$ more bytes, so $15.0$ ms. (A real chip has other numbers. The point is that the weights set the floor and the cache adds to it.)
+
+Two consequences follow, and P10.F3 uses both.
+
+- **Batching is nearly free for the weights.** A batch of 16 users reads the weights once and does 16 times the FLOPs. While the step stays limited by memory, it takes about as long, so there are about 16 times more tokens per second.
+- **It is not free for the cache.** Each user has a cache of their own. The bytes of the cache grow with the batch and the length. At some point they dominate, as the example above shows ($b\cdot s\approx110{,}500$).
+
+### A measurement
+
+The plot shows the real time of each decode step of GPT-2 small on one CPU. Treat it as an example, not a benchmark.
+
+<Figure caption="Time of each of 200 greedy decode steps of GPT-2 small on one CPU, with a KV cache and without. Move the slider to read the times. Step 1 is the prompt, which both versions run in one pass.">
+<KvCacheMeasured client:visible />
+</Figure>
+
+What the data shows:
+
+- Both versions chose the same 200 tokens, and the final-step scores differed by at most 0.0006 (the scores themselves reach 332): rounding, as the Key idea said.
+- With `generate()` from the Hugging Face transformers library, the medians of five runs were 8.2 s with the cache and 24.9 s without it, 3.0 times slower.
+- The **FLOP** ratio for the same run, counted with the formulas above, is about 108 times (4.05 against 0.037 TFLOPs, blocks only). The time ratio is about 36 times smaller: a cached step is cheap in FLOPs but not in time (P7.12).
+- Passing $k$ new tokens through the blocks in one pass, with a cache of 200 tokens, took 26.5 ms for $k=1$, 45.6 ms for $k=16$ and 74.8 ms for $k=64$ (medians of 15 runs, blocks only). That is 64 times the tokens for 2.8 times the time. This fits the idea that every pass pays a large cost that does not depend on the number of tokens, as reading the weights would; the measurement does not isolate memory traffic, so it does not prove it. In the same way, one pass over 512 tokens (prefill) took about 558 ms, 1.1 ms per token, while one decode step took about 44 ms.
+
+## What else the cache touches (named, not taught)
+
+- **RoPE** (P7.14). The key at position $n$ is turned by an angle that depends on $n$ alone, so a key rotated once, when its token arrives, is the key every later query needs. The cache stores rotated keys. If the positions of cached tokens change, the stored keys are wrong (P10.C6).
+- **Cross-attention** (P7.9). In an encoder-decoder, the keys and values of the source depend only on the source, so they are computed once and kept.
+- **Beam search** (P10.A5). Each of the $B$ beams has its own text, so it needs its own cache: up to about $B$ times the memory when nothing is shared. When a beam is dropped, its cache is dropped or reused by another beam.
+- **A changed prefix.** The cache is valid only for the exact tokens in the exact positions. If one early token changes, every position from it onwards must be recomputed. If two prompts start the same way, the cache of that start can be reused, which serving systems do (P10.F3).
+- **A cache that forgets.** With sliding-window attention (P7.13) a token reads only the last $W$ positions, so older keys and values are not needed. Mistral 7B (Jiang et al., 2023, Section 2) keeps a **rolling buffer** of size $W=4{,}096$: the key and value of position $i$ go in slot $i\bmod W$ and overwrite the one there, so the cache stops growing. For a text of 32K tokens the paper reports a cache 8 times smaller. How far the model can reach back through its layers is P10.C6.
+- **Smaller caches.** Fewer key/value heads, or a compressed key and value (P10.C3). Fewer bytes per number (P10.F1). Memory kept in blocks to avoid waste, PagedAttention (Kwon et al., 2023; P10.F3). Faster attention kernels do not change the cache size (P10.C4).
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Think of a meeting where each new speaker must know what everyone before them said. Without notes, someone re-reads the whole transcript before each sentence. With **minutes**, the speaker reads the minutes and adds one line. The minutes grow by one line per speaker, take space, and must be read in full. That is the cache: less work, more to store and to read.
+
+Where it breaks: the minutes summarise what was said, but the cache keeps, in each layer, two exact numbers derived from it (a key and a value), and nothing is left out.
+
+</Tab>
+<Tab name="Math">
+
+For one layer, positions $1,\dots,s$, a head with $\mathbf{q}_s,\mathbf{k}_j,\mathbf{v}_j\in\mathbb{R}^{d_{\text{head}}}$, the output of the newest position is
+
+$$
+\mathbf{o}_s=\sum_{j=1}^{s}\mathrm{softmax}_j\!\left(\frac{\mathbf{q}_s\cdot\mathbf{k}_j}{\sqrt{d_{\text{head}}}}\right)\mathbf{v}_j.
+$$
+
+Only $\mathbf{q}_s$ is new. The pairs $(\mathbf{k}_j,\mathbf{v}_j)$ for $j<s$ come from the cache, and $(\mathbf{k}_s,\mathbf{v}_s)$ is appended. The scores and the weighted sum cost $4d_{\text{head}}s$ per query head, so $4sd$ per layer when $Hd_{\text{head}}=d$ with $H$ query heads. The cache needs $2\,n_{\text{kv}}d_{\text{head}}$ numbers per token per layer.
+
+Time lower bound, with batch $b$, weights $2N$ bytes and cache $c\,s\,b$ bytes ($c$ per token): $t\ge(2N+c\,s\,b)/\text{bandwidth}$. Tokens per second at best: $b\cdot\text{bandwidth}/(2N+c\,s\,b)$. For large $b$ this tends to $\text{bandwidth}/(c\,s)$, which does not depend on the weights.
+
+</Tab>
+<Tab name="Code">
+
+A static block, since the browser has no transformers library. It runs GPT-2 small on the 16-token prompt (`ids`) and reads the cache that the prefill leaves behind. The output below is from the run for this lesson (transformers 4.57.6).
+
+```python
+from transformers import (
+    GPT2LMHeadModel)
+m = GPT2LMHeadModel.from_pretrained(
+    "gpt2").eval()
+out = m(ids, use_cache=True)
+pkv = out.past_key_values
+print(len(pkv.layers))
+print(pkv.layers[0].keys.shape)
+```
+
+```text
+12
+torch.Size([1, 12, 16, 64])
+```
+
+The first number is the number of layers. The shape is batch, heads, tokens, head size: after 200 decode steps the third number would be 215. Passing `use_cache=False` to `generate()` makes it recompute everything.
+
+</Tab>
+</Depth>
+
+## Try it: the cache by hand, in code
+
+The cell below builds a tiny single-head attention model with random weights ($d=8$, 12 tokens in the vocabulary) and writes 10 tokens from a 3-token start, twice. The first version runs the whole text at every step. The second keeps $\mathbf{K}$ and $\mathbf{V}$ and appends one row per step. It counts every multiplication done by a matrix product (`mm`): the projections, the scores and the weighted sum.
+
+<CodeRunner client:visible title="Generate with and without a cache" code={`import numpy as np
+rng = np.random.default_rng(0)
+d, V, n = 8, 12, 10
+E = rng.normal(size=(V, d))
+W = rng.normal(size=(3, d, d))
+U = rng.normal(size=(d, V))
+mults = 0
+
+def mm(a, b):
+    global mults
+    r, c = a.shape
+    mults += r * c * b.shape[1]
+    return a @ b
+
+def attend(q, K, V_, mask):
+    s = mm(q, K.T) / np.sqrt(d)
+    s = np.where(mask, s, -1e9)
+    s = s - s.max(1, keepdims=True)
+    w = np.exp(s)
+    w /= w.sum(1, keepdims=True)
+    return mm(w, V_)
+
+def causal(t, rows):
+    m = np.tril(np.ones((t, t)))
+    return m[-rows:] > 0
+
+def qkv(x):
+    return [mm(x, w) for w in W]
+
+def pick(h):
+    return int(np.argmax(h @ U))
+
+def no_cache(toks):
+    hs = []
+    for _ in range(n):
+        q, K, V_ = qkv(E[toks])
+        t = len(toks)
+        m = causal(t, t)
+        h = attend(q, K, V_, m)[-1]
+        hs.append(h)
+        toks = toks + [pick(h)]
+    return toks, np.array(hs)
+
+def with_cache(toks):
+    # prefill: whole prompt
+    q, K, V_ = qkv(E[toks])
+    t = len(toks)
+    m = causal(t, t)
+    h = attend(q, K, V_, m)[-1]
+    hs = [h]
+    for _ in range(n - 1):
+        toks = toks + [pick(h)]
+        q, k, v = qkv(E[toks[-1:]])
+        # append to the cache
+        K = np.vstack([K, k])
+        V_ = np.vstack([V_, v])
+        m = causal(len(K), 1)
+        h = attend(q, K, V_, m)[0]
+        hs.append(h)
+    toks = toks + [pick(h)]
+    return toks, np.array(hs)
+
+start = [3, 1, 4]
+a, ha = no_cache(start)
+m1, mults = mults, 0
+b, hb = with_cache(start)
+print("same tokens:", a == b)
+ok = np.allclose(ha, hb)
+print("same outputs:", ok)
+print("no cache:", m1, "multiplies")
+print("cache:", mults, "multiplies")
+r = m1 / mults
+print("ratio:", round(r, 1))`} />
+
+```text
+same tokens: True
+same outputs: True
+no cache: 24720 multiplies
+cache: 3600 multiplies
+ratio: 6.9
+```
+
+The two versions agree. With $d=8$, a step on $t$ tokens without a cache does $3td^2+2t^2d$ multiplies, and a cached step on one new token does $3d^2+2td$. Summed over the steps this gives $24{,}720$ and $3{,}600$ (the prefill is counted in the second). The ratio is only $6.9$ because the text stays short, 3 to 12 tokens.
+
+<Misconception>
+It is tempting to think that **the cache is a shortcut that makes the output slightly worse**, like skipping some of the attention. It is not. The cache holds the very numbers that would be computed again, and the model that uses it computes the same attention over the same keys. The cell above prints that the outputs agree, and so did the 200 tokens of GPT-2. The only differences are floating-point rounding, since the operations may be done in a different order.
+</Misconception>
+
+<Misconception>
+It is also tempting to think that **with a cache a long text costs the same for every token**. The weight-matrix work does, but each step still compares one query with $s$ stored keys and reads the whole cache from memory, so a step takes longer as the text grows.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A model has written 1,000 tokens and now computes the next one. Why can it reuse the stored keys and values of the first 900 tokens unchanged?',
+    options: [
+      'Because no earlier token can read a later one, so adding a token changes nothing before it',
+      'Because the weights of attention are the same for every query, so old keys are not needed',
+      'Because the model has learned to ignore tokens that are far back, so their keys do not matter',
+      'Because the softmax makes old scores independent of new tokens, so only a sum is updated',
+    ],
+    answer: 0,
+    explain: 'The causal mask lets a position read only itself and earlier positions, in every layer, so the state of an earlier position depends on earlier tokens alone. A new token therefore changes none of the old keys and values, and they can be stored. The attention weights are not the same for every query, and old keys are needed again by every new query. The model does not ignore far-back tokens: the cache keeps them all, and the full attention still reads them. The softmax is computed again for each new query over all the keys, so it is not a running sum.'
+  },
+  {
+    q: 'GPT-2 small has 12 layers and width 768. One decode step has a context of 500 tokens. How many times fewer FLOPs does the step cost with a KV cache than without one (blocks only)?',
+    options: [
+      '500 times, because the step without a cache runs 500 positions, and the step with one runs only one',
+      '12 times, because the cache is kept separately in each of the 12 layers, which saves a layer each time',
+      '250 times, because the causal mask halves the attention table, which is the only work that is saved',
+      '2 times, because the cache holds two things, keys and values, and each saves half of the work',
+    ],
+    answer: 0,
+    explain: 'Without a cache the step costs $L(24sd^2+4s^2d)$ and with one $L(24d^2+4sd)$. The count without a cache is exactly $s$ times the count with one, and here $s=500$. The 12 layers appear in both counts, so they cancel. The causal mask would halve the table only if the lower triangle alone were computed, and that is not where the saving comes from. Keys and values are both stored, and storing them saves the whole recomputation of the old positions, not half.'
+  },
+  {
+    q: 'Mistral 7B v0.1 has 32 layers, 32 query heads, 8 key/value heads and head size 128. How large is the KV cache of one text of 1,000 tokens, in 16-bit numbers?',
+    options: [
+      'About 131 MB, because each token needs 2 times 32 times 8 times 128 numbers of 2 bytes',
+      'About 524 MB, because every one of the 32 query heads has its own key and its own value to store',
+      'About 262 MB, because the numbers take 4 bytes each, as they do in 32-bit floating point numbers',
+      'About 4 MB, because the cache is kept for one layer and the others recompute',
+    ],
+    answer: 0,
+    explain: 'One token takes $2\\cdot32\\cdot8\\cdot128\\cdot2=131{,}072$ bytes, and 1,000 tokens take $131{,}072{,}000$ bytes, about 131 MB. The value 524 MB is what the cache would be with a key and value for all 32 query heads (4 times as many). The value 262 MB is the size in 32-bit numbers, but the question asks for 16-bit. The value 4 MB is one layer of 32, but every layer keeps its own cache.'
+  },
+  {
+    q: 'Why is one decode step of a large model, at batch size 1, usually limited by memory bandwidth and not by arithmetic?',
+    options: [
+      'Because it reads every weight once and does only about two FLOPs for each, so the chip waits for memory',
+      'Because it must recompute all keys and values of the text, so the arithmetic is more than the chip can do',
+      'Because the output layer needs more FLOPs than all of the blocks, which makes the step slow',
+      'Because the cache is stored on disk and read at every step, so the disk speed sets the time',
+    ],
+    answer: 0,
+    explain: 'In 16 bits the weights are $2N$ bytes and the step does about $2N$ FLOPs, one FLOP per byte read. A chip can do many more FLOPs than that for each byte it moves, so it waits for the weights to arrive. With a cache, the keys and values are not recomputed, so recomputation is not what limits the step. The output layer is a smaller part than the blocks in GPT-2 small (about 77 MFLOPs against 170 MFLOPs), so it does not set the time. The cache is kept in the memory of the GPU, not on disk.'
+  },
+  {
+    q: 'A user edits the 3rd token of a prompt of 1,000 tokens, and the cache of the old prompt is still in memory. What has to be computed again?',
+    options: [
+      'The positions 3 to 1,000, because each of them was computed from a state that read the old token',
+      'Only position 3, because every other key and value was computed from its own token and is still right',
+      'Nothing, because the cache is indexed by position, and the positions of all the tokens are unchanged',
+      'The positions 1 to 3, because the edit changes what came before the new token',
+    ],
+    answer: 0,
+    explain: 'The state of every position from 3 onwards depends on token 3 in every layer, so their keys and values are no longer valid. Positions 1 and 2 are before the edit and stay valid, which rules out recomputing positions 1 to 3. Keeping only position 3 would use stale keys and values for 997 positions. Indexing by position does not help, since the stored numbers were computed from the old token.'
+  },
+]} />
+
+## Exercises
+
+1. How large is the cache of one text of $1{,}024$ tokens for GPT-2 small (12 layers, width 768, all heads kept), in 32-bit numbers and in 16-bit numbers? <Answer>$2\cdot12\cdot768\cdot1024\cdot4=75{,}497{,}472$ bytes, about $75.5$ MB in 32 bits, and half of that in 16 bits: $37{,}748{,}736$ bytes, about $37.7$ MB.</Answer>
+2. A toy model has $L_{\text{layers}}=2$ blocks and width $d=64$. How many FLOPs does one decode step at $s=100$ cost without a cache and with one? What is the ratio? <Answer>Without: $2\,(24\cdot100\cdot64^2+4\cdot100^2\cdot64)=24{,}780{,}800$. With: $2\,(24\cdot64^2+4\cdot100\cdot64)=247{,}808$. The ratio is exactly $100=s$.</Answer>
+3. Eight users each have a text of $4{,}096$ tokens in Mistral 7B v0.1 (128 KiB per token in 16 bits). How large are their caches together, and what fraction of the $14.48$ GB of weights is that? <Answer>$8\cdot536{,}870{,}912=4{,}294{,}967{,}296$ bytes, about $4.29$ GB. That is $4.29/14.48\approx30\%$ of the weights.</Answer>
+4. A rolling buffer has $W=4$ slots, and positions are counted from 0. After the key and value of position 9 have been stored, which slot holds position 9, and which positions are in the buffer? <Answer>Position $i$ goes in slot $i\bmod4$, so position 9 goes in slot $1$. The buffer holds positions $6,7,8,9$, in slots $2,3,0,1$.</Answer>
+5. A 13-billion-parameter model has $26$ GB of weights in 16 bits. On a made-up chip with 1 TB/s of memory bandwidth, what is the least time of a decode step, and how many tokens per second does one user get at best? What if 16 users share the step (ignore the cache and the limit from arithmetic)? <Answer>The weights take at least $26\text{ GB}/1\text{ TB/s}=26$ ms, so one user gets at most $38.5$ tokens per second. Sixteen users read the weights once per step, so $16$ tokens per $26$ ms, about $615$ tokens per second in total. This ignores the 16 caches, which add bytes at every step, and the arithmetic, which becomes the limit at a large enough batch.</Answer>
+
+**Next:** P10.C3 shrinks the cache by sharing or compressing keys and values (grouped-query attention, multi-query attention and MLA). P10.C4 makes the attention computation itself faster without changing the cache, and P10.C6 asks what happens when the text is very long. P10.F3 shows how serving systems batch users and manage cache memory, and P10.B8 explains the roofline that sets the speed of a decode step.
