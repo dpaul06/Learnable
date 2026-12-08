@@ -1,0 +1,368 @@
+---
+id: P10.B1
+title: Pretraining data
+description: Where the text for a large language model comes from and what is done to it. Web crawls, text extraction, language identification, heuristic and model-based quality filters, exact and near deduplication with MinHash, safety and privacy filters, mixtures and epochs, and what is publicly documented about licences and opt-outs. Widgets show the real stage-by-stage numbers of RefinedWeb, FineWeb and Dolma, a tiny near-duplicate detector and a filter playground.
+minutes: 40
+difficulty: 2
+prerequisites: [P10.A1]
+whyItMatters:
+  summary: "A language model learns what its training text contains, so the choices made before training shape it as much as its architecture does."
+  uses:
+    - text: "How many clean tokens exist limits how long a model of a given size can be trained."
+      lesson: P10.B3
+    - text: "Benchmark questions that leak into training text inflate scores; finding them is a near-duplicate search."
+      lesson: P10.G1
+    - text: "Which sources a model may learn from is part of the copyright and consent debate."
+      lesson: P10.G6
+objectives:
+  - Describe the stages from crawl to training text and what each removes, using published numbers
+  - Compute a Jaccard similarity and explain how MinHash finds near-duplicates without comparing all pairs
+  - Apply the C4 and Gopher rules to a page and say why a rule can remove good text
+  - Explain why sampling weights differ from dataset sizes
+summary:
+  - "A raw crawl is mostly not training text: RefinedWeb’s Figure 2 keeps 11.67% of the original Common Crawl (documents, then tokens), and FineWeb goes from about 36 trillion to 15 trillion tokens. Each pipeline has its own units and stages, so numbers cannot be compared across pipelines."
+  - "The usual stages: extract text from HTML, identify the language, drop pages by heuristic rules (C4, Gopher) or a trained classifier, deduplicate, and filter toxic content and personal data. Rules are blunt: a word-list rule meant to block adult or fraudulent pages can also block medical or legal pages."
+  - "Near-duplicates are found with shingles and Jaccard similarity (shared over in either), MinHash signatures that estimate it, and grouping the signature into $b$ groups of $r$ hashes, which flags a pair with probability $1-(1-s^r)^b$."
+  - "Deduplication cuts memorized text about ten times (Lee et al.), but more is not always better: FineWeb’s global deduplication kept worse text than it removed."
+  - "Sources are sampled by chosen weights, not by size: GPT-3’s Common Crawl was 82% of its tokens but 60% of its weight, and small sources were repeated 2 to 3.4 times. Licences and opt-outs are a separate, changing question."
+reviewed: 2026-12-08
+---
+import DataFunnel from '../../../../../widgets/llm/DataFunnel.svelte';
+import PretrainDataFilters from '../../../../../widgets/llm/PretrainDataFilters.svelte';
+import MinHashNearDup from '../../../../../widgets/llm/MinHashNearDup.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+A model that predicts the next token (P10.A1) can only learn from the text it is shown, and that text does not arrive clean. In the RefinedWeb pipeline, 11.67% of the original Common Crawl is left after all its stages (documents, then tokens; the paper’s Figure 2). GPT-3’s filtered Common Crawl was 570 GB, from 45 TB of compressed text before filtering (Brown et al. 2020; the two sizes are not directly comparable). What is dropped is menus, spam, other languages and copies of the same page.
+
+This lesson follows the funnel from crawl to tokens, then looks at mixing sources and at what is documented about the right to use them. Closed models disclose little about their data, so every number below comes from an open pipeline with a paper.
+
+## Where the text comes from
+
+Most pretraining text comes from **Common Crawl**, a public web archive. It stores pages in snapshots: Dolma’s authors count over 250 billion pages since 2007 and 97 snapshots as of February 2024. A snapshot comes as **WARC** files (the raw HTML of each page) and **WET** files (plain text that Common Crawl extracted). The C4 paper reported about 20 TB of extracted text per month, most of it menus, error messages, boilerplate and duplicates (Raffel et al. 2020). Common Crawl is a sample of the web, not all of it, (Common Crawl’s FAQ).
+
+The web is not the only source. Llama’s authors list English Common Crawl, C4, GitHub, Wikipedia, books, arXiv and Stack Exchange, and the Pile (Gao et al. 2020) is built from 22 sources, many of them academic or professional. Each source has its own cleaning rules.
+
+## The funnel, stage by stage
+
+The widget shows three published pipelines, one at a time, with the numbers from each paper in the unit the paper uses. Pick a pipeline, then step through its stages. The example texts in the cards are written for this lesson.
+
+<Figure caption="The funnel from raw crawl to clean tokens for three published pipelines. For RefinedWeb and FineWeb the blue bar is the share of the start that is left and the hatched red part is what that stage removed. For Dolma, whose stages are reported in different units (bytes, documents, characters, paragraphs), each bar shows only what that one stage removed, so the stages are not multiplied. Select a stage, or use Previous and Next. Nothing moves in Lite Mode.">
+  <DataFunnel client:visible />
+</Figure>
+
+Things to notice:
+
+1. **Language identification is the biggest cut in RefinedWeb:** 50.66% of what reaches it. That is mostly a scope decision (an English dataset), not a verdict on quality; low scores also catch pages without natural text.
+2. **Filtering and deduplication each remove a large share.** From 47.51% after language identification, the quality stages bring RefinedWeb to 23.34% and deduplication to 11.67%.
+3. **Numbers can be missing.** FineWeb does not give the size of the raw crawl, so its bar starts at the output of its base filtering.
+
+## Extraction and language identification
+
+**Text extraction.** A web page is HTML, and the article is a small part of it. A library such as trafilatura keeps the main content. RefinedWeb and FineWeb both found that the ready-made WET text still held menus and boilerplate, and started from WARC; FineWeb’s models trained on the WARC-based extraction were better.
+
+**Language identification.** A small classifier (fastText, on character n-grams) scores each document for its most likely language. RefinedWeb removes documents whose top score is below 0.65. Dolma keeps pages with an English score of at least 0.5, which alone removed 61.7% of its bytes. A high threshold drops pages where the classifier is unsure, and a low one lets noise in. Quality filters tuned on English must also be “adapted on a per language basis” (RefinedWeb authors).
+
+## Quality filters: heuristics first
+
+A **heuristic filter** is a simple rule that fits in a few lines.
+
+**C4 rules** (Raffel et al. 2020, section 2.2) keep only lines that end in a period, exclamation mark, question mark or closing quote and have at least 5 words. They drop pages with fewer than 3 sentences, pages with the phrase “lorem ipsum” or a curly bracket (a sign of code), lines with the word “javascript” or phrases such as “privacy policy”, and pages with a word from a public list of bad words.
+
+**Gopher rules** (Rae et al. 2021, appendix A.1) work on the whole document. A document is removed if it has fewer than 50 or more than 100,000 words, a mean word length outside 3 to 10 characters, more than 90% of lines starting with a bullet or more than 30% ending with an ellipsis, fewer than 80% of words containing a letter, or fewer than two of the words “the, be, to, of, and, that, have, with”. More rules remove documents with many repeated lines, paragraphs or n-grams.
+
+<Figure caption="Heuristic filter playground. Pick an example page or edit the text. The C4 panel marks each line kept or removed, with the rule that removed it, and says whether the page survives. The Gopher panel lists the rules that fire; the table behind it shows every measurement against its allowed range. These are simplified versions of the published rules (no bad-words list, and the letter test counts only Latin letters), and the example pages are written for this lesson.">
+  <PretrainDataFilters client:visible />
+</Figure>
+
+Try the repeated-line page and the teaser list: both pass the C4 line rules (each line is a full sentence, and a line ending in “...” still ends with a period) and fail Gopher rules. No one rule set catches everything, so pipelines stack them.
+
+Rules are blunt. The RefinedWeb authors found that word-list rules like C4’s bad-words list “can easily result in medical and legal pages being blocked”. FineWeb found that the C4 end-of-line-punctuation rule gave the largest single gain among the C4 filters but removes about 30% of all tokens, so they built a gentler one (drop a document only if 12% or fewer of its lines end in punctuation) that removes 10.14%. Dolma’s ablation used a document-level variant of this idea (“C4 NoPunc”) and found it alone beat both the full C4 set and the full Gopher set. Thresholds are settled by training small models on the output and comparing them.
+
+<GoDeeper title="Quality classifiers: filtering with a trained model">
+
+A **quality classifier** replaces hand-written rules by a model that scores each document. GPT-3 (Brown et al. 2020, appendix A) trained a logistic regression with WebText, Wikipedia and a books corpus as positive examples and unfiltered Common Crawl as negative ones, and kept a document if a number drawn from a Pareto distribution with $\alpha=9$ exceeded one minus its score. That keeps mostly high scores but lets some unusual documents through. Llama’s authors trained a linear model to tell pages cited as references in Wikipedia from random pages, and discarded pages not classified as references.
+
+FineWeb-Edu (Penedo et al. 2024) had Llama-3-70B-Instruct score 460,000 pages for educational value from 0 to 5, trained a linear regression on embeddings to imitate the scores, and kept pages scoring at least 3: 1.3 trillion tokens, which did better than FineWeb on knowledge-heavy benchmarks such as MMLU.
+
+The other side: the RefinedWeb authors avoided trained filters apart from language identification, “to avoid introducing further undesirable biases”. A classifier that learns “looks like Wikipedia” also learns what Wikipedia leaves out. A third kind scores text with a small language model and keeps low-perplexity text (CCNet’s n-gram model, used by Llama’s pipeline); Gopher’s authors point out that high likelihood is not the same as quality, since repetitive text scores high.
+
+</GoDeeper>
+
+## Deduplication
+
+The web repeats itself: mirrors, templates, licences, spam. In C4, Lee et al. (2022) found that about 3.04% of training examples have a near-duplicate, and one 61-word sentence appears 61,036 times. Over 1% of the tokens a model trained on such data wrote with no prompt were part of a sequence copied from training data. After deduplication that rate fell about ten times, and the model reached the same accuracy in fewer steps. Also, 4.6% of the C4 validation examples had a near-duplicate in training, which spoils the validation score; benchmark test sets can leak the same way (P10.G1).
+
+Deduplication helps because the model sees less text it can regurgitate, spends less compute on repeats, and gets a validation set that is not in its training data.
+
+**Exact deduplication** removes what matches character for character at some level: URL, document, paragraph, line or span. It is cheap, because identical text has an identical hash. Dolma applies three: exact URL (53.2% of documents), exact document (14.9% of what remained) and exact paragraph (18.7% of paragraphs).
+
+**Near-duplicates** differ a little (a price, a footer), and a hash changes when one character does. The standard tool is **MinHash** (Broder 1997).
+
+### Shingles and Jaccard similarity
+
+Cut a text into overlapping runs of $n$ words, its **shingles**. With $n=3$, “our shop ships to every country” gives “our shop ships”, “shop ships to”, “ships to every” and “to every country”. A text becomes a **set** of shingles, and the similarity of two texts is the **Jaccard similarity** of their sets:
+
+$$
+J(A,B)=\frac{|A\cap B|}{|A\cup B|}.
+$$
+
+It is shared shingles divided by shingles in either text: 1 for identical sets, 0 for sets with nothing in common. For the two shop texts in the widget below, with $n=3$, each set has 23 shingles, 17 are shared and 29 are in either, so $J=17/29\approx0.586$.
+
+### MinHash
+
+Comparing every pair is out of reach: $10^{10}$ documents (about what RefinedWeb ends with) make about $5\times10^{19}$ pairs. Instead, each document gets a short **signature**. Apply a hash function to every shingle and keep the **smallest** value. Do this for $k$ hash functions; the $k$ smallest values are the signature. To compare two texts, look at the smallest hash among all shingles of both. If it belongs to a shingle in both texts, they get the same minimum; if only to one, they differ. Every shingle is equally likely to have the smallest hash, so the chance of equal minima is exactly the share of shared shingles, $J$. The fraction of matching signature positions therefore estimates $J$, with a spread of about $\sqrt{J(1-J)/k}$ for $k$ hashes.
+
+### Grouping the signature
+
+An estimate alone still leaves all pairs to compare. So the signature is split into $b$ **groups** of $r$ hashes, and two documents become candidates if all $r$ hashes agree in at least one group. Documents are indexed by each group, so candidates are found by lookup. For a pair with similarity $s$, a whole group matches with chance $s^r$, so at least one of $b$ groups matches with
+
+$$
+P(s)=1-(1-s^{r})^{b}.
+$$
+
+The curve is flat near 0, climbs steeply, and is flat near 1, which makes it a threshold. Part 2 of the widget draws it for the settings of RefinedWeb (9,000 hashes in 450 groups of 20) and FineWeb (112 hashes in 14 groups of 8).
+
+<Figure caption="A tiny near-duplicate detector. Part 1: two short texts (written for this lesson, both editable) are cut into shingles and compared exactly by Jaccard similarity and by MinHash signatures; change the words per shingle, the number of hash functions and the set of hash functions. Part 2: the chance that grouped signatures flag a pair, against the pair’s similarity (horizontal axis, 0 to 1), for the RefinedWeb and FineWeb settings or your own. The dashed line and dot mark the pair from part 1. The hashes are simple teaching hashes, not the ones real pipelines use.">
+  <MinHashNearDup client:visible />
+</Figure>
+
+What to try (with the default hash functions; others give estimates that differ by up to about 0.1 at 128 hashes):
+
+1. **Near copy, 3 words per shingle.** The exact similarity is 0.586. With 128 hashes the estimate is $78/128\approx0.609$; with 8 hashes it is $2/8$. The estimate is a count out of $k$, so it is noisy for small $k$.
+2. **Same sentences, new order.** With 1 word per shingle the exact similarity is 1; with 3 words it is lower, because shingles that cross a sentence boundary differ. The shingle size sets how much word order counts.
+3. **Part 2.** RefinedWeb’s setting flags a pair at similarity 0.75 with chance 76.05% and at 0.8 with 99.46%; FineWeb’s cheaper setting also flags 5.33% of pairs at 0.5: a softer edge.
+
+Note that the near copy is not flagged: its similarity is 0.586 (and 0.355 with 5-word shingles), where the chance is about 1% for RefinedWeb’s setting and 17.8% for FineWeb’s. Two changed words in a short text cut the similarity a lot. The published settings start to flag near 0.75 to 0.8, and real pages are much longer.
+
+Gopher used 13-grams and called two documents too similar above a Jaccard similarity of 0.8; RefinedWeb and FineWeb use 5-grams. RefinedWeb’s main text says “20 buckets of 450 hashes”, but its appendix formula and its 76% and 99.4% fit 450 groups of 20, which the widget uses. One document is kept per cluster of duplicates, and clusters join transitively (A matches B, B matches C).
+
+<GoDeeper title="Exact substring deduplication with a suffix array">
+
+Some copies are only a part of a page: a licence notice, a disclaimer, a quoted paragraph. After MinHash, RefinedWeb joins all documents into one long text, builds a **suffix array** (all suffixes in sorted order), and finds repeated strings by comparing neighbours. Any span of more than 50 consecutive tokens that occurs word for word more than once is cut out, using the tool of Lee et al. (2022). In C4 that method removes 7.18% of the tokens, and 77% of the training examples that near-duplicate removal flags also contain a repeated 50-token span.
+
+</GoDeeper>
+
+### More deduplication is not always better
+
+FineWeb tried deduplicating across all 96 snapshots at once. For the oldest snapshots this removed up to 90% of the data, leaving 4 trillion tokens, and a model trained on a sample scored far below one trained on RefinedWeb. In one old crawl, the 10% that survived was worse text (more ads, keyword lists and broken formatting) than the 90% removed. Deduplicating each snapshot alone gave 20 trillion tokens and matched RefinedWeb.
+
+## Safety and privacy filters
+
+**Harmful content.** RefinedWeb filters adult sites by URL (a blocklist of 4.6 million domains and a word-based score), and C4 drops pages with a word from a public bad-words list. Dolma trains two fastText classifiers on Jigsaw comments (hate and explicit content) and removes sentences scored above a threshold. A strict threshold (0.0004) removed 29.1 to 34.9% of the content and gave better benchmark results; a permissive one (0.4) removed 5.5 to 7.3%, and Dolma used it to keep enough tokens. Dolma’s authors also note that toxicity classifiers have been shown to discriminate against some groups.
+
+**Personal data (PII).** Dolma looks for three patterns with regular expressions: email addresses, IP addresses and phone numbers. A document with 5 or fewer matches has them replaced by a placeholder token (0.02% of documents); one with more is removed (0.001%). FineWeb’s release anonymises email addresses and public IP addresses. Other personal information, such as a name, has no fixed pattern and is not covered by these rules.
+
+## Mixtures and epochs
+
+After cleaning, each source becomes an ingredient. Training does not take ingredients in proportion to their size: a **mixture** gives each source a **sampling weight**, the share of training examples drawn from it. An **epoch** is one pass over a source, so a source drawn more than its size allows is seen several times.
+
+GPT-3’s Table 2.2 (Brown et al. 2020) shows the choice. The authors “intentionally do not make” the weight “proportional to the size of the dataset”:
+
+| Source | Size | Weight | Epochs |
+|---|---|---|---|
+| Common Crawl | 410B | 60% | 0.44 |
+| WebText2 | 19B | 22% | 2.9 |
+| Books1 | 12B | 8% | 1.9 |
+| Books2 | 55B | 8% | 0.43 |
+| Wikipedia | 3B | 3% | 3.4 |
+
+Epochs are for 300B tokens of training. Common Crawl is 82% of the tokens ($410/499$) but 60% of the weight, so less than one pass is used; Wikipedia, 0.6% of the tokens, has 3% of the weight and is seen 3.4 times. The authors call this accepting a small amount of overfitting for higher-quality data. The paper rounds weights and epochs, so they do not reconcile exactly.
+
+Llama (Touvron et al. 2023, Table 1) lists weights and epochs for 1.4 trillion tokens of training:
+
+- CommonCrawl: weight 67.0%, epochs 1.10
+- C4: 15.0%, 1.06
+- Github: 4.5%, 0.64
+- Wikipedia: 4.5%, 2.45
+- Books: 4.5%, 2.23
+- ArXiv: 2.5%, 1.06
+- StackExchange: 2.0%, 1.03
+
+Weight times 1.4 trillion gives the tokens drawn from a source, and dividing by the epochs gives its unique tokens. For Wikipedia that is $0.045\times1400/2.45\approx26$ billion unique tokens drawn 2.45 times; for Github it is about 98 billion unique, with only 0.64 of a pass used. The Pile’s Table 1 also sets epochs per component (1.0 to 3.0). How many repeats help is the data-constrained side of scaling (P10.B3), and every token count here depends on the tokenizer (P10.A2).
+
+## Licences, consent and opt-outs
+
+This section reports what is publicly documented. It is not legal advice, and the law differs between countries. Copyright, labour and the wider debate are in P10.G6.
+
+- **Crawl rules.** Common Crawl’s crawler checks a site’s `robots.txt` and obeys it (Common Crawl’s FAQ): a page it disallows is not fetched. This governs what the crawler fetches, not what others do with copies already archived.
+- **Source licences.** Llama’s paper states a licence filter for GitHub (Apache, BSD and MIT), lists public-domain Project Gutenberg books, and also lists the Books3 section of the Pile; it states no licence filter for its other sources (see P10.G6). FineWeb is listed on Hugging Face under the ODC-By licence, a licence for the dataset, which does not by itself settle the rights in each page.
+- **Opt-outs are changing the web.** An audit of 14,000 domains behind C4, RefinedWeb and Dolma (Longpre et al. 2024) found rising stated restrictions between 2023 and 2024: at least about 5% of all tokens in C4, and 28% or more of its most actively maintained sources, became fully restricted in `robots.txt` and terms of service (stated restrictions, not enforcement). They also report that a site’s `robots.txt` and terms of service often disagree, and that `robots.txt` was not designed for AI training.
+
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A pretraining pipeline is a **sieve with several meshes** over a river of mud. The coarse mesh (language, URL) takes out what cannot be used, finer meshes (quality rules) take out what is probably poor, and a special sieve (deduplication) removes the pebble that is the same pebble many times. The clean gravel is then **mixed** from several piles, and small piles of the best gravel are shovelled in more than once. It breaks where a sieve is neutral: each filter encodes someone’s idea of good text.
+
+</Tab>
+<Tab name="Math">
+
+Let $h$ be a random hash function that gives distinct, uniformly ordered values to the elements of $A\cup B$. The element with the smallest hash is equally likely to be any of the $|A\cup B|$ elements. The minima $m_A=\min h(A)$ and $m_B=\min h(B)$ are equal exactly when that element lies in $A\cap B$, so
+
+$$
+\begin{aligned}
+\Pr[m_A=m_B]&=\frac{|A\cap B|}{|A\cup B|}\\
+&=J(A,B).
+\end{aligned}
+$$
+
+With $k$ independent hash functions the number of matches is binomial with success chance $J$. The estimate $\hat J=m/k$ is unbiased with standard deviation $\sqrt{J(1-J)/k}$, which is $0.061$ for $J=0.4$ and $k=64$.
+
+With $b$ groups of $r$ hashes, $P(s)=1-(1-s^r)^b$, and the steepest part is near $s\approx(1/b)^{1/r}$. For $b=450$, $r=20$ that is $0.737$, with $P(0.75)=0.7605$ and $P(0.8)=0.9946$. Practical hash functions are not truly random permutations, so the real chance only approximates $P(s)$.
+
+</Tab>
+<Tab name="Code">
+
+Clean each page with C4-style line rules, then remove exact duplicates by hash. The two pages differ only in their menu line, so they differ before cleaning and match after it.
+
+```python
+import hashlib
+
+END = (".", "!", "?")
+BAD = ("javascript",
+       "privacy policy")
+
+def keep(line):
+    t = line.strip()
+    low = t.lower()
+    if not t.endswith(END):
+        return False
+    if len(t.split()) < 5:
+        return False
+    for w in BAD:
+        if w in low:
+            return False
+    return True
+
+def clean(doc):
+    out = []
+    for l in doc.split("\n"):
+        if keep(l):
+            out.append(l.strip())
+    return "\n".join(out)
+
+def key(text):
+    b = text.encode()
+    h = hashlib.md5(b)
+    return h.hexdigest()
+
+art = "Water the cactus"
+art += " when dry."
+docs = [
+    "Home | Shop\n" + art,
+    "Menu | Blog\n" + art,
+    "Click here to read more",
+]
+keys = {key(d) for d in docs}
+print("raw keys:", len(keys))
+
+seen, kept = set(), []
+for d in docs:
+    c = clean(d)
+    if c and key(c) not in seen:
+        seen.add(key(c))
+        kept.append(c)
+print("kept:", len(kept))
+print(repr(kept[0]))
+```
+
+Output from a local run:
+
+```text
+raw keys: 3
+kept: 1
+'Water the cactus when dry.'
+```
+
+Cleaning first lets exact deduplication find more copies: the menu lines go, and the third page has no line left.
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+Two documents have 70 shingles each, 40 of them shared, so $J=40/100=0.4$. The cell draws $k$ random hash functions 100 times for each $k$, reports the mean and spread of the estimate, then prints the flag chance for the two published settings.
+
+<CodeRunner client:visible title="MinHash error and the grouping curve" code={`
+import numpy as np
+rng = np.random.default_rng(0)
+a = np.arange(0, 70)   # set A
+b = np.arange(30, 100) # set B
+inter = len(set(a) & set(b))
+union = len(set(a) | set(b))
+J = inter / union
+print("exact Jaccard:", J)
+
+def estimate(k):
+    h = rng.random((k, 100))
+    ma = h[:, a].min(1)
+    mb = h[:, b].min(1)
+    return np.mean(ma == mb)
+
+T = range(100)
+print("hashes  mean  std  theory")
+for k in (16, 64, 256, 1024):
+    ests = [estimate(k) for _ in T]
+    est = np.array(ests)
+    th = np.sqrt(J * (1 - J) / k)
+    m, sd = est.mean(), est.std()
+    out = f"{k:6d} {m:.3f} {sd:.3f}"
+    print(out, f"{th:.3f}")
+
+print("chance a pair is flagged")
+S = (0.5, 0.7, 0.75, 0.8, 0.9)
+SET = [(450, 20), (14, 8)]
+for nb, r in SET:
+    ps = []
+    for s in S:
+        p = 1 - (1 - s**r)**nb
+        ps.append(f"{p:.3f}")
+    print(f"{nb}x{r}", " ".join(ps))
+`} />
+
+Running the cell gives an exact value of 0.4. The mean estimate stays near 0.4 while the spread shrinks like $1/\sqrt{k}$, from about $0.11$ at 16 hashes to $0.014$ at 1024 (theory $0.122$ and $0.015$). The last two lines are the flag chances of the published settings.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that more filtering and deduplication always give better data. FineWeb’s deduplication across all snapshots at once kept worse text than it removed. Dolma’s strict toxicity threshold scored better but removed about a third of the content, so the authors chose the milder one. A filter is good when a model trained on its output does better at a size that is still useful.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'Two texts have 23 shingles each. They share 17, and 29 different shingles appear in at least one of them. What is their Jaccard similarity?',
+    options: ['About $0.59$: shared over the shingles in either', 'About $0.74$: shared over the shingles in one text', 'About $0.37$: shared over both sizes added up', 'About $0.41$: unshared over the shingles in either'],
+    answer: 0,
+    explain: 'Jaccard similarity is the intersection divided by the union, here $17/29$. Dividing by one text’s size ignores what the other adds, dividing by 46 counts the shared shingles twice, and $12/29$ is about the unshared shingles, which fall as the texts get more alike.'
+  },
+  {
+    q: 'FineWeb’s model trained after global deduplication was far worse than after per-snapshot deduplication. What did the authors find in an old crawl?',
+    options: ['It kept data of lower quality than it removed', 'It kept data no different in quality from what it removed', 'It removed mostly exact copies of test questions', 'It kept far too many pages in other languages'],
+    answer: 0,
+    explain: 'In the oldest crawl they tested, the 10% that survived held more ads, keyword lists and badly formatted text than the 90% removed. Size did not explain it (they trained on a 350 billion token sample), the paper does not mention test questions, and the language filter ran before deduplication.'
+  },
+  {
+    q: 'In GPT-3’s mixture, Wikipedia has 3 of 499 billion tokens but 3% of the weight. What does this mean for training?',
+    options: ['It is drawn more often than its size suggests, so it repeats', 'It is drawn less often than its size suggests, so some is unused', 'It is drawn in proportion to its size, so nothing is repeated', 'It is removed by deduplication, so its weight goes unused'],
+    answer: 0,
+    explain: 'The weight is a share of training examples. Wikipedia’s share of tokens is about 0.6%, and 3% is five times that, so it is drawn often (the table lists 3.4 epochs). Common Crawl is the source drawn less than its size, the authors say the weights are not proportional to size, and deduplication does not remove a source.'
+  },
+  {
+    q: 'Why does a MinHash search split the signature into $b$ groups of $r$ hashes instead of comparing all signatures in pairs?',
+    options: ['A shared group makes two documents candidates by lookup, so most pairs are skipped', 'Groups make the estimate exact, so no candidate pair has to be checked afterwards', 'Groups replace the hash functions, so the signatures no longer have to be stored', 'Groups sort documents by their length, so only documents of equal length are compared'],
+    answer: 0,
+    explain: 'Documents are indexed by each group, so two documents that agree on all $r$ hashes of one group are found by lookup and only those candidates are compared. The groups do not make the estimate exact, they do not replace the hash functions, and they have nothing to do with document length.'
+  },
+]} />
+
+## Exercises
+
+1. A page has three lines: “Home | Shop | About us”, “We sell plants and seeds for balcony gardens.” and “Read our privacy policy and terms of use.” Which lines do the C4 line rules keep? <Answer>Only the line about plants and seeds. The menu line does not end in a period, exclamation mark, question mark or closing quote. The privacy line has enough words but contains “privacy policy”. One sentence is left, so the C4 page rule (at least 3 sentences) also removes the page.</Answer>
+2. FineWeb’s base filtering gives about 36 trillion tokens, deduplication leaves 20 trillion and the final set is 15 trillion. What share of the 36 trillion is removed in total, and what share of the 20 trillion by the later filters? <Answer>$1-15/36\approx58.3\%$ in total and $1-15/20=25\%$ by the later filters. The paper rounds the sizes, so both are approximate.</Answer>
+3. RefinedWeb removes 50.66% of its documents at language identification. Why is it wrong to read this as “half of the web is low quality”? <Answer>The stage removes documents that are not English, because the dataset is English only. Many are fine text in other languages, which a multilingual pipeline keeps. It is mostly a decision about scope (low scores also catch pages without natural text), and the quality filters come later.</Answer>
+
+**Next:** P10.B2 explains the training objective on this text and what a loss curve shows. P10.B3 asks how much data a model of a given size needs and what happens when clean text runs short. P10.A2 and P10.A3 show how text becomes tokens, P10.G1 covers contamination and benchmarks, and P10.G6 covers copyright and the wider debate about whose text is used.
