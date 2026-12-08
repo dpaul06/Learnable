@@ -46,7 +46,7 @@
     {/each}
   </ol>
   <p class="rg-hint" data-testid="rg-norm">At the selected point the stream’s length is {rows[block].norm.toFixed(1)}.</p>
-  <p class="rg-hint">GPT-2 small (124M, MIT licence), run once on a computer; ␣ is a leading space. Each row applies the final LayerNorm and the unembedding to the stream after that block, at the last token. The top row of the list is the embedding alone; the bottom row is the model’s real output.</p>
+  <p class="rg-hint">GPT-2 small (124M, MIT licence), run once on a computer.</p>
 </div>
 
 <style>

@@ -94,7 +94,7 @@
       </li>
     </ul>
     <p class="rc-total" data-testid="rc-total">Sum of the parts: <b>{f2(rowsFor.total)}</b>. The model’s own {rival >= 0 && rival !== pick ? 'score difference' : 'score'}: <b>{f2(rowsFor.real)}</b>.</p>
-    <p class="rc-hint">The parts add up exactly because the final stream is the sum of the writes and the final norm divides them all by one number. Bars to the right push the character up; bars to the left push it down. A score on its own has no fixed zero, so the lead over another character is the clearer reading.</p>
+    <p class="rc-hint">Bars to the right push the character up, bars to the left push it down.</p>
   {/if}
 </div>
 

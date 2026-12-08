@@ -182,7 +182,7 @@
       </ul>
       {#if step === n - 1}<p class="rh-note" data-testid="rh-final">This last row is the model’s actual prediction. The earlier rows read an unfinished stream.</p>{/if}
     {/if}
-    <p class="rh-hint">The model is the 63,552-number character-level GPT trained in P7.11 on Shakespeare, run in your browser. Blue is a forward value; the pink arrows are the writes. In Lite Mode nothing moves: use the buttons.</p>
+    <p class="rh-hint">The 63,552-number GPT of P7.11, run in your browser.</p>
   {/if}
 </div>
 
