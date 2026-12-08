@@ -47,7 +47,7 @@
 </script>
 
 <div class="widget ppo" data-testid="ppo-root" data-r={r.toFixed(6)} data-adv={adv} data-eps={eps} data-value={cur.toFixed(6)} data-slope={sl.toFixed(6)} data-region={reg}>
-  <Plot x={[0, R_MAX]} y={[-yMax, yMax]} aspect={0.72} minHeight={230} xLabel="probability ratio r" yLabel="objective of one sample" pad={{ top: 12, right: 12, bottom: 34, left: 44 }}
+  <Plot x={[0, R_MAX]} y={[-yMax, yMax]} aspect={0.72} minHeight={230} pad={{ top: 12, right: 12, bottom: 38, left: 44 }}
     label={`One term of the clipped objective against the ratio r, for advantage ${adv} and epsilon ${eps}. The point r = ${fmt(r, 2)} has value ${d3(cur)} and slope ${d3(sl)}.`}>
     {#snippet children(s)}
       {#if flat}
@@ -66,6 +66,7 @@
       {#if sl !== 0}
         <line x1={s.sx(r - 0.18)} y1={s.sy(cur - 0.18 * sl)} x2={s.sx(r + 0.18)} y2={s.sy(cur + 0.18 * sl)} class="tan" data-testid="ppo-tangent" />
       {/if}
+      <text x={s.box.right} y={s.box.bottom + 28} text-anchor="end" class="tick">probability ratio r</text>
       <circle cx={s.sx(r)} cy={s.sy(cur)} r="6" class="dot" />
       <text x={s.sx(1 - eps)} y={s.box.bottom + 14} text-anchor={eps < 0.12 ? 'end' : 'middle'} class="tick">1−ε</text>
       <text x={s.sx(1 + eps)} y={s.box.bottom + 14} text-anchor={eps < 0.12 ? 'start' : 'middle'} class="tick">1+ε</text>

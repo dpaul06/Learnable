@@ -28,7 +28,7 @@ test('P9.7: the actor-critic and REINFORCE agents match the NumPy reference', ()
     got.forEach((g, i) => expect(g, `${key} episode ${i}`).toBeCloseTo(r.returns[i], 10));
   }
   // the 20-seed summary of the widget defaults
-  const ref = REF.summaries['slip0.2_aw0.5_ath0.5'];
+  const ref = REF.summaries['slip0.2_aw0.1_ath0.5'];
   for (const algo of ['reinforce', 'ac'] as const) {
     const per = Array.from({ length: 20 }, (_, k) => {
       const x = runAc(algo, k + 1, AC_DEFAULTS);
@@ -104,18 +104,18 @@ test('P9.7: the race fills in seed by seed and matches the reference', async ({ 
   const w = acw(page);
   await ready(w);
   await expect(w).toHaveAttribute('data-done', '20', { timeout: 30_000 });
-  const ref = REF.summaries['slip0.2_aw0.5_ath0.5'];
+  const ref = REF.summaries['slip0.2_aw0.1_ath0.5'];
   expect(+((await w.getAttribute('data-last-a')) as string)).toBeCloseTo(ref.ac.last, 5);
   expect(+((await w.getAttribute('data-last-r')) as string)).toBeCloseTo(ref.reinforce.last, 5);
   expect(+((await w.getAttribute('data-first-a')) as string)).toBeCloseTo(ref.ac.first, 5);
-  await expect(t(w, 'ac-last-a')).toContainText('0.397 ± 0.006');
-  await expect(t(w, 'ac-last-r')).toContainText('0.245 ± 0.025');
+  await expect(t(w, 'ac-last-a')).toContainText('0.398 ± 0.005');
+  await expect(t(w, 'ac-last-r')).toContainText('0.357 ± 0.013');
   // slip off and a slow critic: the numbers of the text
   await t(w, 'ac-slip').click();
   await setRange(w, 0, 0.5);
-  await setRange(w, 1, 0.1);
+  await setRange(w, 1, 0.5);
   await expect(w).toHaveAttribute('data-done', '20', { timeout: 30_000 });
-  const r2 = REF.summaries['slip0.0_aw0.1_ath0.5'];
+  const r2 = REF.summaries['slip0.0_aw0.5_ath0.5'];
   expect(+((await w.getAttribute('data-first-a')) as string)).toBeCloseTo(r2.ac.first, 5);
   expect(+((await w.getAttribute('data-first-r')) as string)).toBeCloseTo(r2.reinforce.first, 5);
   expect(await w.innerText()).not.toMatch(/NaN|Infinity/);

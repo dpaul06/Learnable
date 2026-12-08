@@ -14,7 +14,7 @@ import { optimalQ, stateValues } from './qlearnFns';
 
 export type AcAlgo = 'reinforce' | 'ac';
 export type AcParams = { alphaTheta: number; alphaW: number; gamma: number; slip: number; limit: number };
-export const AC_DEFAULTS: AcParams = { alphaTheta: 0.5, alphaW: 0.5, gamma: 0.9, slip: 0.2, limit: 100 };
+export const AC_DEFAULTS: AcParams = { alphaTheta: 0.5, alphaW: 0.1, gamma: 0.9, slip: 0.2, limit: 100 };
 export const AC_EPISODES = 300;
 
 export function softmax(h: ArrayLike<number>, off: number): number[] {

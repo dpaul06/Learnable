@@ -143,120 +143,160 @@ def summary(algo, **kw):
 CELL_GAE = '''import numpy as np
 
 gamma = 0.9
-rewards = np.array([0, 0, 0, 1.0])      # last 4 steps of a trip
-v = np.array([0.5, 0.7, 0.8, 0.9, 0.0]) # critic; terminal = 0
-delta = rewards + gamma * v[1:] - v[:-1]
+# the last 4 steps of a trip
+rewards = np.array([0, 0, 0, 1.0])
+# the critic; terminal = 0
+v = np.array([.5, .7, .8, .9, 0.])
+delta = rewards + gamma*v[1:] - v[:-1]
 print("TD errors   ", delta.round(3))
 
 for lam in (0.0, 0.5, 1.0):
     adv, acc = np.zeros(4), 0.0
     for t in reversed(range(4)):
-        acc = delta[t] + gamma * lam * acc
+        acc = delta[t] + gamma*lam*acc
         adv[t] = acc
-    print(f"GAE lam={lam}:", adv.round(3))
+    print("GAE", lam, adv.round(3))
 
-G = gamma ** np.arange(3, -1, -1)       # returns of the trip
-print("G - v(S_t)  ", (G - v[:4]).round(3))'''
+# the returns of the trip
+G = gamma ** np.arange(3, -1, -1)
+gv = (G - v[:4]).round(3)
+print("G - v(S_t)  ", gv)'''
 
 CELL_BV = '''import numpy as np
 
 GOAL, PIT, WALL = 3, 7, 5
-MV = [(-1, 0), (0, 1), (1, 0), (0, -1)]
-PLAN = "RRR.U#U.URULUUUU"   # the arrows of P9.1
+MV = [(-1,0), (0,1), (1,0), (0,-1)]
+# the arrows of P9.1
+PLAN = "RRR.U#U.URULUUUU"
 slip, gamma = 0.2, 0.9
 end = (GOAL, PIT, WALL)
 
 def move(s, a):
     r, c = divmod(s, 4)
     r, c = r + MV[a][0], c + MV[a][1]
-    ok = 0 <= r < 4 and 0 <= c < 4 and r * 4 + c != WALL
+    ok = 0 <= r < 4 and 0 <= c < 4
+    ok = ok and r * 4 + c != WALL
     return r * 4 + c if ok else s
 
-nxt = np.array([[move(s, d) for d in range(4)]
+nxt = np.array([[move(s, d)
+                 for d in range(4)]
                 for s in range(16)])
-R = np.zeros(16); R[GOAL], R[PIT] = 1, -1
-pi = np.full((16, 4), 0.1)      # 70% the arrow
+R = np.zeros(16)
+R[GOAL], R[PIT] = 1, -1
+# 70% the arrow, 10% each other
+pi = np.full((16, 4), 0.1)
 for s, ch in enumerate(PLAN):
     if ch in "URDL":
         pi[s, "URDL".index(ch)] = 0.7
 
 def outcomes(s, a):
-    for d, p in ((a, 1 - slip), ((a + 1) % 4, slip / 2),
-                 ((a + 3) % 4, slip / 2)):
+    h = slip / 2
+    for d, p in ((a, 1 - slip),
+                 ((a + 1) % 4, h),
+                 ((a + 3) % 4, h)):
         yield nxt[s, d], p
 
 def backup(s, a, v):
-    return sum(p * (R[s2] + gamma * v[s2] * (s2 not in end))
-               for s2, p in outcomes(s, a))
+    return sum(
+        p * (R[s2] + gamma * v[s2]
+             * (s2 not in end))
+        for s2, p in outcomes(s, a))
 
 v = np.zeros(16)
-for _ in range(500):            # exact v_pi
+for _ in range(500):   # exact v_pi
     for s in range(16):
         if s not in end:
-            v[s] = sum(pi[s, a] * backup(s, a, v) for a in range(4))
-s0 = 10                         # cell (2, 2)
-q = np.array([backup(s0, a, v) for a in range(4)])
-print("A(s,a)  ", (q - v[s0]).round(3))
+            v[s] = sum(
+                pi[s, a]*backup(s,a,v)
+                for a in range(4))
+s0 = 10                # cell (2, 2)
+q = np.array([backup(s0, a, v)
+              for a in range(4)])
+A = (q - v[s0]).round(3)
+print("A(s,a)  ", A)
 
 rng = np.random.default_rng(0)
 err = rng.normal(0, 0.1, 16)
 err[list(end)] = 0
 
-def turn(s, a):                 # one move with slip
+def turn(s, a):  # one move, slip
     u = rng.random(len(s))
-    d = np.where(u < slip / 2, (a + 1) % 4,
-        np.where(u < slip, (a + 3) % 4, a))
-    return nxt[s, d]
+    d = np.where(u < slip, a + 3, a)
+    d = np.where(u < slip/2, a + 1, d)
+    return nxt[s, d % 4]
 
 def sample(a0, vh, n=40000):
     s2 = turn(np.full(n, s0), a0)
     r = R[s2]
-    alive = ~np.isin(s2, (GOAL, PIT))
-    G, disc, cur = r.copy(), np.full(n, gamma), s2.copy()
+    stop = (GOAL, PIT)
+    alive = ~np.isin(s2, stop)
+    G = r.copy()
+    disc = np.full(n, gamma)
+    cur = s2.copy()
+    def w(x, y):
+        return np.where(alive, x, y)
     while alive.any():
         c = pi[cur].cumsum(1)
-        a = (rng.random(n)[:, None] > c).sum(1).clip(0, 3)
+        u = rng.random(n)[:, None]
+        a = (u > c).sum(1).clip(0, 3)
         nx = turn(cur, a)
-        G += np.where(alive, disc * R[nx], 0)
-        disc = np.where(alive, disc * gamma, disc)
-        cur = np.where(alive, nx, cur)
-        alive &= ~np.isin(nx, (GOAL, PIT))
-    td = r + gamma * vh[s2] * ~np.isin(s2, (GOAL, PIT)) - vh[s0]
-    return G - vh[s0], td       # Monte Carlo weight, TD error
+        G += w(disc * R[nx], 0)
+        disc = w(disc * gamma, disc)
+        cur = w(nx, cur)
+        alive &= ~np.isin(nx, stop)
+    ns = ~np.isin(s2, stop)
+    td = r + gamma * vh[s2] * ns
+    td = td - vh[s0]
+    return G - vh[s0], td
 
-for tag, vh in (("ex", v), ("nz", v + err)):
-    out = [sample(a, vh) for a in range(4)]
-    for k, lab in enumerate(("MC", "TD")):
-        m = [o[k].mean() for o in out]
-        print(tag, "m ", lab, "  ", np.round(m, 3))
+labs = ("MC", "TD")
+for tag, vh in (("ex", v),
+                ("nz", v + err)):
+    out = [sample(a, vh)
+           for a in range(4)]
+    for k, lab in enumerate(labs):
+        x = [o[k] for o in out]
+        m = [y.mean() for y in x]
+        m = np.round(m, 3)
+        print(tag, "m", lab, m)
         if tag == "ex":
-            sd = [o[k].std() for o in out]
-            print(tag, "sd", lab, "  ", np.round(sd, 3))'''
+            sd = [y.std() for y in x]
+            sd = np.round(sd, 3)
+            print(tag, "sd", lab, sd)'''
 
 CELL_PPO = '''import numpy as np
 
 rng = np.random.default_rng(0)
 pi_old = np.array([0.5, 0.25, 0.25])
-adv_of = np.array([0.75, -0.25, -1.25])  # r - J, r = (2, 1, 0)
-acts = rng.choice(3, size=64, p=pi_old)  # one batch
-adv = adv_of[acts]
+# A = reward - J, rewards 2, 1, 0
+adv_of = np.array([.75, -.25, -1.25])
+acts = rng.choice(3, 64, p=pi_old)
+adv = adv_of[acts]       # one batch
 
-def train(clip, eps=0.2, epochs=100, lr=0.5):
+def sm(h):
+    return np.exp(h) / np.exp(h).sum()
+
+def train(clip, eps=0.2, epochs=100,
+          lr=0.5):
     h = np.log(pi_old)
     for _ in range(epochs):
-        p = np.exp(h) / np.exp(h).sum()
+        p = sm(h)
         r = p[acts] / pi_old[acts]
         on = np.ones(64, bool)
-        if clip:                 # live unless clipped
-            on = np.where(adv > 0, r < 1 + eps, r > 1 - eps)
+        if clip:
+            on = np.where(adv > 0,
+                          r < 1 + eps,
+                          r > 1 - eps)
         w = on * adv * r
-        h = h + lr * (w @ (np.eye(3)[acts] - p)) / 64
-    p = np.exp(h) / np.exp(h).sum()
+        e = np.eye(3)[acts] - p
+        h = h + lr * (w @ e) / 64
+    p = sm(h)
     return p, p / pi_old
 
 for clip in (False, True):
     p, ratio = train(clip)
-    print("clipped:" if clip else "no clip:")
+    print("clipped:" if clip
+          else "no clip:")
     print("pi   ", p.round(3))
     print("ratio", ratio.round(2))'''
 
@@ -288,7 +328,7 @@ if __name__ == '__main__':
     # 20-seed summaries (widget defaults and the other settings of the text)
     summ = {}
     for slip in (0.0, 0.2):
-        for a_w in (0.1, 0.5):
+        for a_w in (0.05, 0.1, 0.5):
             for a_th in (0.25, 0.5, 1.0):
                 key = f'slip{slip}_aw{a_w}_ath{a_th}'
                 summ[key] = {algo: summary(algo, a_th=a_th, a_w=a_w, slip=slip) for algo in ('reinforce', 'ac')}
