@@ -1,0 +1,463 @@
+---
+id: P9.5
+title: Deep Q-Networks
+description: Replace the Q-table by a neural network and keep the training stable with a replay buffer and a target network. Watch a small network learn the game Catch from its pixels, see why the naive version breaks, then read the Atari recipe of Mnih et al., the Double DQN fix and the human-normalised score. Python runs in the browser; a Colab notebook trains the agent.
+minutes: 40
+difficulty: 3
+prerequisites: [P9.4, P4.8]
+whyItMatters:
+  summary: "Q-learning keeps one number per state and action, which fails when a state is a picture. A deep Q-network uses a neural network instead, kept stable by a replay buffer and a target network."
+  uses:
+    - text: "Atari agents learn from screen pixels with a convolutional network on four stacked frames."
+      lesson: P5.7
+    - text: "Actor-critic methods such as PPO train a value network and meet the same instability."
+      lesson: P9.7
+    - text: "RL for language models keeps a frozen copy of the model as a reference."
+      lesson: P9.9
+objectives:
+  - Write the DQN target and loss for one transition, and say why the target is held constant
+  - Explain why neural Q-learning can be unstable, and what replay and a target network fix
+  - Write the Double DQN target
+  - Describe the Atari recipe and compute a human-normalised score
+summary:
+  - "A deep Q-network has one output $Q(s,a;\\mathbf{w})$ per action. The target is $y=r$ at a game’s end, else $y=r+\\gamma\\max_{a'}Q(s',a';\\mathbf{w}^-)$, held constant in the update."
+  - "The deadly triad (approximation, bootstrapping, off-policy) can diverge. Replay and a target network make that less likely, not impossible."
+  - "Double DQN: the online network picks the action, the target network scores it."
+  - "Atari 2015: one network per game, four stacked frames, clipped rewards. Score $=100\\,(\\text{agent}-\\text{random})/(\\text{human}-\\text{random})$."
+reviewed: 2026-12-08
+---
+import RlCatchTraining from '../../../../widgets/rl/RlCatchTraining.svelte';
+import RlTriadDemo from '../../../../widgets/rl/RlTriadDemo.svelte';
+import RlSharedRunner from '../../../../widgets/rl/RlSharedRunner.svelte';
+
+A ball falls, and you slide a paddle under it. You do not look anything up in a table: you see a picture and you move. Q-learning (P9.4) uses a table, one number for each state and action. This lesson replaces the table by a neural network that reads the picture, and deals with what goes wrong when you do that.
+
+Below, a small network learns a game called **Catch** from its pixels and the reward alone. Start at 1000 episodes, then go back to 0 and watch it learn.
+
+<Figure caption="A small deep Q-network learns Catch (a recorded run, seed 0). Pick the training stage and one of five games, then step through it. The bars are the network’s three outputs for the current screen; the largest is its move.">
+<RlCatchTraining client:visible />
+</Figure>
+
+The game: a ball falls one row per step from the top of a $6\times5$ screen, and a one-cell paddle on the bottom row moves left, stays or moves right. When the ball reaches the bottom row the game ends: reward $+1$ if the paddle is under the ball, $-1$ if not. A game is 5 moves. The agent is not told the rules: it sees 30 pixels and the reward.
+
+- **0 episodes.** Random weights give three small, nearly equal values, and the network picks “right” in all five games: a score of $-0.60$, the same as random play.
+- **100 to 200.** The values separate and more games are caught: scores $0.04$, $0.20$, $0.92$. At 200 the average best value at the 25 first screens is only $0.27$, against a true $0.66$: choosing well needs the right *ranking* of the actions, not accurate values.
+- **1000.** All 25 starts are caught. In game 1 the paddle must cross four columns in five moves, so the three first values tie at about $0.65$: one move can be wasted. The best value then rises to about $1$, close to $0.9^4$, $0.9^3$, … $0.9^0$ (P9.1: the discounted return of a reward 4, 3, … 0 moves away).
+
+## From a table to a network
+
+Catch is small enough for a table: 5 ball rows (before the last move), 5 ball columns and 5 paddle columns make $5\times5\times5=125$ screens. We use a network anyway, to practise the method on something you can watch. An Atari screen, as the 2015 agent sees it, is an $84\times84$ grey image. If each pixel has 256 grey levels there are $256^{84\times84}$ possible images, a number with about 17,000 digits. Most never occur, but a table also fails for a second reason: two screens that differ by one pixel are worth almost the same, and a table learns nothing about one from the other. A continuous state, such as the angle of a pole, has no finite table at all.
+
+The fix is a function that **generalises**: $Q(s,a;\mathbf{w})$, where the table’s entries are replaced by the weights $\mathbf{w}$ of a network. Similar screens get similar values, and one update moves many screens at once: a gift, and also a danger.
+
+Mnih et al. (2013, Section 4.1) name two ways to build it. One feeds in the state and the action and returns one number, so finding the best action takes one forward pass per action. The other feeds in **only the state and has one output per action**: one forward pass gives the whole row $Q(s,\cdot\,;\mathbf{w})$, so the maximum in the target costs a single pass. DQN uses the second. In Catch it is 30 pixels, two hidden layers of 64 ReLU units and 3 outputs (6,339 weights). On Atari the input is a stack of images, so the first layers are convolutions (P5.2, P5.5, P5.7). A table is the special case with a one-hot input and one linear layer without bias: each weight is one table entry.
+
+## The update: regression towards a target
+
+For one stored transition $(s,a,r,s',\text{done})$, Q-learning (P9.4) pulls $Q(s,a)$ towards the target
+
+$$
+\begin{aligned}
+y&=r+\gamma\,(1-\text{done})\\
+&\quad\cdot\max_{a'}Q(s',a';\mathbf{w}),
+\end{aligned}
+$$
+
+where $\text{done}$ is $1$ at the end of a game and $0$ otherwise: nothing follows the end, so the target is $r$ (the terminal rule of P9.4; a time limit is different and still bootstraps). To fit a network, shrink $(y-Q(s,a;\mathbf{w}))^2$ by stochastic gradient steps (P1.F4). There is one catch: the target contains $\mathbf{w}$ too. The DQN update **holds $y$ fixed** and differentiates only $Q(s,a;\mathbf{w})$. This is a **semi-gradient** (Sutton and Barto, Section 9.3): it takes into account the effect of $\mathbf{w}$ on the estimate but ignores its effect on the target. With step size $\alpha$:
+
+$$
+\begin{aligned}
+\mathbf{w}&\leftarrow\mathbf{w}+\alpha\,\delta\,\nabla_{\mathbf{w}}Q(s,a;\mathbf{w}),\\
+\delta&=y-Q(s,a;\mathbf{w}).
+\end{aligned}
+$$
+
+This is Equation 16.3 of Sutton and Barto, the semi-gradient Q-learning that DQN uses. For a table, $\nabla_{\mathbf{w}}Q$ is 1 at the entry of $(s,a)$ and 0 elsewhere, which is the P9.4 update.
+
+The cell defines the game of the widget and runs one update on a **linear** $Q$ (30 random weights per action: the simplest network that shows the effect), with the error clipped to $[-1,1]$ as in DQN (Atari section).
+
+<RlSharedRunner client:visible title="The game, and one update by hand" code={`
+import numpy as np
+
+H, W = 6, 5          # 6 rows, 5 columns
+
+def screen(row, col, pad):
+    x = np.zeros((H, W))
+    x[row, col] = 1       # the ball
+    x[H - 1, pad] = 1     # the paddle
+    return x.reshape(-1)
+
+def step(row, col, pad, a):  # 0 left, 1 stay, 2 right
+    pad = min(W - 1, max(0, pad + a - 1))
+    row += 1
+    done = (row == H - 1)
+    r = 0.0
+    if done:
+        r = 1.0 if col == pad else -1.0
+    return row, pad, r, done
+
+gamma, alpha = 0.9, 0.25
+Wq = np.random.default_rng(4).normal(0, 0.3, (3, H * W))
+Wt = Wq.copy()            # frozen copy
+
+def target(Wm, r, s2, done):
+    if done:
+        return r          # the game is over
+    return r + gamma * (Wm @ s2).max()
+
+# ball row 2, column 3; paddle column 3; "stay"
+s = screen(2, 3, 3)
+row2, pad2, r, done = step(2, 3, 3, 1)
+s2 = screen(row2, 3, pad2)
+a = 1
+y = target(Wt, r, s2, done)
+q = (Wq @ s)[a]
+print("target", round(y, 3), "Q", round(q, 3))
+
+# y is a constant: dQ/dW[a] is the screen s
+Wq[a] += alpha * np.clip(y - q, -1, 1) * s
+print("Q after", round((Wq @ s)[a], 3))
+print("target, same weights:",
+      round(target(Wq, r, s2, done), 3))
+print("target, frozen copy: ",
+      round(target(Wt, r, s2, done), 3))
+
+# the last move of a game: target = reward
+row2, pad2, r, done = step(4, 3, 2, 2)
+print("last move: r =", r, "target =",
+      target(Wt, r, screen(row2, 3, pad2), done))
+`} expected={`target 0.461 Q -0.288
+Q after 0.086
+target, same weights: 0.629
+target, frozen copy:  0.461
+last move: r = 1.0 target = 1.0`} />
+
+The target is $0.461$ and the network says $-0.288$ (error $0.748$), so the update raises $Q(s,\text{stay})$ to $0.086$ (not all the way, because $\alpha=0.25$). But the same update also changed the value at the *next* screen, because the two screens share the paddle pixel and so share weights: the target of this very transition is now $0.629$, not $0.461$. The label moved because the learner moved. In supervised learning the labels sit still; here the network chases a target it is itself moving.
+
+## Why the naive version breaks
+
+Run this update after every step of play and three things go wrong (the 2015 paper lists them, page 529):
+
+1. **Neighbouring samples are alike.** The steps of one game share a ball column and a paddle path. Minibatch SGD (P1.F4, P4.15) wants batches that look like draws from one fixed distribution; a run of near-identical samples pulls the weights towards the latest game and the network forgets the others.
+2. **The data depend on the network.** The agent plays the action with the largest value, so a change in $Q$ changes which screens come next. If the greedy move flips from left to right, the training data flips too.
+3. **The target moves.** You saw it in the cell: the update to $Q(s,a)$ also raised $Q(s',\cdot)$, hence the target of $(s,a)$ itself.
+
+The third problem has a name. Sutton and Barto (Section 11.3) call the combination of **function approximation** (shared weights), **bootstrapping** (the target contains an estimate) and **off-policy learning** (the data come from a behaviour other than the greedy policy being learned) the **deadly triad**. With all three, learning can become unstable and diverge, even in planning with known dynamics. With any two, it can be avoided. Tabular Q-learning (P9.4) has two; a DQN has all three.
+
+The smallest example is in Sutton and Barto (Section 11.2). Two states have values $w$ and $2w$, from one shared weight. The only transition goes from the first to the second, with reward $0$, and it is the **only** one trained on, as can happen off-policy. Its TD error $\gamma\cdot2w-w$ is positive when $\gamma>0.5$, so each update raises $w$, which raises the second state’s value even more, and the next error is bigger.
+
+<Figure caption="The two-state example of Sutton and Barto, Section 11.2: 40 updates from w = 10 with semi-gradient TD. With one network w is multiplied by 1 + α(2γ − 1) per update. The second button freezes a copy w⁻ for the target and refreshes it every 10 updates.">
+<RlTriadDemo client:visible />
+</Figure>
+
+With the defaults ($\gamma=0.9$, $\alpha=0.1$) the factor is $1.08$ and $w$ reaches about 217. Below $\gamma=0.5$ it shrinks to the right value, $0$; above, any $\alpha>0$ gives a factor above 1 (it sets the speed, not the verdict). Press **Frozen target**: the growth is slower, but at $\gamma=0.9$ it does not stop. Remember this for the target network below.
+
+<GoDeeper title="Why the factor is 1 + α(2γ − 1), and what a frozen target does">
+
+The TD error on the one transition is $\delta=0+\gamma\cdot2w-w=(2\gamma-1)w$, and the semi-gradient update is $w\leftarrow w+\alpha\delta\cdot1$ (the gradient of the value $w$ with respect to $w$ is 1). So $w\leftarrow\bigl(1+\alpha(2\gamma-1)\bigr)w$, which runs off to infinity if the factor is above 1, for any $\alpha>0$ once $\gamma>0.5$ (Section 11.2).
+
+With a frozen copy $w^-$ the target is $\gamma\cdot2w^-$. Over $C$ updates $w$ moves a fraction $1-(1-\alpha)^C$ of the way from $w$ to $2\gamma w^-$, and at the copy $w^-$ becomes $w$. So $w$ is multiplied by $2\gamma\bigl(1-(1-\alpha)^C\bigr)+(1-\alpha)^C$ per copy: for $\gamma=0.9$, $\alpha=0.1$, $C=10$ that is $1.521$ per 10 updates, about $1.043$ per update, against $1.08$.
+
+Replay cannot help in this example, because the buffer would hold only that one transition. In a real run the buffer holds many different transitions, and that spread is what helps in practice. Baird’s counterexample (Section 11.2) is a complete 7-state MDP on which semi-gradient off-policy TD diverges for any positive step size, and so does a dynamic-programming sweep over all states equally; with updates that follow the on-policy distribution, convergence is guaranteed. The Tsitsiklis and Van Roy example (Example 11.1) extends the $w$ and $2w$ example with a terminal state and diverges even if the least-squares fit to the targets is found at every step, which is close in spirit to training fully towards a frozen target before each copy.
+
+</GoDeeper>
+
+The 2013 paper itself notes that Q-learning with a non-linear approximator, or off-policy, could diverge (Section 3). Mnih et al. kept all three ingredients and added two changes: replay (2013) and the target network (2015).
+
+## Trick 1: experience replay
+
+Instead of learning from the newest transition and discarding it, store it. The **replay buffer** $D$ holds the last $N$ transitions $(s,a,r,s',\text{done})$ from many games; when it is full the oldest are overwritten. At each step, add the newest transition, draw a **minibatch uniformly at random** from $D$ and take one gradient step on the batch’s average loss (Mnih et al., 2013, Algorithm 1).
+
+- **Decorrelation.** A random batch mixes many games, so it looks like a draw from one distribution, which is what SGD wants.
+- **Reuse and smoothing.** Each transition can feed many updates, and a batch averages over many earlier behaviours, so a flip of the greedy action does not flip the training set.
+
+It costs **memory** (Nature kept one million frames: at one byte per pixel, $10^6$ frames of $84\times84$ are about 7 GB, computed here) and it is **off-policy only**: the buffer holds transitions made by older networks. That is fine for Q-learning, whose target takes the best next action whatever the behaviour did (the 2013 paper: replay makes off-policy learning necessary, which motivates Q-learning). A method that learns about the policy it is currently following would be fed the wrong data. Uniform sampling also treats a surprising transition and a dull one alike (prioritised replay, below).
+
+What is stored is $(s,a,r,s',\text{done})$, **not** the target $y$: the target is computed from the current network each time a transition is drawn. Learning starts once the buffer holds some transitions: 50,000 frames in the paper (Extended Data Table 1), 250 transitions in Catch. The cell stores 30 random games in a buffer of 100 transitions.
+
+<RlSharedRunner client:visible title="A replay buffer" code={`
+from collections import deque
+
+buf = deque(maxlen=100)   # oldest dropped
+rng = np.random.default_rng(0)
+for g in range(30):       # 30 random games
+    col, pad = rng.integers(W), rng.integers(W)
+    row, done = 0, False
+    while not done:
+        a = rng.integers(3)
+        row2, pad2, r, done = step(row, col, pad, a)
+        buf.append((screen(row, col, pad), a, r,
+                    screen(row2, col, pad2), done, g))
+        row, pad = row2, pad2
+
+games = [t[5] for t in buf]
+show = lambda g: " ".join(map(str, g))
+print("kept:", len(buf), "games", games[0],
+      "to", games[-1])
+print("newest 8:", show(games[-8:]))
+idx = rng.integers(0, len(buf), 8)
+print("random 8:", show(games[i] for i in idx))
+`} expected={`kept: 100 games 10 to 29
+newest 8: 28 28 28 29 29 29 29 29
+random 8: 18 20 23 18 12 28 23 10`} />
+
+The newest 8 transitions come from two games, the random batch of 8 from six. The buffer keeps only the 100 newest of the 150 transitions made.
+
+## Trick 2: the target network
+
+Replay does not stop the target from moving. The second change keeps a **target network**: a copy of the Q-network with weights $\mathbf{w}^-$ that supplies the targets,
+
+$$
+\begin{aligned}
+y&=r+\gamma\,(1-\text{done})\\
+&\quad\cdot\max_{a'}Q(s',a';\mathbf{w}^-),
+\end{aligned}
+$$
+
+and is refreshed from the online weights only every $C$ updates: $\mathbf{w}^-\leftarrow\mathbf{w}$. Between copies the target is a fixed function, so the regression has a target that stands still for a while, as in supervised learning. The 2015 paper says this adds a delay between an update to $Q$ and its effect on the targets, making divergence or oscillations “much more unlikely” (not impossible).
+
+Think of throwing darts at a board that moves a little each time you hit it: the target network pins the board for $C$ throws and then moves it once. The picture breaks in one place: the board is moved by your own latest estimate, so a pinned board is a slightly out-of-date version of what you believe, and good news spreads more slowly. $C$ is 10,000 parameter updates in Nature (Extended Data Table 1) and 200 steps in Catch.
+
+## The whole algorithm
+
+This is Algorithm 1 of the 2015 paper with a minibatch of $B$ transitions. The box uses a Huber loss; the paper clips the error, which gives the same gradient (Go-deeper below).
+
+```text
+D = empty buffer, capacity N
+Q = network, random weights w
+Q_target = copy of Q  (w⁻ = w)
+for each step:
+  A = random with prob. ε, else
+      argmax_a Q(S, a)
+  take A; get R, S′, done
+  store (S, A, R, S′, done) in D
+  if D holds enough transitions:
+    sample B transitions from D
+    y = R                  if done
+    y = R + γ max Q_target(S′, a′)
+    one gradient step on the
+      Huber loss of y − Q(S, A)
+  every C steps: Q_target ← Q
+  S = S′  (new game if done)
+```
+
+$\varepsilon$ falls over time (P9.2). Nature updates the weights once every 4 actions (Extended Data Table 1); the Catch agent updates every step.
+
+## Do the tricks matter? A test on Catch
+
+Switch each trick off and on. The table shows the mean greedy score after 300 training games over 10 seeds, for two Adam step sizes (0.001 is the common default). The fourth row is a control: a batch of 32 as in replay, but the 32 *newest* transitions instead of random ones.
+
+| Setup | step 0.001 | step 0.01 |
+|---|---|---|
+| neither trick | −0.22 | −0.48 |
+| replay only | 1.00 | 1.00 |
+| target network only | −0.38 | −0.30 |
+| 32 newest, no target | 0.47 | −0.22 |
+| replay and target (DQN) | 1.00 | 1.00 |
+
+- **Replay does the work in Catch.** Both rows with random minibatches reach $1.00$ by game 300 in all ten seeds; one transition at a time falls far behind. The control shows it is not only batch size: 32 neighbours learn more slowly, and at step 0.01 none of its ten seeds reaches $0.9$ after 1000 games, while replay only and DQN all do.
+- **The target network alone did not help.** Without replay it trails the no-trick learner (step 0.01, 1000 games: $0.04$ against $0.51$). With replay it slows early learning (200 games, step 0.001: $0.94$ with replay only, $0.64$ with DQN). Stale targets cost speed in a game this small.
+- **Catch is easy:** 5 steps, deterministic rules, a tiny screen. On Atari, Extended Data Table 3 of the 2015 paper (highest average score over training and three learning rates, 10 million frames) shows a drop whenever a trick is off. Breakout: $316.8$ with both, $240.7$ with replay only, $10.2$ with the target network only, $3.2$ with neither. Seaquest: $2{,}894.4$, $822.6$, $1{,}003.0$, $275.8$.
+
+So the tricks are heuristics that work well, not proofs, and these Catch numbers are one small experiment, not a law.
+
+## Double DQN
+
+P9.4 showed **maximisation bias**: a maximum over noisy estimates is too large on average. The DQN target takes $\max_{a'}Q(s',a';\mathbf{w}^-)$: one network both chooses and scores the best action. **Double DQN** (van Hasselt, Guez and Silver, 2016) splits the jobs: the **online** network chooses the action $a^*$, the **target** network scores it,
+
+$$
+\begin{aligned}
+y&=r+\gamma\,Q(s',a^*;\mathbf{w}^-),\\
+a^*&=\arg\max_{a'}Q(s',a';\mathbf{w}).
+\end{aligned}
+$$
+
+It is the smallest change from DQN towards Double Q-learning (P9.4): no new network, one extra forward pass. The paper found overestimation in all 49 Atari games, in varying amounts, and that it can hurt the policy. In its Table 1 (up to 5 minutes of play, no-op starts) the median human-normalised score rose from $93.5\%$ for DQN to $114.7\%$, the mean from $241.1\%$ to $330.3\%$.
+
+Catch has a known answer: with $\gamma=0.9$ and a catch possible from every start, the true value at the first screen is $0.9^4=0.6561$ (the reward comes with the fifth move). After 1000 games, over the 25 start screens and 10 seeds, DQN’s largest value averages $0.699$ and Double DQN’s $0.673$. Both are above the truth, Double DQN less: a small effect (the spread between seeds is about $\pm0.02$).
+
+## The Atari recipe
+
+The Atari agent of Mnih et al. (2015) adds details to the algorithm above.
+
+- **Input.** A frame is $210\times160$ pixels with a 128-colour palette. Take the pixel-wise maximum of the frame and the previous one (this removes flicker), keep the brightness (the Y channel) and rescale to $84\times84$. The network sees the **four most recent frames** stacked: $84\times84\times4$ (the 2013 paper used the same 4 frames).
+- **Why four frames?** One picture does not show which way a ball moves. The state must hold what the past tells about the future (the Markov property, P9.1): four frames do for many games, not all (Sutton and Barto, Section 16.5: stacking made many games more Markovian without removing partial observability in all of them). Catch needs no stack: the ball falls straight down.
+- **Frame skip.** The agent sees and acts on every 4th frame; its action repeats on the others.
+- **Rewards and errors.** During training all positive rewards become $+1$, negative ones $-1$, and $0$ stays $0$: this limits the size of the error derivatives so one learning rate fits all games, at a price the paper states: the agent cannot tell a reward of 10 from a reward of 1. The error $y-Q$ is also clipped to $[-1,1]$, which the paper says acts like an absolute-value loss outside that interval (Go-deeper below).
+- **Exploration.** $\varepsilon$-greedy (P9.2), $\varepsilon$ falling linearly from $1$ to $0.1$ over the first million frames, then $0.1$: the schedule P9.2 mentioned (2013, Section 5; 2015, Methods).
+
+| Part | Value |
+|---|---|
+| Convolutions | 32 filters $8\times8$ stride 4; 64 filters $4\times4$ stride 2; 64 filters $3\times3$ stride 1 |
+| Then | 512 ReLU units; one output per action (4 to 18) |
+| Learning | $\gamma=0.99$; RMSProp, step 0.00025, batches of 32 |
+| Memory | 1,000,000 frames; target copy every 10,000 updates |
+| Training | 50 million frames |
+
+Fifty million frames are about 38 days of game experience per game, as the authors say; the human tester practised about 2 hours. A **separate network was trained for each game**, with the same architecture and hyper-parameters, chosen by an informal search on five games. The 2013 paper is simpler: two convolution layers (16 and 32 filters), 256 dense units, 10 million frames, seven games, replay but **no target network** (its Algorithm 1 uses the current network for the target).
+
+### What the scores mean
+
+Raw scores differ between games, so Nature reports a **human-normalised score**, with $0\%$ for random play and $100\%$ for the human tester:
+
+$$
+\text{score}=100\cdot\frac{\text{agent}-\text{random}}{\text{human}-\text{random}}\ \%
+$$
+
+Two examples from Table 1 of the 2013 paper (its human score is a median after about two hours of play; the DQN row uses $\varepsilon=0.05$):
+
+- Breakout: random $1.2$, human $31$, DQN $168$: $100\,(168-1.2)/(31-1.2)\approx560\%$.
+- Pong: random $-20.4$, human $-3$, DQN $20$: $100\,(20+20.4)/(-3+20.4)\approx232\%$. Negative raw scores are no problem.
+
+The 2015 paper reports that DQN beat the best earlier learning methods on 43 of 49 games and reached more than 75% of the human tester’s score on 29 (“more than half”). The 2013 paper: better than all earlier approaches on six of seven games and than a human expert on three (Breakout, Enduro, Pong). The limits: an $\varepsilon=0.05$ policy on 30 episodes of up to 5 minutes; each network plays one game; far more experience than a human needs; and some games stayed out of reach, such as Montezuma’s Revenge, which the paper says needs longer-term planning.
+
+<GoDeeper title="Huber loss and error clipping">
+
+Nature (Methods) clips the error $y-Q(s,a;\mathbf{w})$ to $[-1,1]$ in the update, and says this corresponds to an absolute-value loss outside $(-1,1)$. As a loss on the error $e=y-Q$ this is the **Huber loss** (P4.6) with threshold $1$: $\tfrac12e^2$ for $|e|\le1$ and $|e|-\tfrac12$ otherwise, whose derivative is $e$ clipped to $[-1,1]$. Near the target it is squared error, so steps shrink; far away the step has fixed size, so one wild target cannot throw the weights far. PyTorch’s `smooth_l1_loss` is this loss at its default threshold of 1. The **reward** is clipped before it enters the target and the **error** inside the update: two separate things.
+
+</GoDeeper>
+
+<GoDeeper title="Beyond DQN: prioritised replay, dueling, Rainbow and soft updates">
+
+Named here, not taught.
+
+- **Prioritised replay** (Schaul et al., 2016) samples transitions with a probability that grows with their TD error (the proportional variant uses $p_i=|\delta_i|+\epsilon$) and corrects the bias with importance-sampling weights. It answers the “uniform sampling treats all transitions alike” remark of the 2013 paper.
+- **Dueling networks** (Wang et al., 2016) split the last layers into a value stream $V(s)$ and an advantage stream $A(s,a)$, combined as $Q=V+\bigl(A-\text{mean of }A\bigr)$. The advantage returns in P9.7.
+- **Distributional RL** learns the distribution of the return, not only its mean (Bellemare et al., 2017); **noisy networks** put learned noise in the weights for exploration; **multi-step targets** use $n$ real rewards before bootstrapping (P9.4).
+- **Rainbow** (Hessel et al., 2018) combines six extensions in one agent (Double DQN, prioritised replay, dueling, multi-step, distributional, noisy networks) and reports state-of-the-art results on 57 Atari games.
+- **Soft (Polyak) updates** replace the copy every $C$ steps by a small step at each update, $\mathbf{w}^-\leftarrow\tau\mathbf{w}+(1-\tau)\mathbf{w}^-$ with small $\tau$: the target drifts instead of jumping. Some later methods use it.
+
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Learning a Q-network is chasing a target you move yourself. Replay fixes *which data* you train on (a shuffled pile, not the last few steps in a row). The target network fixes *what you aim at* (a board that stays still for $C$ throws). Neither changes the maths of bootstrapping with a function approximator, and a shuffled pile is only as good as what the buffer holds.
+
+</Tab>
+<Tab name="Math">
+
+For one transition, with $q=Q(s,a;\mathbf{w})$ and the target network, the loss is
+
+$$
+\begin{aligned}
+L&=\tfrac12\,(y-q)^2,\\
+y&=r+\gamma\,(1-\text{done})\\
+&\quad\cdot\max_{a'}Q(s',a';\mathbf{w}^-).
+\end{aligned}
+$$
+
+If $y$ is a constant, $\nabla_{\mathbf{w}}L=-(y-q)\,\nabla_{\mathbf{w}}q$, and gradient descent gives the update above. If $y$ were treated as depending on $\mathbf{w}$, a second term would appear: leaving it out is the “semi” in semi-gradient. With a minibatch of $B$ transitions drawn uniformly from $D$ the loss is the mean over the batch. Double DQN replaces the maximum by $Q(s',a^*;\mathbf{w}^-)$ with $a^*=\arg\max_{a'}Q(s',a';\mathbf{w})$. With the Huber loss, the gradient with respect to the prediction is $-\,\text{clip}(y-q,\,-1,\,1)$.
+
+</Tab>
+<Tab name="Code">
+
+The update in PyTorch (static code, not run here; the notebook has the full version):
+
+```python
+def update(s, a, r, s2, d):
+    with torch.no_grad():
+        nxt = q_t(s2).max(1)[0]
+        y = r + g * (1 - d) * nxt
+    p = q(s).gather(1, a[:, None])
+    loss = F.smooth_l1_loss(
+        p[:, 0], y)
+    opt.zero_grad()
+    loss.backward()
+    opt.step()
+```
+
+`q_t` is the target network, `q` the online one, `g` is $\gamma$. `gather` picks the value of the action taken in each row, and `torch.no_grad()` makes $y$ a constant. For Double DQN, replace the `nxt` line by `a2 = q(s2).argmax(1, keepdim=True)` and `nxt = q_t(s2).gather(1, a2)[:, 0]`. Every $C$ steps the weights of `q` are copied into `q_t` with `load_state_dict`. The output of the Catch run of this page (CPU, PyTorch 2.9.1, about 5 seconds for 1000 games):
+
+```text
+ep    0  score -0.60  Q 0.160
+ep  100  score  0.04  Q 0.259
+ep  150  score  0.20  Q 0.284
+ep  200  score  0.92  Q 0.266
+ep  300  score  1.00  Q 0.460
+ep  500  score  1.00  Q 0.693
+ep 1000  score  1.00  Q 0.685
+```
+
+`score` is the greedy score over the 25 starts; `Q` is the mean of the largest value at the 25 first screens (true value $0.656$).
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that the replay buffer and the target network make deep Q-learning safe. They make divergence less likely (the paper’s words are “much more unlikely”). In the two-state widget a frozen target only slows the growth, and a DQN still has all three parts of the deadly triad.
+</Misconception>
+
+<Misconception>
+It is tempting to think that the 2015 agent is one network that plays all 49 games, and that it learned them quickly. A different network was trained on each game, from random weights, on 50 million frames each (about 38 days of game experience). The human tester in the paper practised for about 2 hours.
+</Misconception>
+
+## Try it
+
+1. In the first widget, which game is still missed at 200 episodes? At 1000 episodes, why are the three values equal at the first screen of game 1, and what happens to them as the ball falls?
+2. In the two-state widget, find the largest $\gamma$ at which $w$ shrinks, with one network and with a frozen target. What does $\alpha=0.5$ change?
+3. Run the cells above in order. In the update cell set `alpha` to `1.0`, then to `0.05`: what happens to the error and to the target afterwards?
+
+The notebook ([open in Colab](https://colab.research.google.com/github/dpaul06/Learnable/blob/main/notebooks/P9.5-deep-q-networks.ipynb), [source on GitHub](https://github.com/dpaul06/Learnable/blob/main/notebooks/P9.5-deep-q-networks.ipynb)) trains the DQN of this page (same seed), plots the learning curve, prints a game with its three values per step, switches each trick off (3 seeds) and compares DQN with Double DQN. It runs in about 45 seconds on a CPU. The numbers on this page come from `scripts/p9-5-catch-dqn.py` (10 seeds per setting).
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'In one DQN update, through which numbers does backpropagation send a gradient?',
+    options: [
+      'Only the online value of the action taken, because the target is constant',
+      'That value and the target network’s value, because both are in the loss term',
+      'All three online values, because the loss compares whole rows',
+      'Only the target network’s value, because the frozen copy has to learn',
+    ],
+    answer: 0,
+    explain: 'The target is computed in a no-gradient block, so it counts as a constant, and the gradient flows only through the online value of the action that was taken. Sending gradient into the target network’s value would change the target, which the semi-gradient update leaves out. The other two online outputs are not in the error of that transition. The target network is frozen between copies and is not trained by the loss.',
+  },
+  {
+    q: 'A replay buffer feeds the network transitions made by earlier versions of itself. Why can Q-learning learn from them?',
+    options: [
+      'Its target takes the best next action, so any behaviour may supply data',
+      'Stored moves are rewritten to match the newest network, so they stay current',
+      'The oldest transitions are the most valuable, since they had most exploration',
+      'The buffer is emptied after each update, so only new data remains',
+    ],
+    answer: 0,
+    explain: 'Q-learning is off-policy: its target looks at the best action in the next state, whatever the behaviour did, so transitions from older networks are valid data. The buffer does not rewrite the actions in its transitions. Old transitions are not better because of exploration; they may describe behaviour the agent no longer has. And a buffer that is emptied would give no decorrelation and no reuse.',
+  },
+  {
+    q: 'In the Double DQN target, which network does what?',
+    options: [
+      'The online network picks the action and the target network scores it, so the jobs split',
+      'The target network picks the action and the online network scores it, because it is stable',
+      'The online network does both jobs, because its weights are the newest',
+      'The target network does both jobs, because a frozen network cannot overestimate',
+    ],
+    answer: 0,
+    explain: 'In Double DQN the online network chooses the action and the target network evaluates it, so one set of errors does not both pick and score the maximum. The swapped version is not the method of the paper. Using the online network for both jobs is ordinary DQN without a target network, and using the target network for both jobs is the standard DQN target. A frozen network still overestimates: it holds the errors of an earlier online network.',
+  },
+  {
+    q: 'Which of these learners has all three parts of the deadly triad?',
+    options: [
+      'A network trained by Q-learning on replays, because it has all three parts',
+      'Tabular Q-learning with ε-greedy moves, because it bootstraps and is off-policy',
+      'A network trained on full returns of its own episodes, because it shares weights',
+      'Sarsa with a linear model, because it generalises and bootstraps',
+    ],
+    answer: 0,
+    explain: 'A deep Q-network generalises through shared weights, bootstraps through its target and is off-policy because of replay and the greedy target, so all three are present. Tabular Q-learning bootstraps and is off-policy, but a table does not generalise. A network trained on full returns of its own episodes does not bootstrap and is on-policy. Sarsa with a linear model generalises and bootstraps but is on-policy.',
+  },
+]} />
+
+## Exercises
+
+1. Three transitions, $\gamma=0.9$. (a) Reward $0$, game goes on, target-network value $\max_{a'}Q(s',a')=0.5$, prediction $0.2$. (b) Reward $-1$, game over, target-network value $0.8$, prediction $-0.4$. (c) Reward $1$, game goes on, target-network value $3$, prediction $0.5$. Find the target, the error $y-Q$ and the clipped error of each. If a refresh makes the target-network value of (a) $0.7$, what is its new target? <Answer>(a) $y=0+0.9\times0.5=0.45$, error $0.25$. (b) the game ended, so $y=-1$ and the $0.8$ is ignored; error $-1-(-0.4)=-0.6$. (c) $y=1+0.9\times3=3.7$, error $3.2$, clipped to $1$. Only (c) is changed by clipping. After the refresh, (a) has $y=0+0.9\times0.7=0.63$: the same stored transition gets a new target.</Answer>
+2. The Atari $\varepsilon$ falls linearly from $1$ to $0.1$ over the first million frames, then stays at $0.1$. What is it after 250,000 frames? After how many frames is it $0.55$? With a frame skip of 4, how many actions were chosen in the first 250,000 frames? <Answer>$\varepsilon=1-0.9\times0.25=0.775$ after 250,000 frames. It is $0.55$ at 500,000 frames ($1-0.9\times0.5$). One action per 4 frames gives $250{,}000/4=62{,}500$ actions.</Answer>
+3. On a game, random play scores $10$, the human tester $60$ and the agent $35$. What is the human-normalised score? What would a score of $0$ and a score below $0$ mean? <Answer>$100\times(35-10)/(60-10)=50\%$. A score of $0\%$ means the agent is as good as random play, and a negative score means it is worse than random play. Dividing $35$ by $60$ would ignore the random baseline.</Answer>
+4. In Pong, two single frames show the ball in the same place, moving towards the agent’s paddle in one and away in the other. Why can a network that sees one frame not tell them apart, and does a stack of four always fix it? <Answer>One frame shows where things are, not where they are going, so both give the same input although they call for different moves. Four stacked frames show recent positions, so speed and direction can be read. They do not always give the Markov property: some games hide more than four frames can show (Sutton and Barto, Section 16.5).</Answer>
+
+**Next:** P9.6 drops the value function as the thing to learn and trains the policy directly, with policy gradients. P9.7 brings the two together in actor-critic methods.
