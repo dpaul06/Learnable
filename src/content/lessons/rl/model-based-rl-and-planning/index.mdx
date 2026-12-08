@@ -1,0 +1,439 @@
+---
+id: P9.8
+title: Model-based RL and planning
+description: What a model of the environment is, how planning differs from learning, and how the two mix in Dyna-Q. Decision-time planning with rollouts and Monte Carlo tree search (UCT), then AlphaGo, AlphaGo Zero, AlphaZero and MuZero, and learned world models such as Dreamer. A live search tree and NumPy cells run in the browser.
+minutes: 50
+difficulty: 3
+prerequisites: [P9.2, P9.3, P9.4]
+whyItMatters:
+  summary: "A model lets an agent try actions in its head instead of in the world, which saves real trials that are slow, costly or risky. Search over a model made game programs such as AlphaGo and AlphaZero strong."
+  uses:
+    - text: "Dreamer learns a world model from experience and then trains an actor and a critic on imagined trajectories, so it needs fewer real steps (actor-critic: P9.7)."
+      lesson: P9.7
+    - text: "Spending extra computation at the moment of answering instead of only in training (test-time compute) is a theme of reasoning models; search at decision time is the older example."
+      lesson: P10.D5
+objectives:
+  - Say what a model is (distribution model and sample model), and how planning differs from learning
+  - Run the Dyna-Q loop by hand, and say what planning steps do to learning speed and to a wrong model
+  - Carry out the four steps of Monte Carlo tree search with the UCT rule by hand, and say why the move is chosen by visit counts
+  - Say what AlphaGo, AlphaGo Zero, AlphaZero and MuZero each add, and why imagined rollouts are short
+summary:
+  - "A model predicts what the environment does next: a distribution model gives every outcome with its probability, a sample model gives one drawn outcome. Planning uses a model to improve a policy, on simulated experience."
+  - "Dyna-Q does one real Q-learning step, stores the outcome in a model, then does $n$ extra updates on replayed pairs. With $n=0$ it is Q-learning. A wrong model gives wrong plans until real experience corrects it."
+  - "MCTS grows a tree towards promising moves: selection, expansion, simulation, backup. UCT selects with $\\bar x+c\\sqrt{\\ln N_{\\text{parent}}/N}$, the bandit rule of P9.2 at every node, and the move played is usually the most visited one."
+  - "AlphaGo Zero guides the search with one network $(\\mathbf{p},v)$ and trains it on the search’s visit counts and the game result. AlphaZero applies it to chess, shogi and Go; MuZero also learns the model, predicting only reward, value and policy."
+  - "Errors of a learned model compound over imagined steps, so imagined rollouts are short (15 steps in Dreamer) and a critic estimates the rewards beyond them."
+reviewed: 2026-12-08
+---
+import MctsTree from '../../../../widgets/rl/MctsTree.svelte';
+import RlSharedRunner from '../../../../widgets/rl/RlSharedRunner.svelte';
+
+Before you play a move in tic-tac-toe, you imagine. If I play here, they will play there, and then I can win. You are using the rules of the game as a **model**: you try moves in your head instead of on the board. The program below does the same, very many times. Press **Step** a few times, then **+100**.
+
+<Figure caption="Monte Carlo tree search on a tic-tac-toe position, one iteration at a time. The tree shows the root’s moves and the replies; node size is the number of visits and the colour is the score for X. The table lists the root moves. ★ marks the move the search would play. Seeded: the same seed gives the same search. Lite Mode: no autoplay.">
+  <MctsTree client:visible />
+</Figure>
+
+The bright path is the last iteration. After a few hundred iterations most visits go to one move: the one the search recommends.
+
+## What a model is
+
+In P9.1 the world was described by its dynamics $p(s',r\mid s,a)$. A **model** is anything an agent can use to predict how the environment will respond to its actions (Sutton and Barto, Section 8.1). Given a state and an action, it predicts the next state and the next reward. There are two kinds.
+
+- A **distribution model** lists every possible outcome with its probability, like the table $p$ that dynamic programming used in P9.3. For the gridworld with slip $0.2$, the move “up” from the start has three outcomes: the cell above with probability $0.8$, the cell to the right $0.1$, and staying put $0.1$ (the sideways move to the left hits the edge).
+- A **sample model** returns one outcome, drawn with those probabilities.
+
+A distribution model is stronger, because it can always be used to draw samples, but a sample model is often much easier to build: for the sum of a dozen dice, simulating the throw is easy and listing every sum with its probability is not (Sutton and Barto’s example). A model can be **given** (the rules of chess) or **learned** (Dyna-Q’s table below, MuZero’s network later). Methods that use a model are **model-based**; methods such as Q-learning (P9.4) that learn values or a policy directly from experience are **model-free**.
+
+**Planning** is any computation that takes a model as input and produces or improves a policy. **Learning** improves values or a policy from real experience. In Sutton and Barto’s unifying view both back up values: planning on *simulated* experience from the model, learning on *real* experience, and often with exactly the same update. Dynamic programming (P9.3) is planning with a distribution model; this lesson is about planning with *sample* models. **Background planning** improves a table or network for many states long before it is needed, so that acting is a lookup (Dyna-Q). **Decision-time planning** starts when a state arrives, computes the action for that state and mostly throws the work away (game search).
+
+## Dyna: learn, model and plan together
+
+Dyna-Q (Sutton and Barto, Section 8.2) combines three things in one loop. After every **real** step $S,A\to R,S'$:
+
+1. **Learn directly.** The Q-learning update of P9.4 on the real transition.
+2. **Learn the model.** Store “from $(S,A)$ comes $R,S'$” in a table. The table assumes a world without slip: it simply remembers the last outcome.
+3. **Plan.** Repeat $n$ times: pick a state–action pair seen before at random, ask the model what happens, and apply the *same* Q-learning update to that simulated transition.
+
+With $n=0$ this is Q-learning. The planning steps use no real experience: they replay what the agent has seen, so a surprise (the goal!) spreads backwards faster than the agent can walk.
+
+**By hand** (shared gridworld, $\alpha=0.5$, $\gamma=0.9$, all $Q=0$). In episode 1 the agent enters the goal from $(0,2)$ going right: target $1$, so $Q((0,2),\text{right})=0.5$. In episode 2 it steps right from $(0,1)$ to $(0,2)$ with reward $0$. Real update: target $0.9\times0.5=0.45$, so $Q((0,1),\text{right})=0.5\times0.45=0.225$. Planning step 1 replays $((0,1),\text{right})$: the model says reward $0$, next cell $(0,2)$, so $Q=0.225+0.5\times(0.45-0.225)=0.3375$. Planning step 2 replays $((0,2),\text{right})$: reward $1$, terminal, so $Q=0.5+0.5\times(1-0.5)=0.75$. One real step produced three updates. Now the experiment: Dyna-Q on the shared gridworld ($\gamma=0.9$, $\alpha=0.5$, $\varepsilon=0.1$, slip off), for $n=0$, $5$ and $50$ planning steps, 30 seeds each. The cell prints the real steps per episode (mean $\pm$ standard error over seeds). The best possible trip takes 6 steps.
+
+<RlSharedRunner client:visible title="Dyna-Q: planning steps against real steps" code={`
+import random
+import numpy as np
+
+START, GOAL, PIT = 12, 3, 7
+# up, right, down, left
+MOVES = [(-1, 0), (0, 1),
+         (1, 0), (0, -1)]
+
+def make_world(walls):
+    """(reward, next, done) table"""
+    table = []
+    for s in range(16):
+        row = []
+        for a in range(4):
+            r, c = divmod(s, 4)
+            dr, dc = MOVES[a]
+            r2, c2 = r + dr, c + dc
+            ok = 0 <= r2 < 4
+            ok = ok and 0 <= c2 < 4
+            s2 = s
+            if ok:
+                s2 = r2 * 4 + c2
+            if s2 in walls:
+                s2 = s
+            reward = 0.0
+            if s2 == GOAL:
+                reward = 1.0
+            if s2 == PIT:
+                reward = -1.0
+            end = s2 in (GOAL, PIT)
+            row.append((reward, s2, end))
+        table.append(row)
+    return table
+
+def choose(q, eps, draw):
+    """epsilon-greedy, random ties"""
+    if draw() < eps:
+        return int(draw() * 4)
+    best = max(q)
+    ties = [b for b in range(4)
+            if q[b] == best]
+    return ties[int(draw() * len(ties))]
+
+def update(Q, s, a, r, s2, done,
+           alpha, gamma):
+    """one Q-learning update"""
+    if done:
+        target = r
+    else:
+        nxt = max(Q[s2])
+        target = r + gamma * nxt
+    q = Q[s]
+    q[a] += alpha * (target - q[a])
+
+def dyna_q(n_plan, episodes, seed,
+           worlds, switch=None,
+           kappa=0.0, alpha=0.5,
+           eps=0.1, gamma=0.9):
+    """Dyna-Q (S&B, Sec. 8.2):
+    returns real steps per episode"""
+    draw = random.Random(seed).random
+    Q = [[0.0] * 4 for _ in range(16)]
+    model, seen = {}, []
+    steps, last, t = [], {}, 0
+    world = worlds[0]
+    for ep in range(episodes):
+        if ep == switch:
+            world = worlds[1]
+        s, k = START, 0
+        while True:
+            a = choose(Q[s], eps, draw)
+            # real experience
+            r, s2, done = world[s][a]
+            k += 1
+            t += 1
+            update(Q, s, a, r, s2, done,
+                   alpha, gamma)
+            if (s, a) not in model:
+                seen.append((s, a))
+            # learn the model
+            model[(s, a)] = (r, s2, done)
+            last[(s, a)] = t
+            # planning: simulated steps
+            for _ in range(n_plan):
+                n_seen = len(seen)
+                ps, pa = seen[
+                    int(draw() * n_seen)]
+                pr, ps2, pdone = model[
+                    (ps, pa)]
+                gap = t - last[(ps, pa)]
+                # Dyna-Q+ bonus
+                # (kappa = 0: Dyna-Q)
+                pr += kappa * gap ** 0.5
+                update(Q, ps, pa, pr,
+                       ps2, pdone,
+                       alpha, gamma)
+            s = s2
+            if done or k >= 100:
+                break
+        steps.append(k)
+    return steps
+
+world = make_world({5})
+print("real steps per episode, "
+      "30 seeds")
+heads = ("ep1-5", "ep6-10", "ep11-20")
+print("n    " + "".join(
+    f"{h:>10s}" for h in heads))
+for n in (0, 5, 50):
+    runs = np.array(
+        [dyna_q(n, 20, seed, [world])
+         for seed in range(30)],
+        float)
+    cells = []
+    for lo, hi in ((0, 5), (5, 10),
+                   (10, 20)):
+        m = runs[:, lo:hi].mean(1)
+        k = len(m) ** 0.5
+        se = m.std(ddof=1) / k
+        a = f"{m.mean():5.1f}"
+        b = f"+-{se:.1f}"
+        cells.append(f"{a + b:>10s}")
+    print(f"n={n:<3d}", "".join(cells),
+          sep="")
+`} expected={`real steps per episode, 30 seeds
+n         ep1-5    ep6-10   ep11-20
+n=0   46.9+-2.7 24.1+-2.9  7.7+-0.5
+n=5   27.5+-2.8  7.3+-0.2  6.7+-0.1
+n=50  28.1+-2.3  6.9+-0.2  6.7+-0.1`} />
+
+In episodes 1 to 5 planning helps ($27.5$ and $28.1$ real steps against $46.9$), because the goal’s value is spread as soon as the goal is first found in episode 1. But $n=5$ and $n=50$ are equal within the noise: planning only replays what the agent has seen, so it cannot find the goal sooner than a random walk. In episodes 6 to 10, once the goal has been seen, the gap is large ($24.1$ steps without planning, $7.3$ and $6.9$ with it): values spread back along the whole path in one episode instead of one cell per episode. By episodes 11 to 20 all agents are near the best, $6$ steps plus the effect of $\varepsilon=0.1$.
+
+In Sutton and Barto’s 47-cell maze (Example 8.1), $n=0$, $5$ and $50$ took about 25, 5 and 3 episodes to reach near-optimal behaviour. Planning costs computation, not real experience: a good trade when real steps are slow or risky.
+
+## When the model is wrong
+
+A model can be wrong because the world is random and few samples were seen, because a learned model generalised badly, or because the world **changed**. A planner trusts its model: it computes a policy that is best *for the model*. Sutton and Barto (Section 8.3) separate two cases. If the model is **optimistic** (it promises more than the world gives), the planned policy walks into the mistake and corrects the model. If the world changed in a way that hides an improvement, the old policy never reveals it, and the error may last. Test the first case: the agent lives 40 episodes in a world where $(0,1)$ is a wall, then $(0,1)$ opens and $(1,2)$ closes, so the route it learned leads into a wall. (A 4$\times$4 grid cannot show the second case: the shortest trip is already 6 steps, the Manhattan distance.) The cell uses the functions of the previous one, so run that first.
+
+<RlSharedRunner client:visible title="A wrong model: the walls change after 40 episodes" code={`
+# extra wall at (0,1)
+old = make_world({5, 1})
+# (1,2) is a wall, (0,1) is open
+new = make_world({5, 6})
+both = [old, new]
+print("40 episodes in the old "
+      "world, then 60")
+print("in the new one; real "
+      "steps, 60 seeds")
+print("method        before  "
+      "after+-SE  cut")
+methods = (
+    ("Q-learning", 0, 0.0),
+    ("Dyna-Q n=10", 10, 0.0),
+    ("Dyna-Q n=50", 50, 0.0),
+    ("Dyna-Q+ n=10", 10, 0.001))
+for name, n, kappa in methods:
+    runs = np.array([
+        dyna_q(n, 100, seed, both,
+               switch=40, kappa=kappa)
+        for seed in range(60)], float)
+    before = runs[:, :40].sum(1)
+    after = runs[:, 40:].sum(1)
+    # episodes cut off at 100 steps
+    cut = (runs[:, 40:] == 100)
+    cut = cut.sum(1).mean()
+    root = 60 ** 0.5
+    se = after.std(ddof=1) / root
+    print(f"{name:13s}"
+          f" {before.mean():6.0f}"
+          f" {after.mean():6.0f}"
+          f"+-{se:.0f} {cut:5.1f}")
+`} expected={`40 episodes in the old world, then 60
+in the new one; real steps, 60 seeds
+method        before  after+-SE  cut
+Q-learning       725   4058+-162  34.4
+Dyna-Q n=10      466   1492+-155  10.1
+Dyna-Q n=50      503   1530+-183  10.8
+Dyna-Q+ n=10    1706   1125+-116   6.4`} />
+
+Plain Q-learning needed about $4058$ real steps for the 60 new-world episodes ($34$ of them cut off at the limit). Dyna-Q with $n=10$ needed about $1492$: the first bump into the new wall overwrites the model’s entry, and planning replays the correction at once. The $\pm$ values are standard errors over 60 seeds. More planning was no better ($n=50$: $1530\pm183$ against $1492\pm155$), which fits the idea that planning repairs a model only after real experience has corrected it.
+
+**Dyna-Q+** adds a bonus for pairs not tried for a long time: in planning the modelled reward $r$ becomes $r+\kappa\sqrt{\tau}$, where $\tau$ is the number of real steps since the pair was last tried (Section 8.3). With $\kappa=0.001$ (a plain version with only the bonus) it needed about $1125\pm116$ steps after the change, a saving of under two standard errors against $1492\pm155$, and $1706$ real steps before the change against $466$. Over all 100 episodes it cost more ($1706+1125=2831$ against $466+1492=1958$). Exploring to detect changes costs steps when nothing has changed.
+
+<GoDeeper title="Where to spend the planning steps">
+
+Dyna-Q replays pairs uniformly at random, and most of those updates change nothing early on. Sutton and Barto (Sections 8.4 to 8.7) discuss better choices.
+
+- **Prioritized sweeping** keeps a queue of state–action pairs ordered by how much their value would change. After the top pair is updated, its predecessors (the pairs that lead into it) are put in the queue if their change would exceed a small threshold. Work flows backwards from where something changed.
+- **Expected versus sample updates.** An expected update averages over all next states, as in P9.3, and has no sampling error. A sample update uses one next state. If a pair has $b$ possible next states, an expected update costs roughly $b$ times as much. When there is not enough time for expected updates, a few sample updates at many pairs are better.
+- **Trajectory sampling** updates the pairs that occur along simulated trajectories of the current policy, the on-policy distribution. In Sutton and Barto’s small experiment on random tasks this gave a faster start, especially with many states and few possible next states, while uniform updates did better in the long run for tasks of 1,000 states.
+- **Real-time dynamic programming** (RTDP) is value iteration (P9.3) applied only to the states visited in real or simulated trajectories.
+
+</GoDeeper>
+
+## Planning at decision time: rollouts
+
+Dyna keeps a value for every state it has seen. In Go there are far too many states, and the agent is rarely in the same one twice. **Decision-time planning** (Section 8.8) skips the table: when a state arrives, use the model to evaluate the moves from *this* state only, play one, and start again.
+
+The simplest way is a **rollout** (Section 8.10): for each possible move, play it in the model, finish the game many times with a fixed **rollout policy** (here: random moves), and pick the move with the best average result. That is Monte Carlo evaluation (P9.4) from the current state. It estimates the value of the move *under the rollout policy*.
+
+That has a flaw, which the widget shows: press **Random rollouts only** with “Find the winning move”. Over 500 seeds, the move with the best average was the only winning move in just $35\%$ of the searches after 1,000 rollouts. The averages describe the game if *both* players keep playing at random, so a move that forces a win against good play can look worse than one that wins often against bad play. More rollouts only measure the wrong thing more precisely.
+
+## Monte Carlo tree search (MCTS)
+
+**MCTS** (Section 8.11) improves a rollout by remembering what the simulations found and sending later simulations where earlier ones looked best. It builds a tree rooted at the current state; each node stores a visit count $N$ and the total reward $W$ of the simulations through it. One iteration has four steps (the widget names them in the sentence below the tree):
+
+1. **Selection.** Start at the root and follow the **tree policy** down through nodes that are already fully expanded, to a leaf. Below, the tree policy is UCT.
+2. **Expansion.** Add one new child to that node, for a move not yet tried.
+3. **Simulation.** From the new node, play the game to the end with the rollout policy (random moves).
+4. **Backup.** Add the result to $N$ and $W$ of every node on the path.
+
+The tree policy is where P9.2 returns. Kocsis and Szepesvári (2006) treat the choice of a move at **every** node as a separate bandit problem and call the result **UCT** (“UCB applied to trees”). At a node whose children have scores $\bar x_i=W_i/N_i$, it picks the child that maximises
+
+$$
+\bar x_i+c\sqrt{\frac{\ln N_{\text{parent}}}{N_i}}.
+$$
+
+It is the UCB rule of P9.2 with the parent’s visits playing the role of $t$. With rewards in $[0,1]$, the bonus $\sqrt{2\ln N/N_i}$ is that of UCB1; the widget uses $c=1.41\approx\sqrt2$. A win counts $1$, a draw $\tfrac12$, a loss $0$, and the score $\bar x_i$ of a child is from the point of view of the player who *made the move into it*, so each parent picks the move that is best for the player choosing there.
+
+**By hand.** A node has been visited $21$ times. Its three children have $(W,N)$ equal to $(6,10)$, $(4,8)$ and $(1,2)$ (the children’s visits add to $20$, because the first visit to the node itself only expanded it). With $c=1.41$ and $\ln21=3.045$ the three values are $0.6+0.778=1.378$, $0.5+0.870=1.370$ and $0.5+1.740=2.240$. The rarely visited child wins.
+
+**Which move at the end?** Sutton and Barto give two options: the largest action value, or the largest **visit count**, “to avoid selecting outliers”. A move with a high count has survived many challenges; a move tried twice with two wins has an average of $1.00$ and almost no evidence. After the move and the reply, the subtree below them can be kept and the rest discarded (AlphaGo Zero does this).
+
+**Why it works.** The tree grows where scores are high, and inside it both players choose by their own scores, so the scores drift from “result under random play” towards “result under good play”. Kocsis and Szepesvári prove that, for their rule (UCB1’s bias terms multiplied by the horizon $D$, rewards in $[0,1]$), the probability of choosing a wrong move goes to zero as iterations grow (their Theorem 6); the widget’s rule is not exactly that one. It can also be measured. Over 500 seeds, the share of searches whose most visited root move was the best one, in the two widget positions (“Find the winning move” and “Find the only safe move”): UCT with $c=1.41$ reaches $56\%$ and $100\%$ after 100 iterations and $100\%$ and $100\%$ after 300; random rollouts only reach $36\%$ and $97\%$ after 300 rollouts and $35\%$ and $100\%$ after 1,000.
+
+The constant $c$ matters, and the best value depends on the game ($c=0.5$ did better here, $69\%$ against $56\%$ in the first position after 100 iterations). With $c=0$ the search never explores on purpose and can lock on to a wrong move: after 1,000 iterations the best move was the most visited one in only $45\%$ and $79\%$ of the searches. With $c=3$ it explores too much and is slow ($30\%$ and $99\%$ after 100 iterations).
+
+<GoDeeper title="Why Go was hard: search alone is not enough">
+
+Silver et al. (2016) give the breadth $b$ (legal moves per position) and depth $d$ (game length) as about $250$ and $150$ for Go, and about $35$ and $80$ for chess. A rough count of move sequences is $b^d$: about $10^{360}$ for Go and $10^{124}$ for chess. This is not the number of positions, only a sense of scale: exhaustive search is impossible in both. Sutton and Barto add that size is not the main obstacle: it is the difficulty of writing a good *evaluation function*, a score for a position that lets the search stop early. MCTS needs none, because it evaluates by playing out, but random rollouts are a weak evaluator, and that is where AlphaGo used networks.
+
+</GoDeeper>
+
+## From AlphaGo to MuZero
+
+The strongest Go programs before AlphaGo already used MCTS, but, in the words of Sutton and Barto, “master-level skill remained elusive”. Each of the four systems below keeps the search tree and changes what *guides* it (details from the papers; the first two are also in Sutton and Barto, Section 16.6).
+
+**AlphaGo** (Silver et al., 2016) combined supervised learning, reinforcement learning and MCTS.
+
+- A **policy network** learned by supervised learning to predict human experts’ moves, from about 30 million positions of games on a Go server (about $57\%$ of held-out moves predicted correctly). A copy was then improved by **policy gradient** (P9.6) in self-play, and from those games a **value network** learned to predict who wins from a position.
+- The search is MCTS in which the policy network proposes which moves to try (a prior) and a leaf is evaluated by mixing the value network with the result $z_L$ of a rollout with a fast, simple policy: $V(s_L)=(1-\lambda)\,v_\theta(s_L)+\lambda z_L$. The authors found $\lambda=0.5$ best of the values they tried.
+- It won $494$ of $495$ games against other programs and beat the European champion Fan Hui, a professional, $5$ to $0$. A version beat the 18-time world champion Lee Sedol $4$ to $1$ in March 2016.
+
+**AlphaGo Zero** (Silver et al., 2017) used no human data at all, only the rules.
+
+- **One network** $f_\theta(s)=(\mathbf{p},v)$ takes the board and outputs move probabilities $\mathbf{p}$ and a value $v$ that estimates the outcome for the current player, trained towards the game result $z$ ($+1$ win, $-1$ loss).
+- **No rollouts.** A leaf is evaluated by the network alone, and $v$ is backed up.
+- **Search as policy improvement.** The probabilities $\boldsymbol\pi$ that MCTS returns, proportional to the root visit counts, are usually much stronger than the raw $\mathbf{p}$, so the authors call MCTS “a powerful policy improvement operator”. Self-play with the search, scored by the winner $z$, is policy evaluation. Together this is policy iteration (P9.3).
+
+The network is trained on positions $s$ from self-play to make $\mathbf{p}$ match $\boldsymbol\pi$ and $v$ match $z$, with the loss
+
+$$
+\ell=(z-v)^2-\boldsymbol\pi^{\top}\log\mathbf{p}+c\lVert\boldsymbol\theta\rVert^2 .
+$$
+
+Selection uses the **PUCT** rule: maximise $Q(s,a)+U(s,a)$, where
+
+$$
+U(s,a)=c_{\text{puct}}\,P(s,a)\,\frac{\sqrt{\sum_b N(s,b)}}{1+N(s,a)}.
+$$
+
+Here $P(s,a)$ is the network’s prior for the move. At first the rule prefers moves with a high prior and few visits, later moves with a high value. After 4.9 million self-play games (about three days, 1,600 simulations per move), AlphaGo Zero won $100$ of $100$ games against the version of AlphaGo that beat Lee Sedol.
+
+**AlphaZero** (Silver et al., 2018) applied the same algorithm, with only the rules as knowledge, to chess, shogi and Go. From random play it reached superhuman strength within 24 hours and beat the world-champion programs Stockfish (chess) and Elmo (shogi), and the three-day AlphaGo Zero (Go). It searched about 80 thousand positions per second in chess, against about 70 million for Stockfish: the network focuses the search.
+
+**MuZero** (Schrittwieser et al., 2020) removes the last thing the others needed: the rules. It *learns the model*, and the model does not predict the next picture. It has three functions: a **representation** function $h$ turns the past observations into a hidden state $s^0$; a **dynamics** function $g$ maps a hidden state and an action to a reward and a new hidden state, $r^k,s^k=g(s^{k-1},a^k)$; a **prediction** function $f$ gives the policy and value, $p^k,v^k=f(s^k)$. It is trained to predict only what planning uses: reward, value and policy. The hidden state need not match the true state or rebuild the screen. The search is MCTS over hidden states with a PUCT rule. MuZero matched AlphaZero in Go, chess and shogi without being given the rules, and set a new state of the art in mean and median human-normalised score over 57 Atari games (the model-free R2D2 was the previous best).
+
+**PUCT by hand** (illustrative numbers). Three moves have priors $P=(0.5,0.3,0.2)$, visits $N=(10,4,0)$, values $Q=(0.6,0.5,0)$, and $c_{\text{puct}}=1.5$. Then $\sqrt{\sum N}=\sqrt{14}=3.742$ and the scores are $0.6+0.255=0.855$, $0.5+0.337=0.837$ and $0+1.122=1.122$.
+
+<GoDeeper title="MuZero’s training targets">
+
+Each training step takes a stored game, and unrolls the model $K=5$ steps from a position, feeding it the actions that were really played (Schrittwieser et al., Figure 1C and Eq. 1). At each unrolled step $k$ the loss compares the predicted policy $p^k$ with the search’s visit-count policy, the predicted value $v^k$ with a target $z$, and the predicted reward $r^k$ with the observed reward. In board games $z$ is the final result; in Atari it is an $n$-step return that bootstraps from the search’s value, $z_t=u_{t+1}+\gamma u_{t+2}+\dots+\gamma^{n-1}u_{t+n}+\gamma^{n}\nu_{t+n}$ (the idea of Q-learning’s target in P9.4, with the search value in place of $\max Q$). The paper uses 800 simulations per search in the board games and 50 in Atari. Because values in Atari have no fixed range, the search rescales $Q$ to $[0,1]$ with the smallest and largest values seen in the tree so far, and its PUCT rule has a slowly growing logarithmic term and constants $c_1=1.25$, $c_2=19652$.
+
+</GoDeeper>
+
+## Learned world models and imagination
+
+MuZero searches at every move. Another family learns a world model and then **trains** a policy inside it. Dreamer (Hafner et al., ICLR 2020) learns a model of the world from images in a compact **latent** space (a short vector the model invents) and trains an actor and a critic (P9.7) on **imagined trajectories** of latent states. DreamerV3 (Hafner et al., 2023) acts by sampling from the actor “without lookahead planning”, reports one fixed configuration for more than 150 tasks, and describes itself as the first algorithm to collect diamonds in Minecraft from scratch, without human data or curricula.
+
+The model is not trusted for long. Dreamer imagines only a few steps: $H=15$ for its control tasks in the 2020 paper, and $15$ in DreamerV3’s hyper-parameter list, although its discount $\gamma=0.997$ looks about 333 steps ahead. The critic fills the gap by estimating the return after the imagined steps, so the actor is not short-sighted. The horizon is short because model errors **compound**: each imagined step starts from the previous *imagined* state, so one error feeds the next. MuZero’s authors name the problem for earlier model-based methods (“modeling errors may compound during planning”). A toy calculation shows the effect: if each imagined step had an independent $5\%$ chance of going wrong, a 15-step rollout contains a wrong step with probability $1-0.95^{15}=54\%$, and a 100-step rollout with probability $1-0.95^{100}=99.4\%$. Real errors are not independent, but the growth is the point.
+
+So a world model is a trade: cheap practice if it is right, confident wrong plans if it is not.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A chess player studies patterns (background planning) and calculates variations at the board (decision-time planning). The picture breaks for the opponent: the search assumes they also play the moves that look best *to the search*.
+
+</Tab>
+<Tab name="Math">
+
+- Dyna-Q planning target for a stored $(S,A)\to(R,S')$: $R+\gamma\max_aQ(S',a)$
+- UCT: $\arg\max_i\,[\,W_i/N_i+c\sqrt{\ln N_{\text{parent}}/N_i}\,]$
+- Policy target of AlphaGo Zero: $\pi(a)=N(s_0,a)^{1/\tau}\big/\sum_bN(s_0,b)^{1/\tau}$
+
+</Tab>
+<Tab name="Code">
+
+The selection step of UCT:
+
+```python
+from math import log
+
+def select(node, c=1.41):
+    def score(ch):
+        mean = ch.W / ch.N
+        n = log(node.N) / ch.N
+        return mean + c * n ** .5
+    return max(node.children,
+               key=score)
+```
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that more planning or more simulations always help. Planning computes what is best *for the model*: after the walls changed, $n=50$ was no better than $n=10$. That fits the idea that only real experience repairs a model, though the numbers do not prove it. In the winning-move position, random rollouts stayed at $35\%$ correct however many were added.
+</Misconception>
+
+<Misconception>
+It is tempting to think that MuZero learns a model of the world as it looks. Its model never predicts the next screen or board: it predicts reward, value and policy, and its hidden state is free to be whatever helps with those three.
+</Misconception>
+
+## Try it
+
+1. In the widget choose “Find the winning move”, tree search, seed 1, and press **+100** three times. Which move is starred, how many visits does it have, and what does **Show exact result of each move** say about it? (Cell 4, $118$ visits of $300$, score $0.85$; it is the only winning move.)
+2. Press **Reset**, switch to **Random rollouts only** and press **+100** three times. Which move is starred now, and what does the exact result say about it? (Cell 7, with an average of $0.80$ against $0.77$ for cell 4: a draw with perfect play.)
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: "In a game search each of three moves has been tried, and the parent node has been visited $10$ times in all. The moves have scores $W/N$ of $3.5/5$, $1/3$ and $0.5/1$. With $c=1$ and $\\ln10=2.30$, which move does the UCT rule select?",
+    options: [
+      "The third move, because its score plus the exploration bonus for a single visit is the largest",
+      "The first move, because it has the highest average score and the most visits, so it is the best known",
+      "The second move, because it has the lowest average, so the search should check whether it was just unlucky",
+      "The first move, because it has the largest total reward $W=3.5$, which is what the rule maximises",
+    ],
+    answer: 0,
+    explain: "The values are $0.7+0.68=1.38$, $0.33+0.88=1.21$ and $0.5+1.52=2.02$, so the move tried once wins: a rarely tried move gets a large bonus. The move with the highest average, $0.7$, is not chosen, because UCT adds a bonus that shrinks with visits, so the average alone does not decide. The move with the lowest average is not chosen either: its bonus is smaller than that of the move tried once. Picking the largest total reward $W$ is not the rule, since $W$ grows with the number of visits.",
+  },
+  {
+    q: "What does the learned model of MuZero predict for an imagined action sequence?",
+    options: [
+      "Reward, value and policy at each imagined step, computed from a hidden state that the model invents",
+      "The next observation, as a picture, so the search can compare imagined screens with real ones",
+      "The true next state of the game, so that the rules of the game are recovered exactly and then searched",
+      "Only the value of each position, because the reward and the policy come from the real environment",
+    ],
+    answer: 0,
+    explain: "MuZero’s dynamics function outputs a reward and a new hidden state, and its prediction function outputs a policy and a value from the hidden state. Predicting only the value would leave the search without rewards and priors, and the paper does not rely on the real environment during the search.",
+  },
+  {
+    q: "A world model has a small error at every step. What is true when an agent imagines a very long rollout inside it?",
+    options: [
+      "The errors compound, because every imagined step starts from the previous imagined state, so the rollout drifts",
+      "The errors average out, because wrong steps in different directions cancel over many steps and the rollout gets more accurate",
+      "The errors stay the same size, because the model is trained on real data and so each step is as good as the first",
+      "The errors disappear, because the critic corrects every imagined state before the next step is taken",
+    ],
+    answer: 0,
+    explain: "Each imagined state is the model’s own output, so a mistake becomes the input to the next prediction and may grow, which is why Dreamer imagines only a short horizon and relies on a critic beyond it. Errors need not cancel, since they can all push the same way. Training on real data does not keep imagined states on the real data. The critic estimates returns beyond the horizon, it does not correct the states.",
+  },
+]} />
+
+## Exercises
+
+1. In Dyna-Q with $\alpha=0.5$ and $\gamma=0.9$, the model holds “from $(S,A)$: reward $0$, next cell $S'$”, where the best current value in $S'$ is $0.8$ and $Q(S,A)=0.2$. Compute the planning update. <Answer>The target is $0+0.9\times0.8=0.72$, the error is $0.72-0.2=0.52$ and the new value is $0.2+0.5\times0.52=0.46$. It is the Q-learning update of P9.4, with the transition taken from the model instead of the world.</Answer>
+2. In a tic-tac-toe search, a node on the path was reached by a move of O, and the simulation ended with a win for X. By how much do $N$ and $W$ of that node change, and by how much for a node reached by a move of X? Use win $=1$, draw $=\tfrac12$, loss $=0$. <Answer>Every node on the path gets $N\leftarrow N+1$. The node reached by O’s move gets $W\leftarrow W+0$, because the player who moved into it lost. The node reached by X’s move gets $W\leftarrow W+1$. Each parent then compares scores from the point of view of the player choosing there.</Answer>
+3. At the root, after a search, the visit counts of four moves are $(30,10,0,60)$ and the game was lost by the player to move. Write the targets for the policy output and the value output of AlphaGo Zero’s network for this position, with temperature $\tau=1$. <Answer>The policy target is $\boldsymbol\pi=N/\sum N=(0.3,0.1,0,0.6)$. The value target is $z=-1$ (a loss for the player to move). The loss $(z-v)^2-\boldsymbol\pi^{\top}\log\mathbf{p}$ pulls $v$ towards $-1$ and $\mathbf{p}$ towards $\boldsymbol\pi$.</Answer>
+
+**Next:** P9.9 handles continuous actions, where a robot’s joint torques cannot be tried one by one: deep actor-critic methods with a deterministic or entropy-regularised policy.

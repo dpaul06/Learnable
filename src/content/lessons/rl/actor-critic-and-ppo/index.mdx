@@ -1,0 +1,589 @@
+---
+id: P9.7
+title: Actor-critic and PPO
+description: Judge each action with a learned critic instead of waiting for the full return, then keep every policy update small with a clipped objective. The advantage, the one-step actor-critic, n-step returns and GAE, A2C and A3C, and Proximal Policy Optimization (PPO). A live PPO clipping plot, a gridworld race between actor-critic and REINFORCE, and NumPy cells run in the browser.
+minutes: 50
+difficulty: 3
+prerequisites: [P9.4, P9.6]
+whyItMatters:
+  summary: "Actor-critic methods train two things together: an actor, the policy, and a critic, a learned value function that says whether an action turned out better or worse than expected. PPO adds a clipped objective that stops one update from changing the policy too much. Together they are a standard recipe for training neural-network policies."
+  uses:
+    - text: "The critic is learned with the TD error of Q-learning’s lesson, and the same error tells the actor whether an action turned out better than expected."
+      lesson: P9.4
+    - text: "The actor’s update is the policy-gradient update with a baseline, with the critic’s one-step estimate in place of the full return."
+      lesson: P9.6
+    - text: "The reinforcement-learning step that fine-tunes a language model on human preferences has used PPO, for example in InstructGPT."
+      lesson: P9.11
+objectives:
+  - Write the one-step actor-critic update and compute a TD error and an actor step by hand
+  - Define the advantage, and compute n-step and GAE advantages for a short trajectory, saying what $\lambda$ trades off
+  - Compute the probability ratio and the PPO clipped objective for given numbers, and say when its gradient is zero
+  - Describe the PPO training loop (rollouts, epochs on one batch, value loss, entropy bonus) and the settings that matter in practice
+summary:
+  - "An actor-critic method learns a policy (the actor) and a value function (the critic). The critic’s TD error $\\delta_t=R_{t+1}+\\gamma\\hat v(S_{t+1})-\\hat v(S_t)$ replaces the return in the policy-gradient update. This lowers the variance but adds bias whenever the critic is wrong."
+  - "The advantage $A(s,a)=q(s,a)-v(s)$ says how much better than usual an action is. With the true $v$, $\\mathbb{E}[\\delta_t\\mid S_t,A_t]$ equals it. $n$-step returns and GAE, $\\hat A_t=\\sum_l(\\gamma\\lambda)^l\\delta_{t+l}$, move between the TD error ($\\lambda=0$) and the Monte Carlo return minus a baseline ($\\lambda=1$)."
+  - "A2C and A3C run several workers or environments in parallel, take $n$-step rollouts, share one network with a policy head and a value head, and add an entropy bonus so the policy does not become deterministic too early."
+  - "PPO reuses a batch for several epochs through the ratio $r_t(\\boldsymbol\\theta)=\\pi_{\\boldsymbol\\theta}/\\pi_{\\text{old}}$ and the objective $\\min(r\\hat A,\\ \\mathrm{clip}(r,1-\\epsilon,1+\\epsilon)\\hat A)$. Once the ratio leaves the range in the direction the advantage favours, the gradient is zero."
+  - "Clipping removes the incentive to move far; it does not strictly bound the ratio. In practice: $\\epsilon=0.2$, a few epochs of minibatches per batch, normalised advantages, a value loss and an entropy bonus."
+reviewed: 2026-12-08
+---
+import AcCompare from '../../../../widgets/rl/AcCompare.svelte';
+import PpoClipPlot from '../../../../widgets/rl/PpoClipPlot.svelte';
+import RlSharedRunner from '../../../../widgets/rl/RlSharedRunner.svelte';
+
+REINFORCE (P9.6) plays a whole episode and then credits every action with how the story ended. Could we judge an action after **one step**, using a learned guess of what comes next? That guess is a **critic**, and the policy it trains is the **actor**. The widget races both methods on the gridworld of P9.1, 20 seeds each. With the starting settings the blue curve (actor-critic) ends a little higher, with less spread between seeds, than the pink one (REINFORCE with a learned baseline); how large the gap is depends strongly on the critic's step size, as the text shows.
+
+<Figure caption="One-step actor-critic against REINFORCE with a learned baseline on the shared gridworld: mean and standard error over 20 seeds, dotted line the best possible start value. Lite Mode: nothing animates.">
+  <AcCompare client:visible />
+</Figure>
+
+The second half asks how far a policy may move per update; **Proximal Policy Optimization** (PPO) is a widely used answer.
+
+## Actor and critic
+
+P9.6 ended with REINFORCE with a baseline: weigh the score $\nabla\ln\pi(A_t\mid S_t)$ by $G_t-\hat v(S_t)$. The baseline $\hat v(S_t)$ is formed **before** the action, so it cannot judge the action.
+
+The fix is to also use the value of the **next** state. After one step, $R_{t+1}+\gamma\hat v(S_{t+1})$ is a one-step estimate of the return (P9.4). Its difference from the old estimate is the **TD error**:
+
+$$
+\begin{aligned}
+\delta_t&=R_{t+1}+\gamma\,\hat v(S_{t+1},\mathbf w)\\
+&\quad-\hat v(S_t,\mathbf w).
+\end{aligned}
+$$
+
+Read it as: *what I got, plus what I now think is coming, minus what I thought before.* Positive means the step went better than expected. Sutton and Barto (Section 13.5) call a value function used this way a **critic** and the policy the **actor**. In the **one-step actor-critic** the TD error replaces $G_t$ in REINFORCE (Eq. 13.12 to 13.14):
+
+$$
+\begin{aligned}
+\mathbf w&\leftarrow\mathbf w+\alpha_{\mathbf w}\,\delta_t\,\nabla\hat v(S_t,\mathbf w),\\
+\boldsymbol\theta&\leftarrow\boldsymbol\theta+\alpha_{\boldsymbol\theta}\,I\,\delta_t\\
+&\qquad\times\nabla\ln\pi(A_t\mid S_t,\boldsymbol\theta),\\
+I&\leftarrow\gamma I.
+\end{aligned}
+$$
+
+The first line is the TD(0) update of P9.4, written with a gradient as in P9.5, the second is REINFORCE with $\delta_t$ in place of $G_t-b$, and $I=\gamma^t$ is the factor $\gamma^t$ of P9.6. Nothing waits for the end of the episode: every step teaches both.
+
+```text
+One-step actor-critic, S&B 13.5
+init theta, w; I = 1; S = start
+while S is not terminal:
+  A ~ pi(.|S, theta)
+  take A, observe R, S'
+  d = R + g v(S') - v(S)
+  (v(S') = 0 if S' is terminal)
+  w     += a_w * d * grad v(S)
+  theta += a_th * I * d
+           * grad ln pi(A|S)
+  I *= g;  S = S'
+```
+
+### One step by hand
+
+All preferences start at $0$ (uniform policy), and the critic already thinks the cell next to the goal is worth $\hat v=0.5$. The agent in cell $(0,2)$ goes *right* and reaches the goal: $R=1$ and $\hat v(\text{goal})=0$. With $\alpha_{\mathbf w}=\alpha_{\boldsymbol\theta}=0.5$, $\gamma=0.9$, $I=1$:
+
+- $\delta=1+0-0.5=0.5$: better than expected. The critic moves to $0.5+0.5\times0.5=0.75$.
+- The score is $\mathbf e_A-\boldsymbol\pi=(-0.25,\,0.75,\,-0.25,\,-0.25)$ for (up, right, down, left). The preferences change by $0.5\times0.5=0.25$ times that: $-0.0625$, $+0.1875$, $-0.0625$, $-0.0625$. The probability of *right* goes from $0.25$ to $0.2997$.
+
+A step with reward $0$ also teaches. Moving up from $(1,0)$ to $(0,0)$ with $\hat v(S)=0.2$ and $\hat v(S')=0.3$ gives $\delta=0+0.9\times0.3-0.2=0.07>0$: the new cell is worth more than the old one was thought to be, so the action gets some credit.
+
+### Lower variance, and bias
+
+Why does the blue curve in the widget have less spread? Compare the two weights of the score. Take cell $(2,2)$ with slip on and a fixed policy that follows the arrows of P9.1 with probability $0.7$ and each other action with $0.1$. The cell solves for the true values (P9.3), samples $40{,}000$ transitions per action, and compares $G_t-\hat v(S_t)$ with $\delta_t$ (the weights of the score, with $I=1$) for an exact critic and for one with random errors (standard deviation $0.1$). Rows: `ex` exact critic, `nz` noisy critic, `m` mean, `sd` standard deviation, `MC` the Monte Carlo weight, `TD` the TD error.
+
+<RlSharedRunner client:visible title="Two weights for the same action: Monte Carlo and TD" code={`import numpy as np
+
+GOAL, PIT, WALL = 3, 7, 5
+MV = [(-1,0), (0,1), (1,0), (0,-1)]
+# the arrows of P9.1
+PLAN = "RRR.U#U.URULUUUU"
+slip, gamma = 0.2, 0.9
+end = (GOAL, PIT, WALL)
+
+def move(s, a):
+    r, c = divmod(s, 4)
+    r, c = r + MV[a][0], c + MV[a][1]
+    ok = 0 <= r < 4 and 0 <= c < 4
+    ok = ok and r * 4 + c != WALL
+    return r * 4 + c if ok else s
+
+nxt = np.array([[move(s, d)
+                 for d in range(4)]
+                for s in range(16)])
+R = np.zeros(16)
+R[GOAL], R[PIT] = 1, -1
+# 70% the arrow, 10% each other
+pi = np.full((16, 4), 0.1)
+for s, ch in enumerate(PLAN):
+    if ch in "URDL":
+        pi[s, "URDL".index(ch)] = 0.7
+
+def outcomes(s, a):
+    h = slip / 2
+    for d, p in ((a, 1 - slip),
+                 ((a + 1) % 4, h),
+                 ((a + 3) % 4, h)):
+        yield nxt[s, d], p
+
+def backup(s, a, v):
+    return sum(
+        p * (R[s2] + gamma * v[s2]
+             * (s2 not in end))
+        for s2, p in outcomes(s, a))
+
+v = np.zeros(16)
+for _ in range(500):   # exact v_pi
+    for s in range(16):
+        if s not in end:
+            v[s] = sum(
+                pi[s, a]*backup(s,a,v)
+                for a in range(4))
+s0 = 10                # cell (2, 2)
+q = np.array([backup(s0, a, v)
+              for a in range(4)])
+A = (q - v[s0]).round(3)
+print("A(s,a)  ", A)
+
+rng = np.random.default_rng(0)
+err = rng.normal(0, 0.1, 16)
+err[list(end)] = 0
+
+def turn(s, a):  # one move, slip
+    u = rng.random(len(s))
+    d = np.where(u < slip, a + 3, a)
+    d = np.where(u < slip/2, a + 1, d)
+    return nxt[s, d % 4]
+
+def sample(a0, vh, n=40000):
+    s2 = turn(np.full(n, s0), a0)
+    r = R[s2]
+    stop = (GOAL, PIT)
+    alive = ~np.isin(s2, stop)
+    G = r.copy()
+    disc = np.full(n, gamma)
+    cur = s2.copy()
+    def w(x, y):
+        return np.where(alive, x, y)
+    while alive.any():
+        c = pi[cur].cumsum(1)
+        u = rng.random(n)[:, None]
+        a = (u > c).sum(1).clip(0, 3)
+        nx = turn(cur, a)
+        G += w(disc * R[nx], 0)
+        disc = w(disc * gamma, disc)
+        cur = w(nx, cur)
+        alive &= ~np.isin(nx, stop)
+    ns = ~np.isin(s2, stop)
+    td = r + gamma * vh[s2] * ns
+    td = td - vh[s0]
+    return G - vh[s0], td
+
+labs = ("MC", "TD")
+for tag, vh in (("ex", v),
+                ("nz", v + err)):
+    out = [sample(a, vh)
+           for a in range(4)]
+    for k, lab in enumerate(labs):
+        x = [o[k] for o in out]
+        m = [y.mean() for y in x]
+        m = np.round(m, 3)
+        print(tag, "m", lab, m)
+        if tag == "ex":
+            sd = [y.std() for y in x]
+            sd = np.round(sd, 3)
+            print(tag, "sd", lab, sd)`} expected={`A(s,a)   [ 0.045 -0.203 -0.089 -0.025]
+ex m MC [ 0.042 -0.203 -0.091 -0.025]
+ex sd MC [0.658 0.602 0.485 0.48 ]
+ex m TD [ 0.045 -0.204 -0.089 -0.025]
+ex sd TD [0.108 0.112 0.057 0.041]
+nz m MC [ 0.111 -0.14  -0.023  0.04 ]
+nz m TD [ 0.19  -0.137 -0.127 -0.053]`} />
+
+1. **Exact critic.** Both weights average to the true advantages $0.045$, $-0.203$, $-0.089$, $-0.025$ on the first line (up to sampling noise). But $G_t-\hat v$ has a standard deviation of $0.48$ to $0.66$, bigger than the advantages, while $\delta_t$ has $0.04$ to $0.11$: **lower variance**.
+2. **Noisy critic, Monte Carlo.** Every mean shifts by about $+0.06$, the same for all four actions, so the gradient is unchanged (P9.6).
+3. **Noisy critic, TD.** The means are $0.19$, $-0.137$, $-0.127$, $-0.053$ instead of $0.045$, $-0.203$, $-0.089$, $-0.025$. The error enters through $\hat v(S_{t+1})$, which depends on where the action leads, so the shift differs between actions. That is **bias**.
+
+This is the bias–variance trade of P9.4 applied to the actor. Sutton and Barto (Section 13.5) say the bias "is not due to bootstrapping as such". Our reading, which the cell shows: it enters through the critic's errors.
+
+The widget shows that the gap depends on the critic's step size $\alpha_{\mathbf w}$ (slip on, $\alpha_{\boldsymbol\theta}=0.5$, 20 seeds, each seed averaged over episodes 251 to 300, mean $\pm$ standard error, best possible $0.473$; REINFORCE's baseline uses the same $\alpha_{\mathbf w}$). At $0.1$ actor-critic reaches $0.398\pm0.005$ and REINFORCE $0.357\pm0.013$. At $0.5$ the gap is large ($0.397\pm0.006$ against $0.245\pm0.025$), plausibly because a fast Monte Carlo baseline follows every noisy return. At $0.05$ it reverses: REINFORCE $0.377\pm0.008$, actor-critic $0.367\pm0.006$. A slow critic costs actor-critic at the start: with slip off and $\alpha_{\mathbf w}=0.1$ it is behind over the first 100 episodes ($0.042\pm0.004$ against $0.085\pm0.010$), and the two end close together ($0.549$ and $0.539$).
+
+## The advantage
+
+The quantity the actor needs is the **advantage**:
+
+$$
+A_\pi(s,a)=q_\pi(s,a)-v_\pi(s).
+$$
+
+It says how much better than the policy's usual behaviour taking $a$ in $s$ is: positive for actions that beat the average, negative for the others, and $\sum_a\pi(a\mid s)A_\pi(s,a)=0$. This is what P9.3 promised. Using $A_\pi$ in place of $q_\pi$ in the policy gradient changes nothing in expectation (P9.6).
+
+The TD error estimates it. If the critic were exact, $\hat v=v_\pi$, then $\mathbb{E}[\delta_t\mid S_t,A_t]=A_\pi(S_t,A_t)$ (first Go-deeper box); the cell showed this. **A positive advantage is not a positive reward**: it is measured against the policy's average at that state. A step with reward $0$ can have a positive advantage (second hand example), and a step with a positive reward can have a negative one if the state was worth even more.
+
+<GoDeeper title="Proof that the TD error estimates the advantage">
+
+Let $\hat v=v_\pi$ and fix $S_t=s$, $A_t=a$. The next reward and state are random, with probabilities $p(s',r\mid s,a)$. Then
+
+$$
+\begin{aligned}
+\mathbb{E}[\delta_t\mid s,a]&=\mathbb{E}\bigl[R_{t+1}\\
+&\quad+\gamma v_\pi(S_{t+1})\mid s,a\bigr]\\
+&\quad-v_\pi(s)\\
+&=q_\pi(s,a)-v_\pi(s)\\
+&=A_\pi(s,a).
+\end{aligned}
+$$
+
+The second step is the definition of $q_\pi$ (P9.3); Schulman et al. (2016, Eq. 10) state the same fact. If $\hat v\ne v_\pi$ the same calculation gives $A_\pi(s,a)$ plus $\gamma\,\mathbb{E}[e(S_{t+1})\mid s,a]-e(s)$, with $e=\hat v-v_\pi$ the critic's error. The first part depends on the action: that is the bias of the cell above.
+
+</GoDeeper>
+
+## From one step to many: n-step returns and GAE
+
+Looking $n$ steps ahead gives the **n-step advantage**:
+
+$$
+\begin{aligned}
+\hat A_t^{(n)}&=R_{t+1}+\gamma R_{t+2}+\dots\\
+&\quad+\gamma^{n-1}R_{t+n}\\
+&\quad+\gamma^n\hat v(S_{t+n})-\hat v(S_t).
+\end{aligned}
+$$
+
+For $n=1$ it is $\delta_t$. Larger $n$ uses more real rewards and trusts the critic less: less bias, more variance. At the end of the episode it is the Monte Carlo return minus $\hat v(S_t)$ (Schulman et al., 2016, Eq. 11 to 15).
+
+The **generalised advantage estimator** (GAE, Schulman et al., 2016) averages all of them with weights that shrink by $\lambda\in[0,1]$ per extra step. It collapses to a sum of TD errors (Eq. 16):
+
+$$
+\hat A_t^{\mathrm{GAE}(\gamma,\lambda)}=\sum_{l=0}^{\infty}(\gamma\lambda)^l\,\delta_{t+l}.
+$$
+
+- **$\lambda=0$**: $\hat A_t=\delta_t$. Low variance, biased if the critic is wrong.
+- **$\lambda=1$**: $\hat A_t=G_t-\hat v(S_t)$, the Monte Carlo return minus a baseline. Unbiased whatever the critic, but noisy.
+- **Between**: a compromise. The paper notes that $\gamma<1$ adds bias whatever the critic is like, while $\lambda<1$ adds bias only for an inaccurate critic. GAE is a relative of the TD($\lambda$) of P9.4, which estimates a value instead.
+
+The sum is computed backwards in one pass: $\hat A_t=\delta_t+\gamma\lambda\hat A_{t+1}$. Take the last four steps of a six-step trip of P9.1 ($\gamma=0.9$, reward $1$ at the end). The true values are $0.729,\,0.81,\,0.9,\,1$, but the critic says $\hat v=(0.5,\,0.7,\,0.8,\,0.9)$. The cell computes $\delta=(0.13,\,0.02,\,0.01,\,0.1)$ and the advantages for three values of $\lambda$.
+
+<RlSharedRunner client:visible title="GAE on four steps" code={`import numpy as np
+
+gamma = 0.9
+# the last 4 steps of a trip
+rewards = np.array([0, 0, 0, 1.0])
+# the critic; terminal = 0
+v = np.array([.5, .7, .8, .9, 0.])
+delta = rewards + gamma*v[1:] - v[:-1]
+print("TD errors   ", delta.round(3))
+
+for lam in (0.0, 0.5, 1.0):
+    adv, acc = np.zeros(4), 0.0
+    for t in reversed(range(4)):
+        acc = delta[t] + gamma*lam*acc
+        adv[t] = acc
+    print("GAE", lam, adv.round(3))
+
+# the returns of the trip
+G = gamma ** np.arange(3, -1, -1)
+gv = (G - v[:4]).round(3)
+print("G - v(S_t)  ", gv)`} expected={`TD errors    [0.13 0.02 0.01 0.1 ]
+GAE 0.0 [0.13 0.02 0.01 0.1 ]
+GAE 0.5 [0.15  0.045 0.055 0.1  ]
+GAE 1.0 [0.229 0.11  0.1   0.1  ]
+G - v(S_t)   [0.229 0.11  0.1   0.1  ]`} />
+
+The last step is the same in every row. The first step spreads from $0.13$ ($\lambda=0$) to $0.229$ ($\lambda=1$), which equals $G_0-\hat v(S_0)=0.729-0.5$.
+
+A rollout of $T$ steps usually stops mid-episode. The last TD error then uses $\hat v(S_T)$ in place of the missing future (the truncated GAE of the PPO paper, Eq. 11 and 12). A true terminal state has value $0$; a time-limit cut-off does not (P9.4). GAE and PPO drop the factor $I=\gamma^t$ of the box above, as most code does (P9.6). The GAE paper treats $\gamma$ as a variance-reduction knob for the undiscounted objective, which is why it calls $\gamma<1$ a bias.
+
+<GoDeeper title="GAE as a weighted average of n-step advantages">
+
+With $\hat A_t^{(n)}=\sum_{l=0}^{n-1}\gamma^l\delta_{t+l}$ (the sum telescopes into the $n$-step form above), GAE is defined as
+
+$$
+\begin{aligned}
+\hat A_t^{\mathrm{GAE}}&=(1-\lambda)\bigl(\hat A_t^{(1)}\\
+&\quad+\lambda\hat A_t^{(2)}+\lambda^2\hat A_t^{(3)}\\
+&\quad+\cdots\bigr).
+\end{aligned}
+$$
+
+The term $\delta_{t+l}$ appears in every $\hat A_t^{(n)}$ with $n\ge l+1$, with coefficient $\gamma^l$ and weight $(1-\lambda)\lambda^{n-1}$. Those weights sum to $(1-\lambda)\lambda^l/(1-\lambda)=\lambda^l$, so the coefficient of $\delta_{t+l}$ is $(\gamma\lambda)^l$: Eq. 16. The weights $(1-\lambda)\lambda^{n-1}$ add to $1$, so GAE is a true average.
+
+</GoDeeper>
+
+## A2C and A3C
+
+Training a critic on consecutive, similar steps is risky. DQN (P9.5) uses replay of old data; Mnih et al. (2016) instead run **many copies of the agent in parallel**, so one update mixes unrelated situations. Their **A3C** (asynchronous advantage actor-critic) has these parts:
+
+- Several actor-learner threads on one CPU machine (16 for their Atari runs, no GPU), each with its own environment, updating one shared network.
+- **Short rollouts.** Each thread plays up to $t_{\max}=5$ steps, then updates with the $n$-step advantages above, where $n$ is the number of steps left in the rollout.
+- **One network, two heads**: a softmax policy and a value output, sharing all other layers.
+- An **entropy bonus** (below), weight $\beta=0.01$ on Atari.
+
+The synchronous variant, **A2C**, has all workers step together and makes one update from the combined batch. The name is not in the A3C paper; the PPO paper (Schulman et al., 2017, Section 6.2) defines A2C as "a synchronous version of A3C" that performed the same or better. Both are **on-policy**: each batch is used once.
+
+### The entropy bonus
+
+P9.2 promised a way to stop a policy from becoming deterministic too early. The **entropy** $H=-\sum_a\pi(a\mid s)\ln\pi(a\mid s)$ (P1.E2) is largest for equal probabilities: $1.386$ for four actions, $0.168$ for $(0.97,0.01,0.01,0.01)$. Adding $\beta H$ to the objective rewards randomness (Mnih et al. credit Williams and Peng, 1991). An actor-critic network minimises three parts together:
+
+$$
+\begin{aligned}
+\mathcal L&=\underbrace{-\hat A_t\ln\pi(A_t\mid S_t)}_{\text{actor}}\\
+&\quad+c_v\underbrace{\bigl(\hat v(S_t)-\hat G_t\bigr)^2}_{\text{critic}}\\
+&\quad-\beta\,\underbrace{H(\pi(\cdot\mid S_t))}_{\text{entropy}}.
+\end{aligned}
+$$
+
+$\hat G_t$ is the critic's target (the $n$-step return) and $\hat A_t$ is a constant in the actor term. A large $\beta$ keeps the policy random.
+
+## Why a big step can ruin a policy
+
+A gradient is a good guide only **near the current policy**. A step that is too big leaves the region where the advantages are valid, and in RL the next batch comes from the new policy: bad step, bad data, worse step. We want to **change the policy a little each time but squeeze the most out of each batch**.
+
+Reusing a batch has a catch: it was sampled with $\pi_{\text{old}}$, but the gradient is an average over the *new* policy. **Importance sampling** repairs this by weighting each sample by how much more likely the new policy makes it:
+
+$$
+\begin{aligned}
+\mathbb{E}_{a\sim\pi_{\text{new}}}[f(a)]&=\mathbb{E}_{a\sim\pi_{\text{old}}}\Bigl[\\
+&\quad\frac{\pi_{\text{new}}(a)}{\pi_{\text{old}}(a)}\,f(a)\Bigr].
+\end{aligned}
+$$
+
+Check: with $f=(2,1,0)$, $\boldsymbol\pi_{\text{old}}=(0.5,0.25,0.25)$ and $\boldsymbol\pi_{\text{new}}=(0.6,0.2,0.2)$ both sides equal $1.4$. The ratio is
+
+$$
+\begin{aligned}
+r_t(\boldsymbol\theta)&=\frac{\pi_{\boldsymbol\theta}(A_t\mid S_t)}{\pi_{\boldsymbol\theta_{\text{old}}}(A_t\mid S_t)},\\
+r_t(\boldsymbol\theta_{\text{old}})&=1.
+\end{aligned}
+$$
+
+An old probability of $0.25$ and a new one of $0.30$ give $r=1.2$. The **surrogate objective** of conservative policy iteration and TRPO is $L^{\text{CPI}}=\mathbb{E}_t[r_t\hat A_t]$ (PPO paper, Eq. 6). At $\boldsymbol\theta_{\text{old}}$ its gradient is the usual policy gradient estimate, since $\nabla r_t=\nabla\pi/\pi_{\text{old}}=\nabla\ln\pi$ there. **Far from $\boldsymbol\theta_{\text{old}}$ it cannot be trusted**, and nothing stops the ratio of a good action from growing: without a constraint, maximising it "would lead to an excessively large policy update".
+
+**TRPO** (Schulman et al., 2015) instead constrains the average KL divergence (P1.E4) between old and new policy, at the price of second-order machinery. **PPO** changes the objective instead.
+
+## The clipped objective
+
+For one sample, the PPO objective (Schulman et al., 2017, Eq. 7) is
+
+$$
+\begin{aligned}
+L^{\text{CLIP}}=\min\bigl(&r\,\hat A,\\
+&\mathrm{clip}(r,\,1-\epsilon,\,1+\epsilon)\,\hat A\bigr),
+\end{aligned}
+$$
+
+where $\mathrm{clip}(r,a,b)$ cuts $r$ to lie between $a$ and $b$ and $\epsilon$ is small, say $0.2$. The first term is $L^{\text{CPI}}$. The second removes the reward for moving $r$ outside $[1-\epsilon,\,1+\epsilon]$. The $\min$ takes the **smaller**, so $L^{\text{CLIP}}$ is a **pessimistic bound** on $L^{\text{CPI}}$: the change in the ratio is ignored "when it would make the objective improve" and included "when it makes the objective worse". With $\epsilon=0.2$ and $\hat A=2$:
+
+- $r=1.5$: $r\hat A=3$, clipped term $1.2\times2=2.4$, min $2.4$, constant in $r$: **gradient zero**. The good action is already $50\%$ more likely, so the sample stops asking for more.
+- $r=0.5$: $r\hat A=1$, clipped term $1.6$, min $1$: the unclipped term is smaller, the gradient is $\hat A$ and **flows**. A good action was made less likely, and the objective pushes it back up.
+
+For $\hat A=-2$ it is mirrored: $r=0.5$ gives $-1.6$ (clipped, zero gradient) and $r=1.5$ gives $-3$ (unclipped, gradient flows: a bad action was made more likely, and it is pushed down). So **the flat region is on the side where the objective would otherwise keep improving**, and mistakes are never ignored. Try it:
+
+<Figure caption="One term of PPO's clipped objective (vertical axis) against the ratio r. Orange: the slope (gradient) at the black point. Grey bands: where the slope is zero.">
+  <PpoClipPlot client:visible />
+</Figure>
+
+With $\hat A>0$ the flat band is on the right, with $\hat A<0$ on the left, and in this one-sample picture, where $r$ is the only thing that changes, gradient steps move $r$ to the edge of the range and stop: the idea behind *proximal*. (The paper's Figure 1 shows the same shape.) $L^{\text{CLIP}}$ and $L^{\text{CPI}}$ agree to first order around $r=1$.
+
+## The PPO loop
+
+The paper's Algorithm 1 (*PPO, actor-critic style*):
+
+```text
+PPO, actor-critic style (Alg. 1)
+for iteration = 1, 2, ...:
+  for actor = 1..N:
+    run pi_old for T steps
+    compute advantages A_1..A_T
+  optimise L, K epochs,
+    minibatches of size M <= N T
+  pi_old <- pi
+```
+
+Each iteration, $N$ parallel actors collect $T$ steps, the truncated GAE above gives the advantages once, and the objective is optimised for $K$ **epochs** of minibatches on that batch (unsafe without the clip). With a shared network the objective has three parts (Eq. 9):
+
+$$
+\begin{aligned}
+L_t^{\text{CLIP}+\text{VF}+S}&=\hat{\mathbb{E}}_t\bigl[L_t^{\text{CLIP}}\\
+&\quad-c_1L_t^{\text{VF}}\\
+&\quad+c_2\,S[\pi_{\boldsymbol\theta}](S_t)\bigr],
+\end{aligned}
+$$
+
+with $L_t^{\text{VF}}$ the squared error of the critic and $S$ the entropy bonus (maximised, so the signs differ from the loss above). The paper's robot experiments use separate policy and value networks and no entropy bonus, so $c_1$ is irrelevant there and $c_2=0$ (Section 6.1).
+
+A test of reuse: the same three-action example as above (exact advantages $(0.75,-0.25,-1.25)$), one batch of $64$ sampled actions, and $100$ epochs of gradient steps on it, with and without the clip ($\epsilon=0.2$).
+
+<RlSharedRunner client:visible title="One batch, 100 epochs, with and without the clip" code={`import numpy as np
+
+rng = np.random.default_rng(0)
+pi_old = np.array([0.5, 0.25, 0.25])
+# A = reward - J, rewards 2, 1, 0
+adv_of = np.array([.75, -.25, -1.25])
+acts = rng.choice(3, 64, p=pi_old)
+adv = adv_of[acts]       # one batch
+
+def sm(h):
+    return np.exp(h) / np.exp(h).sum()
+
+def train(clip, eps=0.2, epochs=100,
+          lr=0.5):
+    h = np.log(pi_old)
+    for _ in range(epochs):
+        p = sm(h)
+        r = p[acts] / pi_old[acts]
+        on = np.ones(64, bool)
+        if clip:
+            on = np.where(adv > 0,
+                          r < 1 + eps,
+                          r > 1 - eps)
+        w = on * adv * r
+        e = np.eye(3)[acts] - p
+        h = h + lr * (w @ e) / 64
+    p = sm(h)
+    return p, p / pi_old
+
+for clip in (False, True):
+    p, ratio = train(clip)
+    print("clipped:" if clip
+          else "no clip:")
+    print("pi   ", p.round(3))
+    print("ratio", ratio.round(2))`} expected={`no clip:
+pi    [0.989 0.007 0.004]
+ratio [1.98 0.03 0.02]
+clipped:
+pi    [0.636 0.197 0.166]
+ratio [1.27 0.79 0.67]`} />
+
+Without the clip the policy puts $0.989$ on the best action (ratio $1.98$, close to the largest possible value $1/0.5=2$): the batch has been used up into a near-deterministic policy, a change the advantage estimates cannot support. With the clip the ratios end at $1.27$, $0.79$ and $0.67$: near the range $[0.8,1.2]$, not exactly inside it. The step ($0.5$) is large and overshoots an edge, and the three probabilities share one softmax, so pushing one action down moves the others. With step $0.05$ and $1{,}000$ epochs they end at $1.22$, $0.80$ and $0.75$ (a local run; the last is still outside).
+
+**The KL-penalty variant.** The paper also tries a penalty (Section 4, Eq. 8): maximise $\mathbb{E}_t[r_t\hat A_t-\beta\,\mathrm{KL}[\pi_{\text{old}},\pi_{\boldsymbol\theta}]]$ and **adapt** $\beta$ from the measured average KL $d$ and a target $d_{\text{targ}}$: if $d<d_{\text{targ}}/1.5$ halve $\beta$, if $d>1.5\,d_{\text{targ}}$ double it. It scored lower than clipping in their tests.
+
+## In practice
+
+- **The clip range.** $\epsilon=0.2$ is the value the paper chose for its robot benchmark, and it is often copied; other tasks use other settings. In its Table 1 (7 simulated robot tasks, 3 seeds each) clipping gave $0.76$ for $\epsilon=0.1$, **$0.82$ for $0.2$** and $0.70$ for $0.3$.
+- **Settings of that benchmark** (Table 3): horizon $2048$, $10$ epochs, minibatch $64$, Adam step size $3\times10^{-4}$, $\gamma=0.99$, $\lambda=0.95$: one working example, retuned for other tasks.
+- **Normalise the advantages** (a common habit, not in the paper's equations): subtract the batch mean and divide by the standard deviation.
+- **Watch the KL.** Many implementations stop the epochs early if the KL between old and new policy grows (practice, not in the paper).
+
+**Why PPO became so common.** It needs only first-order optimisation, takes few lines more than a vanilla policy gradient, and works with a network shared by policy and value. In the paper it "outperforms the previous methods on almost all the continuous control environments" it tried (Section 6.2); on 49 Atari games PPO won most on fast learning but ACER on final performance (Table 2). These are one paper's 2017 benchmarks, not proof that PPO is best everywhere. PPO was also used for the reinforcement-learning step of InstructGPT (Ouyang et al., 2022), explained in P9.11.
+
+<GoDeeper title="TRPO's constrained problem, and why PPO is not the same">
+
+TRPO solves (PPO paper, Eq. 3 and 4)
+
+$$
+\begin{aligned}
+&\max_{\boldsymbol\theta}\ \hat{\mathbb{E}}_t\bigl[r_t(\boldsymbol\theta)\hat A_t\bigr]\\
+&\text{subject to}\\
+&\hat{\mathbb{E}}_t\bigl[\mathrm{KL}[\pi_{\text{old}},\pi_{\boldsymbol\theta}]\bigr]\le\delta.
+\end{aligned}
+$$
+
+It approximates the objective linearly and the constraint quadratically and solves the result with conjugate gradients. The theory suggests a penalty instead, but one $\beta$ that works through a whole run is hard to find, so TRPO uses a hard constraint. The TRPO paper claims "guaranteed monotonic improvement" for its idealised procedure and makes approximations for the practical algorithm. PPO's clip is not a trust region: it changes the objective of each sample and, as the cell shows, does not strictly limit the KL divergence.
+
+</GoDeeper>
+
+<GoDeeper title="Continuous actions, and off-policy actor-critics">
+
+For a real-valued action such as a torque, the actor is the Gaussian policy of the P9.6 Go-deeper box: a network outputs the mean and a spread. Everything here goes through unchanged, because it only uses $\ln\pi(A\mid S)$ and the ratio of two probabilities (densities, for a continuous action). The paper's robot experiments use such a Gaussian policy (Section 6.1).
+
+The actor-critics of this lesson are on-policy. Methods that learn a critic from replayed old data, such as DDPG, TD3 and SAC, are **off-policy actor-critics** for continuous actions: see P9.9.
+
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+The actor is an employee and the critic a coach. REINFORCE waits for the final result and praises or blames every move. The coach says at once whether a move led somewhere better or worse than expected, and can be wrong: that is the bias. PPO adds a rule: change habits by a small amount per round, even if one lucky batch says more.
+
+</Tab>
+<Tab name="Math">
+
+$$
+\begin{aligned}
+\delta_t&=R_{t+1}+\gamma\hat v(S_{t+1})\\
+&\quad-\hat v(S_t),\\
+\hat A_t&=\sum_{l}(\gamma\lambda)^l\delta_{t+l},\\
+r_t&=\pi_{\boldsymbol\theta}/\pi_{\text{old}}.
+\end{aligned}
+$$
+
+</Tab>
+<Tab name="Code">
+
+The PPO loss of one minibatch in PyTorch (static, not run here):
+
+```python
+logp = dist.log_prob(act)
+ratio = (logp - old_logp).exp()
+s1 = ratio * adv
+s2 = ratio.clamp(0.8, 1.2) * adv
+actor = -torch.min(s1, s2).mean()
+err = v(obs) - ret
+critic = err.pow(2).mean()
+ent = dist.entropy().mean()
+loss = actor + 0.5 * critic \
+    - 0.01 * ent
+```
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that PPO's clipping keeps the ratio inside $[1-\epsilon,1+\epsilon]$. It only removes the reward for going outside. In the cell the final ratios were $1.27$ and $0.67$ with $\epsilon=0.2$.
+</Misconception>
+
+## Try it
+
+1. **Race.** In the widget at the top, set $\alpha_{\mathbf w}$ to $0.5$, then to $0.05$. How does the gap at the end change? (Hint: a fast baseline follows every noisy return; a slow critic lags.)
+2. **Clip plot.** Set $\hat A=+1$ and press Gradient step until nothing moves: where does $r$ stop? Then set $\hat A=-1$ at $r=1.5$: which term does the min pick?
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: "A critic estimates $\\hat v=0.6$ at the current cell and $0.5$ at the next one. The step gave a reward of $0.2$ with $\\gamma=0.9$. What is the TD error that weights the score?",
+    options: [
+      "$0.05$, because it is the reward plus the discounted next value, minus the current value",
+      "$0.10$, because it is the reward plus the undiscounted next value, minus the current value",
+      "$-0.40$, because it is the reward minus the current value, with no look ahead at all",
+      "$-0.05$, because it is the current value minus the reward and the discounted next value",
+    ],
+    answer: 0,
+    explain: "The TD error is $\\delta=R+\\gamma\\hat v(S')-\\hat v(S)=0.2+0.45-0.6=0.05$. Leaving out $\\gamma$ gives $0.10$, ignoring the next state gives $-0.40$, and reversing the subtraction flips the sign.",
+  },
+  {
+    q: "A student sets $\\lambda=0$ in GAE to get the least noisy advantages. What is the cost, and why?",
+    options: [
+      "Bias that follows the critic's errors, because the advantage is the one-step TD error alone",
+      "More variance, because only one real reward is used, so less of the return is averaged out",
+      "No cost, because the TD error is unbiased whatever the critic is like",
+      "Bias from the discount, because $\\lambda=0$ also removes $\\gamma$ from the sum",
+    ],
+    answer: 0,
+    explain: "With $\\lambda=0$ the advantage is $\\delta_t$, which uses the critic's value of the next state, so the critic's errors enter the gradient as bias. One reward means lower variance, not higher. The TD error is unbiased only for an exact critic, and $\\gamma$ stays in $\\delta_t$ whatever $\\lambda$ is.",
+  },
+  {
+    q: "In PPO, a sample with a negative advantage has a ratio above $1+\\epsilon$. What happens to its gradient?",
+    options: [
+      "It is zero, because any ratio above $1+\\epsilon$ is clipped, so the sample is skipped",
+      "It pushes the ratio down, because the min keeps the unclipped term",
+      "It pushes the ratio up, because the objective is largest where the ratio is largest",
+      "It is zero, because a bad action is left to the critic to correct later on",
+    ],
+    answer: 1,
+    explain: "For a negative advantage the unclipped term $r\\hat A$ is the smaller one when $r>1+\\epsilon$, so the min picks it, its slope is $\\hat A<0$, and the update lowers $r$: a bad action was made more likely, and this repairs it. The flat region for a negative advantage is below $1-\\epsilon$.",
+  },
+]} />
+
+## Exercises
+
+1. A three-step episode has rewards $(1,0,2)$, the critic gives $\hat v=(1,\,0.5,\,1)$ for its three states, the last step ends the episode, and $\gamma=0.9$. Compute the TD errors and the advantage of the first step for $\lambda=1$. Check it against the return. <Answer>$\delta=(1+0.9\times0.5-1,\ 0+0.9\times1-0.5,\ 2+0-1)=(0.45,\,0.4,\,1)$. For $\lambda=1$, $\hat A_0=0.45+0.9\times0.4+0.81\times1=1.62$. The return is $G_0=1+0+0.81\times2=2.62$, and $G_0-\hat v(S_0)=1.62$.</Answer>
+2. With $\epsilon=0.1$ a batch has three samples $(r,\hat A)=(1.05,\,1)$, $(1.3,\,2)$ and $(0.7,\,-1)$. Compute $L^{\text{CLIP}}$ for each and the average. Which samples have zero gradient? <Answer>The values are $1.05$, $\min(2.6,\ 1.1\times2)=2.2$ and $\min(-0.7,\ 0.9\times(-1))=-0.9$, average $0.783$. The second sample (good action, $r>1.1$) and the third (bad action, $r<0.9$) are clipped: zero gradient. The first is inside the range.</Answer>
+
+**Next:** P9.8 adds a model of the world and plans with it, from Dyna to the tree search of AlphaZero. P9.9 covers the off-policy actor-critics of continuous control, and P9.11 returns to PPO for language models.
