@@ -1,0 +1,374 @@
+---
+id: P10.B4
+title: Counting compute and memory
+description: How to count, before you train, the floating-point operations (about 6 per parameter per token) and the memory (weights, gradients, optimizer states, activations) of a language model, and how to tell whether it fits on a GPU.
+minutes: 40
+difficulty: 2
+prerequisites: [P10.A1, P1.G1, P4.13]
+whyItMatters:
+  summary: "Before anyone trains a large language model they count two things: how many floating-point operations the training needs, which sets the time and cost, and how many bytes it needs, which sets how many GPUs it takes. Both can be counted on paper with a few formulas."
+  uses:
+    - text: "Scaling laws compare models by the compute budget $C\\approx6ND$, so the count of this lesson is the horizontal axis of every scaling plot."
+      lesson: P10.B3
+    - text: "Training memory is far more than the weights, which is why large runs split the weights, gradients and optimizer states over many GPUs."
+      lesson: P10.B6
+    - text: "Keeping 16-bit copies of the weights halves some of the bytes but not all of them, and the exact split is the heart of mixed-precision training."
+      lesson: P10.B5
+    - text: "When a model writes text, the keys and values of every earlier token fill memory next to the weights, and that cache decides how many users one GPU can serve."
+      lesson: P10.C2
+objectives:
+  - Count the parameters, the training FLOPs ($\approx6ND$) and the inference FLOPs ($\approx2N$ per token) of a GPT-style model, and say what the estimate leaves out
+  - Add up the memory of weights, gradients and optimizer states for fp32 and mixed-precision training (16 bytes per parameter with Adam)
+  - Estimate activation memory from batch size, sequence length, width and layers, and say what activation checkpointing trades
+  - Turn a FLOP count into a training time with model FLOPs utilization (MFU), and judge whether a job fits on a given GPU
+summary:
+  - "A matrix product of an $m\\times n$ matrix with an $n\\times k$ matrix costs about $2mnk$ FLOPs. Each parameter of a transformer takes part in one multiply and one add per token, so the forward pass costs about $2N$ FLOPs per token, the backward pass about $4N$, and training about $6ND$ for $D$ tokens."
+  - "GPT-3 has $174.6$ billion parameters and was trained on $300$ billion tokens: $6ND=3.14\\times10^{23}$ FLOPs, the number in Table D.1 of its paper. The estimate leaves out attention, which is about $n_{\\text{ctx}}/(12d_{\\text{model}})$ of the rest: about $1.4\\%$ for GPT-3."
+  - "Mixed-precision training with Adam keeps $2+2+12=16$ bytes per parameter before activations: 16-bit weights and gradients, and fp32 master weights, momentum and variance. Plain fp32 Adam also keeps $4+4+8=16$. Weights alone in 16 bits are 2 bytes per parameter."
+  - "Activations grow with batch size and sequence length. For a standard transformer, about $32\\,sbh$ bytes per layer in a 16-bit format, plus $2as^2b$ if the attention scores are stored. Activation checkpointing stores only the input of each layer and repeats the forward pass, for about a third more compute."
+  - "MFU is the model FLOPs a run really achieves divided by the chip's peak. Megatron-Turing NLG 530B reached about $30\\%$ and PaLM 540B $45.7\\%$ in the PaLM paper's accounting. A time estimate is $6ND$ divided by (GPUs $\\times$ peak $\\times$ MFU), and the MFU in it is an assumption."
+reviewed: 2026-12-08
+---
+import GpuFitCalculator from '../../../../../widgets/llm/GpuFitCalculator.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+A model with 7 billion parameters has weights that fit in 14 GB if each number takes 2 bytes. That sounds like one big GPU. But to train it with the Adam optimizer, you need about 112 GB before you store a single activation, eight times as much. The same model needs about $8.4\times10^{21}$ FLOPs for 200 billion tokens, which is about 8 days on 100 A100 GPUs (a chip that came out in 2020) if each one runs at 40% of its peak speed.
+
+You do not have to try it to know this. Both numbers come from a few lines of arithmetic. This lesson teaches that arithmetic: **how many operations, and how many bytes**. It ends with a calculator in which you pick a model, a number format and an optimizer, and see whether the job fits.
+
+## Step 1: count the parameters
+
+You met the count in P10.A1. For a GPT-style model with vocabulary size $V$, width $d$ and $L_{\text{layers}}$ blocks, and an output layer that reuses the token table, it is
+
+$$
+N=Vd+L_{\text{layers}}\,(12d^2+13d)+2d
+$$
+
+(plus a position table $Td$ if positions are learned). The part that matters is the $12d^2$ in every block: $4d^2$ in attention (the $\mathbf{W}_Q,\mathbf{W}_K,\mathbf{W}_V$ and the output matrix, P7.5) and $8d^2$ in the feed-forward part (two matrices of $d\times4d$). So **$N\approx12\,L_{\text{layers}}\,d^2$** for a large model, which is the form Kaplan et al. (2020) use in their Equation 2.1.
+
+For GPT-3 ($96$ layers, width $12{,}288$) this gives $12\cdot96\cdot12288^2=173{,}946{,}175{,}488$. The token table adds $50{,}257\cdot12{,}288=617{,}558{,}016$. The sum is $174.56$ billion, the $174.6$ billion of the GPT-3 paper (its Table D.1 lists $174{,}600$ million).
+
+## Step 2: FLOPs of a matrix product
+
+A **FLOP** is one floating-point operation: one addition or one multiplication of two numbers. (FLOPs, with a small s, is a count. FLOP/s is a speed. Texts that write "FLOPS" for the speed make this easy to mix up.)
+
+Almost all of the work in a transformer is matrix products (P1.B6). To multiply an $m\times n$ matrix by an $n\times k$ matrix, each of the $mk$ outputs is a dot product of length $n$. That takes $n$ multiplies and $n-1$ adds. Counting each multiply and its add as a pair gives
+
+$$
+\text{FLOPs}\approx2mnk.
+$$
+
+A tiny check with $m=3$, $n=4$, $k=2$: the loop does $24$ multiplies and $18$ adds, which is $42$, and the rule says $2\cdot3\cdot4\cdot2=48$. The rule counts one add too many for each output, which stops mattering when $n$ is large. The cell at the end of this lesson counts it.
+
+## Step 3: two FLOPs per parameter per token
+
+Take one layer that multiplies a token's vector (length $n$) by a weight matrix of $n\times k$ numbers. For one token the cost is $2nk$ FLOPs, and the matrix has $nk$ parameters. **Every weight meets one multiply and one add for each token.** So a model whose weights are all used like this costs
+
+$$
+\text{forward}\approx2N\ \text{per token}.
+$$
+
+Some parameters are not used this way. Looking up a row of the token table costs no multiplications. But the output layer that turns a vector into $V$ scores is a matrix product with the same table, so with a tied output layer the table counts once, and $N$ with all parameters is the right number to use.
+
+The **backward pass** (P4.8) is about twice the forward pass. For $\mathbf{Z}=\mathbf{X}\mathbf{W}^\top$ it needs two matrix products: one for the gradient of the weights and one for the gradient of the input, each the same size as the forward product. So it costs $2\times2N=4N$ per token. One training step on one token is
+
+$$
+\begin{aligned}
+2N+4N&=6N\ \text{per token},\\
+C&\approx6ND\ \text{for }D\text{ tokens.}
+\end{aligned}
+$$
+
+Writing text is a forward pass only: **about $2N$ FLOPs for each generated token**.
+
+## Step 4: a published example
+
+GPT-3 175B was trained on $300$ billion tokens (Brown et al., 2020). With $N=174.6$ billion, the estimate is
+
+$$
+\begin{aligned}
+6ND&=6\cdot174.6\times10^{9}\cdot300\times10^{9}\\
+&=3.14\times10^{23}\ \text{FLOPs}.
+\end{aligned}
+$$
+
+Table D.1 of the GPT-3 paper lists $3.14\times10^{23}$ FLOPs, which is $3.64\times10^3$ petaflop/s-days (one petaflop/s-day is $8.64\times10^{19}$ FLOPs). Its caption gives the same recipe: two FLOPs per parameter per token, times three for the backward pass, ignoring attention. If you round the parameters to $175$ billion you get $3.15\times10^{23}$. That one-percent difference is only rounding of $N$.
+
+Another check, from the open Llama 3 paper: $6\cdot405\times10^9\cdot15.6\times10^{12}=3.79\times10^{25}$ FLOPs, and the paper says $3.8\times10^{25}$.
+
+<GoDeeper title="What 6ND leaves out, and when it matters">
+
+Attention also does matrix products: the scores $\mathbf{Q}\mathbf{K}^\top$ and the weighted sum with $\mathbf{V}$ (P7.3). They have no parameters, so $6ND$ does not see them, and their cost grows with the sequence length (P7.12). Kaplan et al. (2020, Equation 2.2) add $2L_{\text{layers}}\,n_{\text{ctx}}\,d$ to the $2N$ of the forward pass. Dividing it by the $2N=24L_{\text{layers}}d^2$ of the blocks gives
+
+$$
+\frac{2L_{\text{layers}}n_{\text{ctx}}d}{24L_{\text{layers}}d^2}=\frac{n_{\text{ctx}}}{12\,d}.
+$$
+
+This is the condition they state: the extra term is small when $d>n_{\text{ctx}}/12$. For GPT-3 ($n_{\text{ctx}}=2048$, $d=12{,}288$) it is $1.4\%$. For GPT-2 small ($n_{\text{ctx}}=1024$, $d=768$) it is about $11\%$ of the cost of the blocks. The PaLM paper (Appendix B) counts both attention products over the full context and writes $6N+12\,L_{\text{layers}}\,H\,Q\,T$ per token ($H$ heads of size $Q$, sequence length $T$), twice as large as Kaplan's term. Counting only the causal half of the square gives a term of the same size as Kaplan's. Either way the term is small for wide models and large for long contexts.
+
+The count also ignores layer norms, activation functions and the softmax, which cost far fewer FLOPs than the products, though they can take a lot of time (P10.B8). And Kaplan et al. count only non-embedding parameters in $N$; GPT-3's Table D.1 counts all parameters. For GPT-3 the difference is about $0.4\%$.
+
+</GoDeeper>
+
+## Step 5: memory, parameter by parameter
+
+Now the bytes. Take $N$ parameters. During training the GPU must hold:
+
+- the **weights**, the numbers the model uses;
+- their **gradients**, one number for each weight, made by the backward pass (P4.8) and used once, in the update;
+- the **optimizer states**: SGD keeps none. SGD with momentum keeps one number per weight. Adam (P4.13) keeps two, the average of the gradients (momentum) and the average of their squares (variance).
+
+In plain **fp32** (4 bytes per number), Adam needs $4N+4N+8N=16N$ bytes. SGD needs $8N$ bytes. A 1-billion-parameter model has $4$ GB of weights, $4$ GB of gradients and $8$ GB of Adam states: $16$ GB, as P4.13 counted.
+
+Large models are trained in **mixed precision** (details in P10.B5). The forward and backward passes use 16-bit numbers (bf16 or fp16, 2 bytes), but the update is done on an fp32 **master copy** of the weights, because tiny updates would be lost in 16 bits. Rajbhandari et al. (2020, ZeRO, Section 3.1) count it for Adam like this, for $\Psi$ parameters. The terms are the 16-bit weights, the 16-bit gradients, and the fp32 master copy, momentum and variance:
+
+$$
+\begin{aligned}
+&2\Psi+2\Psi+4\Psi+4\Psi+4\Psi\\
+&=16\Psi\ \text{bytes}.
+\end{aligned}
+$$
+
+The 12 bytes of fp32 state are what they call $K=12$. Their example is GPT-2 with $1.5$ billion parameters: $24$ GB, against $3$ GB for the 16-bit weights alone.
+
+Two different layouts give the same $16$ bytes per parameter, so it is easy to confuse them:
+
+| Setup | Bytes per parameter |
+|---|---|
+| fp32, SGD | 4 + 4 = 8 |
+| fp32, Adam | 4 + 4 + 8 = 16 |
+| mixed, Adam | 2 + 2 + 12 = 16 |
+| 16-bit weights only (running) | 2 |
+| int4 weights only (running) | 0.5 |
+
+A rule you can remember: **running a model takes about 2 bytes per parameter in 16 bits, and training it with Adam takes about 16, eight times more.** A 7-billion-parameter model is $14$ GB to run and $112$ GB to train, before activations. Quantizing to int4 (P10.F1) gives $3.5$ GB for the weights.
+
+### Measured on a small model
+
+The formula is only arithmetic, so it should match a real run. On the machine used for this lesson (RTX 3050 Ti Laptop GPU, 4 GB, PyTorch 2.9.1), a GPT-style model with $109{,}684{,}736$ parameters (width $1024$, $8$ layers, vocabulary $8{,}192$) was trained for one step with AdamW in fp32. The memory that PyTorch had allocated (`torch.cuda.memory_allocated`) was read at three points, as bytes per parameter:
+
+- after creating the model and the optimizer: $4.00$ (the weights);
+- after the backward pass: $8.02$ (plus the gradients);
+- after the first optimizer step: $16.02$ (plus the two Adam states).
+
+The small excess over $16$ is about $2$ MB of fixed overhead. A model of $23.4$ million parameters shows it more: $16.35$ bytes per parameter, which is $8$ MB extra and not a different rule.
+
+A second run kept the 16-bit layout by hand (bf16 weights and gradients, an fp32 master copy and fp32 AdamW states, with the fp32 gradient copies freed after the step) and gave $16.00$ bytes per parameter for the same model. The library itself does mixed precision differently in details (P10.B5), so this run shows the accounting and not what a framework does.
+
+## Step 6: activations
+
+The rest of the memory is not about parameters. During the forward pass, every layer keeps the numbers that its backward step will need (P4.8, P4.5): a multiply needs the other factor, a ReLU needs the sign. These stored values are the **activations**. They grow in proportion to the batch size $b$ and the sequence length $s$, and not with $N$ directly.
+
+Korthikanti et al. (2022, Section 4) count what one standard transformer layer stores, with the width $h$ (called $d$ above), $a$ heads, and 16-bit numbers:
+
+$$
+\text{per layer}=sbh\left(34+5\,\frac{as}{h}\right)\ \text{bytes}.
+$$
+
+Their 34 includes dropout masks of one byte per number. Without dropout, the count for the layer that this lesson measures is
+
+$$
+\underbrace{32\,s\,b\,h}_{\text{tensors of size }sbh}+\underbrace{2\,a\,s^2\,b}_{\text{attention weights}}\ \text{bytes}.
+$$
+
+The first part is a list: two layer-norm inputs ($2+2$), the shared input of the query, key and value products ($2$), the queries and keys ($4$), the values ($2$), the input of the output projection ($2$), and in the feed-forward part the input of the first matrix ($2$), the input of the activation function ($8$) and its output, the input of the second matrix ($8$): $32$ bytes per number of the sequence. The second part is the $s\times s$ attention weights for every head, which makes the memory grow with the **square** of the sequence length. FlashAttention (P10.C4) does not store them, and then only the first part is left.
+
+Three things to notice. Doubling the batch doubles activation memory, and the weights do not change (P4.15). Doubling the sequence length doubles the first part and quadruples the second. And the count depends on how the code is written: another rule of thumb, in the ZeRO paper's footnote, is $12\,hbsL_{\text{layers}}$ numbers, and it gives a different total for the same model, so treat any such formula as an estimate and measure when it matters.
+
+**Measured.** A 6-layer model (width $512$, $8$ heads, $512$ tokens per sequence, vocabulary $8{,}192$, bf16, no dropout, attention scores stored) ran one forward pass and its loss on the laptop GPU. After the blocks the code adds $4sbh$ bytes (the inputs of the final norm and of the output layer) and the logits for the loss: the bf16 scores and the fp32 log-probabilities of the loss, $6sbV$ bytes. The memory held for the backward pass, minus the weights, came out as follows:
+
+| Batch | Formula | Measured |
+|---|---|---|
+| 1 | 101.7 MB | 107.5 MB |
+| 4 | 406.8 MB | 409.7 MB |
+| 8 | 813.7 MB | 815.7 MB |
+
+The formula is within $0.3\%$ at batch 8. The gap at batch 1 is about $6$ MB of fixed overhead from the library. With checkpointing on every layer, the formula $2sbhL_{\text{layers}}$ plus the end terms gives $29.4$, $117.4$ and $234.9$ MB, and the measurements were $29.4$, $118.0$ and $234.9$ MB. So the formula describes this code well, and the next code you meet may differ. What the formula does not give is the **peak**: during the backward pass the gradients and temporary tensors come on top. At batch 8 the whole step peaked at $1{,}084$ MB above the weights, $33\%$ more than the stored activations.
+
+### Activation checkpointing
+
+Storing everything is not necessary. **Activation checkpointing** (also called recomputation) keeps only the input of each layer, $2sbh$ bytes, and throws the rest away. In the backward pass, it runs the forward pass of that layer again to get the numbers back. Memory falls to about $2\,sbh\,L_{\text{layers}}$ plus one layer's full set, and compute rises: the forward pass is done twice, so a step costs $2N+2N+4N=8N$ instead of $6N$, a third more. (The ZeRO paper quotes about 33% overhead.) It is a trade of compute for memory, used when the activations are what stops a job from fitting.
+
+## Step 7: running the model, and the KV cache
+
+For inference there are no gradients and no optimizer, and each layer's activations can be dropped as soon as the next layer has used them. What remains is the weights ($2N$ bytes in 16 bits) and, when writing text, the **KV cache**: the keys and values of all earlier tokens, kept so that they are not recomputed. In 16 bits it holds $2\,L_{\text{layers}}\,h\,s\,b\cdot2$ bytes (keys and values, for $s$ tokens of $b$ sequences). For the GPT-3 shape with $s=2048$ and one sequence this is $9.66$ GB, on top of $349$ GB of weights. The cache is P10.C2's subject, and shrinking it (P10.C3) is a main reason for the designs of newer models.
+
+## Step 8: from FLOPs to time, and MFU
+
+A GPU has a **peak** speed, the most FLOPs per second it can do in a given format, given in its specification. An A100's page lists $312$ teraFLOP/s for bf16 (and $624$ with sparsity, a special pattern of zeros that ordinary dense training does not have). A real run never reaches the peak: data has to move in memory, GPUs wait for each other, and small operations are slow.
+
+The PaLM paper (Chowdhery et al., 2022, Appendix B) defines **model FLOPs utilization (MFU)** as the observed throughput in tokens per second, divided by the throughput that the system would have if it ran at its peak with only the FLOPs that the model needs: forward and backward, not the recomputation of checkpointing. With peak $P$ for all chips together and $6N$ FLOPs per token,
+
+$$
+\text{MFU}=\frac{\text{tokens per second}\times6N}{P}.
+$$
+
+The paper's own example is Megatron-Turing NLG 530B, with $65.43$ thousand tokens per second on $2240$ A100 GPUs: $65{,}430\cdot6\cdot530\times10^9/(312\times10^{12}\cdot2240)=29.8\%$ by this arithmetic (the paper prints $29.7\%$ without attention and $30.2\%$ with it). The same table gives $21.3\%$ for GPT-3 on V100 chips, $32.5\%$ for Gopher and $46.2\%$ for PaLM 540B on TPU v4 (counting attention), with the paper stating $45.7\%$ without attention. Measuring MFU needs a real run, so a time estimate before the run uses an **assumed** MFU, such as the $30\%$ to $45\%$ that these published runs reached.
+
+Then the time is
+
+$$
+\text{time}\approx\frac{6ND}{\text{GPUs}\times\text{peak}\times\text{MFU}}.
+$$
+
+For GPT-3's $3.14\times10^{23}$ FLOPs on $1024$ A100 GPUs at $40\%$: $28.5$ days. On one A100 it would be about $80$ years. (This is an illustration of the arithmetic, and not a claim about how GPT-3 was trained: it used V100 chips and took what its authors report.) What limits MFU, and what makes the same GPU faster for some models than others, is P10.B8.
+
+## Try it: will it fit?
+
+<Figure caption="The calculator. Pick a model shape, what you do (train or run), the number format, the optimizer, the batch and the sequence length. The bar shows the memory on one GPU, split into weights (blue), gradients (orange), optimizer states (pink), activations (grey) and, when running, the KV cache (hatched blue). Below it, four GPUs show whether it fits. The last lines give FLOPs and an estimated time.">
+<GpuFitCalculator client:visible />
+</Figure>
+
+Things to try:
+
+1. Set the GPT-2 XL shape, bf16, Adam and the master copy. The optimizer takes $12$ of the $16$ bytes per parameter, the largest part of the states. Switch to SGD and see it shrink.
+2. Raise the sequence length to $8{,}192$ with the attention-scores box unchecked, then checked. The scores add $2as^2b$ bytes per layer and quickly become the largest bar.
+3. Tick activation checkpointing and see activations fall to a small part, then see what happened to the compute (it is not in the widget: $6N$ becomes $8N$).
+4. Choose the 7B-style shape and Run with int4: the weights fit on the laptop GPU, and the cache grows with the batch.
+
+What the calculator assumes: GPT-2 style shapes with $64$ numbers per head, a tied output layer, no learned position table, no dropout, activations in the same 16 or 32 bit format as the weights, and the vendor's nominal GPU sizes (real usable memory is a bit lower, and the framework needs some). It does not model fragmentation, temporary buffers, the memory of the CUDA kernels or sharding over several GPUs (P10.B6).
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Think of a kitchen. The **recipe book** is the weights. For cooking a dish you also need counter space for the **ingredients in progress**, which is the activations, and it grows with how many dishes you cook at once. While you are learning (training), you also keep a **notebook** of every correction (gradients) and a second **notebook** that tracks how each correction has behaved (optimizer states). Using the book to cook for a customer (inference) needs only the book and a small shelf for what the customer has already ordered (the cache).
+
+The analogy breaks in one place: the notebooks are as big as the book itself, and Adam's two notebooks are twice as big, which is why the notebooks, not the book, decide the size of the kitchen.
+
+</Tab>
+<Tab name="Math">
+
+With $N\approx12L_{\text{layers}}d^2$, for a batch of $b$ sequences of $s$ tokens, the formulas are
+
+$$
+\begin{aligned}
+\text{forward}&\approx2N\,bs,\\
+\text{step}&\approx6N\,bs,\\
+\text{states}&=(w+g+o)\,N,\\
+\text{acts}&\approx L_{\text{layers}}\\
+&\quad\times(32\,sbh+2as^2b).
+\end{aligned}
+$$
+
+Here $w$, $g$, $o$ are the bytes per parameter of weights, gradients and optimizer, so the states take $(w+g+o)N$ bytes. Mixed Adam: $2+2+12$. The time is $6ND/(\text{GPUs}\cdot P\cdot\text{MFU})$. Checkpointing: activations $\to2sbhL_{\text{layers}}$ plus one layer, compute $6N\to8N$.
+
+</Tab>
+<Tab name="Code">
+
+This is a static block, because the browser has no GPU. `GPT` is a small GPT-style class written for the lesson (the same as in the measurements above). The code is shortened: the script that gave the numbers first runs a tiny model once, so that the library's own start-up memory is not counted.
+
+```python
+from torch import cuda
+base = cuda.memory_allocated()
+m = GPT(V=8192, T=512, d=1024,
+        L=8, a=16).cuda()
+opt = torch.optim.AdamW(
+    m.parameters())
+N = sum(p.numel()
+        for p in m.parameters())
+def show(tag):
+    now = cuda.memory_allocated()
+    per = (now - base) / N
+    print(f"{tag:9s}{per:.2f}")
+show("weights")
+lossf(m, idx).backward()
+show("backward")
+opt.step()
+show("step")
+```
+
+Output on the machine used for this lesson (PyTorch 2.9.1, RTX 3050 Ti Laptop GPU), in bytes per parameter:
+
+```text
+weights   4.00
+backward  8.02
+step     16.02
+```
+
+The model here has $109{,}684{,}736$ parameters (width $1024$, $8$ layers).
+
+</Tab>
+</Depth>
+
+<CodeRunner client:visible title="Counting FLOPs and bytes" code={`
+import numpy as np
+m, n, k = 3, 4, 2
+mults = adds = 0
+for i in range(m):
+    for j in range(k):
+        for t in range(n):
+            mults += 1
+            if t > 0:
+                adds += 1
+print("mult", mults, "add", adds,
+      "2mnk", 2 * m * n * k)
+
+def params(V, d, L):
+    blocks = L * (12*d*d + 13*d)
+    return V*d + blocks + 2*d
+
+N = params(50257, 12288, 96)
+print("GPT-3 N", f"{N:,}")
+D = 300e9
+c = 6 * N * D
+print("6ND", f"{c:.3e}")
+print("PF-days", round(c / 8.64e19))
+
+n7 = 7e9
+rows = [("fp32 SGD", 8),
+        ("fp32 Adam", 16),
+        ("mixed Adam", 16),
+        ("bf16 weights", 2),
+        ("int4 weights", 0.5)]
+for name, b in rows:
+    print(f"{name:13s}{n7*b/1e9:6.1f} GB")
+`} />
+
+Running the cell prints $24$ multiplies and $18$ adds against $2mnk=48$, then $174{,}563{,}733{,}504$ parameters for the GPT-3 shape without position table or biases, $6ND=3.14\times10^{23}$ ($3637$ petaflop/s-days), and the bytes of a 7-billion-parameter model in five setups: $56$, $112$, $112$, $14$ and $3.5$ GB. Change the number of parameters or the bytes and watch the table.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that **a model that fits on a GPU for inference can be trained there**. The weights are only the first part. With mixed-precision Adam the weights, gradients and optimizer states take $16$ bytes per parameter, eight times the $2$ bytes of the 16-bit weights, and the activations come on top. The 7-billion-parameter model of the opening needs $14$ GB to run and $112$ GB to train. This is the reason for tricks that trade compute or precision for memory, and for splitting the states over many GPUs (P10.B6).
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A model has 7 billion parameters and is trained with Adam in mixed precision (16-bit weights and gradients, fp32 master copy, momentum and variance). How much memory do the weights, gradients and optimizer states take, before activations?',
+    options: ['About 56 GB, because the optimizer states add 8 bytes per parameter', 'About 14 GB, because every number is stored in only 2 bytes', 'About 112 GB, because it needs 2 + 2 + 12 bytes per parameter', 'About 28 GB, because the gradients double the 14 GB of weights'],
+    answer: 2,
+    explain: 'The accounting is 2 bytes for the 16-bit weights, 2 for the gradients and 12 for the fp32 master copy, momentum and variance: 16 bytes per parameter, so 16 times 7 billion is 112 GB. The 14 GB figure is the 16-bit weights alone, which is the memory for running the model. The 28 GB figure counts only weights and gradients. The 56 GB figure is what plain fp32 SGD needs, 8 bytes per parameter.',
+  },
+  {
+    q: 'A model with 3 billion parameters is trained on 60 billion tokens. About how many FLOPs does this take, by the 6ND estimate?',
+    options: ['$3.6\\times10^{20}$, because only the forward pass is counted in it', '$1.08\\times10^{21}$, because it is 6 FLOPs for each parameter and token', '$1.08\\times10^{20}$, because 6 times 3 times 6 is 108, then a power of ten', '$1.08\\times10^{22}$, because the optimizer update adds the same again'],
+    answer: 1,
+    explain: 'The estimate is 6 times 3 times $10^9$ times 60 times $10^9$, which is $1.08\\times10^{21}$. The value $3.6\\times10^{20}$ is the forward pass alone, $2ND$, which is the cost of running over the data but not of training. The values $1.08\\times10^{20}$ and $1.08\\times10^{22}$ are the same digits with a wrong power of ten, and the optimizer update is a tiny part of the compute, because it does a few operations per parameter once per step.',
+  },
+  {
+    q: 'What does activation checkpointing change?',
+    options: ['It stores fewer activations and recomputes them, using more compute', 'It stores fewer weights and gradients, and so it needs less compute overall', 'It stores more activations and skips the forward pass of the backward step', 'It stores fewer optimizer states, using the same compute as before'],
+    answer: 0,
+    explain: 'Only the input of each layer is kept, and the layer is run forward again during the backward pass, which costs about a third more FLOPs in total ($8N$ instead of $6N$ per token). It does not touch weights, gradients or optimizer states, and it does not store more of anything. Memory goes down and compute goes up, never both down.',
+  },
+  {
+    q: 'A run on 8 chips with a peak of 100 teraFLOP/s each trains a model with 1 billion parameters at 100,000 tokens per second. What is its MFU?',
+    options: ['40%, because 3.2 of the 8 chips are busy', '75%, because 6e14 of 8e14 FLOP/s are used', '60%, because 4.8e14 of 8e14 FLOP/s are used', '100%, because every chip is switched on'],
+    answer: 1,
+    explain: 'The model FLOPs per second are 100,000 times $6\\times10^9$, which is $6\\times10^{14}$. The peak of all chips together is $8\\times10^{14}$, and the ratio is 0.75. The values 40% and 60% do not follow from these numbers. A chip being switched on does not mean that it does useful FLOPs at its peak speed, which is the whole point of MFU.',
+  },
+]} />
+
+## Exercises
+
+1. A model with $1$ billion parameters is trained on $20$ billion tokens. How many FLOPs is that, and how many days on one A100 (peak $312$ teraFLOP/s) at $40\%$ MFU? <Answer>$6ND=6\cdot10^9\cdot2\times10^{10}=1.2\times10^{20}$. One A100 at 40% does $1.25\times10^{14}$ FLOP/s, so the time is $1.2\times10^{20}/1.248\times10^{14}=9.6\times10^{5}$ seconds, which is $11.1$ days.</Answer>
+2. How much memory do the weights, gradients and optimizer states of a 3-billion-parameter model take with fp32 weights and Adam, and with mixed-precision Adam? Does either fit on one 80 GB GPU with room for activations? <Answer>Both use $16$ bytes per parameter, so $48$ GB, leaving about $32$ GB of the nominal 80 GB for activations, buffers and the framework.</Answer>
+3. How much does a GPT-2 small shape ($L_{\text{layers}}=12$, $h=768$, $s=1024$, $b=1$, 16-bit, no stored attention scores) need for the layer activations, and how much with checkpointing? <Answer>$32\cdot1024\cdot768=25.2$ MB per layer, so $302$ MB for $12$ layers. With checkpointing, $2\cdot1024\cdot768=1.57$ MB per layer, $18.9$ MB for $12$ layers, plus one full layer.</Answer>
+4. A team trains with activation checkpointing. A step takes $8N$ FLOPs per token. If they compute MFU with $8N$ in the numerator, what mistake do they make, according to the PaLM paper's definition? <Answer>They count recomputation as useful work. MFU uses only the $6N$ (plus attention) FLOPs that the model needs. The ratio with the recomputation included is a different quantity, hardware FLOPs utilization, and it looks higher for the same speed.</Answer>
+5. The KV cache of a model with $L_{\text{layers}}=32$ and $h=4096$ for one sequence of $4096$ tokens in 16 bits: how large is it? <Answer>$2\cdot32\cdot4096\cdot4096\cdot2=2.15$ GB.</Answer>
+
+**Next:** P10.B5 explains why training keeps a 16-bit and an fp32 copy and what goes wrong without loss scaling, P10.B6 splits the 16 bytes per parameter over many GPUs, and P10.B8 explains what the peak and the MFU of a chip depend on. P10.C2 and P10.C4 cover the KV cache and FlashAttention. P10.B3 uses $C\approx6ND$ to ask how to split a compute budget between parameters and tokens.
