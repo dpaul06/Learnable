@@ -310,7 +310,7 @@ This is the heart of the site. Lessons P4.7–P4.9 (backprop, then building an a
 
 ---
 
-## Part 9: Reinforcement Learning Essentials (≈9 lessons)
+## Part 9: Reinforcement Learning Essentials (≈11 lessons)
 
 Needed before RLHF and reasoning models in Part 10.
 
@@ -323,7 +323,9 @@ Needed before RLHF and reasoning models in Part 10.
 | P9.5 | Deep Q-Networks | Replay buffer, target networks | 🎥 Agent playing a simple game over training |
 | P9.6 | Policy gradients | REINFORCE, baselines | 🎞️ Policy probability bars shifting toward rewarded actions |
 | P9.7 | Actor-critic and PPO | Advantage, clipped objective | 🎛️ PPO clipping region plot |
-| P9.8 | Model-based RL and planning | MCTS, AlphaGo/AlphaZero/MuZero | 🎞️ Search tree expanding |
+| P9.8 | Model-based RL and planning | MCTS, AlphaGo/AlphaZero/MuZero, learned world models (Dreamer) | 🎞️ Search tree expanding |
+| P9.10 | Continuous control and maximum-entropy RL | DDPG, TD3, SAC: off-policy actor-critics for continuous actions | 🎛️ Q-function landscape with the actor climbing it |
+| P9.11 | Offline RL and learning from demonstrations | Behaviour cloning, DAgger, distribution shift, CQL/IQL, Decision Transformer | 🎞️ Cloned policy drifting off the expert's path |
 | P9.9 | RL for language models (bridge) | Text generation as an MDP, reward models | 🖼️ Bridge diagram to Part 10D |
 
 ---
