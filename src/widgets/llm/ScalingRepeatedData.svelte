@@ -4,7 +4,7 @@
   import { effectiveTokens, RD_STAR } from './ScalingLawsMath';
 
   let le = $state(0.6); // log10 of epochs
-  const epochs = $derived(Math.round(Math.pow(10, le) * 10) / 10);
+  const epochs = $derived(Math.round(Math.pow(10, le) * 100) / 100);
   const eff = $derived(effectiveTokens(1, epochs)); // in units of the unique tokens
   const share = $derived(eff / epochs);
   const ceiling = 1 + RD_STAR;

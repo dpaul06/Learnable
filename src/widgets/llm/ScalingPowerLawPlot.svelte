@@ -105,7 +105,7 @@
   </div>
 
   <Slider label={`Position on the ${law.sym} axis`} value={p} min={law.lo} max={law.hi} step={0.1} digits={1}
-    format={() => `${law.sym} = ${sci(x0, 1)}`} oninput={(v) => (pos = v)} />
+    format={() => `${law.sym} = ${sci(x0, 1)}${law.key === 'c' ? ' PF-days' : ''}`} oninput={(v) => (pos = v)} />
 
   <div class="readouts">
     <div>loss <b data-testid="spl-loss">{fmtL(y0)}</b> nats per token</div>

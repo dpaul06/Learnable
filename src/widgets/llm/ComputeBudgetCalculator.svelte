@@ -18,7 +18,7 @@
     return { key, short, name, glyph, N: a.N, D: a.D, L: hoffmannLoss(a.N, a.D) };
   }
   const allocs = $derived<Alloc[]>([
-    make('fit', 'Fit', 'Chinchilla fit (Approach 3, Eq. 4)', '●', approach3(C)),
+    make('fit', 'Eq. 10', 'Eq. 4 with the rounded Eq. 10 constants', '●', approach3(C)),
     make('r20', '20×', '20 tokens per parameter', '■', ruleOfTwenty(C)),
     make('kap', 'Kaplan', 'Kaplan et al. 2020', '◆', kaplanAlloc(C)),
   ]);
@@ -98,6 +98,7 @@
   const xTicks2 = $derived(Array.from({ length: 5 }, (_, i) => Math.ceil(X2[0]) + i).filter((e) => e >= X2[0] && e <= X2[1]));
 
   const gap = (a: Alloc, b: Alloc) => a.N / b.N;
+  const rf = (v: number) => (v >= 100 ? v.toFixed(0) : v >= 1 ? v.toFixed(1) : v.toPrecision(2));
   const modelRatio = $derived(model ? model.D / model.N / 20 : 0);
   const extrap = $derived(C > 3e21);
 </script>
@@ -126,11 +127,11 @@
     <tbody>
       <tr><th scope="row">parameters N</th>{#each allocs as a (a.key)}<td data-testid={`cbc-n-${a.key}`}>{human(a.N)}</td>{/each}</tr>
       <tr><th scope="row">tokens D</th>{#each allocs as a (a.key)}<td data-testid={`cbc-d-${a.key}`}>{human(a.D)}</td>{/each}</tr>
-      <tr><th scope="row">tokens per parameter</th>{#each allocs as a (a.key)}<td data-testid={`cbc-r-${a.key}`}>{(a.D / a.N).toFixed(a.D / a.N >= 100 ? 0 : 1)}</td>{/each}</tr>
+      <tr><th scope="row">tokens per parameter</th>{#each allocs as a (a.key)}<td data-testid={`cbc-r-${a.key}`}>{rf(a.D / a.N)}</td>{/each}</tr>
       <tr><th scope="row">predicted loss</th>{#each allocs as a (a.key)}<td class="loss" data-testid={`cbc-l-${a.key}`}>{a.L.toFixed(3)}</td>{/each}</tr>
     </tbody>
   </table>
-  <p class="widget-hint"><span class="glyph k-fit" aria-hidden="true">●</span> fit: Hoffmann et al. Eq. 4 with the Eq. 10 values. <span class="glyph k-r20" aria-hidden="true">■</span> 20 tokens per parameter. <span class="glyph k-kap" aria-hidden="true">◆</span> Kaplan et al. Table 6. All obey C = 6ND.</p>
+  <p class="widget-hint"><span class="glyph k-fit" aria-hidden="true">●</span> Eq. 10: Hoffmann et al. Eq. 4 with the rounded Eq. 10 constants (not the paper's own Approach 3 output). <span class="glyph k-r20" aria-hidden="true">■</span> 20 tokens per parameter. <span class="glyph k-kap" aria-hidden="true">◆</span> Kaplan et al. Table 6. All obey C = 6ND.</p>
 
   <p class="chart-title">Where the budget can go: tokens against parameters (both axes log)</p>
   <div class="chart" bind:clientWidth={cw}>
@@ -164,7 +165,7 @@
       {/if}
     </svg>
   </div>
-  <p class="widget-hint">Black line: every split of the budget. Thin lines: where each rule goes as the budget grows. <span class="pubkey">○</span> Published models at their reported N and D.</p>
+  <p class="widget-hint">Black line: every split of the budget. Thin lines: where each rule goes as the budget grows (a marker can fall off the chart at large budgets). <span class="pubkey">○</span> Published models at their reported N and D.</p>
 
   <p class="chart-title">Predicted loss for every split of this budget</p>
   <div class="chart">
@@ -191,9 +192,9 @@
   </div>
 
   <div class="readouts">
-    <div>fit versus Kaplan: <b data-testid="cbc-gap">{gap(kap, fit).toFixed(1)}</b> times more parameters in Kaplan's split; loss <b data-testid="cbc-dl">{(kap.L - fit.L).toFixed(3)}</b> higher</div>
+    <div>fit versus Kaplan: <b data-testid="cbc-gap">{rf(gap(kap, fit))}</b> times the fit's parameters is Kaplan's N; its predicted loss is <b data-testid="cbc-dl">{(kap.L - fit.L).toFixed(3)}</b> higher</div>
     {#if model}
-      <div data-testid="cbc-model-info">{model.name} ({model.source}): C = 6ND = <b>{sci(6 * model.N * model.D)}</b>; it uses <b>{(model.D / model.N).toFixed(model.D / model.N >= 100 ? 0 : 1)}</b> tokens per parameter, <b>{modelRatio.toFixed(modelRatio >= 10 ? 0 : 1)}</b> times the 20-per-parameter rule.</div>
+      <div data-testid="cbc-model-info">{model.name} ({model.source}): C = 6ND = <b>{sci(6 * model.N * model.D)}</b>; it uses <b>{rf(model.D / model.N)}</b> tokens per parameter, <b>{rf(modelRatio)}</b> times the 20-per-parameter rule.</div>
     {/if}
   </div>
   {#if extrap}
