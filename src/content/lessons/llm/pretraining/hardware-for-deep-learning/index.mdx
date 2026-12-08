@@ -1,0 +1,321 @@
+---
+id: P10.B8
+title: Hardware for deep learning
+description: Why GPUs and TPUs suit neural networks, how their memory is organised, and the roofline model that tells you whether an operation waits for arithmetic or for memory. Includes measurements on a real laptop GPU.
+minutes: 40
+difficulty: 2
+prerequisites: [P1.G4, P1.B6, P10.B4]
+whyItMatters:
+  summary: "A chip has two limits, how many operations it can do per second and how many bytes it can move per second. The roofline model shows which limit an operation hits, and that decides what speeds it up."
+  uses:
+    - text: "A training run reaches only a share of the chip's peak speed (its MFU). The steps that wait for memory are a large part of the gap."
+      lesson: P10.B4
+    - text: "FlashAttention computes the same attention with far less memory traffic, which is why it is faster."
+      lesson: P10.C4
+    - text: "Generating text one token at a time reads every weight for every token, so it is limited by memory speed and not by arithmetic. This is why servers group many requests together."
+      lesson: P10.F3
+objectives:
+  - Explain in plain words why GPUs and TPUs suit neural networks, and name the levels of a GPU's memory with their rough speeds
+  - Compute the arithmetic intensity of a matrix product, an elementwise operation, a layer norm and a decode step from their shapes
+  - Draw a roofline from a device's peak FLOP/s and bandwidth, and decide whether an operation is memory-bound or compute-bound
+  - Read a spec sheet correctly (dense against sparse FLOPs, precision, bandwidth against capacity) and explain what kernel fusion and batching change
+summary:
+  - "A chip has a compute peak (FLOP/s) and a memory bandwidth (bytes/s). The arithmetic intensity of an operation is its FLOPs divided by the bytes it moves. Attainable speed is $\\min(\\text{peak},\\ \\text{bandwidth}\\times\\text{intensity})$ (Williams, Waterman and Patterson, 2009)."
+  - "The ridge point, peak divided by bandwidth, is where the two limits meet. On the A100 in BF16 it is 312 TFLOP/s divided by 2.039 TB/s, about $153$ FLOPs per byte. Operations below it are memory-bound, operations above it are compute-bound."
+  - "A large matrix product is compute-bound. Elementwise operations, layer norm, softmax and a decode step at batch 1 are memory-bound: they do a few FLOPs per number they read."
+  - "Memory-bound steps get faster by moving fewer bytes: fuse operations into one kernel, keep data in fast on-chip memory (FlashAttention), use fewer bytes per number, or reuse each weight for more tokens (a bigger batch)."
+  - "Spec sheets list the dense and the sparse rate. For the H100 SXM, 1,979 TFLOPS in BF16 is the with-sparsity figure, and the dense one is 989. Capacity (GB) is not bandwidth (GB/s)."
+reviewed: 2026-12-08
+---
+import RooflineHardware from '../../../../../widgets/llm/RooflineHardware.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+An NVIDIA A100 can do 312 trillion BF16 operations per second. Ask it to add two big lists of numbers, and it manages about 340 billion, a thousandth of that. The chip is not slow and the code is not wrong. The adder has to wait, because the numbers must first arrive from memory, and memory delivers about 2 trillion bytes per second.
+
+That gap decides how fast a neural network runs. This lesson shows the two speed limits of a chip and a picture, the roofline, that tells you which one an operation hits.
+
+## Why a GPU
+
+A **CPU** has a few strong cores (a laptop has a handful, a server a few dozen). Each core is built to run one stream of instructions as fast as possible, with large caches and logic that guesses what comes next. A **GPU** (graphics processing unit) makes the opposite trade. It has thousands of much simpler arithmetic units and spends its space on them instead of on guessing logic. The RTX 3050 Ti Laptop GPU used for the measurements below lists 2,560 CUDA cores, and the RTX 4090 lists 16,384 (NVIDIA product pages).
+
+Neural networks suit that design. A matrix product (P1.B6) is millions of independent multiply-adds, and the same instruction applies to different numbers. NVIDIA calls this model **SIMT**, single instruction, multiple threads: threads are grouped in **warps** of 32, and the threads of a warp run the same instruction together (CUDA Programming Guide). A GPU is split into **streaming multiprocessors** (SMs), each with its own arithmetic units and fast memory; the A100 has 108 of them (Dao et al., 2022).
+
+Modern GPUs also contain **tensor cores**, units that multiply small blocks of numbers in a single operation. They are what makes the BF16 figure of an A100 (312 TFLOP/s) sixteen times its plain FP32 figure (19.5 TFLOP/s), both from NVIDIA's A100 page. Deep learning libraries send big products to the tensor cores.
+
+## Where the numbers live: the memory hierarchy
+
+A processor cannot add numbers that it does not have. Numbers sit in a **hierarchy** of memories. The ones close to the arithmetic units are fast and small. The ones far away are slower and bigger.
+
+| Level | Size, speed (A100) |
+|---|---|
+| Registers | inside each SM |
+| Shared memory / on-chip SRAM | 192 KB per SM, about 19 TB/s (estimate) |
+| HBM (main GPU memory) | 80 GB, 2,039 GB/s |
+| Host memory over PCIe Gen4 | 64 GB/s |
+| Other GPUs over NVLink | 600 GB/s |
+
+The SRAM figure is the estimate of Dao et al. (2022); the others are from NVIDIA's A100 page (SXM). **HBM** (high-bandwidth memory) is the large memory stacked next to the chip. It holds the weights, activations and optimizer state of a training run (P10.B4). The on-chip SRAM is about nine times faster than HBM and thousands of times smaller. Host memory over PCIe is about 32 times slower than HBM, so a loop that keeps going back to the CPU for data wastes the GPU. NVLink matters for distributed training (P10.B6).
+
+**Capacity** (GB) says how much fits. **Bandwidth** (GB/s) says how fast data can be read. A model that fits does not necessarily run fast. Vendors write 1 GB as $10^9$ bytes, and so does this lesson.
+
+## Two limits: FLOP/s and bytes per second
+
+Every chip has two numbers on its spec sheet.
+
+- **Peak compute** $P$, in floating-point operations per second (FLOP/s). It is a speed, not a count (a FLOP count is a number of operations, P1.G4). The peak depends on the number format: the A100 does 19.5 TFLOP/s in FP32 and 312 TFLOP/s in BF16 (dense; more on that below).
+- **Memory bandwidth** $W$, in bytes per second. For the A100 80GB SXM, 2,039 GB/s.
+
+An operation needs some FLOPs and moves some bytes. If the arithmetic units were the only limit, the time would be FLOPs divided by $P$. If memory were the only limit, it would be bytes divided by $W$. The operation cannot go faster than either, so, in the best case where compute and transfers overlap perfectly,
+
+$$
+t\;\ge\;\max\!\Bigl(\frac{\text{FLOPs}}{P},\ \frac{\text{bytes}}{W}\Bigr).
+$$
+
+Take two cases with small numbers. First, add two lists of $n$ numbers in BF16 (2 bytes each). That is $n$ FLOPs. The chip reads two lists and writes one, so it moves $3n$ numbers, $3n\times2=6n$ bytes. Per byte, that is $1/6$ of a FLOP. In one second memory can deliver $2.039\times10^{12}$ bytes, which supports $2.039\times10^{12}/6=3.4\times10^{11}$ FLOP/s. That is $0.11\%$ of $312\times10^{12}$. The add is limited by memory, and a faster adder would not change the time.
+
+A matrix product of two $n\times n$ matrices does $2n^3$ FLOPs (P1.B6) and moves at least $3n^2$ numbers (two in, one out), $6n^2$ bytes in BF16. For $n=4096$ that is $1.37\times10^{11}$ FLOPs on $1.0\times10^{8}$ bytes, $1,365$ FLOPs per byte. At the A100's peak the arithmetic takes $0.44$ ms and the transfer $0.049$ ms. Here the arithmetic is the long pole.
+
+## Arithmetic intensity and the roofline
+
+The number that decides is the **arithmetic intensity** (FLOPs per byte moved),
+
+$$
+I=\frac{\text{FLOPs}}{\text{bytes moved}}
+$$
+
+P1.G4 met it as "FLOPs per byte". The add above has $I=1/6$, the $4096$ product has $I=1{,}365$. Williams, Waterman and Patterson (2009) called it operational intensity and drew the picture used in this lesson, the **roofline model**. The speed an operation can reach is
+
+$$
+P_{\text{attainable}}(I)=\min\bigl(P,\ W\times I\bigr).
+$$
+
+Plot this on log-log axes with $I$ on the horizontal axis. For small $I$ the speed is $W\times I$, a rising line: the **memory roof**, where doubling the intensity doubles the speed. At the **ridge point** $I^{\star}=P/W$ the line meets the flat **compute roof** at height $P$, and from there on more intensity does not help. The shape is a roof seen from the side, which gives the model its name.
+
+Some ridge points, from vendor pages (dense rates; see the sparsity section):
+
+- A100 80GB SXM, BF16: $312\times10^{12}/(2.039\times10^{12})\approx153$ FLOPs per byte.
+- H100 SXM, BF16: $989/3{,}350\times1000\approx295$.
+- TPU v5p, BF16: $459/2{,}765\times1000\approx166$.
+- RTX 4090, BF16 tensor: $165.2/1{,}008\times1000\approx164$.
+
+An operation with $I<I^{\star}$ is **memory-bound**: its time is set by the bytes. An operation with $I>I^{\star}$ is **compute-bound**: its time is set by the FLOPs. Compute has grown faster than memory speed (Dao et al., 2022), which raises ridge points over time and pushes more operations to the left of them: the H100's is about twice the A100's.
+
+## See it: the roofline plot
+
+<Figure caption="Roofline plot. Choose a device and a number format. The blue line is the memory roof, rising, then the compute roof, flat. Seven operations are placed from their shapes (the sliders): 1 matrix product, 2 elementwise add, 3 layer norm, 4 softmax, 5 attention that stores its scores, 6 attention that keeps scores on chip, 7 one decode step. Squares are memory-bound, circles are compute-bound. For the RTX 3050 Ti, hollow shapes show measured points. All counts are in the table under the plot.">
+  <RooflineHardware client:visible />
+</Figure>
+
+Things to try. Set the matrix size to 64 and then to 16,384: the product (1) crosses the ridge, and dots 2 to 4 do not move, because their intensity does not depend on $n$. Move the decode batch from 1 to 256 and dot 7 climbs the memory roof past the ridge. Raise the attention length: dot 5 stays near 32 FLOPs per byte, and dot 6 climbs. Switch from FP32 to BF16 on the A100: the ridge moves right from 9.6 to 153, so more operations become memory-bound, even though the chip is faster.
+
+## How the dots are counted
+
+Each operation is counted the same way: FLOPs from the shapes, and the minimum bytes that cross the HBM boundary, each input read once and each output written once. Real kernels move at least that much, so the dots are upper bounds on intensity (with $b$ bytes per number).
+
+- **Matrix product** $n\times n\times n$: $2n^3$ FLOPs, $3n^2b$ bytes ($b$ bytes per number), $I=n/(1.5\,b)$. In BF16, $I=n/3$. In FP32, $I=n/6$, the value of P1.G4. Intensity grows with $n$ because each loaded number is used $n$ times.
+- **Elementwise add** of two $n\times n$ matrices: $n^2$ FLOPs, $3n^2b$ bytes, $I=1/(3b)$. One FLOP per three numbers, whatever $n$ is.
+- **Layer norm** (P4.19, P7.7) and **softmax** (P3.A8) of an $n\times n$ matrix: one read and one write, $2n^2b$ bytes. We count about 8 FLOPs per number for the norm and 5 for the softmax. These are our own round counts, but any count of that order gives an $I$ of a few FLOPs per byte, far below the ridge.
+- **Attention** with scores stored: for one head of width $d=64$ and $T$ tokens, the two products cost $4T^2d$ FLOPs (P7.12), the softmax adds about $5T^2$, and the $T\times T$ table of scores is written, read, written again after the softmax and read again: $4T^2b$ bytes, plus $4Tdb$ for $\mathbf{Q}$, $\mathbf{K}$, $\mathbf{V}$ and the output. For large $T$ that is $I\to d/b=32$ in BF16, the same for all $T$. This is the memory-bound attention that P7.12 warned about. (P7.12 counts about eight passes, because scaling and masking are separate steps there. Four is the least, so the real intensity is lower.)
+- **Attention with scores kept on chip** (what FlashAttention does, below): the same FLOPs, but only $\mathbf{Q}$, $\mathbf{K}$, $\mathbf{V}$ and the output cross the HBM boundary, $4Tdb$ bytes. $I\approx T/b$ grows with $T$. This is a lower bound: the real algorithm reads $\mathbf{K}$ and $\mathbf{V}$ again for each block of queries (P10.C4).
+- **One decode step** with a $D\times D$ weight matrix ($D=4096$) and a batch of $B$ tokens: $2BD^2$ FLOPs, and the weights dominate the traffic, $(D^2+2BD)\,b$ bytes. So $I\approx2B/b=B$ in BF16: at batch 1 it is about 1 FLOP per byte.
+
+The last line explains autoregressive generation. For each new token the whole model is read from memory, and each weight is used once per sequence. A 7-billion-parameter model in BF16 is 14 GB. Reading it once at 2,039 GB/s takes $14/2039=6.9$ ms, so one A100 serving one sequence cannot exceed about 145 tokens per second, however many FLOPs it has: the arithmetic needs $14\times10^9/312\times10^{12}=0.045$ ms, 153 times less. (This is an estimate: it ignores the attention cache that P10.C2 adds and any overhead.) The fix is not a faster chip, it is more tokens per weight read: a batch of 153 tokens reaches the A100's ridge. Serving systems group requests for this reason (P10.F3).
+
+Run the same counting yourself. The cell uses the A100 numbers and prints how far each operation sits below the peak.
+
+<CodeRunner client:visible title="Try it: intensity and attainable speed" code={`
+peak, bw = 312e12, 2039e9
+print("ridge", round(peak / bw))
+
+def report(name, flops, nbytes):
+    i = flops / nbytes
+    rate = min(peak, bw * i)
+    print(f"{name:9s} I={i:7.2f}",
+          f"{rate/peak:6.1%} peak")
+
+n, b = 4096, 2
+report("add", n*n, 3*n*n*b)
+report("softmax", 5*n*n, 2*n*n*b)
+report("matmul", 2*n**3, 3*n*n*b)
+D = 4096
+for B in (1, 64, 256):
+    report(f"decode{B}", 2*B*D*D,
+           (D*D + 2*B*D)*b)
+`} />
+
+Running the cell prints a ridge of 153 and shares of the peak of $0.1\%$ for the add, $0.8\%$ for the softmax, $0.7\%$ for a decode step at batch 1, $40.6\%$ at batch 64 and $100\%$ at batch 256 (the matrix product is at $100\%$ too). Change `b` to 4 to see FP32 bytes, and the peak to 19.5e12, to see how the picture moves.
+
+## Measured on a real laptop GPU
+
+Spec sheets are claims. To see the roofline in real data, the matrix products and elementwise operations of this section were timed on the GPU of the machine used to write this lesson: an NVIDIA GeForce RTX 3050 Ti Laptop GPU, 4 GB, 20 SMs, PyTorch 2.9.1 with CUDA 12.8. Select **3050 Ti** in the plot and the measured points appear as hollow shapes. Every number in this section is **measured**, not taken from a spec, and it describes one laptop in one state: laptop GPUs change their clocks with the power limit and the temperature, and other machines will give other numbers. The code is in the Code tab below. The experiment was run twice: large sizes repeated within about 1%, small sizes differed by up to a factor of 2.
+
+The derived spec roof of this chip, from NVIDIA's core count and clock range and from the memory interface, is at most 8.68 TFLOP/s in FP32 and 192 GB/s. The measurements say:
+
+- **Memory-bound operations reached about a tenth of 192 GB/s.** An elementwise add of two large FP32 tensors moved data at $19.5$ GB/s. ReLU reached $18.0$, softmax $18.2$ and a layer norm $16.5$ GB/s. The driver reports a memory clock of 6,001 MHz on a 128-bit bus, which is what 192 GB/s assumes, so we do not know why the rate is lower (the monitoring tool on this machine fails with a driver version mismatch). A datasheet number is a ceiling, and this machine did not reach it.
+- **The shape still holds.** The memory-bound operations lie on a rising line, whatever the operation: bytes decide their time. The dashed line in the plot is a roof from the measured $19.5$ GB/s and the best measured rate, $8.5$ TFLOP/s.
+- **Large FP32 products reached $2.4$ TFLOP/s** ($n=6144$), about 27% of the derived 8.68. The FP16 products went through tensor cores and reached up to $8.4$ TFLOP/s ($n=512$, six times the FP32 rate at that size) and $4.9$ at $n=4096$ ($2.3$ times), far above the FP32 line. NVIDIA's page lists no tensor-core peak for this laptop GPU, and the rate did not rise smoothly with size, which we did not investigate.
+
+The decode step is the most useful result. A weight matrix of $4096\times4096$ in FP16 (33.6 MB) was multiplied by a batch of $B$ vectors, the core of one layer of generation (the model dimension is the same as in the plot).
+
+| Batch $B$ | Time | Speed |
+|---|---|---|
+| 1 | 1.73 ms | 19 GFLOP/s |
+| 16 | 1.76 ms | 305 GFLOP/s |
+| 64 | 1.72 ms | 1.25 TFLOP/s |
+| 256 | 1.99 ms | 4.31 TFLOP/s |
+
+The time hardly changes from $B=1$ to $B=256$, because the 33.6 MB of weights are read once in either case (33.6 MB in 1.73 ms is 19.4 GB/s, the same bandwidth as the add). A batch of 256 gets 256 times the work for $1.15$ times the time: the batching argument for serving (P10.F3), as a measurement. Two sizes broke the pattern, $B=32$ ($2.59$ ms) and $B=512$ ($7.86$ ms), which we did not investigate.
+
+## Fixing a memory-bound step
+
+A memory-bound step cannot be helped by more FLOPs. It speeds up when fewer bytes move. There are four standard ways.
+
+1. **Kernel fusion.** Each operation on a GPU runs as a separate program, a **kernel**, which loads its inputs from HBM and writes its outputs back. Three elementwise operations in a row read and write the tensor three times. Fused into one kernel, they read it once and write it once (Dao et al., 2022, Section 2.1). Compilers can fuse many elementwise operations automatically. The FLOPs are the same, the bytes are about a third.
+2. **Keep data on chip.** **FlashAttention** (Dao et al., 2022) fuses the whole attention into one kernel that works on blocks of $\mathbf{Q}$, $\mathbf{K}$ and $\mathbf{V}$ held in the fast SRAM, so the $T\times T$ table is never written to HBM. It computes the same exact result. In the roofline plot it is the move from dot 5 to dot 6. P10.C4 teaches how it works.
+3. **Fewer bytes per number.** Halving the width of a number halves the bytes (FP32 to BF16, P10.B5), which doubles the intensity of a memory-bound step. Note the flip side: the ridge also moves right, since the peak rises faster than the bandwidth.
+4. **More reuse per byte.** A larger batch lets each weight loaded from memory serve more tokens. This is the decode story above. It is also why a bigger matrix product is more efficient than many small ones.
+
+None of these changes the FLOPs of the model. They change how many bytes it moves, which for a memory-bound step is the time.
+
+## TPUs and the systolic array
+
+A **TPU** is Google's accelerator for neural networks. Its main unit is a **matrix multiply unit** (MXU), a **systolic array**: a grid of multiply-accumulate cells where numbers flow from one cell to the next in rhythm, so that each number fetched from memory is used by a whole row or column of cells before it is thrown away. Jouppi et al. (2017), describing the first TPU, say the matrix unit uses systolic execution "to save energy" by cutting the reads and writes of its on-chip buffer. That first TPU, built for inference, had a $256\times256$ array of 8-bit multiply-adds (65,536 of them), a peak of 92 tera-operations per second, and 28 MiB of on-chip memory. Its roofline had a ridge point of about 1,350 operations per byte, against 13 for the Haswell CPU and 9 for the K80 GPU in the same paper: a chip with a very large compute peak needs a very high intensity to use it.
+
+Google's documentation for current TPUs says each TensorCore has MXUs, a vector unit (used for work such as activations and softmax) and a scalar unit for control, and that MXUs are $128\times128$ before the TPU v6e generation and $256\times256$ from v6e. A TPU v5p chip is listed with 459 TFLOP/s peak in BF16, 95 GiB of HBM and 2,765 GB/s of memory bandwidth, two TensorCores per chip. The roofline reading is the same as for a GPU, with a ridge of about 166 FLOPs per byte in BF16.
+
+For a student the difference between GPUs and TPUs is small: both reach their peak only on big matrix products, and both are slowed by memory-bound steps.
+
+## Reading a spec sheet
+
+Two traps on spec sheets matter for this lesson.
+
+**Dense against sparse.** NVIDIA's pages list some numbers "with sparsity", a special pattern of zeros (two of every four weights set to zero) that dense training does not have. The A100 page shows both: BF16 Tensor Core 312 TFLOPS, 624 with sparsity. The H100 SXM page lists BF16 as 1,979 TFLOPS and marks the tensor-core figures with an asterisk for "with sparsity", so the dense BF16 rate is half, 989 TFLOP/s, the figure P10.B4 uses. Always use the dense figure for ordinary training and inference, and check the footnote.
+
+**Precision.** The peak depends on the number format. A100: 19.5 TFLOP/s in FP32, 156 in TF32 (a tensor-core format that keeps FP32's range with fewer bits), 312 in BF16. H100 SXM, dense: 67 in FP32, 989 in BF16, 1,979 in FP8. Lower precision gives higher peak and fewer bytes per number, which is one reason training and serving use 16-bit and 8-bit formats (P10.B5 explains how to do it safely).
+
+A spec sheet gives a **peak**. A real model reaches a fraction of it, the **model FLOPs utilization** (MFU) of P10.B4, because some steps are memory-bound, some waits are for other GPUs (P10.B6), and kernels have overhead. The roofline shows where part of the missing fraction goes.
+
+<GoDeeper title="What the roofline leaves out">
+
+The model is a deliberate simplification. It assumes compute and memory transfers overlap perfectly, which a real kernel rarely achieves. It counts only HBM traffic, and ignores the L2 cache, which can serve repeated reads. It has a single compute peak, although a real kernel that does not use the tensor cores can only reach the lower non-tensor peak. It ignores the time to start a kernel, which matters when the work is tiny: the first rows of the measurements above, with small matrices, are limited by this overhead and sit below the memory roof as well. Williams et al. add extra lower ceilings to the plot for such effects. Treat the roofline as an upper bound that tells you which limit to look at first, not as a prediction.
+
+</GoDeeper>
+
+<GoDeeper title="Why intensity grows with matrix size">
+
+In the product of two $n\times n$ matrices, each number that is loaded takes part in $n$ multiply-adds. The work grows as $n^3$ and the data as $n^2$, so the ratio grows as $n$. The add and the softmax do a fixed amount of work per number, so their intensity is a constant. The decode step has a $D\times D$ weight matrix that is read once and used $B$ times, so its intensity is about $B$. In every case, the intensity is the number of times a loaded number is reused.
+
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Think of a **kitchen**. The chefs are the arithmetic units, the pantry across the street is HBM, and the counter is the fast on-chip memory. A recipe that needs one carrot per dish (an add) keeps the chefs waiting for the delivery, however many chefs you hire. A recipe that chops the same carrot a hundred times (a big product) keeps them busy, and more chefs help. The picture breaks in one way: a GPU's kitchen has thousands of chefs who all have to do the same step at the same time.
+
+</Tab>
+<Tab name="Math">
+
+Attainable speed $P_a(I)=\min(P,\,WI)$. The memory roof is a line of slope 1 on log-log axes, because $\log P_a=\log W+\log I$. The ridge is at $I^{\star}=P/W$. A time estimate for an operation with $F$ FLOPs and $Q$ bytes is $t\approx\max(F/P,\ Q/W)$, and the operation is memory-bound exactly when $Q/W>F/P$, which is when $I<P/W$.
+
+For an $n\times n\times n$ product in $b$-byte numbers, $I=\dfrac{2n^3}{3n^2b}=\dfrac{2n}{3b}$. The product reaches the ridge $I^{\star}$ when $n=1.5\,b\,I^{\star}$: on the A100 in BF16, $n=1.5\times2\times153\approx459$.
+
+</Tab>
+<Tab name="Code">
+
+This is how the measurements of the next section were taken (PyTorch, run locally; it needs a GPU, so it is a static block). The `cuda.synchronize` calls matter, because GPU calls return before the work is finished.
+
+```python
+import torch
+from torch.cuda import Event
+n, d = 4096, "cuda"
+dt = torch.float16
+a = torch.randn(n, n, device=d,
+                dtype=dt)
+b = torch.randn_like(a)
+for _ in range(5):
+    a @ b                  # warm up
+torch.cuda.synchronize()
+s = Event(enable_timing=True)
+e = Event(enable_timing=True)
+s.record()
+for _ in range(20):
+    a @ b
+e.record()
+torch.cuda.synchronize()
+t = s.elapsed_time(e) / 20 / 1000
+tf = 2 * n**3 / t / 1e12
+print(f"{tf:.2f} TFLOP/s")
+```
+
+```text
+4.91 TFLOP/s
+```
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that a chip with a higher FLOP/s peak runs every step faster by the ratio of the peaks. It does so only for compute-bound steps. A memory-bound step, such as an add, a layer norm, or one token of generation at batch 1, runs at a speed set by the memory bandwidth, so moving from an A100 (2,039 GB/s) to an H100 SXM (3,350 GB/s) helps by about the ratio of the bandwidths, $1.6$, and not by the ratio of the BF16 peaks, $3.2$.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'An A100 adds two large BF16 tensors elementwise. Which description is right?',
+    options: [
+      'Memory-bound, because it does about one FLOP per six bytes moved, far below the ridge of about 153',
+      'Compute-bound, because an addition is the cheapest operation and the tensor cores finish it at once',
+      'Compute-bound, because the peak of 312 TFLOP/s is far more than a single add per number could need',
+      'Memory-bound, because the add has to wait until the other GPUs have sent their partial results',
+    ],
+    answer: 0,
+    explain: 'The add reads two numbers and writes one for every FLOP, so its intensity is $1/6$ FLOP per byte in BF16, and the memory roof allows only $3.4\\times10^{11}$ FLOP/s. A large peak makes a step compute-bound only when the step has enough FLOPs per byte, and the add does not. Tensor cores do not apply to an add, and no other GPU is involved in a single-device operation.',
+  },
+  {
+    q: 'Why does generating one token for one sequence use only a small part of a GPU\'s peak speed?',
+    options: [
+      'Each weight is read once and used for one multiply-add, about 1 FLOP per byte, so memory speed limits it',
+      'Tensor cores cannot multiply a matrix by a vector, so the work falls back to a much slower unit of the chip',
+      'The softmax over the vocabulary is the only nonlinear step, and its cost dominates the whole token',
+      'The GPU lowers its clock when the batch is small, because there is too little work to keep it busy',
+    ],
+    answer: 0,
+    explain: 'At batch 1 the decode step has an intensity near 1 FLOP per byte, far below the ridge, so the time is the time to read the weights. Tensor cores can run a matrix-vector product, but cannot make it more efficient, because the cost is the bytes. The softmax over the vocabulary is a small part of the work, and clock changes are not the cause.',
+  },
+  {
+    q: 'The H100 SXM page lists BF16 at 1,979 TFLOPS with a mark for "with sparsity". What is the right peak for ordinary dense training in BF16?',
+    options: [
+      '989 TFLOP/s, because the sparse figure assumes a pattern of zeros that dense training does not have',
+      '1,979 TFLOP/s, because the page lists it as the BF16 rate and the mark only describes the test setup',
+      '3,958 TFLOP/s, because dense training can use both the sparse rate and the FP8 doubling together',
+      '67 TFLOP/s, because the dense rate of a tensor core is the same as the plain FP32 rate of the chip',
+    ],
+    answer: 0,
+    explain: 'The tensor-core figures on the page are with sparsity, and the dense rate is half of them: $1{,}979/2=989.5$. The sparse figure needs a special pattern of zeros in the weights, so it is not the speed of ordinary training. The FP8 rate is a different number format. The 67 TFLOP/s figure is FP32 without tensor cores.',
+  },
+  {
+    q: 'Three elementwise operations run one after another on the same large tensor. A compiler fuses them into one kernel. What changes?',
+    options: [
+      'The bytes moved fall to about a third, because the tensor is read and written once, not three times',
+      'The FLOPs fall to about a third, because the fused kernel skips two of the three multiplications',
+      'The ridge point moves to the left, because a fused kernel has a higher compute peak than three kernels',
+      'Nothing changes, because elementwise operations are compute-bound and fusing helps only memory-bound ones',
+    ],
+    answer: 0,
+    explain: 'Each separate kernel reads the tensor from HBM and writes it back, which is six passes. A fused kernel needs two, so a third of the traffic. The FLOPs are unchanged, the chip is unchanged so its ridge does not move, and elementwise operations are the standard memory-bound case that fusion helps.',
+  },
+]} />
+
+## Exercises
+
+1. The H100 SXM has a dense BF16 peak of 989 TFLOP/s, a dense FP8 peak of 1,979 TFLOP/s and a bandwidth of 3.35 TB/s. What are the two ridge points, and what does the second tell you about FP8? <Answer>BF16: $989\times10^{12}/(3.35\times10^{12})=295$ FLOPs per byte. FP8: $1979/3.35=591$. The higher peak moves the ridge to the right, so with FP8 fewer operations are compute-bound. The saving of bytes (1 per number instead of 2) raises every intensity, but the ridge rose by the same factor of 2, so the balance does not change by itself.</Answer>
+2. A layer norm in BF16 does about 8 FLOPs per number, reads each number once and writes it once. What is its intensity, and what share of the A100's BF16 peak can it reach? <Answer>Per number: 8 FLOPs and $2\times2=4$ bytes, so $I=2$ FLOPs per byte. The memory roof gives $2.039\times10^{12}\times2=4.08\times10^{12}$ FLOP/s, which is $4.08/312=1.3\%$ of the peak. The count of 8 FLOPs per number is a round figure, but any count of that order gives the same conclusion.</Answer>
+3. A 13-billion-parameter model is stored in BF16 on one H100 SXM (3.35 TB/s). At batch 1, what is the shortest time to produce one token, and the highest speed in tokens per second? Which part of the real cost does this leave out? <Answer>The weights are $13\times10^9\times2=26$ GB. Reading them once takes $26/3350=7.8$ ms, so at most $1/0.00776=129$ tokens per second. It leaves out the attention cache (P10.C2), the activations and the time for kernel launches, so a real system is slower.</Answer>
+4. For attention with the scores stored, the intensity tends to 32 FLOPs per byte (head width 64, BF16). What share of the A100's BF16 peak does the memory roof allow? Why does fusing the kernel (FlashAttention) help even though the FLOPs stay the same? <Answer>$2.039\times10^{12}\times32=6.5\times10^{13}$ FLOP/s, which is $65/312=21\%$ of the peak. Fusing keeps the $T\times T$ table in on-chip memory, so the bytes moved fall to those of $\mathbf{Q}$, $\mathbf{K}$, $\mathbf{V}$ and the output, and the intensity rises with $T$ until the step is compute-bound.</Answer>
+
+**Next:** P10.B6 covers how many GPUs and the links between them are used together, and P10.B5 covers the number formats that change the peak and the bytes. P10.C2 and P10.C4 teach the KV cache and FlashAttention, the two main tools against the memory-bound steps of generation and attention, and P10.F3 shows how servers keep the batch large.
