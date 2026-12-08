@@ -1,0 +1,365 @@
+---
+id: P10.B5
+title: Mixed-precision training
+description: Why large models are trained with 16-bit and 8-bit numbers and what that costs. The formats fp32, fp16, bf16 and the two fp8 formats side by side, why small gradients underflow to zero in fp16, loss scaling (static and dynamic), the fp32 master copy of the weights, and the parts that stay in fp32. A widget slides the real gradients of a small GPT into the range of each format, and a real training run compares fp32, fp16 with and without loss scaling, and bf16.
+minutes: 40
+difficulty: 3
+prerequisites: [P1.G1, P1.G2, P4.13, P4.16, P7.11, P10.B4]
+whyItMatters:
+  summary: "Storing numbers in 16 or 8 bits saves memory and time, but gradients that are too small or too large for the format are lost. Mixed-precision training is the set of rules that keeps the savings and avoids the losses: an fp32 master copy, a scaled loss, and fp32 for the sensitive sums."
+  uses:
+    - text: "Counting the bytes of a training run depends on which tensors are 16-bit and which stay fp32."
+      lesson: P10.B4
+    - text: "Fast matrix units on GPUs and TPUs take 16-bit and 8-bit inputs, so the speed of a chip is quoted per format."
+      lesson: P10.B8
+    - text: "A run whose scale keeps falling, or whose loss turns to NaN, has to be diagnosed as a number-format problem or an optimization problem."
+      lesson: P10.B7
+    - text: "Inference quantization reuses the same low-bit formats, with different rules, because the weights no longer change."
+      lesson: P10.F1
+objectives:
+  - Say what fp32, fp16, bf16 and the two fp8 formats can and cannot represent, using the largest value, the smallest normal value and the smallest subnormal value
+  - Explain why gradients underflow in fp16, how a loss scale rescues them, and why gradients are unscaled before clipping and the update
+  - Describe dynamic loss scaling and what happens to a step whose gradients contain inf or NaN
+  - Say which parts of training keep fp32 (master weights, optimizer state, accumulations, large reductions) and why
+  - Read a comparison of fp32, fp16 with and without scaling, and bf16, and say what it does and does not show
+summary:
+  - "fp16 has 5 exponent bits: values above $65{,}504$ overflow and values below about $3\\times10^{-8}$ round to $0$. bf16 keeps the 8 exponent bits of fp32 (largest value $3.4\\times10^{38}$) with only 7 fraction bits. The fp8 formats E4M3 and E5M2 trade nearly all precision for size and need scale factors."
+  - "Loss scaling multiplies the loss by $S$ before the backward pass; by the chain rule every gradient is scaled by $S$. The gradients are divided by $S$ in fp32 before clipping and the update, and a step whose gradients contain inf or NaN is skipped."
+  - "Dynamic scaling (PyTorch’s GradScaler: start at $2^{16}$, halve after a step with inf or NaN, double after 2,000 clean steps) keeps the scale near the largest value that does not overflow."
+  - "Mixed means most tensors in 16 bits, but master weights, optimizer state, accumulations and big reductions in 32 bits. An update much smaller than the weight is lost if it is added in 16 bits."
+  - "In the runs of this lesson, fp16 without scaling matched fp32 on a small model with ordinary gradients, failed when the loss was divided by $4{,}096$, and loss scaling fixed it. bf16 needed no scaling. Keeping the weights in bf16 without a master copy was worse."
+reviewed: 2026-12-08
+---
+import FloatRangeGrads from '../../../../../widgets/llm/FloatRangeGrads.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+The number $0.00000001$ is a perfectly good gradient. Store it in fp16 and you get $0$. Gradients of neural networks can be that small, so training with 16-bit numbers looks doomed. Yet training in 16-bit formats, and now 8-bit ones, is a well-established way to save memory and time (Micikevicius et al., 2018). This lesson shows why the gradient can vanish, the one-line fix, and the other rules that together are called **mixed-precision training**.
+
+Every training number in this lesson comes from one small GPT, trained here four ways. Its gradients are also the data in the widget.
+
+<KeyIdea>
+A 16-bit format has less range or less precision than fp32. Mixed precision spends the cheap format where it is safe, and keeps fp32 where a lost digit or a lost tiny value would hurt: the weights, the optimizer state and the long sums.
+</KeyIdea>
+
+## Why bother
+
+Two reasons, both about size.
+
+- **Memory.** A 16-bit number takes 2 bytes and an fp32 number takes 4. Activations (the tensors kept for the backward pass) are the largest part of the memory of many runs, and they halve. P10.B4 counts every byte.
+- **Speed.** Moving fewer bytes is faster, and GPUs and TPUs have matrix units that work on 16-bit and 8-bit inputs at a higher rate than on fp32. P10.B8 explains the hardware.
+
+On the machine used for this lesson (one laptop GPU with 4 GB) the small model below used a peak of $172$ MiB of GPU memory in fp32 and $122$ MiB with fp16 autocast, and 1,500 steps took 114 s in fp32 and 75 to 78 s in 16 bits. That is one measurement of a tiny model, not a rule: the size of the saving depends on the model and the chip.
+
+## The formats, once more
+
+P1.G1 taught the bit layouts: a sign bit, **exponent** bits that set the range, and **fraction** bits that set the precision. Here are the numbers that matter, computed with `torch.finfo` and checked against the sources (IEEE 754 for fp32 and fp16; Table 1 of Micikevicius et al., 2022, for the fp8 formats; Kalamkar et al., 2019, for bf16).
+
+- **fp32:** 1 + 8 + 23 bits. Largest $3.4\times10^{38}$, smallest normal $1.2\times10^{-38}$, smallest subnormal $1.4\times10^{-45}$, machine epsilon $1.2\times10^{-7}$.
+- **bf16:** 1 + 8 + 7. Largest $3.4\times10^{38}$, smallest normal $1.2\times10^{-38}$, smallest subnormal $9.2\times10^{-41}$, epsilon $7.8\times10^{-3}$.
+- **fp16:** 1 + 5 + 10. Largest $65{,}504$, smallest normal $6.1\times10^{-5}$, smallest subnormal $6.0\times10^{-8}$, epsilon $9.8\times10^{-4}$.
+- **fp8 E5M2:** 1 + 5 + 2. Largest $57{,}344$, smallest normal $6.1\times10^{-5}$, smallest subnormal $1.5\times10^{-5}$, epsilon $0.25$.
+- **fp8 E4M3:** 1 + 4 + 3. Largest $448$, smallest normal $0.0156$, smallest subnormal $0.00195$, epsilon $0.125$.
+
+Three facts to keep.
+
+1. **fp16 and bf16 spend 16 bits in opposite ways.** fp16 has three decimal digits but a small range. bf16 has fp32’s range and fewer than three digits. The 1.2 in $1.2\times10^{-38}$ is also fp32’s: bf16 is fp32 with the last 16 fraction bits cut off.
+2. **Subnormal numbers extend the bottom of the range with fewer digits.** In fp16, values between $6.0\times10^{-8}$ and $6.1\times10^{-5}$ are subnormal. A value below half of the smallest subnormal, about $3\times10^{-8}$, rounds to $0$.
+3. **Two fp8 formats, one for each job.** Micikevicius et al. recommend E4M3 for weights and activations and E5M2 for gradients, because gradients need range more than precision. E4M3 has no infinity: its patterns are used for more numbers, and only one pattern per sign is NaN. Both ranges are so narrow that a tensor has to be multiplied by a scale factor to fit, a point we return to.
+
+## What goes wrong in 16 bits
+
+Four things, each from a limit in the table.
+
+- **Underflow of gradients.** A gradient below $3\times10^{-8}$ becomes $0$ in fp16, and the weight it belonged to gets no update from it.
+- **Loss of digits at the bottom.** A gradient between $6\times10^{-8}$ and $6.1\times10^{-5}$ is stored, but with fewer than 10 fraction bits of precision. $10^{-7}$ is stored in fp16 as $1.2\times10^{-7}$, an error of 19 %.
+- **Overflow.** A value of about $65{,}520$ or more becomes inf (the largest finite value is $65{,}504$). Activations and scaled gradients can get there (P1.G2).
+- **Lost updates.** Near $0.5$ the gap between fp16 numbers is $2^{-11}\approx4.9\times10^{-4}$. Adding a $10^{-4}$ update to a weight of $0.5$ changes nothing. Micikevicius et al. give the rule: when a weight is more than about $2048$ times its update, the update can vanish in fp16 (10 fraction bits plus the hidden bit).
+
+The first of these is the famous one. The fix is next.
+
+## Loss scaling
+
+The backward pass computes gradients by the chain rule, which is linear: multiply the loss by $S$ and every gradient is multiplied by $S$. So pick a big $S$ (a power of two, so no digits change), run the backward pass in 16 bits with gradients that are $S$ times larger, and then divide by $S$ in fp32.
+
+1. Compute the loss in the forward pass.
+2. Multiply it by $S$.
+3. Run the backward pass. All gradients are $S$ times their true size, and small ones stay above the underflow limit.
+4. Divide the gradients by $S$, in fp32. Do this **before gradient clipping** and before the optimizer, so that the clipping limit, weight decay and the learning rate keep their meaning (Micikevicius et al., Section 3.2; the same order is needed in P4.16).
+5. If any gradient is inf or NaN, skip the update and make $S$ smaller. Otherwise update the weights.
+
+With $S=2^{16}=65{,}536$ and the gradient $10^{-8}$: scaled it is $6.55\times10^{-4}$, an ordinary fp16 number. Divided by $S$ in fp32 it is $9.997\times10^{-9}$, and the plain fp16 value was $0$.
+
+<Figure caption="Cell 1 compares plain fp16 with scaling, and shows a lost weight update. Cell values are exact fp16 conversions by NumPy.">
+<CodeRunner client:visible title="Underflow, scaling and a lost update" code={`
+import numpy as np
+
+S = 65536.0   # the loss scale, 2**16
+print("value   plain   scaled+unscaled")
+for v in [1e-4, 1e-6, 1e-7, 1e-8]:
+    plain = float(np.float16(v))
+    kept = float(np.float16(v * S)) / S
+    print(f"{v:.0e}  {plain:.1e}  {kept:.4e}")
+
+print("--- the weight update")
+w, u = 0.5, 1e-4
+print("fp16:", float(np.float16(w) + np.float16(u)))
+print("fp32:", round(float(np.float32(w) + np.float32(u)), 6))
+`} />
+</Figure>
+
+Running the cell prints `0.0e+00` for plain fp16 at $10^{-8}$, and `9.9972e-09` after scaling and unscaling. At $10^{-7}$ the plain fp16 value is `1.2e-07` and the scaled one is `1.0000e-07`: scaling recovers digits as well as tiny values. The last lines show `fp16: 0.5` and `fp32: 0.5001`.
+
+## See it: real gradients meet the number line
+
+The widget uses the real fp32 gradients of the small GPT (4 blocks, width 128, 830,464 parameters) at four points of a training run, pooled over four batches of $32\times128$ characters. The orange histogram shows how many gradient values have each size, on a log scale. Below it are the ranges of the five formats. Move the slider to multiply every gradient by $2^k$ and watch the histogram slide to the right. Dashed lines mark the chosen format’s limits: values left of the grey line round to $0$, and values right of the red line overflow.
+
+<Figure caption="The histogram counts the nonzero fp32 gradient values of the small GPT by size (bins of 1/32 of a power of two), after multiplying them by 2 to the power k. Grey: rounds to 0 in the chosen format. Light orange: subnormal (few digits). Orange: normal. Red: overflows. The bars below show the range of each format, light for subnormal and dark for normal; arrows mean the range continues beyond the edge. The widget treats all gradients as one set; real fp8 recipes scale each tensor separately. Buttons choose the snapshot, the format and the scale. Play steps the scale; in Lite Mode it jumps to the end.">
+  <FloatRangeGrads client:visible />
+</Figure>
+
+Things to try, each checked against the widget:
+
+- **No scaling, fp16, step 0.** Press **Step 0** and **No scaling**. $0.07\%$ of the gradients round to $0$, and $22\%$ are subnormal: they are stored with fewer digits. At step 100 the subnormal share is $42\%$.
+- **Scale up.** At $2^{16}$ in fp16, none is lost and none overflows. The first overflow appears at $2^{20}$ at step 0 (because the largest gradient is $0.12$, and $0.12\times2^{20}$ is above $65{,}504$). It appears at $2^{21}$ or $2^{22}$ at the later snapshots. Any scale from $2^0$ to $2^{19}$ is safe for all four snapshots.
+- **bf16.** Switch to bf16: nothing is lost or overflows at any scale, because the range is fp32’s.
+- **fp8.** Switch to E4M3 with no scaling: $85\%$ of the gradients at step 0 and $97$ to $99\%$ later round to $0$. E5M2 loses $3$ to $6\%$. For E4M3, at three of the four snapshots no scale keeps the lost share under $0.1\%$ and avoids overflow: its first overflow comes at $2^{12}$ to $2^{15}$, and the gradients span about 40 powers of two while E4M3 covers 18. That is why fp8 recipes scale each tensor on its own.
+
+**Where the tiny values are.** Most of the values below $3\times10^{-8}$ in this model are not signal. A bias added to the keys changes every attention score of a query by the same amount, and softmax ignores that, so the gradient of the key bias is mathematically $0$; the computer finds about $10^{-11}$ of rounding noise. On one batch at step 0, $497$ of the $617$ values below the limit are entries of these key biases ($4$ blocks, $128$ each, checked on the CPU in fp32). The model therefore needs loss scaling less than the first histogram suggests, which leads to the experiment.
+
+## The experiment: four ways of training
+
+The model is a character-level GPT in the style of P7.11 (4 blocks, width 128, 4 heads, context 128; 830,464 parameters). It trains 1,500 steps on Shakespeare (Project Gutenberg ebook #100, public domain; 81 different characters), batch 32 sequences, AdamW with peak learning rate $0.003$, 100 warm-up steps, a cosine schedule to $10\%$ of the peak, gradient clipping at $1.0$. Validation loss is the mean cross-entropy per character over 40 random batches of the last 10% of the text (P10.B2 defines it). One GPU run per row, seed 0, the same batches in every run.
+
+- **fp32:** $1.619$
+- **fp16 autocast, no scaling:** $1.617$
+- **fp16 autocast with GradScaler:** $1.619$
+- **bf16 autocast:** $1.619$
+- **weights and all numbers in bf16, no fp32 copy:** $1.660$
+
+Honest reading: the first four agree. Two more seeds each of fp32 and fp16 without scaling gave $1.612$ and $1.601$ for fp32, and $1.619$ and $1.605$ for fp16, so differences of $0.003$ are inside the seed-to-seed spread. **On this small model fp16 without loss scaling works.** It is what the key-bias finding predicts: nearly all values that underflow are noise, and the real gradients (median size about $10^{-4}$) are far above $3\times10^{-8}$. The GradScaler run never changed its scale from $65{,}536$ and skipped no step.
+
+The last row is different. Rounding the weights to bf16 after each update loses small updates, the lost-update rule above, and the validation loss is $0.04$ worse. (We did not isolate the cause beyond that rule.)
+
+**A stress test, labelled as artificial.** What if the gradients were smaller? The same model was trained with the loss divided by $4{,}096$ ($2^{-12}$) before the backward pass, which pushes every gradient down by 12 powers of two, and with Adam’s epsilon lowered to $10^{-12}$ in all three runs so that epsilon does not hide the effect.
+
+- **fp32:** validation loss $1.622$.
+- **fp16 without scaling:** the loss went **up** from $4.55$ to about $20$ (validation $23.1$), worse than the start.
+- **fp16 with GradScaler** (start $2^{16}$): $1.621$.
+
+The only difference between the last two runs is the scale. The run does not show which gradients caused the failure, but it shows that the failure is real and that scaling removes it. Micikevicius et al. report the same pattern in real networks: an SSD detector that diverged without scaling and matched fp32 with a factor of $8$, and a language model that needed scaling to match fp32 (Section 4).
+
+## Static and dynamic loss scaling
+
+**Static scaling** fixes $S$ for the whole run. Micikevicius et al. tried constants from $8$ to $32$K, and note that a safe choice is any $S$ for which $S$ times the largest gradient stays below $65{,}504$. The widget shows the catch: the largest gradient changes during training (here $0.12$, then $0.04$, $0.027$, $0.031$), so the safe limit moves.
+
+**Dynamic scaling** finds $S$ while training. PyTorch’s `GradScaler` rules, with its defaults:
+
+- Start at $S=2^{16}$.
+- If the gradients contain inf or NaN, **skip** the update and multiply $S$ by $0.5$.
+- After 2,000 steps in a row without inf or NaN, multiply $S$ by $2$.
+
+So $S$ climbs until it overflows, drops, and climbs again. Cell 2 runs these rules on an **invented** series of gradient sizes, with a short growth interval of 4 so that you can watch.
+
+<Figure caption="Cell 2 applies the dynamic rule to invented largest-gradient values (0.5, with one spike of 2.0), using the fp16 overflow limit 65,520.">
+<CodeRunner client:visible title="Dynamic loss scaling, simulated" code={`
+import math
+FP16_MAX = 65520.0   # at or above: inf
+scale, good, interval = 2.0 ** 15, 0, 4
+# invented: the largest gradient per step
+big = [0.5] * 9 + [2.0] + [0.5] * 6
+
+for step, b in enumerate(big):
+    k = int(math.log2(scale))
+    if b * scale >= FP16_MAX:
+        note = "inf: skip, halve"
+        scale, good = scale / 2, 0
+    else:
+        note = "ok"
+        good += 1
+        if good == interval:
+            scale, good = scale * 2, 0
+            note = "ok, then double"
+    print(f"step {step:2d} 2^{k:<2d} {note}")
+`} />
+</Figure>
+
+The same rules on the real model: the model was trained 600 steps with the scale **started too high** at $2^{24}$ and a growth interval of 100. Steps 0 to 4 were skipped (inf at $2^{24}$ down to $2^{20}$), and step 5 ran at $2^{19}$, the largest scale in the widget that does not overflow at step 0. Then the scale doubled after each 100 clean steps and dropped again after overflows at steps 119, 235 and 480. It ended near $2^{20}$ to $2^{21}$. Eight of 600 steps were skipped, and validation loss was $1.91$ (shorter run, so not comparable with the table above).
+
+A skipped step costs one batch. If skips are frequent, or $S$ keeps falling, something else is wrong (P10.B7).
+
+## Master weights and what stays in fp32
+
+Micikevicius et al. list three techniques: an **fp32 master copy** of the weights, **loss scaling**, and **fp16 arithmetic with accumulation in fp32** (Section 3). In one step:
+
+1. Cast the fp32 master weights to fp16 (or bf16) copies.
+2. Forward and backward in 16 bits, with a scaled loss for fp16.
+3. Unscale the gradients into fp32 and clip them.
+4. The optimizer updates the **fp32 master weights**, with its **fp32 state** (Adam’s running averages of $g$ and $g^2$, P4.13).
+
+Why the state matters, one example: with $g=10^{-4}$ the square is $10^{-8}$, which is $0$ in fp16. The master weights matter by the lost-update rule: a weight of $0.05$ that gets an update of $3\times10^{-4}$ is a ratio of $0.006$, and bf16 rounds away changes smaller than roughly $0.2$ to $0.4\%$ of the weight. The extra copy costs memory (P10.B4 counts it).
+
+Other parts that are kept wider (Micikevicius et al., Section 3.3):
+
+- **Accumulation inside matrix products.** The products are 16-bit, the running sum is fp32, and the result is rounded to 16 bits when stored. Kalamkar et al. describe the same for bf16: bf16 inputs, fp32 accumulation.
+- **Large reductions**, such as the sums in softmax and in normalization layers.
+- **The loss.**
+
+PyTorch’s `autocast` follows this pattern by choosing the type per operation. Running it prints, for a linear layer under fp16 autocast: the weight stays fp32 and the linear output is fp16, but softmax, layer norm, exp, sum and cross-entropy return fp32 (the Code tab shows the output). The PyTorch documentation lists which operations go to which type, and the list is a choice of the library, not a law: other recipes differ.
+
+## bf16: range first
+
+bf16 has fp32’s 8 exponent bits, so it covers about $10^{-38}$ to $3.4\times10^{38}$ and gradients do not underflow where fp16’s do. Kalamkar et al. state the reason for using it: the same range as fp32 means no hyper-parameter tuning for loss scaling, and conversion from fp32 is simple. They train with bf16 inputs and fp32 accumulation and keep an fp32 copy of the weights.
+
+The price is precision: epsilon is $2^{-7}=0.0078$ against fp16’s $0.00098$. In the run above, the gradient of bf16 autocast differs from the fp32 gradient by a relative $0.28\%$ at step 0 and $1.6\%$ at step 1,500, against $0.03\%$ and $0.20\%$ for fp16 with $S=2^{16}$ (relative $L2$ error on one batch). The training still matched fp32, because noise of this size is small compared with the noise of mini-batches (P1.F4), but the numbers show what “less precise” means. On older hardware without bf16 support, fp16 with scaling is the option; check your chip.
+
+## fp8
+
+fp8 halves memory and bandwidth again, with E4M3 for weights and activations and E5M2 for gradients as the recommended split of Micikevicius et al. With 3 or 2 fraction bits a value is stored with a relative error up to about $6\%$ or $12\%$ (half of $2^{-3}$ or $2^{-2}$), and the range is small, so each tensor gets its own scale factor, chosen in software (their Section 3.2 leaves per-tensor scaling to the software). The widget shows why: even one scale per whole model cannot place all gradients inside the E4M3 range. Specific production recipes are not covered here; inference quantization to int8 and int4 is P10.F1.
+
+## In practice
+
+- **Use bf16 if the hardware supports it.** No scaler needed. Keep fp32 weights and optimizer state.
+- **Use fp16 with a GradScaler otherwise.** `scaler.scale(loss).backward()`, then `scaler.unscale_(opt)`, then clip, then `scaler.step(opt)` and `scaler.update()`.
+- **A NaN loss** can be a real overflow (an activation above $65{,}504$ in fp16), a bad learning rate, or a data problem. Check the scale: if it fell to a tiny value, overflow keeps happening. Loss spikes in general are P10.B7.
+- **Do not trust one run.** A difference of a few thousandths in loss between precisions can be seed noise, as above.
+
+<Depth>
+<Tab name="Intuition">
+
+Think of the format as a ruler with marks. fp16’s ruler is short (it ends at $65{,}504$) and its smallest mark is $6\times10^{-8}$. Gradients are tiny, so you slide them up the ruler with a magnifying factor (loss scale), measure, and shrink the result back with exact arithmetic in fp32. The analogy breaks at the top of the ruler: magnify too much and values fall off the end, which is why the factor must be chosen, or searched for.
+
+</Tab>
+<Tab name="Math">
+
+Scaled loss $\tilde L=S\,L$ gives $\nabla\tilde L=S\,\nabla L$ by linearity. A float with $m$ fraction bits stores $x(1+\delta)$ with $|\delta|\le2^{-(m+1)}$: $4.9\times10^{-4}$ for fp16 and $3.9\times10^{-3}$ for bf16. An update $u$ added to a weight $w$ survives only if $|u|$ is at least about half of the gap near $w$, roughly $|w|\,2^{-(m+1)}$; for fp16 this is the ratio $2048$ of Micikevicius et al.
+
+A gradient $g$ survives scaling in fp16 if $2^{-25}\le S|g|<65{,}520$. A safe $S$ for gradients between $g_{\min}$ and $g_{\max}$ therefore satisfies
+
+$$
+\frac{2^{-25}}{g_{\min}}\le S<\frac{65{,}520}{g_{\max}},
+$$
+
+and a window exists only if $g_{\max}/g_{\min}$ is less than about $2^{25}\times65{,}520\approx2\times10^{12}$.
+
+</Tab>
+<Tab name="Code">
+
+The loop for fp16. The model weights stay fp32 (the master copy) and `autocast` makes 16-bit copies for the matrix products. Gradients land in fp32.
+
+```python
+import torch
+from torch import nn
+
+model = GPT().cuda()   # fp32 weights
+opt = torch.optim.AdamW(
+    model.parameters(), lr=3e-3)
+scaler = torch.amp.GradScaler("cuda")
+# defaults: init_scale=65536.0,
+# growth_factor=2.0,
+# backoff_factor=0.5,
+# growth_interval=2000
+
+for x, y in batches:
+    with torch.autocast(
+            "cuda", dtype=torch.float16):
+        _, loss = model(x, y)
+    opt.zero_grad(set_to_none=True)
+    scaler.scale(loss).backward()
+    scaler.unscale_(opt)  # gradients
+    nn.utils.clip_grad_norm_(   # in fp32
+        model.parameters(), 1.0)
+    scaler.step(opt)   # skips on inf
+    scaler.update()    # adjust scale
+```
+
+For bf16 drop the scaler:
+
+```python
+with torch.autocast(
+        "cuda", dtype=torch.bfloat16):
+    _, loss = model(x, y)
+loss.backward()
+nn.utils.clip_grad_norm_(
+    model.parameters(), 1.0)
+opt.step()
+```
+
+Which operations run in which type, printed on the machine used for the lesson (a linear layer, then other operations on its output):
+
+```text
+weight    torch.float32
+linear    torch.float16
+add       torch.float16
+relu      torch.float16
+softmax   torch.float32
+layernorm torch.float32
+exp       torch.float32
+sum       torch.float32
+x-entropy torch.float32
+grad dtype torch.float32
+```
+
+The last line is the gradient dtype of the fp32 weight after a backward pass under fp16 autocast.
+
+</Tab>
+</Depth>
+
+## Try it
+
+1. In the widget at step 0, fp16, find the largest scale $2^k$ with no overflow, and the share that is subnormal at $2^{16}$. Do the same at step 500.
+2. Choose E5M2 and find a range of scales where fewer than $0.1\%$ of the gradients are lost and none overflows.
+3. In cell 2, change `interval` from 4 to 2. How many steps are skipped now, and at which steps?
+
+## Common mistakes
+
+<Misconception>
+“Mixed precision means the whole model is stored in 16 bits.” The master weights and the optimizer state stay in fp32, and so do the large sums and the loss. Autocast adds 16-bit copies of the weights, so the weights themselves are not smaller. The run with every number in bf16 and no fp32 copy was the one that got worse.
+</Misconception>
+
+<Misconception>
+“fp16 always needs loss scaling, and bf16 never needs care.” On the small model fp16 trained fine without scaling, because its real gradients were far above the underflow limit; with the loss divided by $4{,}096$ it failed. bf16 removes the range problem and not the precision problem, and its weights still need an fp32 copy.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A gradient of $10^{-8}$ becomes $0$ in fp16 but is kept in bf16. What explains this?',
+    options: ['bf16 has 8 exponent bits, so its smallest values are far below $10^{-8}$', 'bf16 has 7 fraction bits, so its numbers are spaced more finely near zero', 'bf16 rounds every value up, so a tiny value cannot be rounded to zero', 'bf16 stores gradients in fp32 inside the matrix products, so none is lost'],
+    answer: 0,
+    explain: 'The exponent bits set the range, and bf16 has the 8 of fp32, so its smallest subnormal is about $9\\times10^{-41}$. fp16 has 5 exponent bits and rounds anything below about $3\\times10^{-8}$ to zero. Fewer fraction bits mean coarser spacing, not finer. bf16 rounds to nearest like the others. Accumulation in fp32 happens in fp16 training too and does not prevent the stored result from underflowing.'
+  },
+  {
+    q: 'Why are gradients divided by the loss scale before clipping and the optimizer step?',
+    options: ['The clipping limit and the learning rate were chosen for true gradients, not scaled ones', 'The scaled gradients are in fp16, which the optimizer cannot read, so they must be converted', 'The scale is a power of two, so dividing by it is the only exact way to remove the rounding', 'A scaled gradient is always inf, so it has to be reduced before it is used for anything'],
+    answer: 0,
+    explain: 'Clipping thresholds, weight decay and learning rates assume the true gradient size; a gradient $S$ times too large would be clipped far too much or give a step $S$ times too big. The optimizer can read fp16, and the division is done in fp32 for another reason: accuracy. Dividing by a power of two does not remove rounding that already happened. Scaled gradients are ordinary numbers unless they overflow.'
+  },
+  {
+    q: 'With dynamic loss scaling, a step produces inf in some gradient. What does the default GradScaler do?',
+    options: ['Skips the update and halves the scale, then carries on with the next batch of data', 'Replaces the inf by the largest fp16 value and applies the update with the scale unchanged', 'Applies the update to the finite gradients and doubles the scale to use a wider range', 'Stops training and reports an error, because the weights are no longer reliable'],
+    answer: 0,
+    explain: 'The rules are: skip the step with inf or NaN and multiply the scale by the backoff factor $0.5$. Clamping an inf would apply a wrong gradient. Doubling the scale after an overflow would make the next overflow more likely; doubling happens only after 2,000 clean steps. Training goes on, since an overflow at a too-large scale is expected.'
+  },
+  {
+    q: 'In the lesson’s run with the loss divided by $4{,}096$, fp16 with GradScaler matched fp32 and fp16 without it did not. What does this show?',
+    options: ['Small enough gradients underflow in fp16, and the scale restores the lost values', 'fp16 is always unstable for language models and scaling makes it stable in general', 'The GradScaler lowered the learning rate, so the loss could not rise in that run', 'Adam is not able to handle small gradients, and the scaler changed the optimizer'],
+    answer: 0,
+    explain: 'The only difference between the two fp16 runs was the scale, and the failing run had gradients 12 powers of two smaller, which pushes many below the fp16 limit. The unscaled run in the normal setting matched fp32, so fp16 is not always unstable. The scaler does not change the learning rate, and it does not change the optimizer: the gradients are unscaled before Adam sees them.'
+  },
+  {
+    q: 'Why do mixed-precision recipes keep an fp32 master copy of the weights?',
+    options: ['An update much smaller than a weight is rounded away when it is added in 16 bits', 'The forward pass needs fp32 weights, since 16-bit matrix products give wrong results', 'fp32 weights make the gradients larger, so they do not underflow in the backward pass', 'Autocast cannot read 16-bit weights, so a copy in 32 bits has to be kept for it'],
+    answer: 0,
+    explain: 'A weight of $0.5$ plus $10^{-4}$ is $0.5$ in fp16, and the weight of 0.05 with a small late update has the same problem in bf16. The forward and backward passes do run in 16 bits on a 16-bit copy. The size of the weights does not change the size of the gradients. Autocast creates the 16-bit copies itself from the fp32 weights.'
+  },
+]} />
+
+## Exercises
+
+1. In fp16, what happens to $4\times10^{-8}$ and to $2\times10^{-8}$? With $S=2^{10}$, what are the scaled values? <Answer>The smallest subnormal is $6.0\times10^{-8}$ and half of it is $3.0\times10^{-8}$. So $4\times10^{-8}$ rounds to $6.0\times10^{-8}$ and $2\times10^{-8}$ rounds to $0$. Scaled by $1024$ they are $4.1\times10^{-5}$ and $2.05\times10^{-5}$, which are subnormal and kept (the smallest normal is $6.1\times10^{-5}$, so they keep fewer digits, but they are not zero).</Answer>
+2. The largest gradient is $0.5$. What is the largest power of two that is a safe scale in fp16? <Answer>$0.5\times2^{k}<65{,}520$ needs $2^{k}<131{,}040$, so $k\le16$ and the scale is $65{,}536$: $0.5\times65{,}536=32{,}768$, below the limit. $2^{17}$ would give exactly $65{,}536$, which rounds to inf.</Answer>
+3. A weight is $0.25$ and the update is $10^{-4}$. Is the update kept in fp16? In bf16? <Answer>Near $0.25$ the fp16 gap is $2^{-2}\times2^{-10}=2.4\times10^{-4}$, half of it is $1.2\times10^{-4}$, so the update of $10^{-4}$ is below half and is lost: $0.25+10^{-4}=0.25$. In bf16 the gap is $2^{-2}\times2^{-7}=0.00195$, and the update is lost too.</Answer>
+4. With a growth interval of 2,000 and no overflow, starting at $2^{16}$, what is the scale after 6,000 clean steps? <Answer>It doubles after steps 2,000, 4,000 and 6,000: $2^{19}=524{,}288$, unless a step overflows first (the real model in this lesson overflowed at $2^{20}$ at step 0).</Answer>
+
+**Next:** P10.B6 splits a model across many GPUs, where the same formats decide how much data has to be sent. P10.B7 looks at loss spikes and NaNs in long runs, and P10.F1 uses the low-bit formats for inference.
