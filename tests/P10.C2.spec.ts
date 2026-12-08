@@ -39,7 +39,7 @@ test.describe('P10.C2 cache growth widget', () => {
     await expect(t(w, 'kg-cum-cache')).toHaveText('2.04 GFLOPs');
     await expect(t(w, 'kg-cum-nocache')).toHaveText('12.3 GFLOPs');
     await expect(t(w, 'kg-cache-bytes')).toHaveText('442 KB'); // 2 * 12 * 12 * 64 * 12 tokens * 2 bytes
-    await expect(t(w, 'kg-ratio')).toContainText('6.0×');
+    await expect(t(w, 'kg-ratio')).toContainText('6.0× more');
     await expect(t(w, 'kg-note')).toContainText('Decode step 8');
     expect(errors).toEqual([]);
   });

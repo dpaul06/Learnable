@@ -139,7 +139,7 @@
           <dt>FLOPs this step</dt><dd data-testid="kg-flops-nocache">{fmtFlops(cur.noCache)}</dd>
           <dt>FLOPs so far</dt><dd data-testid="kg-cum-nocache">{fmtFlops(cur.cumNo)}</dd>
           <dt>Kept between steps</dt><dd>nothing</dd>
-          <dt>Work vs the cache</dt><dd data-testid="kg-ratio">{(cur.cumNo / cur.cumWith).toFixed(1)}× so far</dd>
+          <dt>Total so far vs the cache</dt><dd data-testid="kg-ratio">{(cur.cumNo / cur.cumWith).toFixed(1)}× more</dd>
         </dl>
       {/if}
     </div>

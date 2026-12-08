@@ -28,7 +28,7 @@
       <text x={l - 4} y={y(v) + 3} text-anchor="end" class="km-t">{v}</text>
     {/each}
     {#each ticksX as v (v)}
-      <text x={x(v)} y={Hh - 22} text-anchor="middle" class="km-t">{v}</text>
+      <text x={x(v)} y={Hh - 22} text-anchor={v === 200 ? 'end' : 'middle'} class="km-t">{v}</text>
     {/each}
     <text x={(l + W - r) / 2} y={Hh - 4} text-anchor="middle" class="km-t">decode step (new tokens so far)</text>
     <text x="4" y="10" class="km-t">ms per step</text>
