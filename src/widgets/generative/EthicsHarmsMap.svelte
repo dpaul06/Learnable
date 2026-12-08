@@ -8,7 +8,7 @@
       id: 'intimate', name: 'Fake intimate images',
       who: 'The person shown, who never agreed to it.',
       tech: 'Filter training data and prompts. Match known abuse images by hash. Add provenance marks.',
-      social: 'Report-and-remove channels. Laws such as the U.S. TAKE IT DOWN Act (removal within 48 hours of a valid request).',
+      social: 'Report-and-remove channels. The U.S. TAKE IT DOWN Act (removal within 48 hours of a valid request). From 2 December 2026, an EU ban on some systems made for this.',
       limits: 'Filters in a model you can download can be switched off by whoever runs it. Marks can be removed. Removal comes after the harm.',
     },
     {
