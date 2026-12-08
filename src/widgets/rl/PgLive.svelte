@@ -90,10 +90,13 @@
 
   // ---- numbers ----
   function num(v: number, d = 3): string {
+    if (v === Infinity) return '∞';
+    if (v === -Infinity) return '−∞';
     const r = Math.round(v * 10 ** d) / 10 ** d;
     const t = Object.is(r, -0) ? '0' : String(parseFloat(r.toFixed(d)));
     return t.replace('-', '−');
   }
+  const fx = (v: number, d = 3) => (Number.isFinite(v) ? v.toFixed(d).replace('-', '−') : num(v, d));
   const signed = (v: number, d = 2) => (Math.abs(v) < 0.5 * 10 ** -d ? '0' : (v > 0 ? '+' : '') + num(v, d));
   const pct = (p: number) => `${Math.round(p * 100)}%`;
   const alphaText = (k: number) => `2^${String(k).replace('-', '−')} = ${num(2 ** k, k >= -3 ? 3 : 5)}`;
@@ -419,8 +422,8 @@
         <p class="cap"><span class="key line none"></span> no baseline &nbsp; <span class="key line"></span> learned baseline &nbsp; band: ± 1 standard deviation over {SEEDS} seeds</p>
         <table class="stats">
           <tbody>
-            <tr><th scope="row">No baseline, last {WINDOW}</th><td data-testid="pg-cmp-t-none">{num(cmp.last[0].mean, 3)} ± {num(cmp.last[0].se, 3)}</td></tr>
-            <tr><th scope="row">Baseline, last {WINDOW}</th><td data-testid="pg-cmp-t-base">{num(cmp.last[1].mean, 3)} ± {num(cmp.last[1].se, 3)}</td></tr>
+            <tr><th scope="row">No baseline, last {WINDOW}: mean ± standard error</th><td data-testid="pg-cmp-t-none">{fx(cmp.last[0].mean)} ± {fx(cmp.last[0].se)}</td></tr>
+            <tr><th scope="row">Baseline, last {WINDOW}: mean ± standard error</th><td data-testid="pg-cmp-t-base">{fx(cmp.last[1].mean)} ± {fx(cmp.last[1].se)}</td></tr>
           </tbody>
         </table>
         
