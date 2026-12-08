@@ -30,10 +30,10 @@ test.describe('P10.B4 calculator', () => {
     await expect(t(w, 'gf-seg-weights')).toHaveText('3.11 GB');
     await expect(t(w, 'gf-seg-grads')).toHaveText('3.11 GB');
     await expect(t(w, 'gf-seg-optim')).toHaveText('18.7 GB');
-    await expect(t(w, 'gf-seg-acts')).toHaveText('22.7 GB');
-    await expect(t(w, 'gf-total')).toHaveText('47.6 GB');
+    await expect(t(w, 'gf-seg-acts')).toHaveText('21.8 GB');
+    await expect(t(w, 'gf-total')).toHaveText('46.7 GB');
     await expect(t(w, 'gf-gpu-laptop')).toContainText('Does not fit');
-    await expect(t(w, 'gf-gpu-big')).toContainText('Fits: 59% used');
+    await expect(t(w, 'gf-gpu-big')).toContainText('Fits: 58% used');
     await expect(t(w, 'gf-flops')).toContainText('2.80×10²¹');
     expect(errors).toEqual([]);
   });
@@ -50,7 +50,7 @@ test.describe('P10.B4 calculator', () => {
     await expect(t(w, 'gf-seg-optim')).toHaveText('12.4 GB'); // 8 bytes per parameter
     await t(w, 'gf-prec-bf16').click();
     await t(w, 'gf-ckpt').check();
-    await expect(t(w, 'gf-seg-acts')).toHaveText('4.20 GB');
+    await expect(t(w, 'gf-seg-acts')).toHaveText('3.38 GB');
     await t(w, 'gf-mode-infer').click();
     await expect(w.getByTestId('gf-seg-grads')).toHaveCount(0);
     await expect(t(w, 'gf-seg-weights')).toHaveText('3.11 GB');

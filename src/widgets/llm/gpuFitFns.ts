@@ -57,9 +57,9 @@ export function memory(s: Settings): Memory {
     const slots = s.opt === 'adam' ? 2 : s.opt === 'sgdm' ? 1 : 0; // extra numbers per parameter
     if (prec !== 'fp32' && s.master) optim = (4 + 4 * slots) * N; // fp32 master copy and fp32 states
     else optim = slots * wb * N; // states in the same format as the weights
-    // After the blocks: the inputs of the final norm and of the output layer (4 s b h bytes in 16 bits), and the logits:
-    // the model's scores (actBytes per number) plus the log-probabilities of the loss in fp32 (4 bytes per number).
-    const out = (actBytes / 2) * 4 * s.seq * s.batch * s.d + (actBytes + 4) * s.seq * s.batch * VOCAB;
+    // After the blocks: the inputs of the final norm and of the output layer (4 s b h bytes in 16 bits), and the
+    // fp32 log-probabilities of the loss (4 s b V bytes), which the backward pass needs (Korthikanti et al. 2022, Section 4.3).
+    const out = (actBytes / 2) * 4 * s.seq * s.batch * s.d + 4 * s.seq * s.batch * VOCAB;
     acts = (s.ckpt ? s.L * (actBytes / 2) * 2 * s.seq * s.batch * s.d + per : s.L * per) + out;
   } else {
     const kvb = prec === 'fp32' ? 4 : 2; // the cache stays in 16 bits when the weights are int8 or int4 (an assumption)
@@ -73,12 +73,12 @@ export const GPUS = [
   { id: 'laptop', name: 'RTX 3050 Ti Laptop (this lesson’s machine)', gb: 4 },
   { id: 't4', name: 'NVIDIA T4', gb: 16 },
   { id: 'rtx4090', name: 'RTX 4090', gb: 24 },
-  { id: 'big', name: 'A100 80GB or H100 80GB', gb: 80 },
+  { id: 'big', name: 'A100 80GB or H100 SXM 80GB', gb: 80 },
 ];
 
 export const PEAKS = [
   { id: 'a100', name: 'A100 (312 TFLOPS bf16, dense)', tflops: 312 },
-  { id: 'h100', name: 'H100 (about 989 TFLOPS bf16, dense)', tflops: 989 },
+  { id: 'h100', name: 'H100 SXM (about 989 TFLOPS bf16, dense)', tflops: 989 },
   { id: 't4', name: 'T4 (65 TFLOPS fp16)', tflops: 65 },
 ];
 
@@ -99,6 +99,11 @@ export function fmtSci(x: number): string {
   const e = Math.floor(Math.log10(x));
   const m = x / 10 ** e;
   return `${m.toFixed(2)}×10${String(e).split('').map((c) => SUP[+c]).join('')}`;
+}
+export function fmtRatio(x: number): string {
+  if (x < 10) return x.toFixed(1);
+  if (x < 1e6) return Math.round(x).toLocaleString('en-US');
+  return 'over 1,000,000';
 }
 export function fmtDuration(sec: number): string {
   const day = 86400;

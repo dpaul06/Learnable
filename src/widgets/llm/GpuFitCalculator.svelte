@@ -3,7 +3,7 @@
   // All arithmetic is in gpuFitFns.ts. GPU memory sizes are vendor sizes (nominal); usable memory is somewhat lower.
   import Slider from '../kit/Slider.svelte';
   import {
-    SHAPES, GPUS, PEAKS, memory, paramCount, trainFlops, trainSeconds, fmtBytes, fmtDuration, fmtSci,
+    SHAPES, GPUS, PEAKS, memory, paramCount, trainFlops, trainSeconds, fmtBytes, fmtDuration, fmtSci, fmtRatio,
     type Prec, type Opt, type Mode,
   } from './gpuFitFns';
 
@@ -87,9 +87,11 @@
       <label class="gf-chk"><input type="checkbox" bind:checked={ckpt} data-testid="gf-ckpt" /> activation checkpointing</label>
     </div>
   {/if}
-  <div class="gf-row">
-    <label class="gf-chk"><input type="checkbox" bind:checked={flash} data-testid="gf-flash" /> attention does not store the s×s scores (FlashAttention style)</label>
-  </div>
+  {#if training}
+    <div class="gf-row">
+      <label class="gf-chk"><input type="checkbox" bind:checked={flash} data-testid="gf-flash" /> attention does not store the s×s scores (FlashAttention style)</label>
+    </div>
+  {/if}
 
   <div class="gf-sel">
     <label>Sequences per step (batch) <select bind:value={batch} data-testid="gf-batch">{#each [1, 2, 4, 8, 16, 32, 64] as b (b)}<option value={b}>{b}</option>{/each}</select></label>
@@ -115,7 +117,7 @@
       <li data-testid={`gf-gpu-${g.id}`} data-fits={need <= 1}>
         <span class="gf-gname">{g.name}, {g.gb} GB</span>
         <span class="gf-gbar" aria-hidden="true"><span class="gf-gfill" class:over={need > 1} style={`width: ${Math.min(need, 1) * 100}%`}></span></span>
-        <span class="gf-gres">{#if need <= 1}Fits: {(need * 100).toFixed(0)}% used{:else}Does not fit: needs {need < 10 ? need.toFixed(1) : need.toFixed(0)}× the memory{/if}</span>
+        <span class="gf-gres">{#if need <= 1}Fits: {(need * 100).toFixed(0)}% used{:else}Does not fit: needs {fmtRatio(need)}× the memory{/if}</span>
       </li>
     {/each}
   </ul>
@@ -131,7 +133,7 @@
     <Slider label="Assumed utilization (MFU)" bind:value={mfu} min={0.1} max={0.6} step={0.05} format={(v) => `${Math.round(v * 100)}%`} />
     <p class="gf-f">FLOPs ≈ 6ND = 6 × {(mem.N / 1e9).toFixed(2)} billion × {tokName(tokens)} = <b data-testid="gf-flops">{fmtSci(flops)}</b></p>
     <p class="gf-f">Time ≈ <b data-testid="gf-time">{fmtDuration(secs)}</b> on {gpus} GPU{gpus > 1 ? 's' : ''} at {Math.round(mfu * 100)}% of peak.</p>
-    <p class="gf-s">The utilization is an assumption you choose, not a measurement (P10.B8 for what limits it), and the time assumes perfect scaling over GPUs.</p>
+    <p class="gf-s">The utilization is an assumption you choose, not a measurement (P10.B8 for what limits it), and the time assumes perfect scaling over GPUs.{#if effPrec === 'fp32'} The chip peaks listed are for 16-bit math: fp32 math has a lower peak, so for fp32 training this time is too short.{/if}</p>
   {:else}
     <p class="gf-f">FLOPs per generated token ≈ 2N = <b data-testid="gf-flops">{fmtSci(2 * mem.N)}</b></p>
   {/if}
