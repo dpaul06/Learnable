@@ -75,18 +75,18 @@
     <text x={X0} y="11" class="t strong">Memory: 1 unit = 2·d numbers (K and V of a token)</text>
     <text x={X0} y="29" class="t dim">Attention: KV cache</text>
     <rect x={X0} y="33" width={w(c.cacheUnits)} height={BAR} class="bar attn" data-testid="ssm-bar-cache" />
-    <text x={W - 4} y="29" class="t" text-anchor="end" data-testid="ssm-lab-cache">{c.cacheUnits} units</text>
+    <text x={W - 4} y="29" class="t" text-anchor="end" data-testid="ssm-lab-cache">{c.cacheUnits} {c.cacheUnits === 1 ? "unit" : "units"}</text>
     <text x={X0} y="63" class="t dim">Recurrent: fixed state</text>
     <rect x={X0} y="67" width={w(c.stateUnits)} height={BAR} class="bar ssm" data-testid="ssm-bar-state" />
-    <text x={W - 4} y="63" class="t" text-anchor="end" data-testid="ssm-lab-state">{c.stateUnits} units</text>
+    <text x={W - 4} y="63" class="t" text-anchor="end" data-testid="ssm-lab-state">{c.stateUnits} {c.stateUnits === 1 ? "unit" : "units"}</text>
 
     <text x={X0} y="102" class="t strong">Work this step: 1 unit = 4·d FLOPs</text>
     <text x={X0} y="120" class="t dim">Attention: reads all t tokens</text>
     <rect x={X0} y="124" width={w(c.attnWorkUnits)} height={BAR} class="bar attn" data-testid="ssm-bar-attn-work" />
-    <text x={W - 4} y="120" class="t" text-anchor="end" data-testid="ssm-lab-attn-work">{c.attnWorkUnits} units</text>
+    <text x={W - 4} y="120" class="t" text-anchor="end" data-testid="ssm-lab-attn-work">{c.attnWorkUnits} {c.attnWorkUnits === 1 ? "unit" : "units"}</text>
     <text x={X0} y="154" class="t dim">Recurrent: updates the state</text>
     <rect x={X0} y="158" width={w(c.ssmWorkUnits)} height={BAR} class="bar ssm" data-testid="ssm-bar-ssm-work" />
-    <text x={W - 4} y="154" class="t" text-anchor="end" data-testid="ssm-lab-ssm-work">{c.ssmWorkUnits} units</text>
+    <text x={W - 4} y="154" class="t" text-anchor="end" data-testid="ssm-lab-ssm-work">{c.ssmWorkUnits} {c.ssmWorkUnits === 1 ? "unit" : "units"}</text>
 
     {#each ticks as k}
       <line x1={X0 + w(k)} y1="177" x2={X0 + w(k)} y2="181" class="axis" />

@@ -10,8 +10,8 @@ whyItMatters:
   uses:
     - text: "A server holding many long texts is limited by the cache of each text, and fixed-state layers add nothing to it as the text grows."
       lesson: P10.F3
-    - text: "Long-context models mix layers with a bounded or fixed-size state and a few full-attention layers."
-      lesson: P10.C6
+    - text: "A model can bound what it must keep, with a rolling buffer, a fixed-size state or both, and so hold long texts in a small cache."
+      lesson: P10.C2
     - text: "Reading an open-weight config means telling an attention layer from a state-space layer."
       lesson: P10.C8
 objectives:
@@ -20,7 +20,7 @@ objectives:
   - "Say what S4, Mamba-2, RWKV and Jamba report, and what a fixed-size state cannot do"
 summary:
   - "A recurrent layer keeps a fixed-size state, $\\mathbf{h}_t=\\bar{\\mathbf{A}}\\mathbf{h}_{t-1}+\\bar{\\mathbf{B}}x_t$, so memory and work per step stay constant; attention's grow with $t$."
-  - "The zero-order hold gives $\\bar{\\mathbf{A}}=e^{\\Delta\\mathbf{A}}$ and $\\bar{\\mathbf{B}}=(\\Delta\\mathbf{A})^{-1}(e^{\\Delta\\mathbf{A}}-\\mathbf{I})\\Delta\\mathbf{B}$. A larger $\\Delta$ forgets faster and writes more."
+  - "The zero-order hold gives $\\bar{\\mathbf{A}}=e^{\\Delta\\mathbf{A}}$ and $\\bar{\\mathbf{B}}=(\\Delta\\mathbf{A})^{-1}(e^{\\Delta\\mathbf{A}}-\\mathbf{I})\\Delta\\mathbf{B}$. With $\\mathbf{A}$ negative, a larger $\\Delta$ forgets faster and writes more."
   - "Fixed $\\bar{\\mathbf{A}}$, $\\bar{\\mathbf{B}}$, $\\mathbf{C}$ give a convolution (S4). Mamba makes $\\Delta$, $\\mathbf{B}$, $\\mathbf{C}$ depend on the input, loses the convolution and trains with a parallel scan."
   - "A fixed state must compress the past, so exact recall of long spans is harder. Hybrids such as Jamba keep a few attention layers; no family is simply better."
 reviewed: 2026-12-09
@@ -29,7 +29,7 @@ import SsmScanVsAttention from '../../../../../widgets/llm/SsmScanVsAttention.sv
 import SsmWeightTable from '../../../../../widgets/llm/SsmWeightTable.svelte';
 import CodeRunner from '../../../../../components/CodeRunner.svelte';
 
-Mistral 7B v0.1 adds $128$ KiB to its cache for every token (P10.C2), so one text of $262{,}144$ tokens needs $32$ GiB before the weights are counted. The hybrid model Jamba (Lieber et al., 2024) holds a text of that length in a $4$ GiB cache. It is not a smaller model: $28$ of its $32$ layers keep no cache. They keep a **state** of fixed size.
+A model with Mistral 7B's shape ($32$ layers, $8$ key-value heads of size $128$) and full attention adds $128$ KiB to its cache for every token (P10.C2), so one text of $262{,}144$ tokens needs $32$ GiB before the weights are counted. (The real Mistral 7B caps its cache with a $4{,}096$-token rolling buffer.) The hybrid model Jamba (Lieber et al., 2024) holds a text of that length in a $4$ GiB cache. It is not a smaller model: $28$ of its $32$ layers keep no cache, only a **state** of fixed size and a small buffer for a short convolution.
 
 <KeyIdea>
 A recurrent layer reads one token at a time and updates one state of fixed size, so each new token costs the same memory and work. State space models (S4, Mamba), RWKV and linear attention are layers of this kind. The price: the whole past must be squeezed into the state, while attention can look up any earlier token exactly.
@@ -37,19 +37,17 @@ A recurrent layer reads one token at a time and updates one state of fixed size,
 
 ## What a fixed state buys
 
-Writing the $t$-th token with attention reads $t$ cached keys and values. For one layer of width $d$ with no key sharing, the cache holds $2\,t\,d$ numbers (P10.C2) and the pair work of the step is $4\,t\,d$ FLOPs (P7.12). Both grow with $t$.
+For one layer of width $d$ with no key sharing, attention at token $t$ reads $t$ cached keys and values: the cache holds $2\,t\,d$ numbers (P10.C2) and the step costs $4\,t\,d$ FLOPs (P7.12). Both grow with $t$.
 
 P7.13 found that causal linear attention is a running sum, $\mathbf{S}_t=\mathbf{S}_{t-1}+\phi(\mathbf{k}_t)\mathbf{v}_t^\top$: a fixed-size state, “like the hidden state of an RNN” (P6.5). A **state space model** (SSM) adds a decay that fades the old state first, and a choice of how much of the new token to write. Linear attention is the case with no decay.
 
-The widget uses toy sizes: $d=64$ and, for the recurrent layer, $2d=128$ channels of $N$ state numbers (the Mamba block's layout). One unit is one token's keys and values in memory, or the work one cached token adds to a step.
+The widget uses toy sizes: $d=64$ and, for the recurrent layer, $2d=128$ channels of $N$ state numbers (the Mamba block's layout). Try $N=16$: at $t=16$ the cache has $2{,}048$ numbers, the same as the state ($128\cdot16$); at $t=64$ it has $8{,}192$. The recurrent step costs about $10{,}240$ FLOPs ($5\cdot128\cdot N$) at any $t$; the attention step costs the same at $t=40$ and more from $t=41$. Over $64$ steps attention has done $532{,}480$ FLOPs and the recurrent layer $655{,}360$ (the totals cross at $t=79$), so at short lengths attention is cheaper.
 
 <Figure caption="Blue: attention (cache and work grow with t). Pink: a recurrent layer (state and work stay put). Per layer, from formulas with toy sizes; nothing is measured.">
 <SsmScanVsAttention client:visible />
 </Figure>
 
-Try this with $N=16$. At $t=16$ the cache has $2{,}048$ numbers, the same as the state ($128\cdot16$); at $t=64$ it has $8{,}192$. The recurrent step costs about $10{,}240$ FLOPs ($5$ times $128$ channels times $N$) at any $t$; the attention step costs the same at $t=40$ and more from $t=41$. Over $64$ steps attention has done $532{,}480$ FLOPs of pair work and the recurrent layer $655{,}360$ (the totals cross at $t=79$), so at short lengths attention is cheaper.
-
-The crossovers depend on $N$ and the expansion factor, not on $d$, and key sharing (P10.C3) moves them to larger $t$. The state of a real layer is large; it just stops growing.
+The crossovers depend on $N$ and the expansion factor, not on $d$, and key sharing (P10.C3) moves them to larger $t$. The state of a real layer is large, but constant: Jamba's Mamba state is $7.3$ MB against a $4$ GiB cache at $262{,}144$ tokens, about $585$ times less. Training and prefill (reading a whole prompt) cost $O(T)$ with a scan against $O(T^2)$ pair work for attention.
 
 ## A linear recurrence by hand
 
@@ -73,9 +71,9 @@ With $\bar a=0.6065$, $\bar b=0.3935$ (the next section derives them), $c=1$ and
 | 5 | 0 | 0.5306 |
 | 6 | 1 | 0.7153 |
 
-At step 4, $h_4=0.6065\cdot0.1447+0.3935\cdot2$, that is $0.0878+0.7869=0.8747$. Each step keeps $61\%$ of the old state and adds $0.3935$ times the new input, so an input from $k$ steps ago still counts with the factor $0.6065^k$.
+At step 4, $h_4=0.6065\cdot0.1447+0.3935\cdot2$, that is $0.0878+0.7869=0.8747$. An input from $k$ steps ago still counts with the factor $0.6065^k$.
 
-A real layer has a state vector $\mathbf{h}_t$ of $N$ numbers, a matrix $\bar{\mathbf{A}}$ of shape $(N,N)$, a column $\bar{\mathbf{B}}$ of shape $(N,1)$ and a row $\mathbf{C}$ of shape $(1,N)$:
+A real layer has a state vector $\mathbf{h}_t$ of $N$ numbers:
 
 $$
 \begin{aligned}
@@ -115,7 +113,7 @@ $$
 \end{aligned}
 $$
 
-A check: for an input held at $1$ for ever, the continuous system settles at $-b/a=1$ and the discrete one at $\bar b/(1-\bar a)=0.3935/0.3935=1$. The S4 paper uses another rule, the **bilinear** method (its Equation 3), giving $0.6$ and $0.4$ here.
+The S4 paper uses another rule, the **bilinear** method (its Equation 3), giving $0.6$ and $0.4$ here.
 
 What does $\Delta$ do? Keep $a=-1$, $b=1$:
 
@@ -125,7 +123,7 @@ What does $\Delta$ do? Keep $a=-1$, $b=1$:
 | 0.5 | 0.6065 | 0.3935 |
 | 2 | 0.1353 | 0.8647 |
 
-A small $\Delta$ keeps almost all of the state and writes almost nothing: the token is nearly ignored. A large $\Delta$ nearly replaces the state by the new token. The Mamba paper calls $\Delta$ the generalisation of an RNN's gate. Keep this table in mind for Mamba.
+A small $\Delta$ keeps almost all of the state and writes almost nothing: the token is nearly ignored. A large $\Delta$ (with $a$ negative) nearly replaces the state by the new token. The Mamba paper calls $\Delta$ the generalisation of an RNN's gate.
 
 <GoDeeper title="Where the zero-order hold comes from">
 
@@ -138,7 +136,7 @@ h(t_k+\Delta)&=e^{a\Delta}h(t_k)\\
 \end{aligned}
 $$
 
-The integral is $\dfrac{e^{a\Delta}-1}{a}\,b\,x_k$, so $\bar a=e^{a\Delta}$ and $\bar b=\dfrac{e^{a\Delta}-1}{a}\,b$. For a vector state the same steps use the matrix exponential. Running the continuous system with a tiny Euler step gives $0.3935$, $0.2387$, $0.1447$, $0.8748$, $0.5306$ and $0.7153$ for the inputs above, matching the table (the Euler step differs in the last digit of $h_4$).
+The integral is $\dfrac{e^{a\Delta}-1}{a}\,b\,x_k$, so $\bar a=e^{a\Delta}$ and $\bar b=\dfrac{e^{a\Delta}-1}{a}\,b$. For a vector state the same steps use the matrix exponential. Integrating the continuous system with a very small step gives the same numbers ($0.8747$ for $h_4$).
 
 </GoDeeper>
 
@@ -166,7 +164,7 @@ $$
 
 (P6.13 has the causal convolution; here the kernel is as long as the text.) For the example the kernel runs $0.393$, $0.239$, $0.145$, $0.088$, $0.053$, $0.032$ for lags $0$ to $5$, and $y_4=K_0x_4+K_3x_1$, that is $0.3935\cdot2+0.0878=0.8747$, as the recurrence gave.
 
-One system, two ways to compute it. The **convolution** needs the whole input, which training has: all outputs at once, in parallel over $t$ (the Mamba paper counts $O(T\log T)$ operations per channel with FFTs). The **recurrence** takes one token at a time, which generation needs. Both require a **time-invariant** system (LTI): $\bar{\mathbf{A}}$, $\bar{\mathbf{B}}$ and $\mathbf{C}$ are the same at every step.
+One system, two ways to compute it. The **convolution** needs the whole input, which training has: all outputs at once, in parallel over $t$ (the Mamba paper counts $O(T\log T)$ operations per channel with FFTs). The **recurrence** takes one token at a time, which generation needs. The convolution needs a **time-invariant** system (LTI): $\bar{\mathbf{A}}$, $\bar{\mathbf{B}}$ and $\mathbf{C}$ the same at every step. The recurrence does not, and that is what Mamba keeps.
 
 In the widget, row $t$ holds the weight of each input $x_s$ on the output $y_t$. With one fixed $\Delta$ the table is constant along each diagonal, which is what one kernel means. Switch to the selective rule (explained below) and watch that break.
 
@@ -174,7 +172,7 @@ In the widget, row $t$ holds the weight of each input $x_s$ on the output $y_t$.
 <SsmWeightTable client:visible />
 </Figure>
 
-Try this. Fixed $\Delta=0.5$, step $6$: the output is $0.7153$ and both gaps are $0$. Selective at $\Delta=0.5$ (marks get $\Delta=2$, fillers $0.05$): the first column reads $0.86$, $0.82$, $0.78$, $0.11$, $0.10$, $0.01$ and so on. The first token survives two fillers and is wiped by the next mark, and one kernel is off by $1.34$ at its worst.
+Try this. Fixed $\Delta=0.5$, step $6$: the output is $0.7153$ and both gaps are $0$. Selective at base $\Delta=0.5$ (marks get $4\Delta=2$, fillers $\Delta/10=0.05$): the first column reads $0.86$, $0.82$, $0.78$, $0.11$, $0.10$, $0.01$ and so on. The first token survives two fillers and is wiped by the next mark, and one kernel is off by $1.34$ at its worst.
 
 <Figure caption="Cell 1. The same linear system as a recurrence and as a convolution. Real output from the cell.">
 <CodeRunner client:visible title="Recurrence = convolution" code={`
@@ -217,7 +215,7 @@ A system like this learns poorly when $\mathbf{A}$ starts as random numbers: the
 - **A structured $\mathbf{A}$.** The HiPPO theory gives matrices that let the state memorise the input history. The paper reports that replacing a random $\mathbf{A}$ by the HiPPO matrix raised sequential-MNIST accuracy from $60\%$ to $98\%$ in the earlier LSSL model.
 - **A fast, stable kernel.** Computing $\bar K$ for a full HiPPO matrix is slow and unstable. S4 writes $\mathbf{A}$ as a *normal plus low-rank* matrix, which reduces the work to a Cauchy kernel (names only; the details are beyond this lesson).
 
-S4 is time-invariant: a convolution for training, a recurrence for generation. The paper reports state-of-the-art results on every **Long Range Arena** task (sequences of $1$K to $16$K steps), including Path-X (length $16{,}384$), where all earlier models in its comparison failed (chance level). On WikiText-103 an S4 model ($249$M parameters) reached test perplexity $20.95$ against $20.51$ for the $247$M Transformer baseline whose attention it replaces, and generated about $60$ times faster.
+S4 is time-invariant: a convolution for training, a recurrence for generation. The paper reports state-of-the-art results on every **Long Range Arena** task (sequences of 1K to 16K steps), including Path-X (length $16{,}384$), where all earlier models in its comparison failed (chance level). On WikiText-103 it reached perplexity $20.95$ against $20.51$ for a Transformer baseline, and generated about $60$ times faster.
 
 ## Mamba: let the input choose
 
@@ -247,15 +245,15 @@ y_t&=\mathbf{C}_t\,\mathbf{h}_t .
 \end{aligned}
 $$
 
-The table of the last section says what a selective $\Delta_t$ does: a large one resets the state and writes the current token, a small one keeps the state and ignores the token. For $N=1$, $A=-1$, $B=1$ the recurrence is exactly the classic gated update $h_t=(1-g_t)h_{t-1}+g_t\,x_t$ with $g_t=\sigma(\mathrm{Linear}(x_t))$ (the paper's Theorem 1), like the GRU's update gate in P6.8.
+The table of the last section says what a selective $\Delta_t$ does: a large one resets the state and writes the current token, a small one keeps the state and ignores the token. For $N=1$, $A=-1$, $B=1$ the recurrence is exactly the classic gated update $h_t=(1-g_t)h_{t-1}+g_t\,x_t$ with $g_t=\sigma(\mathrm{Linear}(x_t))$ (the paper's Theorem 1), like the GRU's update gate in P6.8, with $g_t=1-z_t$ (there $z$ keeps the old state). The recurrence here is linear in $h$, while the GRU's candidate passes through $\tanh$.
 
 <GoDeeper title="Why the selective step is a sigmoid gate">
 
-With $A=-1$ and $B=1$ the ZOH rule gives $\bar a=e^{-\Delta}$ and $\bar b=1-e^{-\Delta}$. For $\Delta=\mathrm{softplus}(z)=\ln(1+e^{z})$ we get $e^{-\Delta}=1/(1+e^{z})=\sigma(-z)$ and $1-e^{-\Delta}=\sigma(z)$, so the update is $h_t=(1-g_t)h_{t-1}+g_tx_t$ with $g_t=\sigma(z_t)$. (A grid of seven values of $z$ confirms the identity numerically.) The gate is not an extra idea added to the SSM: it is what discretisation with a variable step looks like.
+With $A=-1$ and $B=1$ the ZOH rule gives $\bar a=e^{-\Delta}$ and $\bar b=1-e^{-\Delta}$. For $\Delta=\mathrm{softplus}(z)=\ln(1+e^{z})$ this gives $e^{-\Delta}=1/(1+e^{z})=\sigma(-z)$ and $1-e^{-\Delta}=\sigma(z)$, so the update is $h_t=(1-g_t)h_{t-1}+g_tx_t$ with $g_t=\sigma(z_t)$. (A grid of seven values of $z$ confirms the identity numerically.) The gate is not an extra idea added to the SSM: it is what discretisation with a variable step looks like.
 
 </GoDeeper>
 
-The cell below has the toy of the widget in code, with $\Delta$ set by hand to imitate what a trained model can learn. A marked token $7$ is followed by $3$ or $30$ fillers. With a fixed $\Delta=0.5$ the final state is $0.6146$ after $3$ fillers and $0.0000$ after $30$ ($8.4\times10^{-7}$): the fixed decay erased it. With the selective rule (a large step for the mark, a step of $0$ for fillers) it is $7.0000$ after either. In the widget the same rule gives an input a weight that depends on what follows it, which one kernel cannot do.
+The cell below has the toy of the widget in code, with $\Delta$ set by hand to imitate what a trained model can learn. A marked token $7$ is followed by $3$ or $30$ fillers. With a fixed $\Delta=0.5$ the final state is $0.6146$ after $3$ fillers and $0.0000$ after $30$ ($8.4\times10^{-7}$): the fixed decay erased it. With the selective rule (a large step for the mark, a tiny step for fillers) it is $7.0000$ after either. In the widget the same rule gives an input a weight that depends on what follows it, which one kernel cannot do.
 
 <Figure caption="Cell 2. A hand-built selective rule keeps a marked token through filler; a fixed decay does not. Real output from the cell.">
 <CodeRunner client:visible title="Selective step keeps a mark" code={`
@@ -283,13 +281,15 @@ So selectivity costs the **convolution view**: the paper says it prevents the us
 
 **The scan.** Write the recurrence as $h_t=a_th_{t-1}+u_t$ with $a_t=\bar a_t$ and $u_t=\bar b_tx_t$. Applying step 1 and then step 2 is again a step of the same form: $(a_1,u_1)$ then $(a_2,u_2)$ equals $(a_1a_2,\ a_2u_1+u_2)$. This combination is **associative**, so the grouping does not matter and the $T$ states can be computed in about $\log_2T$ rounds of independent work, a **parallel scan** (the paper cites Blelloch, 1990 and Smith et al., 2023). It works with time-varying $a_t$ and $u_t$; the Code tab at the end runs it.
 
-A naive scan has a memory problem: the states of all channels at all positions have shape (batch, $T$, $D$, $N$), a factor $N$ larger than the input. For one text of $4{,}096$ tokens with the sizes of Jamba's Mamba layers ($D=8192$, $N=16$) that is $536{,}870{,}912$ numbers, $1$ GiB in 16 bits, against $64$ MiB for the input. The paper's remedy follows FlashAttention (P10.C4): **fuse** the kernel, loading $\Delta,\mathbf{A},\mathbf{B},\mathbf{C}$ into fast on-chip memory and writing only $y$ back; run the **scan** there; and **recompute** the states in the backward pass instead of storing them. It reports a scan faster than FlashAttention-2 beyond length $2$K and $20$ to $40$ times faster than a standard PyTorch scan (state size $16$, batch $1$, $D=1024$, A100 80 GB), and $4$ to $5\times$ the generation throughput of a Transformer of similar size (prompt $2{,}048$ tokens, $128$ generated), because without a cache a larger batch fits.
+A naive scan has a memory problem: the states of all channels at all positions have shape (batch, $T$, $D$, $N$), a factor $N$ larger than the input. For one text of $4{,}096$ tokens with the sizes of Jamba's Mamba layers ($D=8192$, $N=16$) that is $536{,}870{,}912$ numbers, $1$ GiB in 16 bits, against $64$ MiB for the input. The paper's remedy follows FlashAttention (P10.C4): **fuse** the kernel, loading $\Delta,\mathbf{A},\mathbf{B},\mathbf{C}$ into fast on-chip memory and writing only $y$ back; run the **scan** there; and **recompute** the states in the backward pass instead of storing them. It reports a scan faster than FlashAttention-2 beyond length 2K, and $4$ to $5\times$ the generation throughput of a Transformer of similar size, because without a cache a larger batch fits.
 
-**Results.** The Mamba block merges the SSM with the gated MLP, with no attention. For models of $125$M to $1.3$B parameters trained on the Pile under the Chinchilla protocol, the paper reports Mamba as “the first attention-free model to match the performance of a very strong Transformer recipe (Transformer++)”. In its zero-shot table (average of six accuracies; same tokenizer and $300$B training tokens) Mamba-2.8B averages $63.3$, Pythia-2.8B $59.1$ and Pythia-6.9B $61.7$. The paper notes that its models are smaller than most strong open LLMs and leaves larger sizes open.
+**The Mamba block** (the paper's Figure 3). An input projection widens the model dimension by a factor $2$ and splits into two branches. One branch runs a short causal convolution ($4$ taps in Jamba's config), then SiLU, then the SSM. The other branch is a SiLU gate that multiplies the SSM output. An output projection returns to the model dimension. There is no attention and no separate MLP.
+
+**Results.** For models of 125M to 1.3B parameters trained on the Pile under the Chinchilla protocol, the paper reports Mamba as “the first attention-free model to match the performance of a very strong Transformer recipe (Transformer++)”. In its zero-shot average Mamba-2.8B scores $63.3$ against $59.1$ for Pythia-2.8B, trained on the same 300B tokens.
 
 ## Mamba-2: the link to attention
 
-Dao and Gu (2024, arXiv 2405.21060) show that a state space layer whose decay is one scalar per step is the dual of linear attention with a mask whose entries are the products of the decays between two positions; in the paper's words this mask replaces the softmax. The paper says this holds for certain flavours of attention only. It builds **Mamba-2** on the link: a core layer reported to be $2$ to $8\times$ faster than Mamba's selective scan, still competitive with Transformers on language modelling.
+Dao and Gu (2024, arXiv 2405.21060) show that a state space layer whose decay is one scalar per step is the dual of linear attention with a mask whose entries are the products of the decays between two positions; in the paper's words this mask replaces the softmax. The paper says this holds for certain flavours of attention only. In symbols, $y_t=\sum_{s\le t}\big(\prod_{r=s+1}^{t}a_r\big)(\mathbf{C}_t\cdot\mathbf{B}_s)\,x_s$: a lower-triangular table of weights, like attention without a softmax. It builds **Mamba-2** on the link: a core layer reported to be $2$ to $8\times$ faster than Mamba's selective scan, still competitive with Transformers on language modelling.
 
 <GoDeeper title="A state space layer as a masked attention table">
 
@@ -353,7 +353,7 @@ wkv_t&=\frac{a_{t-1}+e^{u+k_t}v_t}{b_{t-1}+e^{u+k_t}} .
 \end{aligned}
 $$
 
-That is a fixed-size state, updated at the same cost for every token. The decay is fixed in advance and what a token writes depends on its key (the Mamba paper calls WKV a ratio of two time-invariant SSMs, $a_t$ and $b_t$). The RWKV authors name a limit: funnelling information through one vector may hurt tasks that recall minute details over very long contexts.
+That is a fixed-size state, updated at the same cost for every token. In RWKV-4, the version of the paper read here, the decay is fixed in advance and what a token writes depends on its key (the Mamba paper calls WKV a ratio of two time-invariant SSMs, $a_t$ and $b_t$). The RWKV authors name a limit: funnelling information through one vector may hurt tasks that recall minute details over very long contexts.
 
 <GoDeeper title="The recurrence of RWKV equals its weighted average">
 
@@ -397,16 +397,16 @@ same: True
 
 ## Hybrids: a few attention layers
 
-The papers point to one compromise. Jamba (Lieber et al., 2024, arXiv 2403.19887) interleaves Transformer, Mamba and mixture-of-experts layers (P10.C5): $4$ blocks of $8$ layers, one attention layer per seven Mamba layers ($a:m=1:7$), experts in every other layer ($16$, $2$ per token), $52$B parameters in all and $12$B active, a $256$K context.
+The papers point to one compromise. Jamba (Lieber et al., 2024, arXiv 2403.19887) interleaves Transformer, Mamba and mixture-of-experts layers (P10.C5): $4$ blocks of $8$ layers, one attention layer per seven Mamba layers ($a:m=1:7$), experts in every other layer ($16$, $2$ per token), 52B parameters in all and 12B active, a 256K context.
 
-Its cache can be checked from the model's `config.json` (Apache 2.0): $32$ layers, an attention layer every $8$th starting at layer $4$ (layers $4$, $12$, $20$, $28$), hidden size $4096$ with $32$ query heads (head size $128$) and $8$ key-value heads, and for the Mamba layers state size $N=16$ and expansion $2$.
+Its cache can be checked from the model's `config.json` (Apache 2.0): $32$ layers, an attention layer every $8$th starting at layer $4$ (layers $4$, $12$, $20$, $28$, counting from $0$), hidden size $4096$ with $32$ query heads (head size $128$) and $8$ key-value heads, and for the Mamba layers state size $N=16$ and expansion $2$.
 
-- **Attention:** $4\cdot2\cdot8\cdot128=8{,}192$ numbers per token, $16{,}384$ bytes in 16 bits; at $262{,}144$ tokens $4{,}294{,}967{,}296$ bytes, $4$ GiB, the paper's figure and $8$ times Mistral 7B's.
-- **Mamba:** $28$ layers with $D=2\cdot4096=8{,}192$ channels of $N=16$ numbers: $131{,}072$ state numbers per layer and $3{,}670{,}016$ in all ($7{,}340{,}032$ bytes) at any length (the short convolution before the SSM is not counted). One attention layer adds $2{,}048$ numbers per token, so after $64$ tokens its cache equals one Mamba layer's state, and after $448$ tokens four attention layers equal all $28$ states. The state is not small; it stops growing.
+- **Attention:** $4\cdot2\cdot8\cdot128=8{,}192$ numbers per token, $16{,}384$ bytes in 16 bits; at $262{,}144$ tokens $4{,}294{,}967{,}296$ bytes, $4$ GiB, the paper's figure and $8$ times the same shape with full attention.
+- **Mamba:** $28$ layers with $D=2\cdot4096=8{,}192$ channels of $N=16$ numbers: $131{,}072$ state numbers per layer and $3{,}670{,}016$ in all ($7{,}340{,}032$ bytes in 16 bits) at any length (the short convolution before the SSM is not counted). One attention layer adds $2{,}048$ numbers per token, so after $64$ tokens its cache equals one Mamba layer's state, and after $448$ tokens four attention layers equal all $28$ states. The state is not small; it stops growing.
 
-Why not all Mamba? In the ablations (Section 6), at $1.3$B parameters and $250$B tokens the hybrid beat both pure models, and the ratios $1:3$ and $1:7$ were nearly equal; at $7$B and $50$B tokens pure Mamba was “quite competitive but lags slightly behind pure Attention”. On IMDB pure Mamba scored $48.8$ against $84.1$ for attention and $90.9$ for the hybrid ($1.3$B). The authors hypothesise a difficulty with in-context learning, linked to induction heads (P10.G4), and call it a hypothesis. They report $3\times$ the throughput of Mixtral at $128$K context on $4$ A100 GPUs.
+Why not all Mamba? In the ablations (Section 6), at 1.3B parameters and 250B tokens the hybrid beat both pure models, and the ratios $1:3$ and $1:7$ were nearly equal; at 7B and 50B tokens pure Mamba was “quite competitive but lags slightly behind pure Attention”. On IMDB pure Mamba scored $48.8$ against $84.1$ for attention and $90.9$ for the hybrid (1.3B); the paper notes that pure Mamba often did not follow the answer format, and its “pure Mamba” still has MLP layers. The authors hypothesise a difficulty with in-context learning, linked to induction heads (P10.G4), and call it a hypothesis.
 
-Griffin (De et al., 2024, arXiv 2402.19427) mixes a gated linear recurrence (RG-LRU) with **local attention**, a sliding window of $1{,}024$ tokens by default (P7.13, P10.C6), in a pattern of two recurrent blocks per local-attention block. The window bounds the cache; the recurrence carries information further. Its abstract reports that Griffin matches Llama-2 while trained on over $6$ times fewer tokens, scaled to $14$B parameters. No other model's architecture is stated here: only papers and configs that were read are used.
+Griffin (De et al., 2024, arXiv 2402.19427) mixes a gated linear recurrence (RG-LRU) with **local attention**, a sliding window of $1{,}024$ tokens by default (P7.13, P10.C6), in a pattern of two recurrent blocks per local-attention block. Its abstract reports that Griffin matches Llama-2 while trained on over $6$ times fewer tokens, scaled to 14B parameters.
 
 ## What a fixed state cannot do
 
@@ -420,11 +420,11 @@ Except for attention, every layer here keeps a fixed amount of memory, so it mus
 | Mamba | $N$ numbers per channel, decay and writing chosen by the input |
 | RWKV | numerator and denominator per channel, fixed decay |
 
-**A counting argument.** A string of $L$ tokens from $D$ symbols has $D^L$ possibilities, so a state of fewer than about $L\log_2D$ bits cannot tell them apart. Jelassi et al. (2024, “Repeat After Me”, arXiv 2402.01032) prove this for any fixed-size state: their Corollary 2.8 says a state with fewer than $L\log D-1$ bits has error above $1/2$ on copying a random string of length $L$ (about $469$ bits for $26$ letters and $L=100$). The theory is about what a state can represent, not what training finds. In their experiments, models of about $160$M parameters learned to copy faster as Transformers than as Mamba, and pretrained Pythia ($410$M to $2.8$B) did substantially better than Mamba ($360$M to $2.8$B) at looking up a number in an in-context phone book, although Mamba has lower Pile perplexity. They also list advantages of state space models and suggest hybrids.
+**A counting argument.** A string of $L$ tokens from $D$ symbols has $D^L$ possibilities, so a state of fewer than about $L\log_2D$ bits cannot tell them apart. Jelassi et al. (2024, “Repeat After Me”, arXiv 2402.01032) prove this for any fixed-size state: their Corollary 2.8 says a state with fewer than $L\log D-1$ bits has error above $1/2$ on copying a random string of length $L$ (about $469$ bits for $26$ letters and $L=100$). The bound only bites when $L\log D$ exceeds the state's size in bits (Jamba's Mamba state is about $58$ million bits), so it explains the limit, not the size of today's gaps. The theory is about what a state can represent, not what training finds. In their experiments, models of about 160M parameters learned to copy faster as Transformers than as Mamba, and pretrained Pythia (410M to 2.8B) did substantially better than Mamba (360M to 2.8B) at looking up a number in an in-context phone book, although Mamba has lower Pile perplexity. They also list advantages of state space models and suggest hybrids.
 
 **Recall in language.** Arora et al. (2023, “Zoology”, arXiv 2312.04927) trained $17$ attention and gated-convolution models (not Mamba). The attention-free ones fell behind attention by up to $2.1$ perplexity points on the Pile, and $82\%$ of the gap was explained by recalling something said earlier in the context; simple convolution-attention hybrids with input-dependent attention closed $97.4\%$ of it.
 
-Each result is from one set of models, sizes and data, so “which is better” has no single answer: state space layers save memory per token, attention recalls exact spans, and hybrids spend a few attention layers on recall. Long-context RoPE methods are P10.C6, FlashAttention is P10.C4 and serving is P10.F3.
+Each result is from one set of models, sizes and data, so “which is better” has no single answer: state space layers save memory per token, attention recalls exact spans, and hybrids spend a few attention layers on recall.
 
 ## Depth: three ways to see it
 
