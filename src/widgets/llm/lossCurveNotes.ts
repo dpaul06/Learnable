@@ -12,7 +12,7 @@ export type Note = {
   title: string;
   band?: [number, number];
   cursor: number;
-  set?: { spike?: string };
+  set?: { spike?: string; zoom?: boolean };
   text: () => string;
 };
 
@@ -63,7 +63,7 @@ export const NOTES: Note[] = [
     cursor: 6000,
     text: () => {
       const c = (s: number) => valAt('const', s) - valAt('main', s);
-      return `Same model, same data, same seed, same 6,000 steps; only the learning rate differs: a constant 3×10⁻³ against the warm-up and cosine decay of the main run. The gap in validation loss is ${f3(c(2000))} at step 2,000, ${f3(c(4000))} at step 4,000 and ${f3(c(6000))} at step 6,000: the decay pays off late, when the steps are small enough to settle. One run per setting, so this shows what happened here, not how large the gap is in general.`;
+      return `Same model, same data, same seed, same 6,000 steps; only the learning rate differs: a constant 3×10⁻³ (same 100-step warm-up, no decay) against the cosine decay of the main run. The gap in validation loss is ${f3(c(2000))} at step 2,000, ${f3(c(4000))} at step 4,000 and ${f3(c(6000))} at step 6,000: the decay pays off late, probably because the steps are then small enough to settle. One run per setting, so this shows what happened here, not how large the gap is in general.`;
     },
   },
   {
@@ -72,7 +72,7 @@ export const NOTES: Note[] = [
     cursor: 1000,
     text: () => {
       const sd = (B: number) => noiseSd(run(`B${B}`).raw!, 1000, 1500);
-      return `Four runs differ only in the batch (4, 16, 64 or 256 windows of 64 characters), at the same learning rate. The jitter of the loss around its 50-step average (steps 1,000 to 1,500) is ${f3(sd(4))}, ${f3(sd(16))}, ${f3(sd(64))} and ${f3(sd(256))} nats: about halved for each fourfold batch, the 1/√B rule. Turn on “Average of 50 steps” to see the trend under the noise. After 1,500 steps the larger batches have also read more text, and end lower.`;
+      return `Four runs differ only in the batch (4, 16, 64 or 256 windows of 64 characters), at the same learning rate. The jitter of the loss around its 50-step average (steps 1,000 to 1,500) is ${f3(sd(4))}, ${f3(sd(16))}, ${f3(sd(64))} and ${f3(sd(256))} nats: about halved for each fourfold batch, the 1/√B rule. Turn on “Average of 50 steps” to see the trend under the noise. The larger batches also read more text in 1,500 steps and end lower.`;
     },
   },
   {
@@ -95,12 +95,12 @@ export const NOTES: Note[] = [
     title: 'A spike (caused on purpose)',
     band: [600, 650],
     cursor: 600,
-    set: { spike: 'bad600_10' },
+    set: { spike: 'bad600_10', zoom: false },
     text: () => {
       const r3 = run('bad600_3'), r10 = run('bad600_10');
       const mx = (r: typeof r3) => Math.max(...r.raw!.slice(595, 640));
       const ctl = (s: number) => valAt('B64', s);
-      return `These runs repeat the 1,500-step recipe (same seed) but at steps 600 to 602 (or 600 to 609) every target is replaced by a random character. The loss of a bad batch is up to ${f2(mx(r10))}, far above ln ${D.meta.V}, because the model is confidently wrong. With 10 bad batches the validation loss also rises, from ${f3(valAt('bad600_10', 600))} to ${f3(valAt('bad600_10', 650))}, and is back at ${f3(valAt('bad600_10', 700))} by step 700, when the run without bad batches has moved on to ${f3(ctl(700))}. Real spikes have many causes (P10.B7); here the cause is known because we put it there.`;
+      return `These runs repeat the 1,500-step recipe (same seed) but at steps 600 to 602 (or 600 to 609) every target is replaced by a random character. The loss of a bad batch is up to ${fmt(mx(r10), 1)}, far above ln ${D.meta.V}, because the model is confidently wrong. With 10 bad batches the validation loss is ${f3(valAt('bad600_10', 650))} at step 650 (it was ${f3(valAt('bad600_10', 600))} at step 600; it is logged every 50 steps) and is back at ${f3(valAt('bad600_10', 700))} by step 700, when the run without bad batches has moved on to ${f3(ctl(700))}. Switch on the zoom to see the validation bump. Real spikes have many causes (P10.B7); here the cause is known because it was put there.`;
     },
   },
 ];

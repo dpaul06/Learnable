@@ -37,18 +37,21 @@
     if (n.set?.xlog !== undefined) xlog = n.set.xlog;
     if (n.set?.smooth !== undefined) smooth = n.set.smooth;
     if (n.set?.spike) spikeKey = n.set.spike;
+    if (n.set?.zoom !== undefined) zoom = n.set.zoom;
   }
   function goRun(r: RunKey) {
     goNote(firstNoteOf(r));
   }
 
   // ------------------------------------------------------------ chart geometry
-  const ch = 280, cl = 44, cr = 34, ct = 22, cb = 34;
-  const sh = 64, sb = 8; // the learning-rate strip
+  const ch = 296, cl = 44, cr = 34, ct = 22, cb = 46;
+  const sh = 76, sb = 8; // the learning-rate strip
   const Wp = $derived(Math.min(W > 60 ? W : 360, 600));
   const cw = $derived(Wp - cl - cr);
-  const x0 = $derived(view.x[0]);
-  const x1 = $derived(view.x[1]);
+  let zoom = $state(false);
+  const zoomed = $derived(run === 'spike' && zoom);
+  const x0 = $derived(zoomed ? 500 : view.x[0]);
+  const x1 = $derived(zoomed ? 900 : view.x[1]);
   const xOf = (s: number) => {
     if (xlog) {
       const a = Math.log10(Math.max(x0, 1)), b = Math.log10(x1);
@@ -56,7 +59,7 @@
     }
     return cl + ((s - x0) / (x1 - x0)) * cw;
   };
-  const yr = $derived([k(view.y[0]), k(view.y[1])]);
+  const yr = $derived(zoomed ? [k(1.9), k(2.4)] : [k(view.y[0]), k(view.y[1])]);
   const yOf = (nats: number) => ct + (1 - (k(nats) - yr[0]) / (yr[1] - yr[0])) * (ch - ct - cb);
   const yTicks = $derived(niceTicks(yr[0], yr[1], 5));
   const xTicks = $derived.by(() => {
@@ -124,14 +127,14 @@
 
   // the learning-rate strip: the schedule of every run drawn above
   const stripRuns = $derived.by<{ r: RunData; cls: string; dash: string }[]>(() => {
-    if (run === 'main') return [{ r: R('main'), cls: 'c-grad', dash: '' }];
-    if (run === 'lr') return [{ r: R('main'), cls: 'c-grad', dash: '' }, { r: R('const'), cls: 'c-grad', dash: '5 3' }];
-    if (run === 'batch') return [{ r: R('B64'), cls: 'c-grad', dash: '' }];
-    if (run === 'repeat') return [{ r: R(repeatP), cls: 'c-grad', dash: '' }];
-    return [{ r: R(spikeKey), cls: 'c-grad', dash: '' }];
+    if (run === 'main') return [{ r: R('main'), cls: 'c-eta', dash: '' }];
+    if (run === 'lr') return [{ r: R('main'), cls: 'c-eta', dash: '' }, { r: R('const'), cls: 'c-eta', dash: '5 3' }];
+    if (run === 'batch') return [{ r: R('B64'), cls: 'c-eta', dash: '' }];
+    if (run === 'repeat') return [{ r: R(repeatP), cls: 'c-eta', dash: '' }];
+    return [{ r: R(spikeKey), cls: 'c-eta', dash: '' }];
   });
   const stripMax = $derived(Math.max(...stripRuns.map((s) => s.r.peak)));
-  const sy = (lr: number) => sh - sb - (lr / stripMax) * (sh - sb - 6);
+  const sy = (lr: number) => sh - sb - (lr / stripMax) * (sh - sb - 26);
   const stripPath = (r: RunData) => {
     const n = r.steps;
     const xs: number[] = [];
@@ -243,10 +246,11 @@
     </div>
   {:else if run === 'spike'}
     <div class="widget-row" role="group" aria-label="Bad batches">
-      <span class="lab">Bad batches from step 600:</span>
+      <span class="lab">Bad batches from step 600 (induced on purpose):</span>
       {#each SPIKE_KEYS as sk (sk)}
         <button type="button" class="btn btn-small" class:active={spikeKey === sk} aria-pressed={spikeKey === sk} data-testid={`lc-spike-${sk}`} onclick={() => (spikeKey = sk)}>{SPIKE_LABEL[sk]}</button>
       {/each}
+      <button type="button" class="btn btn-small" class:active={zoom} aria-pressed={zoom} data-testid="lc-zoom" onclick={() => (zoom = !zoom)}>Zoom on steps 500 to 900</button>
     </div>
   {/if}
 
@@ -263,7 +267,7 @@
           <line class="grid v" x1={xOf(v)} x2={xOf(v)} y1={ct} y2={ch - cb} />
           <text x={xOf(v)} y={ch - cb + 15} text-anchor="middle">{xTickTxt(v)}</text>
         {/each}
-        <text class="axis-label" x={cl + cw} y={ch - 4} text-anchor="end">step{xlog ? ' (log scale)' : ''}</text>
+        <text class="axis-label" x={cl + cw} y={ch - 4} text-anchor="end">step{xlog ? ', log' : ''}</text>
         <text class="axis-label" x={cl} y={ct - 8}>loss, {unit === 'bits' ? 'bits' : 'nats'} per character</text>
       </g>
       <g clip-path="url(#lc-clip)">
@@ -353,12 +357,13 @@
   .c-train { stroke: var(--c-value); }
   .c-val { stroke: var(--c-second); }
   .c-batch { stroke: var(--c-value); }
-  .c-grad { stroke: var(--c-grad); }
+  .c-eta { stroke: #7b4fbf; }
+  :global([data-theme='dark']) .c-eta { stroke: #b79cf2; }
   .c-ctl { stroke: var(--text-muted); }
   .c-b4 { stroke: var(--c-second); }
   .c-b16 { stroke: var(--c-neutral); }
   .c-b64 { stroke: var(--c-value); }
-  .c-b256 { stroke: var(--c-good); }
+  .c-b256 { stroke: var(--text); }
   .faint { opacity: 0.3; }
   :global([data-theme='dark']) .faint { opacity: 0.4; }
   .band { fill: var(--accent-soft); opacity: 0.7; }

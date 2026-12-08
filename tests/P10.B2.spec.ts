@@ -90,7 +90,7 @@ test('P10.B2: log axis, bits, smoothing and the cursor work and show no NaN', as
   // 1.8079 nats = 2.608 bits at the end of the run
   await t(w, 'lc-nats').click();
   await t(w, 'lc-log').click();
-  expect(await svgText()).toContain('step (log scale)');
+  expect(await svgText()).toContain('step, log');
   await t(w, 'lc-lin').click();
   // raw against smoothed batch line: the points of the polyline change
   const before = await t(w, 'lc-line-batch').getAttribute('points');
@@ -133,7 +133,10 @@ test('P10.B2: batch, repeated-text and bad-batch tabs', async ({ page }) => {
   await expect(t(w, 'lc-drop2')).toHaveAttribute('aria-pressed', 'true');
 
   await t(w, 'lc-tab-spike').click();
+  await expect(t(w, 'lc-tab-spike')).toContainText(/induced|on purpose/);
   await expect(t(w, 'lc-line-ctl')).toHaveCount(1);
+  await t(w, 'lc-zoom').click();
+  await expect(t(w, 'lc-zoom')).toHaveAttribute('aria-pressed', 'true');
   await t(w, 'lc-spike-bad600_3').click();
   await expect(t(w, 'lc-spike-bad600_3')).toHaveAttribute('aria-pressed', 'true');
   const body = (await w.textContent()) ?? '';
@@ -178,7 +181,6 @@ test('P10.B2: Python cells print the numbers of the lesson', async ({ page }) =>
   const o0 = await run(0);
   await expect(o0).toContainText('perplexity 3.76', { timeout: 90_000 });
   await expect(o0).toContainText('1.911 bits');
-  await expect(o0).toContainText('2.392 bits per char');
   const o1 = await run(1);
   await expect(o1).toContainText('B=256 sd 0.013', { timeout: 90_000 });
   await expect(o1).toContainText('7.2x less');

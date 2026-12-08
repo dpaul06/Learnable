@@ -40,7 +40,7 @@ export const RUN_LABEL: Record<RunKey, string> = {
   lr: 'Learning rate',
   batch: 'Batch size',
   repeat: 'Repeated text',
-  spike: 'Too-high rate',
+  spike: 'Bad batches (induced)',
 };
 
 /** Learning rate at a step, as in the logged runs: linear warm-up, then cosine to 10 % of the peak (or constant). */
