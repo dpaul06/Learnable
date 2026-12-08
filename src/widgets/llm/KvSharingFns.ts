@@ -20,7 +20,7 @@ export type Model = {
 export const MODELS: Model[] = [
   {
     id: 'gpt2', name: 'GPT-2 small', layers: 12, heads: 12, dk: 64, published: 'mha', kvHeads: 12, ctxMax: 1024,
-    source: 'huggingface.co/gpt2, config.json', licence: 'MIT',
+    source: 'huggingface.co/openai-community/gpt2, config.json', licence: 'MIT',
   },
   {
     id: 'falcon7', name: 'Falcon-7B', layers: 32, heads: 71, dk: 64, published: 'mqa', kvHeads: 1, ctxMax: null,
@@ -38,8 +38,8 @@ export const MODELS: Model[] = [
     licence: 'Apache-2.0',
   },
   {
-    id: 'dsv2', name: 'DeepSeek-V2', layers: 60, heads: 128, dk: 128, published: 'mla', kvHeads: 128, ctxMax: 131072,
-    source: 'huggingface.co/deepseek-ai/DeepSeek-V2, config.json, and arXiv 2405.04434 Section 3.1.2',
+    id: 'dsv2', name: 'DeepSeek-V2', layers: 60, heads: 128, dk: 128, published: 'mla', kvHeads: 128, ctxMax: 163840,
+    source: 'huggingface.co/deepseek-ai/DeepSeek-V2, config.json (max_position_embeddings 163,840), and arXiv 2405.04434 Section 3.1.2',
     licence: 'DeepSeek model licence',
     note: 'The config also lists 128 key-value heads, but MLA does not store them: it stores the latent.',
   },

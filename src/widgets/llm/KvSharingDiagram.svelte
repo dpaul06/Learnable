@@ -116,7 +116,7 @@
       <text x="143" y="246" class="t dim" text-anchor="middle">dashed: rebuilt, not stored</text>
     {/if}
   </svg>
-  <p class="desc" data-testid="ks-desc" aria-live="polite">{describe(m, scheme, g)} <span class="sub">The drawing keeps 8 query heads and rounds the grouping.</span></p>
+  <p class="desc" data-testid="ks-desc" aria-live="polite">{describe(m, scheme, g)} <span class="sub" data-testid="ks-draw">{scheme === 'gqa' ? `In the drawing each box is used by ${per} of the 8 drawn query heads; in the real model, by ${m.heads / g}.` : 'The drawing shows 8 query heads.'}</span></p>
 
   <div class="title">Context length <span class="sub">(tokens, one sequence)</span></div>
   <div class="row">
@@ -140,6 +140,7 @@
       <div class="st"><dt>MHA of this shape</dt><dd data-testid="ks-mha">{fmtInt(mhaTok)} B</dd></div>
       <div class="st"><dt>Smaller than MHA by</dt><dd data-testid="ks-ratio">{ratio === 1 ? '1×' : `${ratio >= 10 ? ratio.toFixed(1) : ratio.toFixed(2)}×`}</dd></div>
     </dl>
+    {#if m.ctxMax === null}<p class="note" data-testid="ks-noctx">This config states no maximum context length.</p>{/if}
     {#if over}<p class="note warn" data-testid="ks-over">Longer than the {fmtInt(m.ctxMax ?? 0)} tokens this model is documented to handle: shown only for comparison.</p>{/if}
     {#if !published}<p class="note" data-testid="ks-whatif">What-if: {m.name} was trained with {m.published === 'gqa' ? `GQA, ${m.kvHeads} groups` : m.published.toUpperCase()}. This line is the formula for another design on the same shape{scheme === 'mla' ? ', using DeepSeek-V2’s ratios (a latent 4 times the head size and a RoPE key half the head size)' : ''}, not a measurement.</p>{/if}
     {#if m.note && scheme === m.published}<p class="note">{m.note}</p>{/if}
