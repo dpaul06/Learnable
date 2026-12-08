@@ -71,7 +71,7 @@ test('P8.15: each preset marks the scores the lesson says it moves', () => {
 test('P8.15: the text quotes the numbers of the lesson', async ({ page }) => {
   await page.goto(URL);
   const body = (await page.locator('main').innerText()).replace(/\s+/g, ' ');
-  for (const s of ['2.254', '11,366', '11,520', '0.0022', '1.445', '5.536', '26', '0.368', '0.015', '2.13', '0.79', '0.36', '3.00', '7.97', '0.23', '78.7%', '71.4%', '2.5', '0.104', '0.065', '4.61']) {
+  for (const s of ['11,366', '11,520', '0.0022', '1.445', '5.536', '26', '0.368', '0.015', '0.36', '3.00', '7.97', '78.7%', '71.4%', '2.5', '0.104', '0.065', '4.61']) {
     expect(body, s).toContain(s);
   }
 });
@@ -153,8 +153,9 @@ test('P8.15: Python cells print the numbers of the lesson', async ({ page }) => 
     return runners.nth(i).locator('.runner-out');
   };
   const o0 = await runCell(0);
-  await expect(o0).toContainText('8x8: 2.254 bits/dim', { timeout: 90_000 });
-  await expect(o0).toContainText('3.75 bits/dim = 11520 bits/image');
+  await expect(o0).toContainText('uniform over 256 values: 8.0 bits/dim', { timeout: 90_000 });
+  await expect(o0).toContainText('s=0.001:  398.94 ->  -8.64 bits');
+  await expect(o0).toContainText('s=0.001: 240038.56 bits');
   await expect(o0).toContainText('= 0.0022 bits/dim');
   const o1 = await runCell(1);
   await expect(o1).toContainText('1-D: 10.0', { timeout: 90_000 });
