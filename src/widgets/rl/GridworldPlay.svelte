@@ -223,7 +223,7 @@
     <button type="button" class="btn btn-small" class:active={costOn} aria-pressed={costOn} data-testid="gp-cost" onclick={() => { costOn = !costOn; worldChanged(); }}>Step reward: {costOn ? '−0.04' : '0'}</button>
     <button type="button" class="btn btn-small" data-testid="gp-reset" onclick={resetAll}>Reset all</button>
   </div>
-  <p class="widget-hint">Changing slip or the step reward clears the statistics and starts a new episode. At most {MAX_STEPS} steps per episode. Random numbers are seeded, so Reset all repeats the same runs.</p>
+  <p class="widget-hint">Changing a switch clears the statistics and starts a new episode (limit {MAX_STEPS} steps). Runs are seeded: Reset all repeats them.</p>
 
   <div class="widget-row" role="group" aria-label="Dynamics view">
     <button type="button" class="btn btn-small" class:active={showDyn} aria-pressed={showDyn} data-testid="gp-dyn" onclick={() => (showDyn = !showDyn)}>Show dynamics p(s&prime; | s, a)</button>
@@ -267,7 +267,7 @@
   .cell.k-goal { background: color-mix(in srgb, var(--c-good) 22%, var(--bg-elev)); border-color: var(--c-good); }
   .cell.k-pit { background: color-mix(in srgb, var(--c-bad) 20%, var(--bg-elev)); border-color: var(--c-bad); }
   .cell.k-wall { background: repeating-linear-gradient(45deg, var(--c-neutral) 0 3px, var(--bg-sunken) 3px 8px); border-color: var(--c-neutral); }
-  .cell.trail { background: color-mix(in srgb, var(--c-value) 14%, var(--bg-elev)); }
+  .cell.trail { background: color-mix(in srgb, var(--c-value) 32%, var(--bg-elev)); }
   .cell.sel { border-style: dashed; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
   .tag { font-size: 0.62rem; font-weight: 700; letter-spacing: 0.02em; line-height: 1.1; min-height: 0.7rem; white-space: nowrap; }
   .k-wall .tag { background: var(--bg-elev); padding: 0 0.2rem; border-radius: 3px; }
@@ -283,7 +283,7 @@
   .sw.goal { border-color: var(--c-good); color: var(--c-good); background: color-mix(in srgb, var(--c-good) 22%, var(--bg-elev)); }
   .sw.pit { border-color: var(--c-bad); color: var(--c-bad); background: color-mix(in srgb, var(--c-bad) 20%, var(--bg-elev)); }
   .sw.wall { border-color: var(--c-neutral); background: repeating-linear-gradient(45deg, var(--c-neutral) 0 2px, var(--bg-sunken) 2px 5px); }
-  .sw.trail { background: color-mix(in srgb, var(--c-value) 14%, var(--bg-elev)); }
+  .sw.trail { border-color: var(--c-value); background: color-mix(in srgb, var(--c-value) 32%, var(--bg-elev)); }
   .pad { display: grid; grid-template-columns: repeat(3, 3.4rem); grid-template-rows: repeat(2, 3rem); gap: 6px; justify-content: center; margin: 0.4rem 0; }
   .pad .btn { min-width: 3rem; min-height: 2.75rem; font-size: 1.3rem; padding: 0; }
   .pad-up { grid-column: 2; grid-row: 1; }

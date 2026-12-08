@@ -38,7 +38,7 @@ test('P9.1: the spec is the one in the lesson', () => {
 
 test('P9.1: dynamics equal the NumPy transition tables for every state and action, with and without slip', () => {
   for (const slip of [0, 0.2]) {
-    const P: number[][][] = REF[`P${k(slip)}`];
+    const P: number[][][] = REF[`P_slip_${k(slip)}`];
     for (let s = 0; s < N_STATES; s++) for (let a = 0; a < 4; a++) {
       const got = new Array(N_STATES).fill(0);
       for (const o of dynamics(s, a, { slip, stepReward: 0 })) got[o.next] += o.prob;
