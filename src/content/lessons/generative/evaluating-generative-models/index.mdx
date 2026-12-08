@@ -1,0 +1,431 @@
+---
+id: P8.15
+title: Evaluating generative models
+description: How to score a generator. Held-out likelihood and bits per dimension (with the dequantization caveat), the Inception score, the Fréchet distance behind FID with hand-worked 1-D and 2-D examples, precision and recall, CLIP score, human preference, and the check for copied training data. A 2-D explainer shows which score reacts to which failure.
+minutes: 40
+difficulty: 3
+prerequisites: [P8.1, P8.4, P8.6, P1.D7, P1.D10, P1.E3, P1.E4]
+whyItMatters:
+  summary: "Generative models have no single correct score: a model can be good on probabilities and poor on pictures, or the reverse. Knowing what each metric measures, and what it misses, is how you read a results table without being fooled."
+  uses:
+    - text: "Guidance in text-to-image diffusion trades variety for fidelity, and the trade-off only shows when FID, precision, recall and a text-agreement score are read together."
+      lesson: P8.10
+    - text: "A GAN gives samples and no likelihood, so mode collapse and sample quality have to be measured from the samples themselves."
+      lesson: P8.4
+    - text: "Checking generated images against their nearest training images is the first test of whether a model copies its data, which the discussion of consent and copyright builds on."
+      lesson: P8.16
+objectives:
+  - Turn a held-out log-likelihood into bits per dimension, say which model families can report it, and explain why continuous-density pixel models are dequantized first
+  - Compute the Inception score of a small table of class probabilities and the Fréchet distance between two Gaussians in 1-D and 2-D
+  - Read precision and recall from k-nearest-neighbour balls and say which failure each one exposes
+  - Choose a set of metrics for a given generator and name what each one cannot see, including copied training data
+summary:
+  - "No single number scores a generator. Theis, van den Oord and Bethge (2016) show that average log-likelihood, Parzen window estimates and the look of samples are largely independent for high-dimensional data."
+  - "Held-out negative log-likelihood divided by $D\\ln2$ gives **bits per dimension**. Autoregressive models and flows give a likelihood (for flows on pixels, of dequantized data), VAEs and diffusion models a bound, GANs nothing. Models with a continuous density add uniform noise to integer pixels first."
+  - "The **Inception score** is high when each image gets a confident label and the labels are varied; it never looks at real images. **FID** is the Fréchet distance between Gaussians fitted to Inception features of real and generated images; lower is better."
+  - "FID is biased upward for few samples, depends on resizing and file format, and sees only a mean and a covariance. **Precision** and **recall** separate fidelity from coverage; mode collapse shows as low recall."
+  - "**CLIP score** rates image–text agreement. People remain the reference but depend on the setup, and a generator can score well by copying: check the nearest training neighbours."
+reviewed: 2026-12-08
+---
+import MetricExplainer from '../../../../widgets/generative/MetricExplainer.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+Model A has the better bound on the log-likelihood. Model B draws better pictures and has the better FID. Which is better? P8.8 reported exactly this for DDPM: training on the exact bound gave better codelengths, the simplified loss better samples.
+
+The honest answer is that “better” needs a question: better at what? This lesson goes through the questions and the score for each, with a 2-D toy where one failure hides from five of six scores.
+
+## Why one number is not enough
+
+A generator can be judged on **fidelity** (do samples look real?), **coverage** (do they cover all of the data?) and **probabilities** (does the model give held-out data a high probability? Only some models can say). Prompt-driven models add **agreement** (does the image match the prompt?) and **novelty** (is it more than a copy?).
+
+Theis, van den Oord and Bethge (ICLR 2016) show that these do not follow each other: average log-likelihood, Parzen window estimates and visual fidelity of samples “are largely independent of each other when the data is high-dimensional”. Two of their examples:
+
+- **Poor likelihood, great samples** (Section 3.2). A lookup table of training images makes convincing images but has a poor log-likelihood on unseen test data.
+- **Great likelihood, poor samples.** Theis et al., crediting van den Oord and Dambre, mix an excellent model $p$ with white noise $q$ and sample from $0.01\,p+0.99\,q$: 99% of the samples are noise, yet the log-likelihood falls by at most $\ln100\approx4.61$ nats, because $\log[0.01p+0.99q]\ge\log p-\log100$. For a $32\times32\times3$ image that is $4.61/(3072\ln2)=0.0022$ bits per dimension.
+
+## Scoring the probabilities: held-out likelihood
+
+If a model gives a probability or density $p_\theta(\mathbf{x})$, the direct test (P1.D10) is how much probability it gives **held-out** images. The average negative log-likelihood (NLL) there is the cross-entropy of P1.E3. Lower is better. Held-out matters because a model that memorises its training images would score perfectly on them.
+
+Image models are reported in **bits per dimension**, which P8.6 introduced. If an image has $D$ numbers and the NLL is measured in nats (natural logarithm), then
+
+$$
+\text{bits per dimension}=\frac{\text{NLL in nats}}{D\,\ln2}.
+$$
+
+The $\ln2$ turns nats into bits, and dividing by $D$ makes sizes comparable. An $8\times8$ grey image has $D=64$ values, so an NLL of $100$ nats is $100/(64\ln2)=2.254$ bits per dimension. A CIFAR-sized image has $D=32\cdot32\cdot3=3072$, so DDPM's $3.70$ and $3.75$ bits per dimension (P8.8) are about $11{,}366$ and $11{,}520$ bits per image.
+
+**Which models can report it?** Autoregressive models and normalizing flows (P8.6) compute a likelihood directly; for flows on pixels the exact quantity is the dequantized density, a bound on the discrete likelihood (below). VAEs (P8.3) and diffusion models (P8.8) compute a bound, so the reported number is at most that value. GANs (P8.4) have no formula for $p_g(\mathbf{x})$, so there is nothing to divide.
+
+### Pixels are integers: dequantization
+
+Pixels are integers from $0$ to $255$. A model with a continuous density (a flow, many VAEs) can cheat on them. Put a narrow bell of width $s$ on every integer value: the density at a data point, $1/(s\sqrt{2\pi})$, grows without bound as $s$ shrinks. Theis et al. (Section 3.1) note that discrete data has a differential entropy of negative infinity, which “can lead to arbitrary high likelihoods even on test data”.
+
+The fix is **dequantization**: add noise $\mathbf{u}$, uniform on $[0,1)$, to every integer pixel and score the noisy image $\mathbf{y}=\mathbf{x}+\mathbf{u}$. Their Equations 3 to 6 show that the likelihood of the continuous model on noisy data is at most that of a discrete model $Q(\mathbf{x})=\int q(\mathbf{x}+\mathbf{u})\,\mathrm{d}\mathbf{u}$ on the integers. So bits per dimension on dequantized data are an upper bound on a discrete model's cost, and spikes cannot push it to minus infinity. The cell shows both. A model that treats all 256 values as equally likely costs $8$ bits per dimension, the number a real model must beat. Models with a discrete output need no noise: an autoregressive model with a softmax over the $256$ values, or DDPM, whose last step is a discrete decoder (Ho et al., Eq. 13; P8.8), already give a probability for the integer image.
+
+<CodeRunner client:visible title="Bits per dimension, and why dequantization" code={`
+import numpy as np
+ln2 = np.log(2)
+
+print("uniform over 256 values:", np.log2(256), "bits/dim")
+
+# a model with a tall narrow spike on each integer value
+print("density at the integer, no noise")
+for s in (1, 0.1, 0.01, 0.001):
+    dens = 1/(s*np.sqrt(2*np.pi))
+    print(f"  s={s}: {dens:7.2f} -> {-np.log2(dens):6.2f} bits")
+
+# add uniform noise u in [0, 1) to the pixel value
+rng = np.random.default_rng(0)
+u = rng.random(100000)
+print("bits after adding uniform noise")
+for s in (1, 0.1, 0.01, 0.001):
+    logq = -0.5*(u/s)**2 - np.log(s*np.sqrt(2*np.pi))
+    print(f"  s={s}: {-(logq/ln2).mean():9.2f} bits")
+
+# 0.01 p + 0.99 q (Theis et al., Eq. 11)
+print("mixture costs at most", round(np.log(100), 2), "nats")
+print("  =", round(np.log(100)/(3072*ln2), 4), "bits/dim")
+`} />
+
+Without noise the spike model reaches $-8.64$ bits, below zero, which no real code for integers can do. With uniform noise the same spikes cost from $22$ to over $240{,}000$ bits (for $s=0.1$ down to $0.001$). So papers must say how the data was dequantized, and numbers with different preprocessing do not compare.
+
+<GoDeeper title="Why the dequantized score is a bound">
+
+Write $P(\mathbf{x})$ for the true probability of an integer image, $p$ for the density of the noisy data $\mathbf{x}+\mathbf{u}$ and $q$ for the model's density. Then $\int p(\mathbf{y})\log q(\mathbf{y})\,\mathrm{d}\mathbf{y}=\sum_{\mathbf{x}}P(\mathbf{x})\int_{[0,1)^D}\log q(\mathbf{x}+\mathbf{u})\,\mathrm{d}\mathbf{u}$. Jensen's inequality (the average of a log is at most the log of the average, since the log is concave) makes this at most $\sum_{\mathbf{x}}P(\mathbf{x})\log\int q(\mathbf{x}+\mathbf{u})\,\mathrm{d}\mathbf{u}=\sum_{\mathbf{x}}P(\mathbf{x})\log Q(\mathbf{x})$ (Theis et al., Equations 3 to 5). The right side is the log-likelihood of the discrete model $Q$. The negative of it is the average number of bits that an entropy coder tuned to $Q$ needs to compress the images without loss.
+
+Many papers also rescale pixels (for example to $[-1,1]$), which changes a density by a constant factor per value, and a correct bits-per-dimension figure accounts for it. Comparing numbers is safe only when the data, the scaling and the noise are the same.
+
+</GoDeeper>
+
+## Scoring the samples: the Inception score
+
+Many models have no likelihood, so the next scores use only samples. Salimans et al. (NeurIPS 2016, Section 4) feed each generated image $\mathbf{x}$ to an Inception network trained on ImageNet, which gives class probabilities $p(y\mid\mathbf{x})$. Good samples should get a **confident** label each ($p(y\mid\mathbf{x})$ has low entropy) and be **varied** overall (the average $p(y)=\mathbb{E}_{\mathbf{x}}\,p(y\mid\mathbf{x})$ has high entropy).
+
+Their score combines the two: **IS** $=\exp\bigl(\mathbb{E}_{\mathbf{x}}\,\mathrm{KL}(p(y\mid\mathbf{x})\,\|\,p(y))\bigr)$ (P1.E4 has KL; the exponential only makes values easier to compare).
+
+A toy with two classes and four images with labels $(0.9,0.1)$, $(0.1,0.9)$, $(0.9,0.1)$, $(0.1,0.9)$: $p(y)=(0.5,0.5)$ and each image has $\mathrm{KL}=0.9\ln1.8+0.1\ln0.2=0.368$, so $\mathrm{IS}=e^{0.368}=1.445$. If all four got $(0.9,0.1)$, then $p(y)$ equals every $p(y\mid\mathbf{x})$, the KL is $0$ and $\mathrm{IS}=1$: confident but not varied. If all got $(0.5,0.5)$, the KL is $0$ again: varied but unsure. The highest possible score is the number of classes, here $2$.
+
+Its weaknesses: it needs classes that fit the images (ImageNet-like pictures); it never consults real data (Heusel et al., Appendix A1: it “does not use the statistics of real world samples”); Salimans et al. call it “a rough guide” and warn that optimising it directly gives adversarial examples; and many copies of one dog get the same label, so collapse within a class is invisible.
+
+<GoDeeper title="The Inception score as mutual information">
+
+Because $p(y)$ is the average of the $p(y\mid\mathbf{x})$, the average KL equals $H(y)-\mathbb{E}_{\mathbf{x}}H(y\mid\mathbf{x})$: the entropy of the average label minus the average entropy of one label. This is the mutual information between the image and its label (P1.E5), so $\mathrm{IS}=\exp(I(\mathbf{x};y))$. It is at most $e^{\ln K}=K$ for $K$ classes, because $H(y)\le\ln K$ and the second term is not negative.
+
+</GoDeeper>
+
+## FID: a distance between two sets of images
+
+The Fréchet Inception Distance (FID) of Heusel et al. (NeurIPS 2017) fixes the missing real data. It compares generated images with real ones, in the feature space of an Inception-v3 network. The steps:
+
+1. Pass real images through the network and keep the activations of the last pooling layer: one vector of $2048$ numbers per image (the width of that layer).
+2. Do the same for generated images. Heusel et al. used $50{,}000$; Kynkäänniemi et al. note that quoting FID at $50$k samples is standard practice.
+3. Fit a Gaussian to each set of vectors: a mean $\boldsymbol\mu$ and a covariance matrix $\boldsymbol\Sigma$ (P1.D7). Their reason: the Gaussian is the maximum-entropy distribution for a given mean and covariance, so they “assume the coding units to follow a multidimensional Gaussian”.
+4. Measure the **Fréchet distance** between the two Gaussians (their Equation 6):
+
+$$
+\begin{aligned}
+\mathrm{FID}={}&\lVert\boldsymbol\mu_r-\boldsymbol\mu_g\rVert^2\\
+&+\mathrm{Tr}\Bigl(\boldsymbol\Sigma_r+\boldsymbol\Sigma_g\\
+&\qquad-2\bigl(\boldsymbol\Sigma_r\boldsymbol\Sigma_g\bigr)^{1/2}\Bigr).
+\end{aligned}
+$$
+
+Here $r$ is real, $g$ is generated, $\mathrm{Tr}$ is the trace (the sum of the diagonal) and $\mathbf{M}^{1/2}$ the matrix square root. **Lower is better**, and $0$ means identical Gaussians. The first term compares the means, the second the spreads and correlations.
+
+**In 1-D** the matrices are numbers, $\boldsymbol\Sigma=\sigma^2$, and the formula becomes $(\mu_r-\mu_g)^2+(\sigma_r-\sigma_g)^2$. For real $\mathcal{N}(0,1)$ and generated $\mathcal{N}(3,2^2)$: $3^2+(1-2)^2=10$. The mean is off by $3$ and the spread is off by $1$.
+
+**In 2-D**, real $\mathcal{N}(\mathbf{0},\mathbf{I})$ against generated mean $(3,4)$ and covariance $\mathrm{diag}(4,1)$: the mean term is $3^2+4^2=25$. The matrices are diagonal, so the square root is entrywise and $\mathrm{Tr}(\mathbf{I}+\mathrm{diag}(4,1)-2\,\mathrm{diag}(2,1))=1$, giving $\mathrm{FD}=26$. For tilted covariances the square root needs an eigendecomposition (P1.B12), as the cell shows: $\boldsymbol\Sigma_r=\begin{bmatrix}2&1\\1&2\end{bmatrix}$ (eigenvalues $1$ and $3$) against $\mathcal{N}((1,2),\mathbf{I})$ gives $5+6-2(1+\sqrt3)=5.536$.
+
+<CodeRunner client:visible title="The Fréchet distance by hand, and its small-sample bias" code={`
+import numpy as np
+
+# 1-D: N(0, 1) against N(3, 2^2)
+m1, s1, m2, s2 = 0.0, 1.0, 3.0, 2.0
+print("1-D:", (m1-m2)**2 + (s1-s2)**2)
+
+# 2-D: the matrix square root by eigendecomposition
+def sqrtm(A):
+    w, V = np.linalg.eigh(A)
+    return V @ np.diag(np.sqrt(np.clip(w, 0, None))) @ V.T
+
+def frechet(m1, C1, m2, C2):
+    R = sqrtm(C1)
+    inner = R @ C2 @ R           # same eigenvalues as C1 C2
+    tr = np.sqrt(np.clip(np.linalg.eigvalsh(inner), 0, None)).sum()
+    return ((m1-m2)**2).sum() + np.trace(C1) + np.trace(C2) - 2*tr
+
+I2 = np.eye(2)
+print("axis-aligned:",
+      frechet(np.zeros(2), I2, np.array([3., 4.]),
+              np.diag([4., 1.])))
+
+C1 = np.array([[2., 1.], [1., 2.]])
+m2 = np.array([1., 2.])
+d = frechet(np.zeros(2), C1, m2, I2)
+print("tilted:", round(d, 4))
+
+# the 2x2 shortcut: Tr sqrt(AB) = sqrt(Tr(AB) + 2 sqrt(det A det B))
+t = np.trace(C1 @ I2) + 2*np.sqrt(np.linalg.det(C1)*np.linalg.det(I2))
+print("shortcut:", round((m2**2).sum() + 4 + 2 - 2*np.sqrt(t), 4))
+
+# same mean and covariance: distance 0
+print("same:", round(frechet(m2, C1, m2, C1), 6))
+
+# FID from samples of the SAME N(0, I): truth is 0
+def from_samples(a, b):
+    return frechet(a.mean(0), np.cov(a.T), b.mean(0), np.cov(b.T))
+
+rng = np.random.default_rng(0)
+d = 8
+for n in (50, 500, 5000):
+    v = [from_samples(rng.standard_normal((n, d)),
+                      rng.standard_normal((n, d)))
+         for _ in range(20)]
+    print(f"n={n:5d}: mean {np.mean(v):.3f}")
+`} />
+
+### What FID cannot tell you
+
+- **Few samples bias it upward.** Two samples from the *same* distribution have true distance $0$, yet the estimate is positive, because a covariance from few points is noisy. Chong and Forsyth (2020, Section 3.1) show that FID with $N$ samples is biased, that the bias depends on the generator, and that fixing $N$ alone does not fix it. The last lines of the cell above show it in 8 dimensions: about $1$ at $n=50$ and about $0.01$ at $n=5000$. With $2048$ dimensions the effect is larger, so compare only FIDs from the same number of samples.
+- **It depends on the pipeline.** Parmar, Zhang and Zhu (2022) find that low-level steps such as image resizing and JPEG compression, which are not part of the idea of FID, cause large variations: common libraries resize with different, sometimes aliased, filters. Two papers with the same model can report different FIDs.
+- **It sees only a mean and a covariance.** Two very different sets of images can share both.
+- **It inherits the feature network.** Inception features were trained for ImageNet classes. Imagen's authors note that FID “is not fully aligned with perceptual quality”.
+- **It does not see copying** (below).
+
+<GoDeeper title="Why this is the Wasserstein-2 distance, and the 2×2 shortcut">
+
+Heusel et al. call the quantity the Fréchet distance “also known as Wasserstein-2 distance”: it is the smallest root-mean-square distance by which the points of one Gaussian must move to turn it into the other. For two Gaussians it has the closed form above. For $2\times2$ matrices the trace of the square root has a shortcut, $\mathrm{Tr}\bigl((\boldsymbol\Sigma_1\boldsymbol\Sigma_2)^{1/2}\bigr)=\sqrt{\mathrm{Tr}(\boldsymbol\Sigma_1\boldsymbol\Sigma_2)+2\sqrt{\det\boldsymbol\Sigma_1\det\boldsymbol\Sigma_2}}$, which the widget below uses. It follows from the fact that the eigenvalues $\lambda_1,\lambda_2$ of $\boldsymbol\Sigma_1\boldsymbol\Sigma_2$ are positive, so $(\sqrt{\lambda_1}+\sqrt{\lambda_2})^2=\lambda_1+\lambda_2+2\sqrt{\lambda_1\lambda_2}$. In 2048 dimensions no shortcut exists, and implementations compute the matrix square root numerically, which can return tiny imaginary parts from rounding.
+
+</GoDeeper>
+
+## Precision and recall: fidelity and coverage apart
+
+One FID number mixes two different failures: bad samples, and missing variety. Kynkäänniemi et al. (NeurIPS 2019) separate them. Embed real and generated images with a pretrained network (they use VGG-16 features; Inception-v3 gives substantially similar results). Around every point of a set, draw a ball whose radius is the distance to that point's $k$-th nearest neighbour **in the same set**. The union of the balls is an estimate of where the set's data lives, its **manifold**. Then (their Equation 2):
+
+- **Precision** is the share of generated points that fall inside a ball of the *real* set: how many generated samples look like real ones. This is fidelity.
+- **Recall** is the share of real points that fall inside a ball of the *generated* set: how much of the real data the generator can reach. This is coverage.
+
+The paper uses $k=3$, “a robust choice that avoids saturating the values most of the time”, and $50{,}000$ points per set. A tiny example with $k=1$: real points $0,1,3,10$, generated points $0.4,0.6,3.5$. The real radii are $1,1,2,7$ and the generated radii $0.2,0.2,2.9$. Every generated point is inside a real ball: precision $1$. Only the real points $1$ and $3$ are inside a generated ball (the ball of $3.5$ reaches $1$): recall $0.5$. That is **mode dropping**: P8.4 explained why collapsed GANs do it, and recall is the score that sees it.
+
+<CodeRunner client:visible title="Inception score and k-NN precision and recall" code={`
+import numpy as np
+
+# Inception score from class probabilities p(y|x)
+def inception_score(P):
+    P = np.array(P)
+    py = P.mean(axis=0)                      # p(y)
+    kl = (P * np.log(P / py)).sum(axis=1)    # KL per image
+    return np.exp(kl.mean())
+
+sure = [[.9, .1], [.1, .9], [.9, .1], [.1, .9]]
+print("confident and varied:", round(inception_score(sure), 3))
+print("confident, one class:", round(inception_score([[.9, .1]]*4), 3))
+print("unsure, varied:      ", round(inception_score([[.5, .5]]*4), 3))
+
+# precision and recall with k nearest neighbours (1-D, k = 1)
+real = np.array([0., 1., 3., 10.])
+gen = np.array([0.4, 0.6, 3.5])
+
+def radius(X, k):
+    D = np.abs(X[:, None] - X[None, :])
+    D.sort(axis=1)
+    return D[:, k]                           # column 0 is the point itself
+
+def covered(P, X, r):
+    return np.mean([(np.abs(p - X) <= r).any() for p in P])
+
+rr, rg = radius(real, 1), radius(gen, 1)
+print("real radii:", rr)
+print("gen radii: ", rg)
+print("precision:", covered(gen, real, rr))
+print("recall:   ", covered(real, gen, rg))
+`} />
+
+With three generated points the balls are large, so this is only for counting; real use needs thousands of points. At scale this is the fidelity–diversity trade-off of guidance (P8.10): in Dhariwal and Nichol's Table 4 (ImageNet $256\times256$) precision rose from $0.69$ to $0.82$ and $0.88$ as guidance grew, recall fell from $0.63$ to $0.52$ and $0.32$, and FID was best in between.
+
+## See it: which score notices which failure?
+
+In a plane, the real data is a fixed mixture of three Gaussian clusters, and the generator makes $300$ points. Everything is a toy: a “feature space” of two numbers. The six scores below are the ones above, and each one is computed live in the browser.
+
+<Figure caption="A 2-D metric explainer: blue circles are 300 held-out real points, pink squares 300 generated points, each set with the Gaussian ellipse it is summarised by (shifted, narrowed, with clusters dropped, or a copy of the training set). Six scores update live, and rows that have left their honest values are marked.">
+  <MetricExplainer client:visible />
+</Figure>
+
+What the presets show (the honest generator is a fresh draw from the same clusters):
+
+- **Honest.** Fréchet distance $0.015$, precision $0.98$, recall $0.97$, toy Inception score $2.99$ (at most $3$), $2.25$ bits per dimension. Nothing is marked.
+- **Too narrow** (spread $0.25$). Precision $1.00$, recall $0.36$. The Fréchet distance barely moves ($0.018$), but the held-out bits per dimension rise to $2.75$: the likelihood notices what FD misses.
+- **Dropped mode** (two clusters). Fréchet distance $3.00$, recall $0.66$, precision $0.98$, and $7.97$ bits per dimension: a density punishes missing mass far more than extra mass.
+- **Copies the training set.** Every distribution score is as good as for fresh real data. Only the last row moves, to a median distance of $0$ from the training points, against $0.11$ for fresh real data. Try **Shifted** and **Too wide** yourself.
+
+Two cautions. The bits-per-dimension row is a kernel density estimate (bandwidth $0.35$) of the generated points on continuous 2-D data, so it can be negative and cannot be compared with image bits per dimension; it stands in because a generator has no likelihood (Theis et al. advise against Parzen estimates in high dimensions). And the toy does not show how these effects play out in real $2048$-dimensional feature spaces.
+
+## Text and prompts: CLIP score
+
+FID, precision and recall say nothing about whether an image **matches its prompt**. For that, the CLIP score (P8.13 trains CLIP) embeds the image and the text and measures how close the two embeddings are. Hessel et al. (EMNLP 2021) defined CLIPScore for judging image captions, with the CLIP ViT-B/32 model. For an image embedding $\mathbf{v}$ and a caption embedding $\mathbf{c}$ (their Section 3):
+
+$$
+\begin{aligned}
+\text{CLIP-S}(\mathbf{c},\mathbf{v})&=w\cdot\max(s,0),\\
+s&=\cos(\mathbf{c},\mathbf{v}),\quad w=2.5.
+\end{aligned}
+$$
+
+The cosine is from P1.B3. The $\max$ clips negative values, and $w=2.5$ stretches the range: the authors saw cosines from roughly $0$ to $0.4$ and never a negative one, so $0.32$ becomes $0.8$. Text-to-image papers use it too: Imagen's authors plot a zero-shot FID (on $30{,}000$ COCO prompts) against a CLIP score across guidance weights. A CLIP score inherits what CLIP cannot see: the Imagen paper notes that CLIP “is ineffective at counting”.
+
+## Asking people
+
+People are the reference for “does this look real?” and “is this the better picture?”, and they are expensive and noisy.
+
+- **Real or fake?** Salimans et al. asked Mechanical Turk annotators to tell generated from real CIFAR-10 images: $78.7\%$ were called correctly for their best model, while the authors themselves reached above $95\%$. Showing annotators their mistakes changed the results drastically. Accuracy fell to $71.4\%$ when only the top $1\%$ of samples by Inception score were shown.
+- **Which is better?** Show two images and ask which is more realistic or fits the caption better. Imagen's raters were asked, for instance, “Which image is more photorealistic (looks more real)?”.
+
+Pairwise answers become a ranking through a rating system. **Elo** (from chess) nudges the winner up and the loser down after each comparison, more when the result was a surprise. The Bradley–Terry model (P10.D2, P10.G1) sets the chance that one model beats another from the difference of their scores. Both need many comparisons: if $55$ of $100$ people prefer A, the standard error of the share is $\sqrt{0.55\cdot0.45/100}=0.05$, so a 95% interval is about $0.45$ to $0.65$, which does not separate A from B.
+
+<GoDeeper title="Elo, step by step">
+
+In Elo, the expected score of a player with rating $R_A$ against a player with rating $R_B$ is $1/(1+10^{(R_B-R_A)/400})$. After a game, the rating moves by $K(S-E)$, where $S$ is the result ($1$ for a win, $0$ for a loss) and $E$ the expectation. Equal ratings give $E=0.5$; with $K=32$ a win then adds $16$ points and a loss subtracts $16$. A win over a much stronger opponent is a surprise and adds more. The $400$ and the $K$ are conventions of chess; for models the same update is used with the same or different constants. The Bradley–Terry model fits all scores at once by maximum likelihood (P1.D10) instead of updating one game at a time.
+
+</GoDeeper>
+
+## Did it copy? The nearest training neighbour
+
+A lookup table of the training images would have excellent FID, precision, recall and Inception score, and be useless. Those scores compare samples with real data but cannot tell fresh data from a copy. The check: find each generated image's **nearest training image** and look at the distance and the pair.
+
+P8.7 did this for its digit denoiser: the median squared distance (per pixel, pixels in $[-1,1]$) from a sample to its nearest training digit was $0.104$, against $0.065$ for held-out real digits. The samples were not copies, and were rougher than real digits. The widget's last row is the same idea with ordinary distance in the plane, and the copy toggle sends it to $0$.
+
+The test has limits. Pixel distance misses shifted or recoloured copies (feature distances suit photographs), and the training sets of large models are often too big to search or not available. A small distance is a flag to look at pairs, not a verdict.
+
+**Other media.** The recipe of FID (features of a pretrained network, then a Fréchet distance between two Gaussians) carries over by changing the network. **FVD** for video (Unterthiner et al., 2018) uses an I3D video classifier trained on Kinetics. **FAD** for audio (Kilgour et al., 2018) uses VGGish embeddings. P8.14 describes those generators.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Judging a generator is like judging a baker. You can ask about the recipe (**probabilities**: how surprised would the baker be by a real loaf?), taste a loaf (**fidelity**), check that every bread on the menu is made (**coverage**), check that it matches the order (**agreement**) and that it is not bought next door (**copying**). Customers (**people**) are the final judges, but slow and divided.
+
+The analogy breaks in two places: a baker can give the recipe, but a GAN cannot give a likelihood; and the tasters in FID are a network trained for another job, so what it finds “close” is not always what a person does.
+
+</Tab>
+<Tab name="Math">
+
+Bits per dimension: $\dfrac{-\ln p_\theta(\mathbf{x})}{D\ln2}$ on held-out $\mathbf{x}$ (dequantized by $\mathbf{y}=\mathbf{x}+\mathbf{u}$, $\mathbf{u}\sim\mathcal{U}[0,1)^D$).
+
+Inception score: $\exp\bigl(\mathbb{E}_{\mathbf{x}}\,\mathrm{KL}(p(y\mid\mathbf{x})\,\|\,p(y))\bigr)=\exp I(\mathbf{x};y)\le K$.
+
+Fréchet distance between $\mathcal{N}(\boldsymbol\mu_r,\boldsymbol\Sigma_r)$ and $\mathcal{N}(\boldsymbol\mu_g,\boldsymbol\Sigma_g)$:
+
+$$
+\begin{aligned}
+&\lVert\boldsymbol\mu_r-\boldsymbol\mu_g\rVert^2\\
+&+\mathrm{Tr}\Bigl(\boldsymbol\Sigma_r+\boldsymbol\Sigma_g\\
+&\qquad-2\bigl(\boldsymbol\Sigma_r\boldsymbol\Sigma_g\bigr)^{1/2}\Bigr).
+\end{aligned}
+$$
+
+In 1-D: $(\mu_r-\mu_g)^2+(\sigma_r-\sigma_g)^2$.
+
+Precision (recall): the share of generated (real) points inside a ball of the real (generated) set; each ball is centred on a point of its set and reaches that point's $k$-th nearest neighbour in the same set.
+
+CLIP score: $2.5\cdot\max(\cos(\mathbf{c},\mathbf{v}),0)$. Standard error of a win share $\hat p$ from $n$ comparisons: $\sqrt{\hat p(1-\hat p)/n}$.
+
+</Tab>
+<Tab name="Code">
+
+The FID formula with SciPy, on two $64$-dimensional feature sets (random numbers here, standing in for the $2048$ Inception features). `sqrtm` can return tiny imaginary parts from rounding, so the code keeps the real part.
+
+```python
+import numpy as np
+from scipy import linalg
+
+cov = np.cov
+
+def fid(f1, f2):
+    m1 = f1.mean(0)
+    m2 = f2.mean(0)
+    C1 = cov(f1, rowvar=False)
+    C2 = cov(f2, rowvar=False)
+    root = linalg.sqrtm(C1 @ C2)
+    root = root.real
+    tr = np.trace
+    d = ((m1 - m2) ** 2).sum()
+    d += tr(C1) + tr(C2)
+    return d - 2 * tr(root)
+
+rng = np.random.default_rng(0)
+N = rng.standard_normal
+a = N((2000, 64))
+b = N((2000, 64))
+print(round(fid(a, b), 3))
+print(round(fid(a, b + 0.5), 3))
+print(round(fid(a, 1.5 * b), 3))
+```
+
+```text
+1.069
+17.196
+17.562
+```
+
+The first line is two samples of the same distribution: the true distance is $0$ and $1.069$ is the small-sample bias. Shifting every feature by $0.5$ adds $64\cdot0.25=16$ to the mean term, and scaling by $1.5$ adds $64\,(1+2.25-3)=16$ to the trace term, so both lines are about $16$ above the first. This is run on the machine used for this lesson; real FID uses Inception features of real images, computed by a library that fixes the resizing.
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that **an FID near zero means a perfect generator**, or that FIDs from two papers compare. A copy of the training set also gets a near-zero FID, and the number depends on the sample count, the resizing and the image format.
+</Misconception>
+## Try it
+
+1. In the widget, choose **Honest** and drag the shift to $+2.5$ and back. At which shift does the Fréchet distance pass $1$? Which row is marked first?
+2. Tick **Copy the training set**. List every score that is marked, and say what to check next.
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A model gives a held-out $16\\times16$ grayscale image a negative log-likelihood of $300$ nats. What is its score in bits per dimension?',
+    options: [
+      '$1.17$, because the nats are divided by the $256$ values of the image',
+      '$1.69$, because the nats are divided by $256\\ln2$, the number of values times $\\ln2$',
+      '$0.81$, because the nats are multiplied by $\\ln2$ to give bits and then divided by $256$',
+      '$0.56$, because the image has three colour channels, so $768$ values are divided',
+    ],
+    answer: 1,
+    explain: 'Bits per dimension is the NLL in nats divided by $D\\ln2$: $300/(256\\cdot0.693)=1.69$. Dividing by the number of values alone gives nats per dimension, $1.17$, which skips the change from nats to bits. Multiplying by $\\ln2$ goes the wrong way: a bit is a smaller unit than a nat, so there are more bits than nats. A grayscale image has one channel, so $D=256$ and not $768$.'
+  },
+  {
+    q: 'A generator has precision $0.95$ and recall $0.30$ against held-out data. What does this most likely mean?',
+    options: [
+      'Samples are realistic, but they cover only part of the real data distribution',
+      'Samples are mostly unrealistic, though they cover the whole variety of the data',
+      'Samples are copied from the training set, so they match real data closely',
+      'Samples look realistic and varied, but too few neighbours were used',
+    ],
+    answer: 0,
+    explain: 'Precision is the share of generated points inside the real data balls, and recall is the share of real points inside the generated balls. High precision with low recall means that what is generated is realistic but large regions of the real data are never reached. The reverse pair of values would mean unrealistic but varied samples. Copying would give high values for both, since copies of real data land in real balls and cover them. A small $k$ lowers both numbers together, so it does not explain a gap between them.'
+  },
+  {
+    q: 'Two samples are drawn from the same distribution. With $n=100$ points each the FID estimate is $5$, with $n=10{,}000$ points each it is $0.5$. What does this show?',
+    options: [
+      'FID is biased upward for few samples, so compare only at the same sample size',
+      'FID is unbiased, so the sample with the larger value must come from a worse generator',
+      'FID falls with more samples only for generators that are still improving',
+      'FID has a random error that averages out, so the larger value was just a bad run',
+    ],
+    answer: 0,
+    explain: 'The two sets come from the same distribution, so the true distance is $0$. A positive value that shrinks with $n$ is the bias of the estimator from noisy means and covariances. FID is not unbiased, and a better generator is not needed to see the drop. The error is not zero-mean noise that averages out; the estimate is systematically too large for small $n$, so a comparison needs the same sample size, or a correction such as the extrapolation of Chong and Forsyth.'
+  },
+]} />
+
+## Exercises
+
+1. Four images get confident labels $(1,0)$, $(1,0)$, $(1,0)$ and $(0,1)$. Find the Inception score, and say why it is below $2$. <Answer>$p(y)=(0.75,0.25)$. The first three have $\mathrm{KL}=\ln(1/0.75)=0.288$ and the last $\ln(1/0.25)=1.386$, average $0.562$, so $\mathrm{IS}=e^{0.562}=1.755$. The labels are confident but not balanced, so $p(y)$ has less entropy than the largest possible $\ln2$.</Answer>
+2. Real features $\mathcal{N}(\mathbf{0},\mathbf{I})$ in 2-D, generated features $\mathcal{N}((1,0),\,\mathrm{diag}(4,4))$. Find the Fréchet distance. <Answer>Mean term $1$. Trace term: $\mathrm{Tr}(\mathbf{I}+4\mathbf{I}-2\cdot2\mathbf{I})=2+8-8=2$. FD $=3$.</Answer>
+3. A test compares two models and expects them to be nearly equal, so the true win share is about $0.5$. How many comparisons make the 95% interval of the observed share at most $\pm0.03$ wide? <Answer>The half-width is $1.96\sqrt{0.5\cdot0.5/n}=0.98/\sqrt n$. Setting $0.98/\sqrt n\le0.03$ gives $n\ge(0.98/0.03)^2\approx1067.1$, so about $1{,}070$ comparisons.</Answer>
+
+**Next:** P8.16 asks what realistic generated media mean for people: deepfakes, watermarking, consent and copyright. P8.13 explains the CLIP embeddings behind the CLIP score, and P8.14 describes the video, audio and 3D generators that FVD and FAD score. Reward models for language (P10.D2) and benchmarks for LLMs (P10.G1) face the same question: who judges the output?
