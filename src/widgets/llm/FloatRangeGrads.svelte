@@ -80,7 +80,7 @@
   const pNorm = $derived(rects('norm'));
   const pOver = $derived(rects('over'));
 
-  const ticks = [-12, -8, -4, 0, 4];
+  const ticks = [-12, -8, -4, 0, 4, 8];
   const ROW0 = 140, ROWH = 20;
   type Bar = { id: FormatId; label: string; y: number; sub: [number, number] | null; norm: [number, number]; left: boolean; right: boolean };
   const bars: Bar[] = FORMATS.map((ff, i) => {
@@ -157,7 +157,7 @@
     <path d={pOver} class="b-over" />
     {#each ticks as tk (tk)}
       <line x1={X0 + (tk - LO10) * PX} x2={X0 + (tk - LO10) * PX} y1={Y0 + H} y2={Y0 + H + 4} class="axis" />
-      <text x={X0 + (tk - LO10) * PX} y={Y0 + H + 15} text-anchor="middle" class="t dim">{sup(tk)}</text>
+      <text x={X0 + (tk - LO10) * PX} y={Y0 + H + 15} text-anchor={tk === HI10 ? 'end' : 'middle'} class="t dim">{sup(tk)}</text>
     {/each}
     <text x={X1} y={Y0 + H + 30} text-anchor="end" class="t dim">size of the value, log scale</text>
     {#each bars as b (b.id)}

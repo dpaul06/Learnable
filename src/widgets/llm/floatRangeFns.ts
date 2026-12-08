@@ -88,7 +88,7 @@ export function fmtPct(a: number, n: number): string {
   if (a === 0) return '0%';
   const p = pct(a, n);
   if (p < 0.01) return '<0.01%';
-  if (p > 99.9 && a < n) return '>99.9%';
+  if (p >= 99.5 && a < n) return (Math.min(99.9, Math.floor(p * 10) / 10)).toFixed(1) + '%';
   if (p < 1) return p.toFixed(2) + '%';
   return (p >= 10 ? p.toFixed(0) : p.toFixed(1)) + '%';
 }
