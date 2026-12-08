@@ -1,0 +1,405 @@
+---
+id: P10.C5
+title: Mixture of Experts
+description: How a sparse mixture-of-experts layer replaces the MLP of a transformer block with several expert MLPs and a router. Top-k routing and gate weights, total versus active parameters counted from the config of Mixtral 8x7B, memory versus compute at one token and at a batch, router collapse, capacity and dropped tokens, the Switch Transformer balance loss, the router z-loss, DeepSeekMoE experts, expert parallelism, and what Mixtral's routing analysis does and does not show.
+minutes: 40
+difficulty: 3
+prerequisites: [P10.C1, P10.B4, P10.C2]
+whyItMatters:
+  summary: "A mixture-of-experts layer lets a model hold many more parameters than it uses for any one token, so the cost of writing a token follows the active parameters while the memory follows the total. Routing has to stay balanced for this to pay off."
+  uses:
+    - text: "The 2N FLOPs per generated token of the compute rule count only the parameters a token uses, which is the active count of a mixture-of-experts model."
+      lesson: P10.B4
+    - text: "Writing one token reads only the chosen experts' weights, but a batch of tokens touches most experts, and that shapes how a server is sized."
+      lesson: P10.F3
+    - text: "Experts sit on different GPUs and tokens travel to them, so the load of each expert becomes a load on a GPU."
+      lesson: P10.B6
+objectives:
+  - Describe a mixture-of-experts layer (router, top-k, gates) and say where the softmax sits in several published models
+  - Compute total and active parameters from a config, and say what each sets (memory, or FLOPs per token)
+  - Explain router collapse, capacity and dropped tokens, and compute the Switch balance loss for given loads
+  - Describe the router z-loss, DeepSeekMoE's experts and expert parallelism, and what Mixtral's routing analysis found
+summary:
+  - "A mixture-of-experts layer replaces the MLP of a block with $E$ expert MLPs and a router. The top $k$ experts by router score process each token, and their outputs are combined with gate weights."
+  - "Total parameters count every expert, active parameters only the $k$ chosen ones. Mixtral 8x7B has $46{,}702{,}792{,}704$ in total and $12{,}879{,}925{,}248$ active (the paper's 47B and 13B). FLOPs per token follow the active count and the memory follows the total."
+  - "One token reads the shared weights and only the chosen experts. A batch of different tokens touches more experts, so that saving shrinks as the batch grows."
+  - "Without a balancing force a router can send most tokens to a few experts. The Switch Transformer adds $\\alpha\\,E\\sum_i f_iP_i$ to the loss, with $\\alpha=0.01$. A capacity limit bounds each expert's load, and tokens above it skip the layer."
+  - "The router z-loss of ST-MoE penalises large router logits (coefficient $10^{-3}$). Mixtral's routing analysis found no obvious topic-based pattern of experts."
+reviewed: 2026-12-09
+---
+import MoeRoutingLab from '../../../../../widgets/llm/MoeRoutingLab.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+Mixtral 8x7B is named as if it were eight models of 7 billion parameters, which would make 56 billion. Counting from its config file gives $46{,}702{,}792{,}704$ parameters in total, and writing one token uses only $12{,}879{,}925{,}248$ of them. The second number sets the arithmetic per token, and the first sets the memory the weights need.
+
+<KeyIdea>
+A mixture-of-experts layer keeps many MLPs but sends each token through only a few. The model gets the capacity of the large parameter count at roughly the arithmetic of the small one, and pays in memory and in keeping the experts evenly used.
+</KeyIdea>
+
+## A layer with several MLPs and a router
+
+The decoder block of P10.C1 has attention and an MLP (SwiGLU in a modern model), and the MLP holds most of the weights: in Mixtral one MLP has $176{,}160{,}768$ numbers and the attention matrices of a layer have $41{,}943{,}040$. A **mixture-of-experts** (MoE) layer keeps the attention and replaces the MLP with $E$ copies of it, the **experts**, plus a small **router**. In Mixtral each expert is a SwiGLU MLP, and a router chooses two of the eight for each token and combines their outputs (Jiang et al., 2024).
+
+For one token with vector $\mathbf{x}$ the layer does four things.
+
+1. **Score.** The router is a linear layer $\mathbf{W}_g$ of shape $(d_{\text{model}},E)$: $\mathbf{z}=\mathbf{x}\mathbf{W}_g$ is one number, a logit, for each expert.
+2. **Choose.** Keep the $k$ largest logits. Their experts are the chosen ones. This is **top-$k$** routing.
+3. **Weigh.** Turn the chosen scores into **gates** $g_i$, positive numbers that sum to $1$.
+4. **Combine.** The output is $\mathbf{y}=\sum_{i\in\text{chosen}}g_i\,\mathrm{FFN}_i(\mathbf{x})$. The other experts do no work for this token.
+
+Every token chooses on its own, in every layer, with a router that has its own weights in each layer.
+
+**Tiny numbers.** Four experts, $k=2$, logits $(2.0,\ 1.0,\ 0.5,\ -1.0)$. The two largest belong to experts 1 and 2. A softmax over those two logits gives $e^{2}/(e^{2}+e^{1})=0.731$ and $0.269$. If the two experts return $10$ and $20$ (one number each), the layer outputs $0.731\cdot10+0.269\cdot20=12.69$.
+
+**Where is the softmax?** Papers place it differently, and the order matters for what the gates add up to.
+
+- **After the top-$k$.** Shazeer et al. (2017, Equation 3) keep the top $k$ noisy logits, set the rest to $-\infty$ and apply the softmax. Mixtral writes $\mathrm{Softmax}(\mathrm{TopK}(\mathbf{x}\mathbf{W}_g))$.
+- **Before the top-$k$.** GShard (Lepikhin et al., 2020, Algorithm 1) takes the softmax over all experts, picks two and divides each by their sum. The Switch Transformer (Fedus et al., 2021) has $k=1$ and uses the softmax probability itself as the gate. ST-MoE (Zoph et al., 2022) and DeepSeekMoE (Dai et al., 2024) use the top-$k$ softmax probabilities as they are.
+
+For $k=2$ the two orders agree when the chosen probabilities are divided by their sum (the cell below checks this). Without the division the gates sum to less than $1$: $0.609+0.224=0.833$ in the tiny example. With $k=1$ a softmax over one logit is always $1$ and would hide the router from the loss, so Switch keeps the full-softmax probability as the gate.
+
+## Route 16 tokens yourself
+
+The widget routes a batch of 16 tokens to 8 experts. Its router logits are a fixed table built for this page, not a trained router. The **skew** adds a fixed bias that favours expert 1, then 2, and so on, to imitate a router drifting towards a few experts. Squares are assignments, stacked in order of arrival, and the dashed line is the capacity (explained below).
+
+<Figure caption="16 tokens routed to 8 experts. Each square is one token sent to one expert; dashed squares above the capacity line are dropped. The token buttons show one token's logits and gates. The router is constructed, not trained; the parameter counts are Mixtral 8x7B's.">
+<MoeRoutingLab client:visible />
+</Figure>
+
+Try this before reading on.
+
+1. Skew $0$, $k=1$, capacity factor $1.00$: every expert gets $2$ tokens, nothing is dropped. Switch to $k=2$: the loads become $5,5,4,2,4,6,4,2$ and $4$ of $32$ assignments are dropped, since balance on first choices is not balance on second choices. At $1.25$ only $1$ is dropped.
+2. $k=1$, capacity factor $1.00$, skew $2$: expert 1 receives $10$ tokens, $5$ times the average, and $9$ tokens are dropped. The balance loss is $2.806$ instead of $1$.
+3. At skew $0$ and $k=2$, token 1 has logits $1.12$ and $0.68$ (experts 1 and 5), and gates $0.61$ and $0.39$. Changing $k$ moves the active parameters, not the total.
+
+## Total and active parameters
+
+Mixtral 8x7B's `config.json` (Apache-2.0 licence) gives a hidden size of $4096$, an MLP size (`intermediate_size`) of $14336$, $32$ layers, `num_local_experts` $8$, `num_experts_per_tok` $2$, $32$ query heads, $8$ key-value heads, a vocabulary of $32000$ and untied embeddings. Counting the weights:
+
+- **One expert** has three matrices, as in SwiGLU (P10.C1): $3\cdot4096\cdot14336=176{,}160{,}768$. All $32\cdot8$ of them: $45{,}097{,}156{,}608$, which is $96.6\%$ of the model.
+- **Everything else** is shared by every token: attention (query and output $4096^2$, key and value $4096\cdot1024$), the router ($4096\cdot8$) and two norms in each layer, plus both embeddings and a final norm. Together: $1{,}605{,}636{,}096$.
+
+So $N_{\text{total}}=N_{\text{shared}}+L_{\text{layers}}\,E\,P_{\text{exp}}$ and $N_{\text{active}}=N_{\text{shared}}+L_{\text{layers}}\,k\,P_{\text{exp}}$, with $P_{\text{exp}}$ the size of one expert. For Mixtral the total is $1{,}605{,}636{,}096+45{,}097{,}156{,}608=46{,}702{,}792{,}704$, and the active count ($k=2$) is $1{,}605{,}636{,}096+11{,}274{,}289{,}152=12{,}879{,}925{,}248$.
+
+The paper says Mixtral "has access to 47B parameters, but only uses 13B active parameters", and the numbers above round to them. The name 8x7B is not $8\cdot7$: attention, embeddings and norms exist once, and only the MLPs are repeated. The dense Mistral 7B v0.1 has the same sizes with one MLP per layer, $7{,}241{,}732{,}096$ parameters by the same count (as in P10.C2). With $k=1$ the formula gives $7{,}242{,}780{,}672$, and $k=8$ gives the total.
+
+## Memory versus compute
+
+**Compute.** P10.B4 gives about $2N$ FLOPs to write one token with a dense model. In a mixture of experts, $N$ is the active count: $2\cdot12{,}879{,}925{,}248\approx25.8$ billion FLOPs, not $93.4$ billion for all $46.7$ billion parameters. (Attention over a long context adds a term, P7.12, and routing and communication add costs this count leaves out.) The Mixtral paper says the active count "is directly proportional to the inference compute cost" but "does not consider the memory costs".
+
+**Memory.** Any token may choose any expert, so all experts must be available: in 16 bits the $46.7$ billion weights take $93.4$ GB. The paper says the memory cost of serving is proportional to the $47$B total.
+
+**Reading the weights.** P10.C2 explains that writing one token is usually limited by moving weights from memory, and promises that a mixture of experts reads fewer. For one token a step reads the shared weights and two experts per layer, the active count: $25.8$ GB in 16 bits against $93.4$ GB for a dense model of $46.7$ billion parameters. On P10.C2's made-up $1$ TB/s chip the lower bound is $25.8$ ms against $93.4$ ms.
+
+With a batch the promise needs care, because the tokens choose separately. Suppose each picks its $k$ experts at random with equal chances (an idealisation; real routers are not uniform). An expert is then used by at least one of $B$ tokens with probability $1-(1-k/E)^B$. For Mixtral ($k/E=\tfrac14$):
+
+- $B=1$: $25\%$ of the experts are read, $25.8$ GB.
+- $B=4$: $68\%$, $64.9$ GB.
+- $B=16$: $99\%$, $92.5$ GB.
+
+So a mixture of experts saves bytes read at small batches and saves arithmetic at every batch size. The Mixtral paper says the layer "introduces additional overhead due to the routing mechanism" and that these models "are more suitable for batched workloads where one can reach a good degree of arithmetic intensity". Serving many users is P10.F3 and hardware numbers are P10.B8.
+
+## Router collapse
+
+Nothing in the task loss asks the router to spread tokens evenly. Shazeer et al. (2017) report that the gating network "tends to converge to a state where it always produces large weights for the same few experts", and that this is "self-reinforcing, as the favored experts are trained more rapidly and thus are selected even more". The other experts get few tokens and learn little: **router collapse**. GShard describes the same effect, and DeepSeekMoE adds that with experts on different devices, imbalance makes the computation wait for the busiest one.
+
+## Capacity and dropped tokens
+
+Hardware runs best with arrays of fixed size, so the Switch Transformer and GShard give every expert a fixed **capacity** $C$: the most tokens it will process in a batch. The **capacity factor** (CF) says how far above the average load that is. For $T$ tokens, $E$ experts and $k$ experts per token, the average load is $kT/E$, and
+
+$$
+C=\left\lceil \mathrm{CF}\cdot\frac{k\,T}{E}\right\rceil .
+$$
+
+Switch writes this for $k=1$, and GShard's top-2 setting uses $2T/E$; the formula covers both. In the widget ($T=16$, $E=8$, $k=2$) the average load is $4$, so CF $1.00$ gives $C=4$ and CF $1.25$ gives $C=5$.
+
+An assignment that arrives after its expert holds $C$ tokens is **dropped**: no expert computes it. A token that loses all of its experts is **dropped** itself in that layer. Its vector goes to the next layer unchanged through the residual connection, which is why the layer can skip it (Fedus et al., 2021; Lepikhin et al., 2020). A dropped token is not deleted from the text, and only this layer's MLP update is missing. The widget places first choices before second choices, as GShard's algorithm does.
+
+A larger CF drops fewer tokens but pads the arrays, wasting memory and arithmetic on empty slots. Switch reports that with its balance loss, dropped tokens were typically under $1\%$; ST-MoE recommends top-2 routing with a training CF of $1.25$ in its setup. Dropping is a device for fixed-size arrays: the Mixtral code in the Hugging Face `transformers` library has no capacity limit and computes every chosen expert, and DeepSeek-V2 drops tokens only in training.
+
+## The balance loss
+
+GShard and Switch add an **auxiliary loss** to the training loss to push the router towards even use. The Switch Transformer defines it for a batch of $T$ tokens and $E$ experts:
+
+$$
+\mathcal{L}_{\text{aux}}=\alpha\,E\sum_{i=1}^{E} f_i\,P_i .
+$$
+
+- $f_i$ is the **fraction of tokens sent to expert $i$** (with $k=1$, those whose largest probability is expert $i$).
+- $P_i$ is the **mean router probability of expert $i$**: the full-softmax probability of expert $i$, averaged over the tokens.
+- $\alpha$ is a coefficient. The Switch paper swept it from $10^{-1}$ to $10^{-5}$ and used $10^{-2}$, "sufficiently large to ensure load balancing while small enough to not to overwhelm the primary cross-entropy objective".
+
+**Hand example.** Four experts, $f=(0.5,\ 0.25,\ 0.25,\ 0)$ and $P=(0.4,\ 0.3,\ 0.2,\ 0.1)$. Then $\sum_i f_iP_i=0.2+0.075+0.05+0=0.325$ and $E\sum_i f_iP_i=1.3$. With even $f$ and $P$ (all $\tfrac14$) the product is exactly $1$ whatever the number of experts, which is why the factor $E$ is there (Fedus et al.: to keep the loss constant as the number of experts varies). If every token goes to one expert and the router puts probability $0.7$ on it, the value is $4\cdot0.7=2.8$.
+
+**Why a product?** $f_i$ counts hard choices and has no gradient, while $P_i$ averages softmax outputs and does (as the Switch paper states). The product pushes each $P_i$ down in proportion to $f_i$, so a busy expert is pushed down hardest.
+
+For $k>1$ the widget counts every assignment, so $f_i$ is the assignments to expert $i$ over $kT$, and the $f_i$ add up to $1$. Code bases differ, as the Go-deeper box shows. Papers report their own $\alpha$, for example $0.01$ in the small validation models of DeepSeekMoE.
+
+<GoDeeper title="Counting the balance loss in code, and other ways to balance">
+
+The function `load_balancing_loss_func` in the Hugging Face `transformers` library (version 4.57.6) is documented as the Switch loss. It averages the one-hot choices over tokens separately for each of the $k$ choices and sums over them, so a perfectly balanced router gives about $k$, not $1$. A run on a perfectly balanced toy router gave $1.0$ for $k=1$ and $2.0$ for $k=2$. This is a difference of scale, which $\alpha$ absorbs. The Mixtral `config.json` lists `router_aux_loss_coef` $0.02$ and `output_router_logits` false; the library's own default coefficient is $0.001$. The Mixtral paper does not say how the load was balanced in pretraining, so no value is claimed for it.
+
+Shazeer et al. (2017) used noise in the gate and two losses, one on the importance of each expert and one on its load. GShard also sends a token to its second expert only with a probability tied to the gate. ST-MoE mentions work that treats balanced allocation as an assignment problem and drops the auxiliary loss (Lewis et al., 2021; Clark et al., 2022).
+
+</GoDeeper>
+
+## Router z-loss
+
+P10.B7 introduced z-loss on the output logits and promised the router's version. ST-MoE (Zoph et al., 2022) found that at the largest scales, computing the router's probabilities in 32-bit floats was not enough for reliable training. They added the **router z-loss** on the logits $x_j$ entering the router's softmax, for a batch of $B$ tokens and $E$ experts:
+
+$$
+\mathcal{L}_Z=\frac1B\sum_{i=1}^{B}\Big(\log\sum_{j=1}^{E}e^{x^{(i)}_j}\Big)^{2}.
+$$
+
+The total loss is $\mathcal{L}_{\text{CE}}+c_B\mathcal{L}_B+c_Z\mathcal{L}_Z$ with $c_Z=0.001$. For the tiny logits $(2.0,1.0,0.5,-1.0)$, $\log\sum e^{x_j}=2.495$ and the penalty is $6.23$. Multiplied by $5$, the logits give $10.007$ and $100.15$, so large logits are punished much harder. In the authors' study of sparse models matched to T5-XL, the router z-loss made $3$ of $3$ runs stable against $4$ of $6$ for the baseline, with no loss of quality (Table 4). They also note that larger numbers have larger rounding errors in bfloat16, and that the z-loss keeps the logits small (Section 3.4).
+
+## Try it in NumPy
+
+The cell routes 16 tokens of 4 numbers with a random router and runs tiny experts. It checks that softmax-then-renormalise equals top-$k$-then-softmax, and that looping over the chosen experts equals running every expert and masking. Then it counts loads, balance loss and dropped assignments at CF $1.25$ for the random router and for one with $+4$ on expert 1's logit.
+
+<Figure caption="Cell 1. A router, two tiny experts per token, and the load statistics. For 16 tokens and k = 2 there are 32 assignments. With CF 1.25 the capacity is ceil(1.25 × 32 / 8) = 5. The random router gives loads 0 to 8 and loses 4 assignments; the skewed router sends all 16 tokens to expert 1 and loses 11.">
+<CodeRunner client:visible title="Router, experts, loads and capacity" code={`
+import numpy as np
+r = np.random.default_rng(0)
+T, E, k, d = 16, 8, 2, 4
+R = np.arange(T)[:, None]
+X = r.normal(size=(T, d))
+Wg = r.normal(size=(d, E))
+We = r.normal(size=(E, d, d))
+
+def softmax(z):
+    m = z.max(1)[:, None]
+    e = np.exp(z - m)
+    return e / e.sum(1)[:, None]
+
+def route(z, k):
+    idx = np.argsort(-z, 1)[:, :k]
+    return idx, softmax(z[R, idx])
+
+def expert(e, x):
+    return np.maximum(x @ We[e], 0)
+
+z = X @ Wg
+idx, g = route(z, k)
+y = np.zeros_like(X)
+for t in range(T):
+    for j in range(k):
+        e = idx[t, j]
+        h = expert(e, X[t])
+        y[t] += g[t, j] * h
+print("token 0 experts:", idx[0])
+print("gates:", g[0].round(3))
+
+# softmax, top-k, renormalize
+q = softmax(z)[R, idx]
+q = q / q.sum(1)[:, None]
+ok = np.allclose(q, g)
+print("same gates:", ok)
+
+# run every expert, then mask
+G = np.zeros((T, E))
+G[R, idx] = g
+Y = sum(G[:, [e]] * expert(e, X)
+        for e in range(E))
+ok = np.allclose(y, Y)
+print("same output:", ok)
+
+def stats(z, k, cf):
+    idx, _ = route(z, k)
+    n = np.bincount(idx.ravel(),
+                    minlength=E)
+    f = n / (T * k)
+    P = softmax(z).mean(0)
+    aux = E * (f * P).sum()
+    cap = int(np.ceil(cf*T*k/E))
+    return n, aux, np.maximum(
+        n - cap, 0).sum()
+
+b = np.zeros(E)
+b[0] = 4.0
+for s, zz in [("random", z),
+              ("skewed", z + b)]:
+    n, aux, nd = stats(zz, k, 1.25)
+    print(s, "loads", n)
+    print(s, "aux", round(aux, 3))
+    print(s, "drops", nd, "of", T*k)
+`} />
+</Figure>
+
+Token 0 goes to experts $7$ and $6$ (counting from 0) with gates $0.589$ and $0.411$, and both checks print `True`. The random router has loads $0,4,5,3,4,6,2,8$ and balance loss $1.229$; at capacity $5$ it drops $3+1=4$ assignments. The skewed router has loads $16,2,5,1,1,2,0,5$, balance loss $2.82$, and drops $16-5=11$.
+
+## Where the idea came from, and two newer changes
+
+Shazeer et al. (2017) built a **sparsely-gated mixture-of-experts layer** of up to thousands of feed-forward experts with a trainable noisy top-$k$ gate, between stacked LSTM layers, up to $137$ billion parameters in all. GShard (2020) put it into the Transformer in place of every other feed-forward layer. The Switch Transformer (2021) simplified it to $k=1$, and Mixtral (2024) has an MoE layer in every block.
+
+DeepSeekMoE (Dai et al., 2024) changes two things.
+
+- **Fine-grained experts.** Cut each expert's hidden size to $1/m$ and choose $m$ times as many experts, so the arithmetic stays equal. The number of combinations grows: with $16$ experts and top-2 there are $\binom{16}{2}=120$ pairs, with each expert cut in $4$ there are $64$ experts and $\binom{64}{8}=4{,}426{,}165{,}368$ ways to choose $8$ (the paper's example).
+- **Shared experts.** Some experts are always used, whatever the router says, to hold common knowledge so that the routed experts need not each learn it. The paper credits the prototype to Rajbhandari et al. (2022), and its evidence for both changes is the authors' own experiments.
+
+DeepSeek-V2 (the other half of P10.C3's model) has $2$ shared and $160$ routed experts of hidden size $1536$ in each MoE layer, $6$ routed experts chosen per token and a dense first layer. It has $236$B parameters in total and $21$B activated (paper Section 3.1.2).
+
+## Experts on different GPUs
+
+With many experts the layer does not fit on one GPU, so the experts are spread out: **expert parallelism**. In GShard the other layers are replicated on every device (data parallelism, P10.B6) while the experts are sharded across devices (its Figure 3). A token whose chosen expert is on another GPU must travel there. The Mixtral paper describes it so: the tokens meant for a particular expert are routed to the corresponding GPU, and the expert's output is returned to the original token location.
+
+P10.B6 taught all-reduce, reduce-scatter, all-gather and point-to-point messages. This needs one more collective, **all-to-all**: every GPU sends a different piece of its data to every other GPU (GShard: it "sends each piece to a different participant"). A layer typically uses it twice, to send tokens to their experts and to bring the results back. The time of the layer then tends to be set by the busiest expert, so imbalance becomes idle GPUs, and the Mixtral paper warns that even loads are essential with expert parallelism. The traffic depends on how many GPUs a token must reach, so DeepSeek-V2 limits each token to experts on at most $3$ devices, to bound the communication cost. The speed of the links is P10.B8.
+
+## What do the experts learn?
+
+Mixtral's authors looked (Section 5) for experts that specialise in domains such as mathematics, biology or philosophy. They measured which experts were chosen for subsets of The Pile validation set, in layers $0$, $15$ and $31$. In their words: "Surprisingly, we do not observe obvious patterns in the assignment of experts based on the topic." The distributions were very similar for ArXiv, PubMed abstracts and PhilPapers, and only DM Mathematics differed marginally, which they ascribe to its synthetic nature. They did see some syntactic structure: tokens such as `self` in Python and `Question` in English often go to the same expert, and so do indentation tokens in code.
+
+Consecutive tokens also often get the same expert in higher layers (Table 5). The first choice repeated for $13.6\%$ to $14.9\%$ of consecutive tokens in layer $0$ across the domains (random choices would give $12.5\%$), for $23.6\%$ to $28.4\%$ in layer $15$ and for $19.7\%$ to $26.3\%$ in layer $31$. This is one model and three layers. It does not show that the experts of Mixtral or of any other model are subject specialists, and the paper does not claim it.
+
+Fine-tuning mixtures of experts is not covered in this course. Quantizing them is P10.F1, and serving them is P10.F3.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+An office has eight desks of the same kind and a receptionist. Each document goes to two desks, and their answers are merged with weights the receptionist chose. The office needs all eight desks in the building, but each document uses two. The analogy breaks in three places: the receptionist learns together with the desks, the desks are not trained as subject experts (Mixtral's analysis found no obvious topic split), and the same token meets a new receptionist and new desks in every layer.
+
+</Tab>
+<Tab name="Math">
+
+For a token vector $\mathbf{x}$, router weights $\mathbf{W}_g$ and chosen set $S$ of $k$ indices:
+
+$$
+\begin{aligned}
+\mathbf{z}&=\mathbf{x}\mathbf{W}_g,\\
+g_i&=\frac{e^{z_i}}{\sum_{j\in S}e^{z_j}},\\
+\mathbf{y}&=\sum_{i\in S}g_i\,\mathrm{FFN}_i(\mathbf{x}).
+\end{aligned}
+$$
+
+Parameters: $N_{\text{total}}=N_{\text{shared}}+L_{\text{layers}}EP_{\text{exp}}$ and $N_{\text{active}}=N_{\text{shared}}+L_{\text{layers}}kP_{\text{exp}}$. FLOPs per token $\approx2N_{\text{active}}$. Capacity $C=\lceil\mathrm{CF}\,kT/E\rceil$. Balance loss $\alpha E\sum_if_iP_i$, which equals $\alpha$ for uniform $f$ and $P$. Router z-loss $\frac1B\sum(\log\sum_je^{x_j})^2$.
+
+</Tab>
+<Tab name="Code">
+
+The loop of cell 1 handles one token at a time. Real code handles one expert at a time: gather the tokens that chose it, run the expert once on all of them, and add the weighted results back. This shows why the load per expert matters, because each expert gets one matrix product of its own size. Real output of the check, run locally with PyTorch 2.9.1:
+
+```python
+import torch
+torch.manual_seed(0)
+T, E, k, d = 16, 8, 2, 4
+x = torch.randn(T, d)
+gate = torch.nn.Linear(
+    d, E, bias=False)
+W = torch.randn(E, d, d)
+
+z = gate(x)
+top, idx = z.topk(k, dim=-1)
+g = top.softmax(-1)
+
+y = torch.zeros_like(x)
+for e in range(E):
+    t, j = (idx == e).nonzero(
+        as_tuple=True)
+    if len(t) == 0:
+        continue
+    h = torch.relu(x[t] @ W[e])
+    y.index_add_(
+        0, t, g[t, j, None] * h)
+
+dense = sum(
+    (g * (idx == e)).sum(
+        1, keepdim=True)
+    * torch.relu(x @ W[e])
+    for e in range(E))
+print(torch.allclose(
+    y, dense, atol=1e-6))
+print(torch.bincount(
+    idx.flatten(), minlength=E))
+```
+
+```text
+True
+tensor([1, 5, 5, 6, 7, 0, 6, 2])
+```
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+“Mixtral 8x7B is eight separate models, each an expert on a subject.” The experts are MLPs inside every layer, and attention and embeddings are shared. A token meets a different set of experts in each of the $32$ layers, so no single expert handles a whole token. The total is $46.7$ billion, not $56$.
+</Misconception>
+
+<Misconception>
+“Only $13$ billion parameters are active, so the model needs the memory of a $13$ billion model.” The active count sets the arithmetic per token. Different tokens choose different experts, so all $46.7$ billion parameters must be kept ready: $93.4$ GB in 16 bits.
+</Misconception>
+
+<Misconception>
+“A dropped token is lost from the text.” Dropping happens inside one layer. The token skips that layer's MLP, continues through the residual connection unchanged, and later layers still process it.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'Mixtral 8x7B has about 46.7 billion parameters in total and 12.9 billion active per token. Which number sets the FLOPs of writing a token, and which sets the memory of the weights for a server with many users?',
+    options: [
+      'Active sets the FLOPs and total sets the memory, because tokens use two experts but any expert may be chosen',
+      'Total sets the FLOPs and active sets the memory, because the router has to score every expert for every token',
+      'Active sets both, because experts that no token chooses are never needed in memory at any step of the run',
+      'Total sets both, because every expert is run for every token and the router only weighs the outputs afterwards',
+    ],
+    answer: 0,
+    explain: 'Only the chosen experts compute, so FLOPs follow the active count (about $2N_{\\text{active}}$). Different tokens choose different experts, so all of them have to be stored. The router is a small linear layer, so scoring is cheap and it does not make every expert compute. Experts that one token skips are chosen by another.',
+  },
+  {
+    q: 'In the Switch Transformer and GShard, a token chooses an expert that already holds its full capacity in this batch. What happens in that layer?',
+    options: [
+      'The token is removed from the sequence, because an overflowing expert has no room to store it for later layers',
+      'The assignment is skipped, because the expert applies no computation and the token passes on by the residual',
+      'The expert grows to take the token, because array shapes can change from one batch to the next during training',
+      'The token moves to the least busy expert, because the router ranks the experts again after an overflow occurs',
+    ],
+    answer: 1,
+    explain: 'The papers describe overflowing tokens as getting no computation from that expert and passing on through the residual connection. Static shapes are why a capacity exists, so the expert does not grow. The router does not rank again, and the token is not removed from the text.',
+  },
+  {
+    q: 'In the loss $\\alpha\\,E\\sum_i f_iP_i$, why does the gradient reach the router through $P_i$ and not through $f_i$?',
+    options: [
+      'The fraction $f_i$ is a constant of the data, because every batch uses exactly the same tokens in the same order',
+      'Both carry the gradient equally, because a product of two terms passes the gradient on to each of its factors',
+      'The mean probability is smooth in the router weights, because $f_i$ counts hard choices and has no gradient',
+      'Neither carries it, because the loss is only a monitor and is not added to the training loss of the model',
+    ],
+    answer: 2,
+    explain: '$f_i$ comes from counting which expert each token chose, so small changes in the weights give no gradient. $P_i$ averages softmax outputs, which change smoothly. The batch changes between steps, so $f_i$ is not constant. The loss is added to the training loss with a small coefficient.',
+  },
+  {
+    q: 'Why does the saving in bytes read per decoding step shrink when a server decodes many sequences at once?',
+    options: [
+      'The router must be read again for each token, because every token needs its own copy of the gate weights',
+      'The number of active parameters grows with the batch, because each extra token adds an expert to every layer',
+      'Tokens choose separately, because the router decides for each token, so a batch touches most of the experts',
+      'Experts are merged into one when the batch is large, because large batches use a different kind of layer instead',
+    ],
+    answer: 2,
+    explain: 'With one token, a step reads two experts per layer. With many tokens choosing separately, the union of their choices covers most experts (an idealised $99\\%$ at 16 random tokens for 2 of 8 experts). The router is small, and one set of gate weights is shared by all tokens. The active count is per token and does not grow with the batch.',
+  },
+  {
+    q: 'What does the router z-loss of ST-MoE penalise?',
+    options: [
+      'Uneven expert loads, because it replaces the balance loss with a stricter rule that also counts all tokens',
+      'Large expert weights, because it acts like weight decay on the experts and keeps their norms small',
+      'Large logits entering the router softmax, because they make probabilities and rounding errors unreliable',
+      'Large outputs of the experts, because they can cause spikes in the loss when several of them are added up',
+    ],
+    answer: 2,
+    explain: 'It is $\\frac1B\\sum(\\log\\sum_je^{x_j})^2$ on the router logits, with coefficient $10^{-3}$. Balance is the job of the separate auxiliary loss with its own coefficient. The z-loss does not look at expert outputs or at the expert weights.',
+  },
+]} />
+
+## Exercises
+
+1. A model has $12$ layers, $16$ experts per MoE layer with $k=2$, and each expert is a SwiGLU MLP with $d_{\text{model}}=1024$ and hidden size $2816$. The parts that are not experts have $100{,}000{,}000$ parameters. Compute the total and active counts. <Answer>One expert: $3\cdot1024\cdot2816=8{,}650{,}752$. All experts: $12\cdot16\cdot8{,}650{,}752=1{,}660{,}944{,}384$, so the total is $1{,}760{,}944{,}384$. Active experts: $12\cdot2\cdot8{,}650{,}752=207{,}618{,}048$, so the active count is $307{,}618{,}048$, which is $17.5\%$ of the total.</Answer>
+2. A batch of $T=1024$ tokens goes to $E=64$ experts with $k=2$ and CF $1.25$. What is the capacity, how many slots exist, and how many assignments are dropped if one expert is chosen $100$ times? <Answer>$C=\lceil1.25\cdot2\cdot1024/64\rceil=40$. There are $64\cdot40=2560$ slots for $2048$ assignments. An expert chosen $100$ times keeps $40$ and drops $60$.</Answer>
+3. Four experts have $f=(0.5,0.25,0.25,0)$ and $P=(0.4,0.3,0.2,0.1)$. What is $E\sum_if_iP_i$, and what is the term added to the training loss with $\alpha=0.01$? <Answer>$4\cdot(0.2+0.075+0.05+0)=1.3$, and $0.01\cdot1.3=0.013$.</Answer>
+
+**Next:** P10.C6 covers long contexts: RoPE scaling, sliding windows and ring attention. P10.C7 covers state space models and other alternatives to attention, and P10.C8 reads a real config and model code line by line. P10.F3 returns to serving many users, where experts and batches meet, and P10.F1 covers quantization.
