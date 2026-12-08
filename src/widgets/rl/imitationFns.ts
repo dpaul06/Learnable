@@ -99,13 +99,14 @@ export class ImitationRun {
   demos: Roll[] = []; // the expert's episodes
   private rng: () => number;
 
-  constructor(seed: number, slip: number, n0: number) {
+  /** `slip` is the slip of the test world (and of the learner's own DAgger episodes); the expert's episodes are recorded with `demoSlip` (default 0: a clean route). */
+  constructor(seed: number, slip: number, n0: number, demoSlip = 0) {
     this.seed = seed;
     this.slip = slip;
     this.expert = expertPolicy(slip);
     this.rng = mulberry32(seed);
     for (let i = 0; i < n0; i++) {
-      const r = rollout((s) => this.expert[s], slip, this.rng);
+      const r = rollout((s) => this.expert[s], demoSlip, this.rng);
       this.demos.push(r);
       this.label(r);
     }
@@ -148,10 +149,10 @@ export function meanSe(xs: number[]): { mean: number; se: number } {
 
 export type Row = { goal: number; pit: number; ret: number; unseen: number; labelled: number };
 /** For seeds 1..nSeeds: behaviour cloning on n0 expert episodes, then `iters` DAgger iterations; stats after every iteration (index 0 = behaviour cloning). */
-export function compare(n0: number, slip: number, nSeeds: number, iters: number): Array<{ goal: ReturnType<typeof meanSe>; pit: ReturnType<typeof meanSe>; ret: ReturnType<typeof meanSe>; unseen: ReturnType<typeof meanSe>; labelled: number }> {
+export function compare(n0: number, slip: number, nSeeds: number, iters: number, demoSlip = 0): Array<{ goal: ReturnType<typeof meanSe>; pit: ReturnType<typeof meanSe>; ret: ReturnType<typeof meanSe>; unseen: ReturnType<typeof meanSe>; labelled: number }> {
   const acc: Row[][] = Array.from({ length: iters + 1 }, () => []);
   for (let seed = 1; seed <= nSeeds; seed++) {
-    const run = new ImitationRun(seed, slip, n0);
+    const run = new ImitationRun(seed, slip, n0, demoSlip);
     for (let k = 0; k <= iters; k++) {
       if (k > 0) run.dagger();
       const st = run.stats();

@@ -24,12 +24,14 @@ const pct = (p: number) => `${(Math.round(p * 1000 + 1e-7) / 10).toFixed(1)}%`;
 const num = (v: number, d = 3) => (Math.round(v * 10 ** d + 1e-7 * Math.sign(v)) / 10 ** d).toFixed(d).replace("-", "−");
 const key = (slip: number) => (slip === 0 ? '0.0' : String(slip));
 const flat = (m: number[][]) => m.flat();
+// '1_0.2_clean' -> n0 = 1, test slip 0.2, demonstrations recorded without slip (0); '..._slip' -> recorded with the test slip
+const parseKey = (k: string): [number, number, number] => { const [a, b, c] = k.split('_'); return [Number(a), Number(b), c === 'clean' ? 0 : Number(b)]; };
 
 test('P9.10: expert, runs, evaluation and DAgger match the NumPy reference', () => {
   for (const slip of [0, 0.2]) expect(expertPolicy(slip), `expert slip ${slip}`).toEqual(REF.A.expert[key(slip)]);
   expect(REF.A.qstar_start['0.2']).toBeCloseTo(0.4728712, 6);
   const r = REF.A.run1;
-  const run = new ImitationRun(r.seed, r.slip, r.n0);
+  const run = new ImitationRun(r.seed, r.slip, r.n0, r.demo_slip);
   Array.from(run.counts).forEach((v, j) => expect(v, `counts BC ${j}`).toBe(flat(r.counts_bc)[j]));
   expect(run.labelled).toBe(r.labelled[0]);
   const same = (got: any, want: any, label: string) => {
@@ -70,16 +72,16 @@ test('P9.10: the 20-seed table and the 100-seed averages match the reference', (
     expect(got.se, `${label} se`).toBeCloseTo(want[1], 9);
   };
   for (const [key, ref] of Object.entries(REF.A.compare20) as [string, any[]][]) {
-    const [n0, slip] = key.split('_').map(Number);
-    const got = compare(n0, slip, 20, 5);
+    const [n0, slip, demo] = parseKey(key);
+    const got = compare(n0, slip, 20, 5, demo);
     got.forEach((g, k) => {
       for (const f of ['goal', 'pit', 'ret', 'unseen'] as const) close(g[f], ref[k][f], `${key} k=${k} ${f}`);
       expect(g.labelled).toBeCloseTo(ref[k].labelled, 9);
     });
   }
   for (const [key, ref] of Object.entries(REF.A.compare) as [string, any[]][]) {
-    const [n0, slip] = key.split('_').map(Number);
-    const got = compare(n0, slip, 100, 5);
+    const [n0, slip, demo] = parseKey(key);
+    const got = compare(n0, slip, 100, 5, demo);
     got.forEach((g, k) => {
       for (const f of ['goal', 'pit', 'ret', 'unseen'] as const) close(g[f], ref[k][f], `${key} k=${k} ${f}`);
       expect(g.labelled).toBeCloseTo(ref[k].labelled, 9);
@@ -89,9 +91,11 @@ test('P9.10: the 20-seed table and the 100-seed averages match the reference', (
 
 test('P9.10: every number quoted in the lesson text is in the reference data', () => {
   const C = REF.A.compare;
-  const bc = C['1_0.2'][0];
-  const d5 = C['1_0.2'][5];
-  const bc11 = C['11_0.2'][0];
+  const bc = C['1_0.2_clean'][0];
+  const d5 = C['1_0.2_clean'][5];
+  const bc11 = C['11_0.2_clean'][0];
+  const sl1 = C['1_0.2_slip'][0];
+  const sl11 = C['11_0.2_slip'][0];
   const ideal = REF.A.ideal['0.2'];
   const has = (s: string) => expect(MDX, s).toContain(s);
   const pc = (x: number) => (x * 100).toFixed(1) + '%';
@@ -104,9 +108,16 @@ test('P9.10: every number quoted in the lesson text is in the reference data', (
   has(`spends ${pc(bc.unseen[0])} of its steps`);
   has(`goal ${pc(ideal.goal[0])}, pit ${pc(ideal.pit[0])}, return $${pm(ideal.ret)}$`);
   has(`goal ${pc(d5.goal[0])}, pit ${pc(d5.pit[0])}, return $${pm(d5.ret)}$, and ${pc(d5.unseen[0])} of steps`);
-  has(`from ${bc.labelled.toFixed(1)} to ${d5.labelled.toFixed(1)} labelled steps`);
-  has(`${bc11.labelled.toFixed(1)} labelled steps, reaches ${pc(bc11.goal[0])}, return $${pm(bc11.ret)}$`);
-  expect(C['1_0.0'].every((r: any) => r.goal[0] === 1 && r.pit[0] === 0 && Math.abs(r.ret[0] - 0.59049) < 1e-9)).toBe(true);
+  has(`from ${bc.labelled.toFixed(0)} to about ${d5.labelled.toFixed(0)} labelled steps`);
+  // clean demonstrations: 11 episodes label the same cells and give identical numbers
+  for (const f of ['goal', 'pit', 'ret', 'unseen']) expect(bc11[f][0]).toBeCloseTo(bc[f][0], 12);
+  expect(bc11.labelled).toBe(66);
+  has('(66 labelled steps)');
+  has(`leave plain cloning at ${pc(bc.goal[0])} and return $${bc.ret[0].toFixed(3)}$`);
+  for (let sd = 1; sd <= 100; sd++) expect(new ImitationRun(sd, 0.2, 11, 0).seenStates).toBe(6);
+  // demonstrations recorded with slip
+  has(`one such episode gives ${pc(sl1.goal[0])} and return $${pm(sl1.ret)}$, and 11 give ${pc(sl11.goal[0])} and $${pm(sl11.ret)}$`);
+  expect(C['1_0.0_clean'].every((r: any) => r.goal[0] === 1 && r.pit[0] === 0 && Math.abs(r.ret[0] - 0.59049) < 1e-9)).toBe(true);
   expect(0.9 ** 5).toBeCloseTo(0.59049, 10);
   // offline
   const B = REF.B;
@@ -123,14 +134,27 @@ test('P9.10: every number quoted in the lesson text is in the reference data', (
   has(`expects $${B.mean['iql0.5'].pred[0].toFixed(3)}$, $${B.mean['iql0.7'].pred[0].toFixed(3)}$, $${B.mean['iql0.9'].pred[0].toFixed(3)}$`);
   has(`gets $${f3(B.mean['iql0.5'].true)}$, $${f3(B.mean['iql0.7'].true)}$ and $${f3(B.mean['iql0.9'].true)}$`);
   has(`gets $${B.mean.bc.true[0].toFixed(3)}\\pm${B.mean.bc.true[1].toFixed(4)}$`);
-  has(`it gets $${B.sigma['0.2'].true[0].toFixed(3)}$, $${B.sigma['0.5'].true[0].toFixed(3)}$ and $${B.sigma['1.0'].true[0].toFixed(3)}$`);
+  has(`the naive method gets $${B.sigma['0.0'].true[0].toFixed(3)}$, $${B.sigma['0.2'].true[0].toFixed(3)}$, $${B.sigma['0.5'].true[0].toFixed(3)}$ and $${B.sigma['1.0'].true[0].toFixed(3)}$`);
   has(`it expects $${B.sigma['1.0'].pred[0].toFixed(3)}$`);
   expect(B.sigma['0.0'].true[0]).toBeCloseTo(B.mean.max.true[0], 2);
-  has(`to $${B.max_min2[0].toFixed(3)}\\pm${B.max_min2[1].toFixed(3)}$`);
-  const s1 = B.seed1_10eps;
-  expect(Math.max(s1.naive.true, s1.max.true, s1['iql0.5'].true, s1['iql0.7'].true, s1['iql0.9'].true)).toBeLessThan(0.3);
-  expect(s1.max.true).toBeCloseTo(0.27, 2);
-  expect(s1.bc.true).toBeCloseTo(0.47, 2);
+  // dataset B: the behaviour policy has a habit (R at the start), 25 episodes, 40% random
+  const B2 = B.B2;
+  expect(B2.settings).toEqual({ episodes: 25, eps: 0.4, first: 1 });
+  expect(B2.behaviour_value).toBeCloseTo(0.157, 3);
+  has('Its own value is only $0.157$');
+  expect(B2.transitions[0]).toBeCloseTo(295, 0);
+  has('(about 295 transitions)');
+  has(`and gets $${f3(B2.mean.bc.true)}$ (100 datasets)`);
+  has(`gets $${f3(B2.mean.max.true)}$, IQL with $\\tau=0.5$, $0.7$ and $0.9$ gets $${f3(B2.mean['iql0.5'].true)}$, $${f3(B2.mean['iql0.7'].true)}$ and $${f3(B2.mean['iql0.9'].true)}$, and the naive method $${f3(B2.mean.naive.true)}$`);
+  has(`beats copying in ${Math.round(B2.share_copy_worse_than_max * 100)} of the 100 datasets and loses in ${Math.round(B2.share_copy_better_than_max * 100)}`);
+  const V1 = B.variants['50ep_eps0.5_R'], V2 = B.variants['25ep_eps0.4_plan'];
+  has(`the naive method does better ($${f3(V1.naive)}$)`);
+  has(`copying wins again ($${f3(V2.bc)}$, against $${f3(V2.max)}$ for the max)`);
+  // IQL at tau = 0.5 evaluates the behaviour policy
+  expect(B.mean['iql0.5'].pred[0]).toBeCloseTo(B.behaviour_value, 2);
+  expect(B2.mean['iql0.5'].pred[0]).toBeCloseTo(B2.behaviour_value, 2);
+  has(`expects $${B.mean['iql0.5'].pred[0].toFixed(3)}$ on A and $${B2.mean['iql0.5'].pred[0].toFixed(3)}$ on B`);
+  has(`values $${B.behaviour_value.toFixed(3)}$ and $${B2.behaviour_value.toFixed(3)}$`);
   expect(B.seed1.naive.pred).toBeCloseTo(0.75, 2);
   expect(B.seed1.naive.true).toBeLessThan(0.01);
   // part C: expectile, CQL, toy chain
@@ -165,7 +189,7 @@ test('P9.10: the page shows the reference cells and their stored outputs', () =>
   expect(MDX).toContain(c1);
   expect(MDX).toContain(c2);
   const lines = (REF.B.report_seed1 as string).trim().split('\n');
-  expect(lines.length).toBe(10);
+  expect(lines.length).toBe(19);
   for (const l of lines) expect(MDX).toContain(l);
 });
 
@@ -174,7 +198,8 @@ test('P9.10: the widget starts on a typical run; roll out, DAgger, reset', async
   await page.goto(URL);
   const w = widget(page);
   await ready(w);
-  await expect(w).toHaveAttribute('data-seed', '9');
+  await expect(w).toHaveAttribute('data-seed', '5');
+  await expect(w).toHaveAttribute('data-demoslip', 'false');
   await expect(w).toHaveAttribute('data-iteration', '0');
   await expect(w).toHaveAttribute('data-labelled', '6');
   await expect(w).toHaveAttribute('data-seen', '6');
@@ -223,13 +248,27 @@ test('P9.10: slip, expert episodes, another run and the 20-seed table', async ({
   expect(Number(await w.getAttribute('data-labelled'))).toBeGreaterThan(6);
   await t(w, 'imd-n0-1').click();
   await t(w, 'imd-newseed').click();
-  await expect(w).toHaveAttribute('data-seed', '10');
-  await expect(t(w, 'imd-newseed')).toContainText('seed 11');
+  await expect(w).toHaveAttribute('data-seed', '6');
+  await expect(t(w, 'imd-newseed')).toContainText('seed 7');
+  await t(w, 'imd-newseed').click();
+  // demonstrations recorded with slip: other labels, and a table that matches the reference
+  await t(w, 'imd-newseed').click();
+  await t(w, 'imd-demoslip').click();
+  await expect(t(w, 'imd-demoslip')).toHaveAttribute('aria-pressed', 'true');
+  await expect(w).toHaveAttribute('data-demoslip', 'true');
+  const sd = Number(await w.getAttribute('data-seed'));
+  const withSlip = new ImitationRun(sd, 0.2, 1, 0.2);
+  await expect(w).toHaveAttribute('data-labelled', String(withSlip.labelled));
+  await t(w, 'imd-compare').click();
+  const ref2 = REF.A.compare20['1_0.2_slip'];
+  expect(((await t(w, 'imd-trow').nth(0).innerText()) ?? '').replace(/\s+/g, ' ')).toContain(pct(ref2[0].goal[0]));
+  await t(w, 'imd-demoslip').click();
+  await expect(w).toHaveAttribute('data-demoslip', 'false');
   await t(w, 'imd-newseed').click();
   await t(w, 'imd-compare').click();
   const rows = t(w, 'imd-trow');
   await expect(rows).toHaveCount(6);
-  const ref = REF.A.compare20['1_0.2'];
+  const ref = REF.A.compare20['1_0.2_clean'];
   for (let k = 0; k < 6; k++) {
     const text = ((await rows.nth(k).innerText()) ?? '').replace(/\s+/g, ' ');
     expect(text).toContain(pct(ref[k].goal[0]));
@@ -328,7 +367,7 @@ test('P9.10: the lesson text promises are on the page', async ({ page }) => {
   for (const s of ['behaviour cloning', 'DAgger', 'distribution shift', 'ALVINN', 'CQL', 'IQL', 'expectile', 'BCQ', 'TD3+BC', 'Decision Transformer', 'return-to-go', 'P7.15', 'P9.11', 'P10.D1', 'stitch']) {
     expect(text.toLowerCase()).toContain(s.toLowerCase());
   }
-  for (const title of ['Where the quadratic comes from', 'Inverse RL and GAIL', 'Offline to online, and language models']) {
+  for (const title of ['Where the quadratic comes from', 'What CQL proves', 'Inverse RL and GAIL', 'Offline to online, and language models']) {
     await expect(page.locator('details', { hasText: title })).toHaveCount(1);
   }
   expect(hasData(emptyCounts(), 0)).toBe(false);

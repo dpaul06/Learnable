@@ -146,14 +146,14 @@ def evaluate(counts, seed, slip, n=200):
 
 
 class Run:
-    def __init__(self, seed, slip, n0):
+    def __init__(self, seed, slip, n0, demo_slip=0.0):
         self.seed, self.slip = seed, slip
         self.expert = expert_policy(slip)
         self.rng = Mulberry32(seed)
         self.counts = np.zeros((16, 4))
         self.iteration = 0
         for _ in range(n0):
-            self.label(rollout(lambda s, u: self.expert[s], slip, self.rng))
+            self.label(rollout(lambda s, u: self.expert[s], demo_slip, self.rng))
 
     def label(self, r):
         for t in range(len(r['actions'])):
@@ -176,10 +176,10 @@ def mean_se(xs):
     return float(xs.mean()), float(xs.std(ddof=1) / math.sqrt(len(xs)))
 
 
-def compare(n0, slip, n_seeds, iters):
+def compare(n0, slip, n_seeds, iters, demo_slip=0.0):
     acc = [[] for _ in range(iters + 1)]
     for seed in range(1, n_seeds + 1):
-        run = Run(seed, slip, n0)
+        run = Run(seed, slip, n0, demo_slip)
         for k in range(iters + 1):
             if k > 0:
                 run.dagger()
@@ -207,8 +207,8 @@ def ideal_clone(slip, n_seeds):
 def part_a():
     out = {'expert': {str(sl): expert_policy(sl) for sl in (0.0, 0.2)}}
     # one fully described run: seed 1, slip 0.2, one expert episode, five DAgger iterations
-    run = Run(9, 0.2, 1)
-    runs = {'seed': 9, 'slip': 0.2, 'n0': 1, 'counts_bc': run.counts.tolist(), 'stats': [run.stats()], 'labelled': [float(run.counts.sum())]}
+    run = Run(5, 0.2, 1, 0.0)
+    runs = {'seed': 5, 'slip': 0.2, 'n0': 1, 'demo_slip': 0.0, 'counts_bc': run.counts.tolist(), 'stats': [run.stats()], 'labelled': [float(run.counts.sum())]}
     first = run.dagger()
     runs['first_dagger'] = [dict(states=r['states'], actions=r['actions'], end=r['end'], unseen=r['unseen']) for r in first]
     runs['stats'].append(run.stats())
@@ -219,10 +219,12 @@ def part_a():
         runs['labelled'].append(float(run.counts.sum()))
     runs['counts_final'] = run.counts.tolist()
     out['run1'] = runs
+    # keys: n0_slip_demos, demos 'clean' (recorded without slip: the default of the widget) or 'slip' (recorded with the test slip)
     out['compare'] = {}
-    for n0, sl in ((1, 0.2), (3, 0.2), (10, 0.2), (11, 0.2), (1, 0.0)):
-        out['compare'][f'{n0}_{sl}'] = compare(n0, sl, 100, 5)
-    out['compare20'] = {f'{n0}_{sl}': compare(n0, sl, 20, 5) for n0, sl in ((1, 0.2), (3, 0.2), (10, 0.2), (1, 0.0))}
+    for n0, sl, dm in ((1, 0.2, 0.0), (3, 0.2, 0.0), (10, 0.2, 0.0), (11, 0.2, 0.0), (1, 0.2, 0.2), (3, 0.2, 0.2), (10, 0.2, 0.2), (11, 0.2, 0.2), (1, 0.0, 0.0)):
+        out['compare'][f'{n0}_{sl}_{"clean" if dm == 0 else "slip"}'] = compare(n0, sl, 100, 5, dm)
+    out['compare20'] = {f'{n0}_{sl}_{"clean" if dm == 0 else "slip"}': compare(n0, sl, 20, 5, dm)
+                        for n0, sl, dm in ((1, 0.2, 0.0), (3, 0.2, 0.0), (10, 0.2, 0.0), (1, 0.2, 0.2), (3, 0.2, 0.2), (10, 0.2, 0.2), (1, 0.0, 0.0))}
     out['ideal'] = {str(sl): ideal_clone(sl, 100) for sl in (0.0, 0.2)}
     out['qstar_start'] = {str(sl): float(optimal_q(sl)[START].max()) for sl in (0.0, 0.2)}
     return out
@@ -267,14 +269,13 @@ def part_b(n_seeds=100):
     ns, report = load_cell()
     out = {'report_seed1': report}
     plan = ns['plan']
-    mix = lambda eps: eps / 4 + (1 - eps) * ns['det']([plan(s) for s in range(16)])
-    out['behaviour_value'] = float(ns['value_of'](mix(0.3)))
+    out['behaviour_value'] = float(ns['value_of'](ns['behaviour'](0.3)))
     out['plan_value'] = float(ns['value_of'](ns['det']([plan(s) for s in range(16)])))
     out['qstar_start'] = float(optimal_q(0.2)[START].max())
     methods = [('naive', 'naive', 0.0), ('max', 'max', 0.0), ('iql0.5', 'iql', 0.5), ('iql0.7', 'iql', 0.7), ('iql0.9', 'iql', 0.9)]
 
-    def one(seed, sigma=0.5, which=methods, episodes=50):
-        data = ns['collect'](seed, episodes)
+    def one(seed, sigma=0.5, which=methods, episodes=50, eps=0.3, first=None):
+        data = ns['collect'](seed, episodes, eps, first)
         ns['N'], ns['Rs'], ns['n'] = ns['summarise'](data)
         n = ns['n']
         res = {'transitions': len(data), 'pairs_seen': int((n > 0).sum()), 'states_seen': int((n.sum(1) > 0).sum())}
@@ -290,6 +291,20 @@ def part_b(n_seeds=100):
         return res
 
     rows = [one(sd) for sd in range(1, n_seeds + 1)]
+    # dataset B (the second dataset of the lesson's cell): 25 episodes, 40% random actions, the plan's U at the start replaced by R
+    B_KW = dict(episodes=25, eps=0.4, first=1)
+    out['B2'] = {'behaviour_value': float(ns['value_of'](ns['behaviour'](0.4, 1))), 'settings': B_KW}
+    rows2 = [one(sd, **B_KW) for sd in range(1, n_seeds + 1)]
+    out['B2']['mean'] = {k: {f: mean_se([r[k][f] for r in rows2]) for f in ('pred', 'true')} for k, _, _ in methods}
+    out['B2']['mean']['bc'] = {'true': mean_se([r['bc']['true'] for r in rows2])}
+    out['B2']['pairs_seen'] = mean_se([r['pairs_seen'] for r in rows2])
+    out['B2']['transitions'] = mean_se([r['transitions'] for r in rows2])
+    out['B2']['naive_unseen_share'] = mean_se([r['naive_unseen'] for r in rows2])
+    out['B2']['share_naive_worse_than_data'] = float(np.mean([r['naive']['true'] < out['B2']['behaviour_value'] for r in rows2]))
+    out['B2']['share_copy_worse_than_max'] = float(np.mean([r['bc']['true'] < r['max']['true'] - 1e-9 for r in rows2]))
+    out['B2']['share_copy_better_than_max'] = float(np.mean([r['bc']['true'] > r['max']['true'] + 1e-9 for r in rows2]))
+    out['B2']['seed1'] = rows2[0]
+    out['share_copy_worse_than_max'] = float(np.mean([r['bc']['true'] < r['max']['true'] - 1e-9 for r in rows]))
     out['mean'] = {k: {f: mean_se([r[k][f] for r in rows]) for f in ('pred', 'true')} for k, _, _ in methods}
     out['mean']['bc'] = {'true': mean_se([r['bc']['true'] for r in rows])}
     out['pairs_seen'] = mean_se([r['pairs_seen'] for r in rows])
@@ -297,6 +312,13 @@ def part_b(n_seeds=100):
     out['states_seen'] = mean_se([r['states_seen'] for r in rows])
     out['naive_unseen_share'] = mean_se([r['naive_unseen'] for r in rows])
     out['share_naive_worse_than_data'] = float(np.mean([r['naive']['true'] < out['behaviour_value'] for r in rows]))
+    # how the picture depends on the data: other settings of the behaviour policy (100 datasets each)
+    out['variants'] = {}
+    for name, kw in (('50ep_eps0.5_R', dict(episodes=50, eps=0.5, first=1)), ('25ep_eps0.4_plan', dict(episodes=25, eps=0.4, first=None))):
+        rr = [one(sd, which=methods[:2], **kw) for sd in range(1, n_seeds + 1)]
+        out['variants'][name] = {'behaviour_value': float(ns['value_of'](ns['behaviour'](kw['eps'], kw['first']))),
+                                 'naive': mean_se([r['naive']['true'] for r in rr]), 'max': mean_se([r['max']['true'] for r in rr]),
+                                 'bc': mean_se([r['bc']['true'] for r in rr])}
     out['seed1'] = rows[0]
     out['seed1_10eps'] = one(1, episodes=10)
     out['max_min2'] = max_min_count(ns, 2, n_seeds)

@@ -15,18 +15,19 @@
   const ROLLS = 5;
   const SEEDS = 20;
   const ITERS = 5;
-  const START_SEED = 9; // a typical run: after behaviour cloning on one episode its numbers are close to the 100-seed averages
+  const START_SEED = 5; // a typical run: after behaviour cloning on one clean episode its numbers are close to the 100-seed averages
 
   let slipOn = $state(true);
+  let demoSlipOn = $state(false); // demonstrations recorded without slip (a clean route) unless switched on
   let n0 = $state(1);
   let seed = $state(START_SEED);
-  let run = new ImitationRun(START_SEED, SLIP, 1);
+  let run = new ImitationRun(START_SEED, SLIP, 1, 0);
   let ver = $state(0);
   const view = $derived.by(() => {
     void ver;
     return { iteration: run.iteration, labelled: run.labelled, seen: run.seenStates, counts: Array.from(run.counts), episodes: run.episodes, demos: run.demos };
   });
-  const intro = (r: ImitationRun, k: number) => `${k} expert ${k === 1 ? 'episode' : 'episodes'} recorded: ${r.labelled} labelled steps in ${r.seenStates} of 13 states. Press Roll out to see where the clone goes.`;
+  const intro = (r: ImitationRun, k: number) => `${k} expert ${k === 1 ? 'episode' : 'episodes'} recorded${demoSlipOn ? ' with slip' : ' without slip'}: ${r.labelled} labelled steps in ${r.seenStates} of 13 states. Press Roll out to see where the clone goes.`;
   let shown = $state<{ kind: 'demos' | 'clone' | 'dagger'; rolls: Roll[] }>({ kind: 'demos', rolls: run.demos });
   let clicks = 0;
   let table = $state<null | ReturnType<typeof compare>>(null);
@@ -34,8 +35,9 @@
   let message = $state(intro(run, 1));
 
   const slip = () => (slipOn ? SLIP : 0);
+  const demoSlip = () => (demoSlipOn ? SLIP : 0);
   function rebuild() {
-    run = new ImitationRun(seed, slip(), n0);
+    run = new ImitationRun(seed, slip(), n0, demoSlip());
     clicks = 0;
     table = null;
     shown = { kind: 'demos', rolls: run.demos };
@@ -43,6 +45,7 @@
     ver++;
   }
   function setSlip(v: boolean) { slipOn = v; rebuild(); }
+  function setDemoSlip(v: boolean) { demoSlipOn = v; rebuild(); }
   function setN0(v: number) { n0 = v; rebuild(); }
   function newSeed() { seed++; rebuild(); }
 
@@ -68,8 +71,8 @@
   }
   function reset() { rebuild(); }
   function runCompare() {
-    table = compare(n0, slip(), SEEDS, ITERS);
-    tableFor = `${n0} expert ${n0 === 1 ? 'episode' : 'episodes'}, slip ${slipOn ? 'on' : 'off'}`;
+    table = compare(n0, slip(), SEEDS, ITERS, demoSlip());
+    tableFor = `${n0} expert ${n0 === 1 ? 'episode' : 'episodes'} recorded ${demoSlipOn ? 'with' : 'without'} slip, test slip ${slipOn ? 'on' : 'off'}`;
   }
 
   const stats = $derived.by((): EvalStats => { void ver; return run.stats(); });
@@ -102,9 +105,10 @@
 </script>
 
 <div class="widget imd" data-testid="imd-root" data-iteration={view.iteration} data-labelled={view.labelled} data-seen={view.seen} data-n0={n0} data-seed={seed}
-  data-slip={slipOn} data-goal={stats.goal} data-pit={stats.pit} data-ret={stats.ret.toFixed(6)} data-unseen={stats.unseen.toFixed(6)} data-shown={shown.kind} data-lite={lite}>
+  data-slip={slipOn} data-demoslip={demoSlipOn} data-goal={stats.goal} data-pit={stats.pit} data-ret={stats.ret.toFixed(6)} data-unseen={stats.unseen.toFixed(6)} data-shown={shown.kind} data-lite={lite}>
   <div class="widget-row" role="group" aria-label="World and demonstrations">
-    <button type="button" class="btn btn-small" class:active={slipOn} aria-pressed={slipOn} data-testid="imd-slip" onclick={() => setSlip(!slipOn)}>Slip: {slipOn ? 'on (20%)' : 'off'}</button>
+    <button type="button" class="btn btn-small" class:active={slipOn} aria-pressed={slipOn} data-testid="imd-slip" onclick={() => setSlip(!slipOn)}>Test slip: {slipOn ? 'on (20%)' : 'off'}</button>
+    <button type="button" class="btn btn-small" class:active={demoSlipOn} aria-pressed={demoSlipOn} data-testid="imd-demoslip" onclick={() => setDemoSlip(!demoSlipOn)}>Demonstrations recorded with slip: {demoSlipOn ? 'on' : 'off'}</button>
     <span class="lab">Expert episodes</span>
     {#each [1, 3, 10] as v (v)}
       <button type="button" class="btn btn-small" class:active={n0 === v} aria-pressed={n0 === v} data-testid={`imd-n0-${v}`} onclick={() => setN0(v)}>{v}</button>
@@ -170,7 +174,7 @@
 
   <table class="stats" data-testid="imd-stats">
     <caption>The clone after {view.iteration === 0 ? 'behaviour cloning only' : `${view.iteration} DAgger ${view.iteration === 1 ? 'iteration' : 'iterations'}`}: {view.labelled} labelled steps from {view.episodes} {view.episodes === 1 ? 'episode' : 'episodes'}, {stats.n} test episodes</caption>
-    <thead><tr><th scope="col"><span class="vh">Measure</span></th><th scope="col">Clone</th><th scope="col">Table with every state</th></tr></thead>
+    <thead><tr><th scope="col"><span class="vh">Measure</span></th><th scope="col">Clone</th><th scope="col">Expert action in every state</th></tr></thead>
     <tbody>
       <tr><th scope="row">Reaches the goal</th><td data-testid="imd-goal">{pct(stats.goal)}</td><td>{pct(ideal.goal)}</td></tr>
       <tr><th scope="row">Falls in the pit</th><td data-testid="imd-pit">{pct(stats.pit)}</td><td>{pct(ideal.pit)}</td></tr>
@@ -193,7 +197,7 @@
       </tbody>
     </table>
   {/if}
-  <p class="widget-hint">Runs are seeded: the same settings give the same numbers. {#if lite}Lite Mode: nothing here animates.{/if}</p>
+  <p class="widget-hint">Runs are seeded: the same settings give the same numbers. Each column is 200 test episodes, so a point or two is noise. {#if lite}Lite Mode: nothing here animates.{/if}</p>
 </div>
 
 <style>
