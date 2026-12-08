@@ -50,7 +50,7 @@
       signal: 'Rewards, which may arrive late, after many actions.',
       output: 'A policy: a rule that picks an action in each situation.',
       answer: 'None. The environment only says how good the result was, not which action was right.',
-      loss: 'Built from rewards: actions that led to more reward are made more likely (P9.6, P9.7).',
+      loss: 'Built from rewards: policy-gradient methods (P9.6) make rewarded actions more likely; value methods fit a value to a target (P9.4).',
       examples: ['A program that learns to play a video game from its score.', 'A robot that learns to walk, rewarded for moving forward and penalised for falling.'],
       lessons: 'P9.1 to P9.11 (RL essentials), P10.D2 (RLHF), P10.D5 (reasoning models)',
     },

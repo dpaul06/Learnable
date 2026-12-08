@@ -41,7 +41,7 @@ Every published lesson must have a complete plan: `npm run build` fails otherwis
 | Parameters (all) | $\boldsymbol{\theta}$ |
 | Weights, bias | $\mathbf{W}$ (or $\mathbf{w}$), $\mathbf{b}$ (or $b$) |
 | Loss | $L$ (one example), $\mathcal{L}$ (average over data) |
-| Learning rate | $\eta$ |
+| Learning rate | $\eta$ (in Part 9 the step size is $\alpha$, as in Sutton and Barto; P9.9 writes $\eta$ because $\alpha$ is SAC's temperature) |
 | Gradient | $\nabla_{\boldsymbol{\theta}} L$; partial $\frac{\partial L}{\partial w}$ |
 | Activation functions | $\sigma$ (sigmoid), $\tanh$, $\mathrm{ReLU}$, $\mathrm{softmax}$ |
 | Probability | $p(x)$, $p(y \mid x)$; expectation $\mathbb{E}[X]$; variance $\mathrm{Var}(X)$ |
