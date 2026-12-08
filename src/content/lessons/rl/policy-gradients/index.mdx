@@ -1,0 +1,477 @@
+---
+id: P9.6
+title: Policy gradients
+description: Learn the policy itself instead of values. A softmax over action preferences, the log-derivative trick and the policy gradient theorem, REINFORCE with its high variance, and baselines that cut the variance without changing the answer. A live gridworld and Sutton and Barto’s short corridor show the probability bars shift towards rewarded actions, and NumPy cells run in the browser.
+minutes: 45
+difficulty: 3
+prerequisites: [P9.1, P9.2, P9.4, P3.A8]
+whyItMatters:
+  summary: "Instead of learning how good each action is and then picking the best, a policy-gradient method learns the probabilities of the actions directly and nudges them towards the ones that earned more reward. Its update, a reward-weighted log-probability gradient, is the core of the methods that train today’s agents and language models with reinforcement."
+  uses:
+    - text: "Actor-critic methods and PPO use this update, with a learned value as the baseline, to train a neural-network policy."
+      lesson: P9.7
+    - text: "Reinforcement learning from human feedback adjusts a language model’s next-token probabilities with a policy-gradient method."
+      lesson: P9.9
+    - text: "The loss is the cross-entropy of softmax classification, weighted by how well things went."
+      lesson: P3.A8
+objectives:
+  - Write a softmax policy over action preferences and compute the score $\nabla\ln\pi$ of a sampled action on small numbers
+  - State the log-derivative trick and the policy gradient theorem, and say why the gradient can be estimated from samples without knowing the environment
+  - Write the REINFORCE update with and without a baseline, and compute one by hand
+  - Explain why a baseline keeps the gradient unbiased but lowers its variance, and what can still go wrong in practice
+summary:
+  - "A policy-gradient method parameterises the policy, for example as a softmax over preferences $h(s,a,\\boldsymbol\\theta)$, and does gradient ascent on $J(\\boldsymbol\\theta)=v_{\\pi_{\\boldsymbol\\theta}}(s_0)$. The best policy may be stochastic."
+  - "Since $\\nabla\\pi=\\pi\\,\\nabla\\ln\\pi$, the gradient is an average over the agent’s own samples of (value of the action) $\\times\\ \\nabla\\ln\\pi$: only the policy is differentiated, never the environment (Sutton and Barto Eq. 13.5). For a softmax, $\\nabla\\ln\\pi(a\\mid s)=\\mathbf{e}_a-\\boldsymbol\\pi$ in the preferences."
+  - "REINFORCE updates $\\boldsymbol\\theta\\leftarrow\\boldsymbol\\theta+\\alpha\\,\\gamma^tG_t\\,\\nabla\\ln\\pi(A_t\\mid S_t)$ after each episode. It is a cross-entropy loss on the agent’s own actions, weighted by the return."
+  - "The estimate is unbiased but noisy. A baseline $b(s)$ that does not depend on the action leaves the expected update unchanged, since $\\sum_a b(s)\\nabla\\pi(a\\mid s)=b(s)\\nabla 1=0$, and can lower the variance."
+  - "In practice the step size is hard to set, the data must come from the current policy (no replay), and many episodes are needed."
+reviewed: 2026-12-08
+---
+import PgLive from '../../../../widgets/rl/PgLive.svelte';
+import RlSharedRunner from '../../../../widgets/rl/RlSharedRunner.svelte';
+
+Q-learning (P9.4) and DQN (P9.5) learn how good each action is, then take the best one. This lesson cuts out the middle step. The agent below keeps a **policy**, a probability for each action in each state, and changes it directly: after each episode, the actions it took become more likely if things went well and less likely if they went badly. Press **Play**.
+
+<Figure caption="REINFORCE on the gridworld of P9.1 or on the short corridor of Sutton and Barto (Example 13.1), live. Blue bars: the probability of each action. Orange line: where the bar was before the last update. Many seeds compares no baseline with a learned baseline over 20 runs. Lite Mode: no autoplay.">
+  <PgLive client:visible />
+</Figure>
+
+Every action starts at 25%. Within a few hundred episodes the bars on the way to the goal grow tall, but never quite reach 100%.
+
+## Learn the policy, not the values
+
+A **parameterised policy** $\pi(a\mid s,\boldsymbol\theta)$ gives the probability of every action in every state, controlled by a vector of numbers $\boldsymbol\theta$ (a table or a neural network). We measure the reward the agent earns with one number and climb it. Sutton and Barto (Chapter 13) call such methods **policy-gradient methods**: a value function may help to compute the update, but is not needed to choose actions. Why bother, when value methods work? Sections 13.1 and 13.2 give reasons, and the first two show in the widget.
+
+**1. The best policy may be random.** Switch the widget to **Short corridor**. Three states in a row, a goal on the right, and a reward of $-1$ per step. In the middle state the actions are switched: *right* moves you left and *left* moves you right. And the agent cannot tell the states apart: all three share one preference for right and one for left, so it must use one probability $p$ of going right everywhere.
+
+With $p$ near $1$ the agent walks right, is sent back by the middle state, and loops. With $p$ near $0$ it stays at the left wall. A value method with $\varepsilon$-greedy actions (P9.2) can only choose between two such near-deterministic policies, $p=0.95$ and $p=0.05$ for $\varepsilon=0.1$. The value of the start, $J(p)$, comes from three Bellman equations (P9.3). Solving them gives $J(0.05)=-82.1$, $J(0.5)=-12$ and $J(0.95)=-44.2$ (Exercise 1 does $p=0.5$ by hand).
+
+The two $\varepsilon$-greedy policies are poor. The best is a coin that favours right but not too much: $p=2-\sqrt2\approx0.586$, $J=-(6+4\sqrt2)\approx-11.66$ (Sutton and Barto, Example 13.1 and Exercise 13.1). A softmax policy can sit exactly there. Real tasks are like this when two situations look alike to the agent (*aliasing*) or when a game rewards unpredictability, as in bluffing at poker.
+
+**2. Small changes of the parameters give small changes of the policy.** With estimated values $0.50$ and $0.51$, an $\varepsilon$-greedy agent ($\varepsilon=0.1$) picks the second action with probability $0.95$. If the values become $0.52$ and $0.51$ it picks the first with probability $0.95$: a change of $0.02$ swung a probability by $0.90$. A softmax whose preference difference changes by $0.01$ moves a probability from $0.5000$ to $0.5025$. This smoothness makes a gradient exist, and Section 13.2 notes that it allows stronger convergence guarantees than action-value methods have.
+
+**3. Many or continuous actions.** Taking $\arg\max_aq(s,a)$ needs a search over all actions. A policy can instead output a distribution, such as a mean and a spread for a steering angle (Go deeper), and sample from it.
+
+As promised in P9.2, a policy with non-zero probability for every action also **explores by being random**, with no separate $\varepsilon$, and can sharpen towards deterministic as learning goes on (Section 13.1). An **entropy bonus**, which rewards randomness to stop it sharpening too early, is named in P9.7.
+
+## A policy as a softmax over preferences
+
+For a few actions, the standard choice is the **soft-max in action preferences** (Eq. 13.2). Give every state–action pair a real number $h(s,a,\boldsymbol\theta)$, its **preference**, and turn each state’s preferences into probabilities with the softmax of P3.A8:
+
+$$
+\pi(a\mid s,\boldsymbol\theta)=\frac{e^{h(s,a,\boldsymbol\theta)}}{\sum_{b}e^{h(s,b,\boldsymbol\theta)}}.
+$$
+
+A preference is not a value: only differences within a state matter. Four equal preferences give $0.25$ each, and $(\ln2,0,0)$ gives $(0.5,0.25,0.25)$. The preferences can be any differentiable function (Eq. 13.3):
+
+- **A table**, $h(s,a)=\theta_{s,a}$: 64 numbers for the widget’s gridworld.
+- **Linear**, $h=\boldsymbol\theta^\top\mathbf{x}(s,a)$. The corridor has $\mathbf{x}(s,\text{right})=(1,0)$ and $\mathbf{x}(s,\text{left})=(0,1)$ in every state, so all states share their bars.
+- **A neural network** with one logit per action, as a language model has for the next token (Part 7; P9.9 treats it as a policy).
+
+## The objective and gradient ascent
+
+For episodes that start in one state $s_0$, performance is the value of the start (Eq. 13.4):
+
+$$
+J(\boldsymbol\theta)=v_{\pi_{\boldsymbol\theta}}(s_0).
+$$
+
+In the corridor it is the curve $J(p)$ above. We want its maximum, so we do **gradient ascent** (P1.F3) with step size $\alpha$ (Eq. 13.1):
+
+$$
+\boldsymbol\theta\leftarrow\boldsymbol\theta+\alpha\,\widehat{\nabla J(\boldsymbol\theta)}.
+$$
+
+The hat means a noisy estimate whose average is the gradient, as in SGD (P1.F4). Getting it is the hard part, because $J$ depends on $\boldsymbol\theta$ twice: through the actions the policy picks, and through *which states the agent ends up in*, which depends on dynamics the agent does not know. The next sections show that the second effect need not be computed.
+
+## The log-derivative trick
+
+Start with a **bandit** (P9.2), one step and no states: three actions, policy $\boldsymbol\pi=(0.5,0.25,0.25)$, expected rewards $r=(2,1,0)$. Then
+
+$$
+\begin{aligned}
+J&=\sum_a\pi(a)\,r(a)\\
+&=1+0.25+0=1.25.
+\end{aligned}
+$$
+
+For a softmax, $\partial\pi_j/\partial h_i=\pi_j(\mathbb{1}[i=j]-\pi_i)$ (P1.C11), so
+
+$$
+\begin{aligned}
+\frac{\partial J}{\partial h_i}&=\sum_j r_j\pi_j(\mathbb{1}[i=j]-\pi_i)\\
+&=\pi_i\,(r_i-J).
+\end{aligned}
+$$
+
+The exact gradient is $(0.375,\,-0.0625,\,-0.3125)$: it raises the action that beats the average reward $J$ and lowers the others. But it used the table of $r$, and a real agent only gets sampled rewards.
+
+The fix is one identity. Since $\nabla\ln x=\nabla x/x$ (P1.C2, P1.C3), we have $\nabla\pi=\pi\,\nabla\ln\pi$, and so
+
+$$
+\begin{aligned}
+\nabla J&=\sum_a r(a)\,\nabla\pi(a)\\
+&=\sum_a\pi(a)\,r(a)\,\nabla\ln\pi(a)\\
+&=\mathbb{E}_{A\sim\pi}\bigl[r(A)\,\nabla\ln\pi(A)\bigr].
+\end{aligned}
+$$
+
+The sum became an **average over the agent’s own actions** (P1.D4): sample an action, observe its reward, and use $r\,\nabla\ln\pi(A)$. The function $r$ is never differentiated and need not be known or smooth.
+
+For a softmax over preferences, the **score** $\nabla\ln\pi$ is simple. With one-hot features, Eq. 13.9 of Sutton and Barto gives, in the preferences of the state,
+
+$$
+\nabla_{\mathbf h}\ln\pi(a\mid s)=\mathbf{e}_a-\boldsymbol\pi(\cdot\mid s),
+$$
+
+where $\mathbf e_a$ has a $1$ at the sampled action. In words: **raise the preference of the action taken by $1-\pi_a$ and lower every other by its own probability.** It is the negative of the cross-entropy gradient $\mathbf p-\mathbf y$ of P3.A8. For $\boldsymbol\pi=(0.5,0.25,0.25)$ and the middle action sampled, the score is $(-0.5,\,0.75,\,-0.25)$; it always adds to $0$. The sampled estimates $r(A)(\mathbf e_A-\boldsymbol\pi)$ are:
+
+- action 1 (probability $0.5$): $2\times(0.5,-0.25,-0.25)=(1,\,-0.5,\,-0.5)$
+- action 2 (probability $0.25$): $1\times(-0.5,0.75,-0.25)=(-0.5,\,0.75,\,-0.25)$
+- action 3 (probability $0.25$): $0\times(\ldots)=(0,\,0,\,0)$
+
+Their probability-weighted average is $0.5\,(1,-0.5,-0.5)+0.25\,(-0.5,0.75,-0.25)=(0.375,\,-0.0625,\,-0.3125)$: the exact gradient. Every single sample is wrong, and their average is right: that is what *unbiased* means.
+
+**You have met this.** The gradient bandit of P9.2 (Sutton and Barto, Section 2.8) raises the chosen preference by $\alpha(R-\bar R)(1-\pi(A))$ and lowers every other one, $b$, by $\alpha(R-\bar R)\pi(b)$. That is $\alpha(R-\bar R)(\mathbf e_A-\boldsymbol\pi)$: this update with the average reward $\bar R$ as a baseline (below), the one-step case of this lesson.
+
+## The policy gradient theorem
+
+With many steps, the dynamics drop out. For episodic tasks (Eq. 13.5):
+
+$$
+\begin{aligned}
+\nabla J(\boldsymbol\theta)\ \propto\ &\sum_s\mu(s)\\
+&\sum_a q_\pi(s,a)\,\nabla\pi(a\mid s,\boldsymbol\theta).
+\end{aligned}
+$$
+
+Here $\mu(s)$ is the share of time spent in state $s$ when following $\pi$, and $q_\pi$ is the action value of P9.3. The symbol $\propto$ hides a constant, the average episode length, which $\alpha$ absorbs.
+
+Only $\nabla\pi$ appears, not the derivative of $\mu$ or of the dynamics: how state frequencies shift with $\boldsymbol\theta$ is accounted for but never computed. And the weights $\mu(s)$ come free, because an agent that follows $\pi$ meets states in the right proportions.
+
+Now do for $q_\pi$ what we did for $r$. Replace the sum over actions by one sampled action (multiply and divide by $\pi$), and replace $q_\pi(S_t,A_t)$ by the return $G_t$ that followed, since $\mathbb{E}[G_t\mid S_t,A_t]=q_\pi(S_t,A_t)$ (P9.1, P9.3). This gives something that can be sampled at every step and averages to the gradient (Eq. 13.6 to 13.8):
+
+$$
+\nabla J\ \propto\ \mathbb{E}_\pi\bigl[G_t\,\nabla\ln\pi(A_t\mid S_t,\boldsymbol\theta)\bigr].
+$$
+
+The proof is in the first Go-deeper box.
+
+## REINFORCE
+
+Use the sample instead of the gradient. This is **REINFORCE** (Williams, 1992; Sutton and Barto, Eq. 13.8 and the box below): after an episode, for every step $t$,
+
+$$
+\boldsymbol\theta\leftarrow\boldsymbol\theta+\alpha\,\gamma^{t}\,G_t\,\nabla\ln\pi(A_t\mid S_t,\boldsymbol\theta).
+$$
+
+It needs the whole return $G_t=R_{t+1}+\gamma R_{t+2}+\cdots$ (P9.1), so it waits for the episode to end: it is a Monte Carlo method. Williams proved that its average update lies along the gradient of the expected reward (Section 4, Theorems 1 and 2). Sutton and Barto’s pseudo-code (Section 13.3):
+
+```text
+REINFORCE (episodic), S&B 13.3
+init theta (for example 0)
+for each episode:
+  play S0,A0,R1,...,S(T-1),A(T-1),RT
+    with policy pi(.|., theta)
+  for t = 0, 1, ..., T-1:
+    G = R(t+1) + g R(t+2) + ...
+    theta += alpha * g^t * G
+             * grad ln pi(A_t|S_t)
+```
+
+The factor $\gamma^t$ is there because the box is written for the discounted objective $v_\pi(s_0)$. Much code leaves it out and weights every step by $G_t$ alone, as the REINFORCE example in the PyTorch examples repository does. The two differ only when $\gamma<1$ (see the trip below); this lesson and the widget follow the box.
+
+### One trip by hand
+
+Take the six-step trip of P9.1 (up, up, up, right, right, right; slip off) with all preferences $0$, so every action has probability $0.25$ everywhere. The only reward is the final $+1$, so with $\gamma=0.9$ we have $G_t=0.9^{5-t}$, that is $0.59$, $0.66$, $0.73$, $0.81$, $0.90$, $1$ for $t=0,\dots,5$. The factor $\gamma^t$ cancels this exactly: $\gamma^tG_t=0.9^5=0.5905$ at every step. Take the first step, up in the start cell, with $\alpha=0.5$. The score is $(0.75,-0.25,-0.25,-0.25)$ for (up, right, down, left), so the change of the preferences is $0.5\times0.5905=0.2953$ times that: $+0.2214$ for up and $-0.0738$ for each of the others. The start cell’s probabilities become $(0.309,\,0.230,\,0.230,\,0.230)$. The same happens in the other five cells, for the action taken there: the whole route becomes a little more likely. Had the trip ended in the pit, every $G_t$ would be negative and every step would move the other way.
+
+### Cross-entropy, weighted by the return
+
+Gradient descent on $L=-\gamma^tG_t\ln\pi(A_t\mid S_t)$, summed over the steps, gives this update. Without the weight, $-\ln\pi(A_t\mid S_t)$ is the **cross-entropy loss** (P1.E3, P4.6, P3.A8) of a classifier whose input is the state and whose label is the action. So **REINFORCE is supervised learning on the agent’s own actions, each example weighted by the return that followed.** A positive weight imitates the action, a negative weight un-learns it, and a weight near zero ignores it. That is how an RL loss is “built from rewards”, as P0.3 said: the labels come from the agent, and the reward says how far to trust them. With all weights equal to $1$ the expected update is zero, since $\sum_a\pi(a)(\mathbf e_a-\boldsymbol\pi)=\mathbf 0$.
+
+## High variance, and baselines
+
+REINFORCE’s expected update points along the gradient, so a small enough $\alpha$ improves the policy on average. But as a Monte Carlo method it “may be of high variance and thus produce slow learning” (Section 13.3): $G_t\nabla\ln\pi$ adds up the luck of every later step.
+
+A cheap fix: subtract a number $b(s)$, the **baseline**, which may depend on the state but **not on the action** (Eq. 13.10, 13.11):
+
+$$
+\begin{aligned}
+\boldsymbol\theta\leftarrow\boldsymbol\theta&+\alpha\,\gamma^{t}\bigl(G_t-b(S_t)\bigr)\\
+&\times\nabla\ln\pi(A_t\mid S_t,\boldsymbol\theta).
+\end{aligned}
+$$
+
+**It does not change the expected update.** The baseline adds $b(s)\sum_a\nabla\pi(a\mid s)$ to the gradient, and
+
+$$
+\begin{aligned}
+\sum_a b\,\nabla\pi(a\mid s)&=b\,\nabla\sum_a\pi(a\mid s)\\
+&=b\,\nabla 1=0.
+\end{aligned}
+$$
+
+This holds for any $b(s)$, but not if $b$ depends on the action, because then it cannot be taken out of the sum.
+
+**It can change the variance a lot.** For the three-action example, the next cell computes the estimate $(R-b)(\mathbf e_A-\boldsymbol\pi)$ for every possible sampled action and prints its variance (summed over components), with and without a baseline, for the rewards as given and with every reward shifted by $10$.
+
+<RlSharedRunner client:visible title="A baseline changes the variance, not the mean" code={`import numpy as np
+
+pi = np.array([0.5, 0.25, 0.25])      # the policy
+reward = np.array([2.0, 1.0, 0.0])    # reward of each action
+exact = pi * (reward - pi @ reward)   # exact gradient of J
+print("exact", exact.round(4))
+
+def estimate(b, shift):
+    """Mean and variance of (R - b)(e_A - pi) over A ~ pi."""
+    g = np.array([(reward[a] + shift - b) * (np.eye(3)[a] - pi) for a in range(3)])
+    mean = pi @ g
+    return mean, (pi[:, None] * (g - mean) ** 2).sum()
+
+means = []
+for shift in (0.0, 10.0):
+    print(f"all rewards + {shift:g}")
+    for b in (0.0, pi @ (reward + shift)):
+        mean, var = estimate(b, shift)
+        means.append(mean)
+        print(f"b = {b:5.2f}: variance {var:6.2f}")
+print("all four means equal exact:", np.allclose(means, exact))`} expected={`exact [ 0.375  -0.0625 -0.3125]
+all rewards + 0
+b =  0.00: variance   0.73
+b =  1.25: variance   0.22
+all rewards + 10
+b =  0.00: variance  75.10
+b = 11.25: variance   0.22
+all four means equal exact: True`} />
+
+The last line checks that all four means equal the exact gradient. The baseline $b=J=1.25$ cuts the variance from $0.73$ to $0.22$. With the $+10$ shift the plain variance explodes to $75.1$ while the baseline version stays at $0.22$: it ignores the offset of the rewards, as P9.2 said for gradient bandits. With all rewards positive and no baseline, every sampled action is pushed *up*. Williams (1992, Section 8.3) shows a case, one unit with two outputs and an always-positive reward, where this is a biased random walk with a non-zero chance of settling on the worse output, and concludes that an adaptive baseline can greatly speed up convergence.
+
+**Which baseline?** The average return so far, as in the gradient bandit, or, with states, one that depends on the state: in some states every action is good and in others none is. The natural choice is a state-value estimate $\hat v(S_t,\mathbf w)$ (P9.3), learned by Monte Carlo alongside the policy: **REINFORCE with baseline** (Section 13.4).
+
+```text
+REINFORCE with baseline (S&B 13.4)
+init theta and w (for example 0)
+for each episode:
+  play S0,A0,R1,...,RT with pi
+  for t = 0, 1, ..., T-1:
+    G = R(t+1) + g R(t+2) + ...
+    d = G - v(S_t, w)
+    w     += a_w * d * grad v
+    theta += a_th * g^t * d
+             * grad ln pi(A_t|S_t)
+```
+
+The widget’s **Learned baseline** switch uses this box (16 values in the gridworld, one number $w$ in the corridor). Note that $\delta=G_t-\hat v(S_t)$ is **not** the TD error of P9.4: it uses the full return. The baseline is formed before the action, so it cannot judge that action. Judging it with a value, which lowers the variance but adds bias, is the next idea, actor-critic (P9.7).
+
+Now a real run. This cell trains REINFORCE on the corridor from a bad start ($p=0.05$) for 400 episodes, 20 seeds each, and reports the average return of episodes 351 to 400 with its standard error, and how many runs were “stuck” (average worse than $-30$).
+
+<RlSharedRunner client:visible title="REINFORCE on the short corridor: step sizes, with and without a baseline" code={`import math, random
+
+def run(seed, alpha, base, n=400):
+    rng = random.Random(seed)
+    th, w, out = [0.0, math.log(19)], 0.0, []   # p(right) = 0.05
+    for _ in range(n):
+        s, acts = 0, []
+        while s != 3 and len(acts) < 1000:
+            p = 1 / (1 + math.exp(th[1] - th[0]))
+            a = 0 if rng.random() < p else 1
+            acts.append(a)
+            d = 1 - a if s == 1 else a   # state 1: switched
+            s = s + 1 if d == 0 else max(0, s - 1)
+        T = len(acts)
+        for t, a in enumerate(acts):
+            delta = -(T - t) - (w if base else 0.0)   # G - baseline
+            w += base * 2 ** -6 * delta
+            p = 1 / (1 + math.exp(th[1] - th[0]))
+            for c, pc in enumerate((p, 1 - p)):
+                th[c] += alpha * delta * ((c == a) - pc)
+        out.append(-T)
+    return out
+
+print("return, episodes 351-400, 20 seeds")
+print("setting           mean +- SE  stuck")
+for name, alpha, base in (("no base 2^-12", 2 ** -12, False), ("no base 2^-11", 2 ** -11, False),
+                          ("base    2^-10", 2 ** -10, True), ("base    2^-9", 2 ** -9, True)):
+    last = [sum(run(k, alpha, base)[-50:]) / 50 for k in range(1, 21)]
+    m = sum(last) / 20
+    se = (sum((x - m) ** 2 for x in last) / 19 / 20) ** 0.5
+    print(f"{name:15s}{m:8.1f} +- {se:5.1f}{sum(x < -30 for x in last):6d}")
+print("best possible: -11.7")`} expected={`return, episodes 351-400, 20 seeds
+setting           mean +- SE  stuck
+no base 2^-12     -13.0 +-   0.3     0
+no base 2^-11    -159.7 +-  81.0     3
+base    2^-10     -11.7 +-   0.4     0
+base    2^-9      -61.2 +-  49.4     1
+best possible: -11.7`} />
+
+Without a baseline the best step size tried, $2^{-12}$, reaches about $-13.0$, and one doubling more leaves 3 of 20 runs stuck. With a baseline, $2^{-10}$ is within noise of the best possible $-11.7$, with no stuck runs. In the gridworld the gain is smaller: the widget’s **Many seeds** button (seeds 1 to 20, 300 episodes) gives a last-50-episode average of $0.543\pm0.006$ without and $0.539\pm0.004$ with a baseline (mean ± standard error), the same mean. But the spread between seeds narrows ($0.026$ to $0.019$), and with slip on from $0.089$ to $0.056$. A baseline is mostly a variance tool, and it helps most when returns are large or all of one sign.
+
+## In practice
+
+**The step size is touchy.** Sutton and Barto (Section 13.4) call it “much less clear” how to set the policy step size: its best value depends on the range of the rewards and on the parameterisation. In the cell above, one doubling left 3 of 20 runs stuck. The failure is a feedback loop: a step in the wrong direction makes the right action very unlikely, episodes become very long, the returns grow, and the next steps are bigger still. In the widget, set the corridor’s $k$ to $-9$ without a baseline and press **Play**: the policy goes to $p=1$ and the run stalls at the time limit. A common remedy is to **standardise** the returns of a batch (subtract the mean, divide by the standard deviation), as the PyTorch example does within an episode. It makes the step size depend less on the reward scale, but the proof above does not cover it.
+
+**The data must come from the current policy.** The theorem averages over $\mu$ and $\pi_{\boldsymbol\theta}$, the *current* ones. After an update the policy has changed, so the episodes just used are no longer samples from it, and a replay buffer of old data, as in DQN (P9.5), would give biased updates. Reweighting by probability ratios (importance sampling) can in principle fix this, but the weights can blow up; keeping the ratio near 1 is the idea of PPO (P9.7). REINFORCE is **on-policy**: each batch is used once, which, with the variance, is why it needs many episodes.
+
+**Other limits.** REINFORCE waits for the episode’s end, so endless tasks need a different objective (Section 13.6), and it can end in a local optimum.
+
+<GoDeeper title="Proof sketch of the policy gradient theorem">
+
+The proof of Sutton and Barto (Section 13.2, written for $\gamma=1$) uses the product rule and unrolling. Differentiate $v_\pi(s)=\sum_a\pi(a\mid s)\,q_\pi(s,a)$:
+
+$$
+\small\begin{aligned}
+\nabla v_\pi(s)&=\sum_a\nabla\pi(a\mid s)\,q_\pi(s,a)\\
+&\quad+\sum_a\pi(a\mid s)\,\nabla q_\pi(s,a).
+\end{aligned}
+$$
+
+The reward does not depend on $\boldsymbol\theta$, so the derivative of $q_\pi$ passes through the dynamics $p$ and leaves $\nabla v_\pi$ at the next state:
+
+$$
+\small\nabla q_\pi(s,a)=\sum_{s'}p(s'\mid s,a)\,\nabla v_\pi(s').
+$$
+
+Substitute the same formula for $\nabla v_\pi(s')$ again and again. Each round adds a $\nabla\pi\,q_\pi$ term at the state reached after $k$ steps, weighted by the probability of reaching it. Let $\eta(x)=\sum_{k\ge0}\Pr(s_0\to x,k,\pi)$, the expected number of visits to $x$ in an episode. The sum over all rounds is
+
+$$
+\small\begin{aligned}
+\nabla v_\pi(s_0)&=\sum_x\eta(x)\\
+&\quad\times\sum_a\nabla\pi(a\mid x)\,q_\pi(x,a).
+\end{aligned}
+$$
+
+Divided by $\sum_x\eta(x)$, the visits $\eta(x)$ become $\mu(x)$, and $\sum_x\eta(x)$ is the average episode length, the constant in $\propto$. No derivative of the dynamics is left. For continuing tasks, Section 13.6 gives a similar theorem for the average reward per step.
+
+</GoDeeper>
+
+<GoDeeper title="Continuous actions: Gaussian policies">
+
+For a real-valued action such as a torque, let the policy be a normal distribution whose mean and standard deviation depend on the state (Section 13.7, Eq. 13.19 and 13.20):
+
+$$
+\begin{aligned}
+\pi(a\mid s,\boldsymbol\theta)&=\frac{1}{\sigma\sqrt{2\pi}}\\
+&\quad\times\exp\!\Bigl(-\frac{(a-\mu)^2}{2\sigma^2}\Bigr),\\
+\mu&=\boldsymbol\theta_\mu^\top\mathbf{x}_\mu(s),\\
+\sigma&=\exp(\boldsymbol\theta_\sigma^\top\mathbf{x}_\sigma(s)).
+\end{aligned}
+$$
+
+The exponential keeps $\sigma>0$. The scores are $\frac{a-\mu}{\sigma^2}\mathbf x_\mu$ for $\boldsymbol\theta_\mu$ and $\bigl(\frac{(a-\mu)^2}{\sigma^2}-1\bigr)\mathbf x_\sigma$ for $\boldsymbol\theta_\sigma$ (Exercise 13.4). With $\mu=0$, $\sigma=1$, $\mathbf x=1$ and a sampled action $a=2$, they are $2$ and $4-1=3$. If the action was rewarded, the mean moves towards $2$ and the spread grows, because $2$ was far out. The rest of REINFORCE is unchanged. A neural network can output $\mu$ and $\ln\sigma$.
+
+</GoDeeper>
+
+<GoDeeper title="Entropy bonus, natural gradients and the road to PPO">
+
+**Entropy bonus.** The entropy $H(\pi(\cdot\mid s))$ of P1.E2 is largest for a uniform policy. Adding $\beta H$ to the objective rewards randomness and slows premature convergence to a deterministic policy. Mnih et al. (2016, Section 4) add $\beta\nabla H(\pi(s_t;\theta'))$ to the gradient in A3C, crediting Williams and Peng (1991), and PPO (Schulman et al., 2017, Eq. 9) has an entropy bonus with coefficient $c_2$. P9.7 uses it.
+
+**Steps in probability space.** A step of fixed size in $\boldsymbol\theta$ can change the probabilities a lot in one place and little in another. The natural gradient and TRPO (Schulman et al., 2015) limit the change of the policy itself, measured by the KL divergence (P1.E4), and PPO (P9.7) does it with a simpler clipped objective. They are the road from this lesson’s step-size problem to the methods used in practice.
+
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A coach cheers each move of a game in proportion to how well the whole game went. Cheered moves are repeated more, booed moves less. The coach never says *why* a move was good: the noise averages out only over many games. The picture breaks where it suggests that the coach knows which move mattered: REINFORCE credits every action of the game by the same score.
+
+</Tab>
+<Tab name="Math">
+
+- Policy: $\pi(a\mid s)=\dfrac{e^{h(s,a)}}{\sum_be^{h(s,b)}}$, score $\nabla_{\mathbf h}\ln\pi=\mathbf e_a-\boldsymbol\pi$
+- $J(\boldsymbol\theta)=v_{\pi_{\boldsymbol\theta}}(s_0)$, $\ \nabla J\propto\mathbb{E}_\pi\bigl[(G_t-b(S_t))\nabla\ln\pi(A_t\mid S_t)\bigr]$
+- Update: $\boldsymbol\theta\mathrel{+}=\alpha\gamma^t(G_t-b)\nabla\ln\pi$
+
+</Tab>
+<Tab name="Code">
+
+The loss of the trip above, in PyTorch (first step):
+
+```python
+import torch
+h = torch.zeros(4,
+        requires_grad=True)
+logp = torch.log_softmax(h, 0)
+a, G = 0, 0.59049   # action, return
+loss = -G * logp[a]
+loss.backward()
+print(h.grad)
+# tensor([-0.4429,  0.1476,
+#          0.1476,  0.1476])
+```
+
+Gradient *descent*, $h\leftarrow h-0.5\,\nabla L$, adds $0.2214$ to the first preference and $-0.0738$ to each other one: the update of the trip.
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that policy gradients need a differentiable reward or environment, as backpropagation needs every layer to be differentiable. They do not. The reward is only a number that multiplies $\nabla\ln\pi$, and the environment is only a source of samples. That is why the method works with games, simulators and human ratings alike.
+</Misconception>
+
+## Try it
+
+1. Choose **Gridworld** and **No baseline**, press **Reset** and then **Episode** once. Which step in the table of updates has $G_t=1$, and how do the other $G_t$ change going backwards? Press **Episode** a few more times: where do the bars grow first?
+2. Press **+100 episodes** three times, then **Many seeds**. Does the baseline help here? Turn **Slip** on and compare again, looking at the band.
+3. Switch to **Short corridor** with **No baseline** and press **Play** on **Turbo**. Where does the probability of right go first, and where does it settle later? Compare with the best $p$ above.
+4. In the corridor set $k=-9$ with **No baseline** and press **Play** (seed 7). What happens, and how do the episodes end? Press **Reset**, switch to **Learned baseline** and run the same seed again.
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: "In a state the policy is $(0.4,0.4,0.2)$ and the second action is sampled. With $\\alpha=0.1$, no discount and a return of $3$, how do the three preferences change?",
+    options: [
+      "By $(-0.12,\\,0.18,\\,-0.06)$, because the sampled action gains $0.3\\times0.6$, the others lose $0.3\\pi_b$",
+      "By $(0,\\,0.3,\\,0)$, because only the sampled preference moves, by the step size times the return that followed",
+      "By $(-1.2,\\,1.8,\\,-0.6)$, because the change is the return times the score, with no step size in front",
+      "By $(-0.12,\\,0.12,\\,-0.06)$, because the sampled action gains $0.3$ times its own probability",
+    ],
+    answer: 0,
+    explain: "The score is $\\mathbf e_2-\\boldsymbol\\pi=(-0.4,0.6,-0.2)$ and $\\alpha G=0.3$, so the change is $(-0.12,0.18,-0.06)$. The sampled action gains in proportion to $1-\\pi_a$, not $\\pi_a$ (that gives $0.12$). Moving only the sampled preference ignores that the others must fall. Leaving out $\\alpha$ gives a result ten times too large.",
+  },
+  {
+    q: "REINFORCE subtracts a baseline from the return to lower the variance. Which baseline keeps the expected update unchanged?",
+    options: [
+      "The reward $R_{t+1}$ of the step just taken, because it is known at once and is small next to the return",
+      "A learned $\\hat v(S_t)$, because it depends only on the state, so $b\\sum_a\\nabla\\pi=0$",
+      "The probability $\\pi(A_t\\mid S_t)$ of the sampled action, because it is at most $1$ and shifts little",
+      "The return $G_t$ itself, because it is the best available prediction of the return",
+    ],
+    answer: 1,
+    explain: "A baseline that depends only on the state can be taken out of the sum over actions, and $\\sum_a\\nabla\\pi(a\\mid s)=\\nabla1=0$, so the expected update is unchanged. The reward of the step taken and the probability of the sampled action both depend on the sampled action, so they change the average. Subtracting $G_t$ itself would make every weight zero.",
+  },
+  {
+    q: "A student plays 10,000 episodes with the current policy, stores them, and then makes 50 REINFORCE updates in a row on that same stored batch. What goes wrong?",
+    options: [
+      "Nothing, because the score is recomputed for the new parameters at each update and so stays unbiased",
+      "The batch loses variance, because repeated updates on the same data average the noise away",
+      "Later updates are biased, because the batch came from an earlier policy, not the current",
+      "Nothing but speed, because a baseline learned on the batch absorbs the change of policy",
+    ],
+    answer: 2,
+    explain: "The gradient is an average over what the current policy produces. After the first update the stored episodes come from a different policy, so later updates no longer point along the gradient. Recomputing the score does not repair this, repeating updates on one batch adds the same noise again, and a baseline, being a function of the state only, cannot absorb a change of policy.",
+  },
+  {
+    q: "Why can $\\varepsilon$-greedy action selection over learned action values not find the best policy of the short corridor?",
+    options: [
+      "The states look alike, so one probability serves all and $\\varepsilon$-greedy gives one near $0$ or $1$",
+      "There are too few states, because Q-learning needs many more than three of them to converge",
+      "Every reward is $-1$, because values cannot be learned when all the rewards have one sign and size",
+      "The switched middle state breaks the Bellman equation, because its transitions are not a Markov process at all",
+    ],
+    answer: 0,
+    explain: "With identical features in every state, one probability of right must serve all states, and the best is about $0.59$. An $\\varepsilon$-greedy rule gives a probability near $0$ or near $1$. Three states are enough for tabular Q-learning, equal rewards only make all values negative, and the true dynamics are Markov: the features hide which state the agent is in.",
+  },
+]} />
+
+## Exercises
+
+1. In the corridor with $p=0.5$, use $v_0=-1+pv_1+(1-p)v_0$, $v_1=-1+pv_0+(1-p)v_2$ and $v_2=-1+(1-p)v_1$ to show that $J=v_0=-12$. <Answer>The first equation gives $pv_0=-1+pv_1$, so $v_0=v_1-1/p=v_1-2$. The third gives $v_2=-1+0.5v_1$. Put both in the second: $v_1=-1+0.5(v_1-2)+0.5(-1+0.5v_1)=-2.5+0.75v_1$, so $v_1=-10$ and $v_0=-12$.</Answer>
+2. In the six-step trip, what is the change of the preference of the action taken at $t=2$ (the third step) with $\alpha=0.5$ and $G_2=0.729$, with and without the factor $\gamma^t$? <Answer>With it: $0.5\times0.81\times0.729\times(1-0.25)=0.2214$, the same as at every step of the trip, since $\gamma^tG_t=0.5905$. Without it: $0.5\times0.729\times0.75=0.2734$. Without the factor, later steps weigh relatively more.</Answer>
+3. With $\boldsymbol\pi=(0.5,0.25,0.25)$ and every reward equal to $1$, what is the exact gradient of $J$, and what does the REINFORCE estimate average to without a baseline? <Answer>$J=1$ whatever the policy, so the gradient is $\mathbf 0$. The estimate is $1\times(\mathbf e_A-\boldsymbol\pi)$, which averages to $\sum_a\pi(a)(\mathbf e_a-\boldsymbol\pi)=\mathbf 0$ too. Each sample is non-zero, though, so the update is pure noise. A baseline of $1$ makes every sample exactly $\mathbf 0$.</Answer>
+
+**Next:** P9.7 keeps the policy but replaces the full return by a learned estimate of the next state’s value, in actor-critic methods, and then limits how far each update may move the policy, in PPO.
