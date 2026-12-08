@@ -1,0 +1,533 @@
+---
+id: P9.10
+title: Offline RL and learning from demonstrations
+description: Learn a policy from a fixed record of someone else’s behaviour, with no new trial and error. Copy an expert (behaviour cloning), watch the copy drift into states the expert never visited, fix it with DAgger, then see why Q-learning on a fixed dataset overestimates actions that were never tried, and how pessimistic and in-data methods (BCQ, CQL, IQL) and the Decision Transformer cope. A live gridworld and NumPy cells run in the browser.
+minutes: 45
+difficulty: 3
+prerequisites: [P9.4, P9.5, P9.6, P9.7, P9.9, P3.A8]
+whyItMatters:
+  summary: "Often an agent may not explore: trying treatments, crashing cars or annoying customers costs too much, yet logs and demonstrations already exist. Learning a policy from such a fixed dataset, by copying an expert or by offline reinforcement learning, turns that data into behaviour."
+  uses:
+    - text: "A language model is first taught to answer by copying human-written demonstrations with the ordinary next-token loss, which is behaviour cloning."
+      lesson: P10.D1
+    - text: "Replay buffers (DQN) reuse old data, but the agent keeps acting; with a frozen dataset the overestimation problem of this lesson appears."
+      lesson: P9.5
+    - text: "The Decision Transformer treats a log of episodes as a sequence to be modelled, with the transformers of Part 7."
+      lesson: P7.15
+objectives:
+  - Train a cloned policy as supervised learning on expert state–action pairs, and explain how a small error carries it into states the expert never visited
+  - Describe DAgger’s loop, what it needs from the expert, and the quadratic-versus-linear error argument
+  - Explain, with numbers, why Q-learning on a fixed dataset overestimates actions that never appear in it and cannot correct itself
+  - Describe the fixes (stay near the data, be pessimistic, never ask), write CQL’s added term and IQL’s expectile loss, and say what the Decision Transformer does and does not do
+summary:
+  - "Behaviour cloning is supervised learning: fit $\\pi_{\\boldsymbol\\theta}(a\\mid s)$ to the expert’s actions with the cross-entropy loss. It cannot beat the expert, and it needs the expert’s actions, not only its states."
+  - "A clone is trained on the expert’s states but run on its own: one small mistake leads to states with no data, where more follow. The cost can grow like $T^2\\varepsilon$ over $T$ steps (Ross et al., 2011)."
+  - "DAgger lets the clone drive, has the expert label the states it visits, adds them and refits: cost $T\\varepsilon$, but the expert must answer queries, so it is not offline. More clean demonstrations cannot replace it."
+  - "Offline RL learns from a fixed log. Plain Q-learning takes a maximum over actions the log never tried, so it overestimates them, and nothing corrects it."
+  - "Fixes: stay near the data (BCQ, TD3+BC), push down unseen actions (CQL), or never evaluate them (IQL). Whether rewards beat copying depends on the data. The Decision Transformer models actions given the return-to-go; its stitching is debated."
+reviewed: 2026-12-08
+---
+import ImitationDrift from '../../../../widgets/rl/ImitationDrift.svelte';
+import RlSharedRunner from '../../../../widgets/rl/RlSharedRunner.svelte';
+
+The agents of P9.4 to P9.6 learn by trying things. That is not always allowed. A hospital cannot test random treatments, a car cannot crash to learn about crashing, and a shop cannot show nonsense to customers to see what they ignore. What exists instead is a **record**: what someone else did, and what happened next. This lesson learns a policy from such a record, with no new trial and error. The widget below is the simplest case, copying an expert. Press **Roll out the clone** a few times, then press **DAgger iteration** a few times.
+
+<Figure caption="A cloned policy on the gridworld of P9.1, tested with slip. Blue: expert episodes (recorded without slip unless you switch it on). Pink: the clone’s own. Hatched: no expert label. Red ring: a step where the clone had no data and guessed. Nothing animates, so Lite Mode changes nothing.">
+  <ImitationDrift client:visible />
+</Figure>
+
+In a cell with a number (the count of labels) the expert has told the clone what to do, and the arrow is the clone’s action. In a hatched cell nobody has, so the clone guesses. The expert is recorded on a clean route (no slip) and the clone is tested in the slippery world. A DAgger iteration lets the clone run two episodes, asks the expert about every cell they visited, and refits the table.
+
+## Three ways to get data
+
+Everything in Part 9 so far learned **online**: the agent acts, learns from what it just saw, and acts again. Levine, Kumar, Tucker and Fu (2020, Figure 1) draw three settings:
+
+- **Online** (P9.4, P9.6): the current policy collects the data it learns from.
+- **Off-policy with a replay buffer** (P9.5): old transitions are reused, but new ones keep arriving.
+- **Offline**: one dataset $\mathcal D$ of transitions $(s,a,r,s')$, collected once by some **behaviour policy** $\pi_\beta$ (possibly unknown). Training never touches the environment.
+
+Offline learning is worth its difficulty when trying is costly or unsafe, or when a large log already exists (Levine et al. name healthcare, education and robotics). If the log holds an **expert’s** actions, you can copy them: **imitation learning**. If it holds actions of mixed quality together with rewards, you may want a policy better than the one that made the log: **offline RL**.
+
+## Behaviour cloning: copy the expert
+
+Suppose the log is a set of pairs $(s_i,a_i)$: a state and what the expert did there. **Behaviour cloning** treats them as a classification set. The state is the input, the action is the label, and the policy $\pi_{\boldsymbol\theta}(a\mid s)$ is a classifier trained with the cross-entropy loss of P3.A8 and P1.E3:
+
+$$
+\mathcal L(\boldsymbol\theta)=-\frac1N\sum_{i=1}^{N}\ln\pi_{\boldsymbol\theta}(a_i\mid s_i).
+$$
+
+For a real-valued action such as a steering angle, the squared error replaces it. There is no reward and no environment here, just an ordinary supervised learner. In P9.6, REINFORCE was this cross-entropy with every term weighted by the return that followed; behaviour cloning has every weight equal to $1$.
+
+The idea is old: Pomerleau’s ALVINN (1989) was a small neural network that steered a vehicle from camera images, trained on simulated road images with known correct directions. Its paper already warns that the network must also be shown how to recover from mistakes: the problem of the next section.
+
+In the gridworld the clone is a **table**. It counts how often the expert took each action in each state and picks the most frequent one, which minimises the loss above for a table. In a state with no data it picks an action at random. The expert is the optimal policy of the slippery world of P9.1; it differs from the arrows of P9.1 in three cells, and its value at the start is $v_*(\text{start})=0.4729$ (P9.3). One recorded clean expert episode, with the widget’s starting seed, gives 6 labelled steps in 6 of the 13 free cells (16 cells, minus the wall, the goal and the pit).
+
+## Why the clone drifts
+
+The clone is trained on the states the **expert** visits and is used on the states the **clone** visits. If it copied the expert perfectly, these would be the same states. It rarely does. In the widget the slip is the small push that moves the clone one cell off the expert’s route, into a cell where the table is empty. There it guesses, a bad guess takes it further away, and the next cell is empty too. This is **distribution shift** (also called covariate shift): the inputs met in use differ from the inputs met in training, because the clone’s own actions decide what it sees.
+
+The widget records the expert **without slip**, so its route is clean, and tests the clone **with slip**. With one expert episode, the averages over 100 seeds are:
+
+- **The clone:** reaches the goal in 89.8% of test episodes, falls into the pit in 10.2%, has an average discounted return of $0.391\pm0.002$ (mean $\pm$ standard error), and spends about 21% of its steps in cells with no data.
+- **A table with the expert’s action in every state:** goal 98.5%, pit 1.5%, return $0.473\pm0.001$.
+
+Turn the test slip off and the same clone is perfect: it reaches the goal every time with return $0.9^5=0.5905$. The slip stands in for the small mistakes that learned policies make.
+
+More clean demonstrations do not help. With 11 expert episodes the numbers are exactly the same, because a clean expert takes the same route every time and all 11 episodes label the same 6 cells (66 labelled steps). If the demonstrations are recorded **with** slip (second button), the expert’s own slips label some off-route cells, which helps, because the expert’s own slips cover some off-route cells: one such episode gives 91.5% and return $0.400\pm0.005$, and 11 give 96.9% and $0.457\pm0.002$.
+
+This grid is small and forgiving: a random move in a hatched cell usually costs a few steps, not the episode. In a long task a clone can reach a situation it has never seen and cannot get back. Ross, Gordon and Bagnell (2011) show that the extra cost can grow with the **square** of the task length (first Go-deeper box).
+
+## DAgger: let the clone drive, let the expert label
+
+**DAgger** (dataset aggregation; Ross, Gordon and Bagnell, 2011) collects data from the states the clone actually reaches:
+
+1. Record expert episodes and fit the clone (plain behaviour cloning).
+2. Let the **clone** drive, and record the states it visits.
+3. Ask the expert what it would have done in **each** of those states. Add the answers to the dataset, which **aggregates** every round.
+4. Refit the clone on the whole dataset and go back to 2.
+
+The paper’s Algorithm 3.1 mixes the two drivers, using the expert with probability $\beta_i$ at each step, and notes that the simple version (expert in round 1, the clone afterwards) often performs best. The widget uses it, with two clone episodes per round.
+
+From the same single clean expert episode, five rounds (10 clone episodes) give: goal 97.0%, pit 3.0%, return $0.458\pm0.002$, and about 3% of steps in cells with no data. The dataset grows from 6 to about 94 labelled steps.
+
+Ten more clean episodes (11 in all) leave plain cloning at 89.8% and return $0.391$, because each labels the same six cells. DAgger changes *where* the labels come from. It costs something: the expert must be available to label the states of the clone’s own runs, so DAgger is not offline.
+
+The theory says why *where* matters. Let the clone disagree with the expert on a share $\varepsilon$ of the states the expert visits, and let one step cost at most $1$ over a task of $T$ steps. Plain behaviour cloning can then cost up to $T^2\varepsilon$ more than the expert (Ross et al., Theorem 2.1), and that bound is reached by some problems. For DAgger the extra cost is at most $u\,T\,\varepsilon_N+O(1)$ after about $uT$ rounds (their Theorem 3.2), where $\varepsilon_N$ is the loss of the best clone on the states the clones themselves visit, and $u\le1$ when the cost is the 0-1 loss against the expert (Section 2.2): linear in $T$.
+
+## Offline RL: a log with rewards
+
+Now the log has rewards, and the agent that made it was not very good. Here the **behaviour policy** (dataset A) follows the arrows of P9.1 but replaces 3 of every 10 actions by a random one, with slip on, for 50 episodes: about 515 transitions $(s,a,r,s')$ per dataset. Its own value at the start is only $0.309$; the best possible is $0.4729$. A policy *better* than the data has to do something the data did not always do, a **counterfactual** question (“what if I had gone left?”) that supervised learning is not built to answer (Levine et al., Section 2.4).
+
+Q-learning (P9.4) tries to answer it with the **max**: its target is $r+\gamma\max_{a'}Q(s',a')$. Fed a fixed dataset instead of fresh experience, it breaks. In a dataset like ours not every action was tried in every state: the 13 free cells have $13\times4=52$ state–action pairs, and on average 42.6 of them appear. The max looks at all four actions of $s'$, including the ones with no data. For those pairs the table is never updated and keeps whatever it started with. A neural network would also give some answer for an unseen action, an **extrapolation** that no data constrains. We imitate it by starting every unseen entry at a random number from a normal distribution with spread $\sigma=0.5$.
+
+The max then picks the luckiest guess, which is copied into the cell before it, and so on back towards the start. Online, the agent would try the action and find out. Offline, “the policy cannot correct such over-optimistic Q-values, and these errors accumulate over each iteration of training” (Levine et al., Section 4.2). This is a cousin of maximisation bias (P9.4): the max picks the largest guess. With a neural network it joins the deadly triad of P9.5. Actor-critics (P9.9) meet the same wall: the actor climbs towards the critic’s peak, and the peaks are often where the critic is wrong about actions the log never tried. The first cell builds dataset A; the second compares the methods on A and on a second dataset, B.
+
+<RlSharedRunner client:visible title="Offline Q-learning on a fixed dataset: build the data" code={`import numpy as np, random
+
+g, SLIP = 0.9, 0.2
+GOAL, PIT, WALL, S0 = 3, 7, 5, 12
+D = [(-1, 0), (0, 1), (1, 0), (0, -1)]
+# arrows of P9.1 in each cell
+PLAN = "RRR.U#U.URULUUUU"
+
+def move(s, a):
+    r, c = divmod(s, 4)
+    r, c = r + D[a][0], c + D[a][1]
+    if 0 <= r < 4 and 0 <= c < 4:
+      if 4*r + c != WALL:
+        return 4*r + c
+    return s
+
+# one draw: slip left, right or none
+def slid(a, u):
+    if u < SLIP/2: return (a + 1) % 4
+    if u < SLIP: return (a + 3) % 4
+    return a
+
+def plan(s):
+    return "URDL".find(PLAN[s]) % 4
+
+# Behaviour policy: follow PLAN, but
+# with chance eps act at random.
+# "first", if given, replaces PLAN
+# in the start cell.
+def pick(s, u1, u2, eps, first):
+    if u1 < eps: return int(4*u2)
+    if s == S0 and first is not None:
+      return first
+    return plan(s)
+
+def collect(seed, episodes=50,
+              eps=0.3, first=None):
+    rnd = random.Random(seed)
+    data = []
+    for _ in range(episodes):
+      s = S0
+      while s not in (GOAL, PIT):
+        u1 = rnd.random()
+        u2 = rnd.random()
+        u3 = rnd.random()
+        a = pick(s, u1, u2, eps, first)
+        s2 = move(s, slid(a, u3))
+        r = float(s2 == GOAL)
+        r -= float(s2 == PIT)
+        data.append((s, a, r, s2))
+        s = s2
+    return data
+
+# counts N(s,a,s') and reward sums
+def summarise(data):
+    N = np.zeros((16, 4, 16))
+    Rs = np.zeros((16, 4))
+    for s, a, r, s2 in data:
+      N[s, a, s2] += 1
+      Rs[s, a] += r
+    return N, Rs, N.sum(2)
+
+# the real world: only used to grade
+P = np.zeros((4, 16, 16))
+Rt = np.zeros((16, 4))
+for s in range(16):
+    if s in (GOAL, PIT, WALL): continue
+    for a in range(4):
+      for b, p in ((a, 1 - SLIP),
+                   ((a+1) % 4, SLIP/2),
+                   ((a+3) % 4, SLIP/2)):
+        s2 = move(s, b)
+        P[a, s, s2] += p
+        r = float(s2 == GOAL)
+        r -= float(s2 == PIT)
+        Rt[s, a] += p*r
+
+# exact v(S0); pi[s, a] = probability
+def value_of(pi):
+    dead = (GOAL, PIT, WALL)
+    live = np.array([s not in dead
+                    for s in range(16)])
+    M, b = np.eye(16), np.zeros(16)
+    for s in range(16):
+      if live[s]:
+        nxt = pi[s] @ P[:, s]
+        M[s] -= g * nxt * live
+        b[s] = pi[s] @ Rt[s]
+    return np.linalg.solve(M, b)[S0]
+
+# a deterministic policy as probs
+def det(pol):
+    return np.eye(4)[pol]
+
+def behaviour(eps, first=None):
+    pol = [plan(s) for s in range(16)]
+    if first is not None:
+      pol[S0] = first
+    return eps/4 + (1 - eps)*det(pol)
+
+free = [s for s in range(16)
+          if s not in (GOAL, PIT, WALL)]
+
+def load(seed, **kw):
+    global N, Rs, n
+    data = collect(seed, **kw)
+    N, Rs, n = summarise(data)
+    return data
+
+data = load(1)
+print(len(data), "transitions")
+print((n > 0).sum(), "of",
+        4*len(free), "pairs (s,a) seen")
+mix = behaviour(0.3)
+print("data policy's value",
+        round(value_of(mix), 2))`} expected={`502 transitions
+46 of 52 pairs (s,a) seen
+data policy's value 0.31`} />
+
+<RlSharedRunner client:visible title="Naive offline Q-learning versus three ways to be careful" code={`# exact expectile: values x, weights w
+def expectile(x, w, tau):
+    o = np.argsort(x)
+    x, w = x[o], w[o]
+    for j in range(len(x)):
+      lo = slice(0, j+1)
+      hi = slice(j+1, None)
+      den = (1-tau)*w[lo].sum()
+      den += tau*w[hi].sum()
+      num = (1-tau)*(w[lo]*x[lo]).sum()
+      num += tau*(w[hi]*x[hi]).sum()
+      nx = np.inf
+      if j+1 < len(x): nx = x[j+1]
+      if num/den <= nx: return num/den
+    return x[-1]
+
+def fit(how, tau=0.5, start=None):
+    Q = np.zeros((16, 4))
+    if start is not None:
+      Q = start.copy()
+    seen, cnt = n > 0, np.maximum(n, 1)
+    V = np.zeros(16)
+    for _ in range(200):
+      for s in free:
+        ok = seen[s]
+        q, k = Q[s][ok], n[s][ok]
+        if how == "naive":
+          V[s] = Q[s].max()   # all 4
+        elif not seen[s].any():
+          V[s] = -1   # no data: worst
+        elif how == "max":
+          V[s] = q.max()   # in data
+        else:
+          V[s] = expectile(q, k, tau)
+      T = (Rs + g*(N@V))/cnt
+      Q = np.where(seen, T, Q)
+    return Q
+
+def act(Q, only_seen):
+    def best(s):
+      ok = [a for a in range(4)
+            if n[s, a] or not only_seen]
+      key = lambda a: (Q[s, a], -a)
+      return max(ok, key=key, default=0)
+    return [best(s) if s in free else 0
+            for s in range(16)]
+
+# guesses for unseen actions
+def guess(seed, sigma):
+    r = random.Random(100000 + seed)
+    gs = lambda: r.gauss(0, sigma)
+    return np.array(
+      [[gs() for _ in range(4)]
+       for _ in range(16)])
+
+# the value expected at the start
+def believes(Q, how, tau):
+    if how == "naive":
+      return Q[S0].max()
+    seen = n[S0] > 0
+    q = Q[S0][seen]
+    if how == "max": return q.max()
+    k = n[S0][seen]
+    return expectile(q, k, tau)
+
+ROWS = [("naive max", "naive", 0),
+          ("data actions max", "max",0),
+          ("IQL tau 0.5", "iql", .5),
+          ("IQL tau 0.7", "iql", .7),
+          ("IQL tau 0.9", "iql", .9)]
+
+def report(seed, label, **kw):
+    load(seed, **kw)
+    eps = kw.get("eps", 0.3)
+    first = kw.get("first")
+    mix = behaviour(eps, first)
+    print(label, "- data policy",
+          round(value_of(mix), 2))
+    print(f"{'method':16s}"
+          f"{'expects':>7}{'gets':>7}")
+    for name, how, tau in ROWS:
+      G = None
+      if how == "naive":
+        G = guess(seed, .5)
+      Q = fit(how, tau, G)
+      pol = act(Q, how != "naive")
+      e = believes(Q, how, tau)
+      v = value_of(det(pol))
+      print(f"{name:16s}"
+            f"{e:7.2f}{v:7.2f}")
+    bc = [int(n[s].argmax())
+          for s in range(16)]
+    v = value_of(det(bc))
+    print(f"{'copy most common':16s}"
+          f"{'-':>7s}{v:7.2f}")
+
+report(1, "dataset A")
+report(1, "dataset B",
+         episodes=25, eps=0.4, first=1)`} expected={`dataset A - data policy 0.31
+method          expects   gets
+naive max          0.75   0.00
+data actions max   0.47   0.47
+IQL tau 0.5        0.27   0.47
+IQL tau 0.7        0.37   0.47
+IQL tau 0.9        0.44   0.47
+copy most common      -   0.47
+dataset B - data policy 0.16
+method          expects   gets
+naive max          0.45   0.44
+data actions max   0.41   0.47
+IQL tau 0.5        0.13   0.47
+IQL tau 0.7        0.24   0.47
+IQL tau 0.9        0.34   0.47
+copy most common      -   0.37`} />
+
+On dataset A with seed 1 the naive method expects $0.75$ at the start. No policy can reach that here: the best is $0.59$ without slip ($0.9^5$) and $0.4729$ with it. Its policy is worth about $0.00$. The seed is arbitrary. Over 500 datasets of kind A (computed by `tests/data/P9.10-reference.py` in the project’s repository) the means are:
+
+- **Naive max** (unseen entries start at $\sigma=0.5$): expects $0.574\pm0.006$, gets $0.218\pm0.011$. In 264 of the 500 datasets it is worse than the behaviour policy’s $0.309$. It picks an action with no data in 8.8% of the cells that have data.
+- **Max over the actions in the data:** expects $0.484\pm0.001$, gets $0.415\pm0.006$.
+- **IQL**, $\tau=0.5$, $0.7$ and $0.9$: expects $0.312$, $0.401$, $0.456$; gets $0.439\pm0.004$, $0.438\pm0.004$ and $0.436\pm0.004$.
+- **Copy the most common action:** gets $0.469\pm0.0002$.
+
+The damage depends on a number the data cannot determine. Over 500 datasets, with $\sigma=0$, $0.2$, $0.5$ and $1.0$ the naive method gets $0.414$, $0.411$, $0.218$ and $-0.003$ (at $\sigma=1.0$ it expects $0.985$). At $\sigma=0$ it is close to the max over the data’s actions.
+
+On dataset A copying wins: the player’s mistakes are random, so the most common action in each cell is the right one, and the rewards add nothing. In dataset B the behaviour policy has a **habit**: at the start cell it goes right instead of up, acts at random 40% of the time, and records 25 episodes (about 300 transitions). Its own value is only $0.157$. Copying now copies the habit and gets $0.368\pm0.001$ (500 datasets). The methods that read the rewards can do a little better, because up, which the data contain sometimes, pays more: the max over the data’s actions gets $0.389\pm0.006$, IQL with $\tau=0.5$, $0.7$ and $0.9$ gets $0.401\pm0.005$, $0.402\pm0.005$ and $0.400\pm0.005$, and the naive method only $0.211\pm0.010$. So IQL beats copying by about $0.03$ and the max by about $0.02$. The max beats copying in about two datasets out of three (338 of 500) and loses in 160. The gain is small, but it is a policy better than the data.
+
+These settings were chosen to show the effect. With 50 episodes and 50% random actions the naive method does better ($0.421\pm0.005$), and with no habit (25 episodes, 40% random) copying wins again ($0.467$, against $0.375\pm0.007$ for the max). Whether rewards help depends on the data.
+
+IQL with $\tau=0.5$ expects $0.312$ on A and $0.156$ on B, close to the data policy’s own values $0.309$ and $0.157$: $\tau=0.5$ evaluates the behaviour policy, and a larger $\tau$ moves towards the best data action.
+
+## Three ways to cope
+
+**1. Stay close to the data.** Allow only actions the data supports. Fujimoto, Meger and Precup (2019) call the failure **extrapolation error** and show that DQN and DDPG, trained on a fixed batch, can do far worse than the agent that collected it. Their **BCQ** (batch-constrained Q-learning) restricts the agent to actions close to those in the batch. TD3+BC (Fujimoto and Gu, 2021) adds a cloning term to the actor of TD3 (P9.9), so the actor is rewarded for a high $Q$ and for matching the data. The row “data actions max” above is the table version. Its weakness shows too: an action seen once, with a lucky return, is trusted fully.
+
+**2. Be pessimistic.** Do not forbid actions; make unsupported ones look bad. In **CQL** (conservative Q-learning; Kumar et al., 2020) the usual Bellman error is combined with a penalty. For a discrete action space the CQL(H) objective is
+
+$$
+\begin{aligned}
+\min_Q\ &\alpha\,\mathbb{E}_{s\sim\mathcal D}\Bigl[\ln\sum_a e^{Q(s,a)}\\
+&\qquad-\mathbb{E}_{a\sim\hat\pi_\beta}\,Q(s,a)\Bigr]\\
+&+\tfrac12\,\mathbb{E}\bigl[(Q-\hat{\mathcal B}Q)^2\bigr].
+\end{aligned}
+$$
+
+The last term is the ordinary squared Bellman error on the data. The bracket pushes **down** a soft maximum of $Q$ over *all* actions and pushes **up** $Q$ on the actions the data took; $\alpha$ is CQL’s penalty weight (not a step size) and sets the balance. Example: in one state $Q=(0.5,\,0.2,\,0.9)$ for three actions and the data only ever took the first. The soft maximum is $\ln(e^{0.5}+e^{0.2}+e^{0.9})=1.673$, so the bracket is $1.673-0.5=1.173$. Its gradient with respect to $Q$ is the softmax weights minus the data’s share, $(0.309,0.229,0.461)-(1,0,0)=(-0.691,\,0.229,\,0.461)$. A gradient *descent* step lowers the never-tried third action most (its guess of $0.9$ was the largest) and raises the first. The Bellman term holds the data actions up, but nothing holds the unseen actions, so they are pushed down. For a large enough $\alpha$ the paper proves that the learned values do not overestimate (the Go-deeper box “What CQL proves”). It is not free: Levine et al. (Section 4.5) note that the basic penalty tends to be too conservative.
+
+**3. Never ask.** **IQL** (implicit Q-learning; Kostrikov, Nair and Levine, 2021) avoids evaluating $Q$ at any action outside the data at all. It learns a state value $V$ from the data’s own actions, then a $Q$ from that:
+
+$$
+\begin{aligned}
+L_V&=\mathbb{E}_{(s,a)\sim\mathcal D}\\
+&\quad\bigl[L_2^\tau\bigl(Q(s,a)-V(s)\bigr)\bigr],\\
+L_Q&=\mathbb{E}_{(s,a,s')\sim\mathcal D}\\
+&\quad\bigl[(r+\gamma V(s')-Q(s,a))^2\bigr],
+\end{aligned}
+$$
+
+with the asymmetric loss $L_2^\tau(u)=|\tau-\mathbb 1(u<0)|\,u^2$ (their Equations 5 and 6; in practice the $Q$ in $L_V$ is a slowly updated target copy). For $\tau=0.5$ it is the squared error and $V(s)$ is the **mean** of $Q(s,a)$ over the data’s actions, weighted by how often each was taken. For $\tau$ close to $1$, values above the estimate count much more than values below it, and $V(s)$ moves towards the **maximum** over the actions in the data, but only over those that appear. This is a statistic called the *expectile*. For four equally likely values $1,2,3,10$ the mean is $4$, the $0.7$-expectile is $5.5$, the $0.9$-expectile is $8.0$ and the $0.99$-expectile is $9.76$. The policy is then extracted by **advantage-weighted regression**: behaviour cloning on the data’s own actions, each weighted by $\exp\bigl(\beta(Q(s,a)-V(s))\bigr)$ (Equation 7). It is the weighted cross-entropy of P9.6 once more, with the advantage of P9.7 as the weight. The table above runs IQL with an exact expectile and, for the policy, the data action with the largest $Q$.
+
+## The sequence-model view: Decision Transformer
+
+Another route skips Bellman backups altogether. The **Decision Transformer** (Chen et al., 2021) writes each episode as a sequence of return-to-go, state and action tokens:
+
+$$
+\begin{aligned}
+\tau&=\bigl(\hat G_1,s_1,a_1,\ \hat G_2,s_2,a_2,\ \dots\bigr),\\
+\hat G_t&=\sum_{t'\ge t}r_{t'}.
+\end{aligned}
+$$
+
+(The paper writes $\hat R_t$; here it is the undiscounted return of P9.1 from step $t$ on.) A causally masked, GPT-style transformer (P7.8, P7.10, P7.15) reads the tokens and is trained, at each state token, to predict the action: cross-entropy for discrete actions, squared error for continuous ones. That is behaviour cloning with one extra input, the return that followed. At test time you ask for a high return and after each step subtract the reward just received from the target.
+
+It needs no max, no $Q$ and no Bellman backup, so it cannot overestimate an unseen action. It has limits too. It reproduces the behaviour the data show at the returns asked for, and nothing in its training teaches it to **stitch** the good half of one episode onto the good half of another. The paper’s graph experiment reports that 15.8% of the generated paths were new combinations of segments. Brandfonbrener et al. (2022) find that return-conditioned methods need stronger assumptions about the data than dynamic programming does. Yamagata et al. (2023) report that the Decision Transformer lacks stitching, and relabel its returns-to-go with values from Q-learning to help. Treat “can it beat its data?” as an open, debated question.
+
+<GoDeeper title="Where the quadratic comes from">
+
+Take a toy in which the clone makes a mistake with probability $\varepsilon$ at each step while it is on the expert’s route, and once it has made one it is lost for good and pays $1$ at every later step. It has made a mistake by step $t$ with probability $1-(1-\varepsilon)^t$, so its expected cost over $T$ steps is $\sum_{t=1}^{T}\bigl(1-(1-\varepsilon)^t\bigr)$. A learner that can recover pays only $\varepsilon$ per step, $T\varepsilon$ in all. For $T=100$ and $\varepsilon=0.01$ the lost-for-good clone pays $37.2$ on average, the recovering one $1.0$, and the bound $T^2\varepsilon$ is $100$. For $T=100$ and $\varepsilon=0.001$ the numbers are $4.9$, $0.1$ and $10$. For small $\varepsilon T$ the first is about $T^2\varepsilon/2$, which is the quadratic growth: the chance of the first mistake grows like $T\varepsilon$ and each mistake then costs about $T$ more steps. The bound of Ross et al. is the worst case and holds for any problem with the 0-1 loss; the toy only shows how it can happen. DAgger removes it because the clone is trained on its own state distribution, so the $\varepsilon$ it is trained to is the $\varepsilon$ it pays.
+
+</GoDeeper>
+
+<GoDeeper title="What CQL proves">
+
+For a large enough $\alpha$, the CQL paper proves lower bounds. Theorem 3.1: with the basic penalty (no data term), the learned $Q$ lies below the true $Q$ at every action in every state of the data, with high probability. Theorem 3.2: with the data term added, the learned value of the policy lies below its true value, again with high probability. Theorem 3.3 extends this, if the policy changes slowly, to the whole family of CQL objectives including the form above; it is stated without the sampling error. A lower bound can be too low, which is why the basic penalty is called conservative.
+
+</GoDeeper>
+
+<GoDeeper title="Inverse RL and GAIL">
+
+Behaviour cloning fits single decisions. **Inverse reinforcement learning** instead recovers a reward function under which the expert’s behaviour looks optimal, then runs RL on it (Ng and Russell, 2000; Abbeel and Ng, 2004). Because it scores whole trajectories, it does not suffer the compounding error of cloning, but it needs an inner RL loop. Ho and Ermon (2016) skip the explicit reward: in **GAIL** (generative adversarial imitation learning) a discriminator, as in the GANs of P8.4, learns to tell the expert’s states and actions from the learner’s, and the learner is trained by RL to fool it. Both need to run the learner in the environment, so they are not offline.
+
+</GoDeeper>
+
+<GoDeeper title="Offline to online, and language models">
+
+Offline training can be a start. IQL’s paper (Section 5.3) fine-tunes an offline-trained agent with online interaction. Reinforcement learning of language models has the same shape. **Supervised fine-tuning** teaches a model to answer by cloning human-written demonstrations with the next-token cross-entropy (P10.D1), exactly this lesson’s loss; the bridge to RL for language models is P9.11, and preference-based methods come in P10.D2 and P10.D3.
+
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Learning to drive from videos of a good driver: the first time you drift, the view is one you never studied. DAgger is a teacher beside you on your own drive, saying what to do at every wrong place you reach. The picture breaks in that the clone learns only from labels, not from its own crashes.
+
+</Tab>
+<Tab name="Math">
+
+- Cloning: $\min_{\boldsymbol\theta}\,-\frac1N\sum_i\ln\pi_{\boldsymbol\theta}(a_i\mid s_i)$; cost bound $J(\pi)\le J(\pi_E)+T^2\varepsilon$.
+- DAgger: $J(\hat\pi)\le J(\pi_E)+uT\varepsilon_N+O(1)$.
+- Offline target: $r+\gamma\max_{a'}Q(s',a')$ queries $a'$ outside $\mathcal D$.
+- CQL: $\alpha\,\mathbb{E}_s\bigl[\ln\sum_ae^{Q}-\mathbb{E}_{a\sim\mathcal D}Q\bigr]+\text{Bellman error}$.
+- IQL: $V(s)=\text{expectile}_\tau\bigl(Q(s,a)\bigr)$ over data actions; $Q=r+\gamma V(s')$.
+
+</Tab>
+<Tab name="Code">
+
+Behaviour cloning of a discrete policy in PyTorch is one classifier:
+
+```python
+import torch
+import torch.nn.functional as F
+# logits: shape (N, A)
+logits = policy(states)
+loss = F.cross_entropy(
+    logits, actions)
+loss.backward()
+```
+
+The IQL value loss only changes the weight of the squared error:
+
+```python
+u = q_target - v
+w = torch.where(
+    u > 0, tau, 1 - tau)
+loss_v = (w * u ** 2).mean()
+```
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that offline RL, because it uses rewards, must beat copying the data. It depends on the data: copying won on dataset A and lost on dataset B. Nor is “off-policy” the same as “offline”: a DQN replay buffer (P9.5) keeps receiving new actions, which corrects its overestimates; a frozen dataset has no such correction.
+</Misconception>
+
+## Try it
+
+1. Leave **Test slip** on, **Demonstrations recorded with slip** off and **Expert episodes** at 1. Press **Roll out the clone** three times: which cells are hatched, and where do the red rings appear? Press **DAgger iteration** three times and roll out again: what changed?
+2. Set **Expert episodes** to 10 and roll out. What changed in the hatched cells, and why? Then switch **Demonstrations recorded with slip** on: what is different now?
+3. Press **Average over 20 seeds** for 1 and for 10 expert episodes and compare the “cloning” row with the “DAgger 5” row of the one-episode table.
+4. In the first code cell change `episodes=50` to `episodes=10` and run both cells. Restore it, then in the second cell change `guess(seed, .5)` to `guess(seed, 1.0)` and to `guess(seed, 0.0)`. How do the naive row’s two numbers change?
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: "A clone agrees with the expert on 99% of the states the expert visits, yet its episodes go much worse than a 1% error suggests. Why?",
+    options: [
+      "One slip takes it to states the expert never visited, because it was trained only on the expert’s states",
+      "The 1% grows each step, because errors in the labels are added to the loss and the weights drift upwards",
+      "The clone memorises the expert’s episodes, because a classifier with few examples usually overfits them exactly",
+      "Its cross-entropy loss is too small, because a loss below 0.01 cannot make the clone confident enough to act",
+    ],
+    answer: 0,
+    explain: "Training and use have different state distributions: after a small mistake the clone is somewhere its data does not cover, and mistakes become likely there. The loss is a number on the expert’s states, so it says nothing about the states the clone itself reaches. Memorising would not hurt on the expert’s own states, and the size of the loss is not what limits confidence.",
+  },
+  {
+    q: "What does DAgger need from the expert that plain behaviour cloning does not?",
+    options: [
+      "A reward for each step, because the labels of the visited states are computed from the returns that followed",
+      "A simulator of the world, because the clone’s episodes are planned inside a learned model of the dynamics",
+      "Answers on demand for the states the clone visits, because the new training states come from its runs",
+      "A much larger set of expert episodes, because each round throws the old data away and starts again",
+    ],
+    answer: 2,
+    explain: "The expert must label states chosen by the clone’s own rollouts, which a fixed log cannot provide. DAgger needs no reward, since the label is the expert’s action. It does run the clone in the real environment, not in a model. It keeps and aggregates the old data rather than discarding it.",
+  },
+  {
+    q: "A dataset has no example of action $a_2$ in state $s$. A learned $Q(s,a_2)$ extrapolates to a high value. What does Q-learning on this fixed dataset do with it?",
+    options: [
+      "It lowers the value over the next epochs, because the squared error is large wherever the value is far from the data",
+      "It trusts the guess, because the max uses it in targets and no new transition can ever contradict it",
+      "It ignores the guess, because the update only changes the values of state–action pairs that appear in the data",
+      "It averages the guess with the data actions, because the target is a mean over the actions of $s'$",
+    ],
+    answer: 1,
+    explain: "The target takes the largest $Q(s',a')$ over all actions, so the extrapolated value feeds the targets of the states before it. Nothing in the data can contradict it, because the pair never occurs and the agent cannot try it. Pairs without data have no error term to pull them down, and Q-learning uses a max, not a mean. The guess is not ignored: the max reads it.",
+  },
+  {
+    q: "Which description fits IQL’s way of handling actions that are not in the data?",
+    options: [
+      "It adds a penalty that lowers $Q$ on actions chosen by the current policy, because a lower bound cannot overestimate",
+      "It learns a model of the behaviour policy and only lets the max range over actions the model finds likely",
+      "It sets $V(s)$ to a high expectile of $Q(s,a)$ over the data’s own actions, so $Q$ is never queried outside them",
+      "It trains two $Q$ functions as in TD3 and takes the smaller, and still queries actions outside the data",
+    ],
+    answer: 2,
+    explain: "IQL’s value loss only uses pairs from the dataset, and the expectile near $1$ approximates a maximum over the actions that appear. A penalty on the current policy’s actions is CQL. Limiting the max with a learned behaviour model is BCQ. Taking the minimum of two $Q$ functions (clipped double-Q) reduces overestimation but still queries actions outside the data.",
+  },
+]} />
+
+## Exercises
+
+1. In one state $Q=(1,0,0)$ and the data only ever took the second action. Find the CQL bracket $\ln\sum_ae^{Q}-Q(s,a_{\text{data}})$ and its gradient with respect to $Q$. <Answer>$\ln(e+2)=1.551$ and the data action has $Q=0$, so the bracket is $1.551$. The softmax weights are $(0.576,0.212,0.212)$; subtract the data’s one-hot $(0,1,0)$ to get $(0.576,\,-0.788,\,0.212)$. Descent lowers the first and third actions and raises the data’s action.</Answer>
+2. A clone errs with probability $0.02$ per step on the expert’s route and, after an error, never recovers and pays $1$ per step. For $T=50$, what is its expected cost, the cost of a clone that recovers, and the bound $T^2\varepsilon$? <Answer>$\sum_{t=1}^{50}(1-0.98^t)=50-0.98\,(1-0.98^{50})/0.02=18.8$. The recovering clone pays $T\varepsilon=1.0$, and the bound is $T^2\varepsilon=50$.</Answer>
+3. An undiscounted episode has rewards $0,0,1,0,2$. Write its return-to-go for each step. A Decision Transformer asks for $3$ at the first step: what target does it use at the fourth step if the rewards come as in the data? <Answer>The return-to-go is $(3,3,3,2,2)$. After the rewards $0,0,1$ the target is $3-1=2$ at the fourth step.</Answer>
+
+**Next:** P9.11 shows how the ideas of this and the last lessons carry over to language models: generation as a decision process and a reward learned from human preferences.
