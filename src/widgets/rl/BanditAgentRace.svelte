@@ -140,12 +140,14 @@
     return [Math.floor(lo * 2) / 2, Math.ceil(hi * 2) / 2];
   });
   const path1 = (id: MethodId, s: { sx: (x: number) => number; sy: (y: number) => number }) => {
+    void tick;
     const h = hist[id];
     let d = '';
     for (let i = 0; i < h.length; i++) d += `${i === 0 ? 'M' : 'L'}${s.sx(i + 1).toFixed(1)} ${s.sy(Math.max(Y1[0], Math.min(Y1[1], h[i]))).toFixed(1)}`;
     return d;
   };
   const marks1 = (id: MethodId, i: number) => {
+    void tick;
     const h = hist[id];
     const out: { t: number; v: number }[] = [];
     const first = 6 + i * 7;
@@ -160,8 +162,8 @@
     const g = o.rows[0];
     const e = o.rows[1];
     const u = o.rows[3];
-    const gtxt = g.fav === o.best ? `Greedy has found the best machine (${o.best + 1}) and pulls it ${Math.round(g.favShare * 100)}% of the time.` : `Greedy pulls machine ${g.fav + 1} (true value ${fmt(q[g.fav], 2)}) ${Math.round(g.favShare * 100)}% of the time; the best machine is ${o.best + 1} (${fmt(o.qmax, 2)}), which it pulled ${g.ag.N[o.best]} times.`;
-    return `After ${o.t} steps. ${gtxt} ε-greedy picked the best machine ${Math.round(e.bestShare * 100)}% of the time, UCB ${Math.round(u.bestShare * 100)}%.`;
+    const gtxt = g.fav === o.best ? `Greedy has found the best machine (${o.best + 1}) and pulls it ${(g.favShare * 100).toFixed(1)}% of the time.` : `Greedy pulls machine ${g.fav + 1} (true value ${fmt(q[g.fav], 2)}) ${(g.favShare * 100).toFixed(1)}% of the time; the best machine is ${o.best + 1} (${fmt(o.qmax, 2)}), which it pulled ${g.ag.N[o.best]} times.`;
+    return `After ${o.t} steps. ${gtxt} ε-greedy picked the best machine ${(e.bestShare * 100).toFixed(1)}% of the time, UCB ${(u.bestShare * 100).toFixed(1)}%.`;
   });
 
   // ---- derived data for the many-bandits view ----
@@ -195,7 +197,7 @@
   const idxs = (() => { const o: number[] = []; for (let t = 0; t < STEPS; t++) if (t < 40 || t % 5 === 4 || t === STEPS - 1) o.push(t); return o; })();
   const pathM = (y: Float64Array, s: { sx: (x: number) => number; sy: (y: number) => number }) =>
     idxs.map((t, j) => `${j === 0 ? 'M' : 'L'}${s.sx(t + 1).toFixed(1)} ${s.sy(y[t]).toFixed(1)}`).join('');
-  const marksM = (y: Float64Array, i: number) => [90 + 55 * i, 340 + 55 * i, 590 + 55 * i, 840 + 55 * i].map((t) => ({ t, v: y[t - 1] }));
+  const marksM = (y: Float64Array, i: number) => [90 + 40 * i, 340 + 40 * i, 590 + 40 * i, 840 + 40 * i].map((t) => ({ t, v: y[t - 1] }));
   const metricName = (m: keyof Curves) => (m === 'reward' ? 'Average reward' : m === 'optimal' ? '% optimal action' : 'Cumulative regret');
   const fmtM = (m: keyof Curves, v: number) => (m === 'optimal' ? `${(v * 100).toFixed(1)}%` : fmt(v, 2));
   const statusM = $derived.by(() => {
@@ -259,7 +261,7 @@
         {#each one.rows as r, i (r.id)}
           <li data-testid={`br-row-${r.id}`} data-fav={r.fav + 1} data-share={r.favShare.toFixed(3)} data-avg={Number.isFinite(r.avg) ? r.avg.toFixed(4) : ''}>
             <span class="who"><svg width="16" height="14" aria-hidden="true"><path class={`mk ${STYLE[r.id].cls}`} d={markPath(STYLE[r.id].mark, 8, 7, 4)} /></svg><b>{METHODS[i].name}</b>
-              <small>avg {Number.isFinite(r.avg) ? fmt(r.avg, 2) : '–'}, best {Number.isFinite(r.bestShare) ? Math.round(r.bestShare * 100) + '%' : '–'}</small></span>
+              <small>avg {Number.isFinite(r.avg) ? fmt(r.avg, 2) : '–'}, best {Number.isFinite(r.bestShare) ? (r.bestShare * 100).toFixed(1) + '%' : '–'}</small></span>
             <svg viewBox={`0 0 ${K * 20} 36`} preserveAspectRatio="none" class="barsvg" aria-hidden="true">
               {#each r.ag.N as n, a (a)}
                 <rect x={a * 20 + 2} width="16" y={36 - 36 * (one.t ? n / one.t : 0)} height={36 * (one.t ? n / one.t : 0)} class={`bar ${STYLE[r.id].cls}`} class:isbest={a === one.best} />

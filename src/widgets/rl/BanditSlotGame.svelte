@@ -104,6 +104,7 @@
   .widget-row .active { border-color: var(--accent); background: var(--accent-soft); }
   .machines { list-style: none; margin: 0.6rem 0 0; padding: 0; display: grid; gap: 0.3rem; }
   .machines li { display: grid; grid-template-columns: 6.2rem 2.6rem 1fr 1fr; gap: 0.4rem; align-items: center; padding: 0.1rem 0.25rem; border-radius: 8px; border: 2px solid transparent; font-variant-numeric: tabular-nums; }
+  .machines li.head span:nth-child(n+2) { text-align: right; }
   .machines li.head { font-size: 0.78rem; color: var(--text-muted); font-weight: 600; border: 0; }
   .machines li.isbest { border-color: var(--c-good); background: color-mix(in srgb, var(--c-good) 10%, transparent); }
   .machines li.lastpulled .n, .machines li.lastpulled .avg { font-weight: 700; }

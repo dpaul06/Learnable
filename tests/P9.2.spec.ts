@@ -145,8 +145,12 @@ test('P9.2: the race, one bandit (steps, lock-in, sliders, lite mode)', async ({
   await expect(w).toHaveAttribute('data-t', '0');
   await t(w, 'br-step').click();
   await expect(w).toHaveAttribute('data-t', '1');
+  const lineD = async () => (await w.locator('svg path.ln.m-eps').first().getAttribute('d')) ?? '';
+  expect((await lineD()).length).toBeGreaterThan(5);
   await t(w, 'br-10').click();
   await expect(w).toHaveAttribute('data-t', '11');
+  expect((await lineD()).split('L').length).toBe(11);
+  for (const m of ['greedy', 'ucb']) expect(((await w.locator(`svg path.ln.m-${m === 'ucb' ? 'ucb' : 'greedy'}`).first().getAttribute('d')) ?? '').length).toBeGreaterThan(5);
   for (let i = 0; i < 10; i++) await t(w, 'br-100').click();
   await expect(w).toHaveAttribute('data-t', '1000');
   await expect(t(w, 'br-step')).toBeDisabled();
@@ -195,6 +199,8 @@ test('P9.2: the race, many bandits (runs, measures, stale settings)', async ({ p
     expect(Number(await row.getAttribute('data-regret'))).toBeCloseTo(bed.mean(m.id, 'regret')[999], 2);
   }
   await expect(t(w, 'br-bedstatus')).toContainText('100 random bandits');
+  const ds = await w.locator('svg path').evaluateAll((els) => els.map((e) => e.getAttribute('d') ?? ''));
+  expect(ds.some((d) => d.includes('NaN'))).toBe(false);
   await t(w, 'br-metric-optimal').click();
   await expect(w).toHaveAttribute('data-metric', 'optimal');
   await t(w, 'br-metric-regret').click();
@@ -212,11 +218,16 @@ test('P9.2: Lite Mode has no autoplay and draws the averages when finished', asy
   await ready(w);
   await expect(t(w, 'br-play')).toBeDisabled();
   await expect(w).toContainText('no autoplay');
+  await t(w, 'br-step').click();
+  expect(((await w.locator('svg path.ln.m-eps').first().getAttribute('d')) ?? '').length).toBeGreaterThan(5);
   await t(w, 'br-10').click();
-  await expect(w).toHaveAttribute('data-t', '10');
+  await expect(w).toHaveAttribute('data-t', '11');
+  expect(((await w.locator('svg path.ln.m-eps').first().getAttribute('d')) ?? '').split('L').length).toBe(11);
   await t(w, 'br-view-many').click();
   await t(w, 'br-run-20').click();
   await expect(w).toHaveAttribute('data-runs', '20', { timeout: 30_000 });
+  const ds = await w.locator('svg path').evaluateAll((els) => els.map((e) => e.getAttribute('d') ?? ''));
+  expect(ds.some((d) => d.includes('NaN'))).toBe(false);
 });
 
 test('P9.2: the widgets update fast under 4x CPU throttling', async ({ page }) => {
