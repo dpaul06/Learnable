@@ -1,0 +1,400 @@
+---
+id: P10.A5
+title: Decoding strategies
+description: How a language model turns next-token probabilities into text. Greedy decoding, beam search, pure sampling, temperature, top-k, top-p, min-p, repetition penalties, stopping and seeds, with real GPT-2 probabilities in a widget with five sliders and real generated text for every method.
+minutes: 40
+difficulty: 2
+prerequisites: [P10.A1, P3.A8, P1.D9]
+whyItMatters:
+  summary: "A language model only scores every possible next token. The decoding rule that picks one token from those scores decides whether the text is a repeating loop, a sensible answer or nonsense, and it costs no training at all."
+  uses:
+    - text: "The temperature, top-p and similar settings of a chat model or API are decoding settings, and prompting techniques are tuned together with them."
+      lesson: P10.E1
+    - text: "Reinforcement learning for reasoning models draws a group of sampled answers for each question, and the group is only useful when the sampling gives different answers."
+      lesson: P10.D5
+    - text: "Speculative decoding has a small model propose tokens that a large model then checks, and it is built on the sampling rule studied here."
+      lesson: P10.F3
+objectives:
+  - Explain what a decoding rule is, and compute greedy, temperature, top-k, top-p and min-p results by hand on a small distribution
+  - Say what each method keeps and removes, and why a fixed rule fails on some distributions, using real GPT-2 numbers
+  - State the order in which transformers 4.57 applies the settings, and show that the order changes the result
+  - Describe beam search, repetition penalties and stopping, and say when a result can be repeated exactly
+summary:
+  - "A **decoding rule** picks one token from the model's probabilities, appends it and repeats. Greedy takes the most probable token: deterministic, and it can loop (GPT-2 small wrote one sentence twice)."
+  - "Pure sampling draws from the full distribution, and the long tail is the problem: after “The Eiffel Tower is located in the city of” the 50 best tokens hold only 49.5% of the probability."
+  - "**Temperature** divides the logits by $T$. **Top-k** keeps a fixed number of tokens, **top-p** the smallest set with mass at least $p$, **min-p** the tokens with at least a fraction of the best one's probability. The last two adapt to how sure the model is."
+  - "Order matters: transformers 4.57 applies the repetition penalty, temperature, top-k, top-p and min-p in that order. The CTRL penalty divides a seen token's score by $\\theta$, and transformers multiplies a negative score instead."
+  - "Beam search suits translation, not open-ended text. Generation stops at an end token or a length limit, and a seed makes sampling repeatable only when probabilities and generator are the same."
+reviewed: 2026-12-08
+---
+import DecodeSliders from '../../../../../widgets/llm/DecodeSliders.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+Give GPT-2 small, a 2019 language model with 124 million parameters, the start of a story: “The old lighthouse keeper opened the door and”. Ask for the next 40 tokens, and you can get two very different texts from the same model with the same weights:
+
+> **Take the best token every step:** saw the man standing there. He was wearing a black suit and a black hat. He was wearing a black hat with a black belt. He was wearing a black hat with a black belt. He
+>
+> **Draw from all of the model’s probabilities (seed 0):** a button seven-six-seven is “tree legs forth the worm that chugs wherever he goes.” It regulates the tides that can so far change the situation. His barrel door heists Sanskrit sun
+
+The first text repeats itself, and the second is nonsense, from one set of weights. The only difference is the **decoding rule**: the small piece of code that picks a token from the model’s probabilities. This lesson covers that rule, the settings people tune (temperature, top-k, top-p, min-p, repetition penalties), and why no single choice suits every task.
+
+## One step of decoding
+
+P10.A1 showed the loop. The model outputs one **logit** $z_i$ (a raw score) for each of the $V$ tokens in its vocabulary, and the softmax (P3.A8) turns them into probabilities $p_i$. A **decoding rule** chooses one token, which is added to the text, and the loop repeats until a stopping rule ends it. Decoding changes no weights and needs no training. Two families exist:
+
+- **Search methods** (greedy, beam search) have no randomness. They look for a high-probability token or sequence.
+- **Sampling methods** draw a token at random, with the probabilities reshaped first. The draw is the table lookup of P1.D9: lay the probabilities end to end on $[0,1)$, draw $u$, and return the token whose stretch contains $u$.
+
+## See it: five sliders on a real distribution
+
+The widget uses the real output of GPT-2 small after three prompts. Its vocabulary has 50,257 tokens. The widget computes over **all of them** and lists the 12 most likely by name; the row “others” adds up the other 50,245 tokens. The logits are rounded to 0.01 to keep the page small, and every widget number in this lesson comes from the rounded values. After “Thank you very” the model is nearly sure, after “The best thing about summer is” it is moderately sure, and after “The Eiffel Tower is located in the city of” it is not sure at all.
+
+<Figure caption="Decoding sliders on real GPT-2 small probabilities. Grey outline: the model’s own probability. Blue bar: the probability after your settings. A cut token shows ✕ cut. Press a token to mark it as already in the text (↻) for the repetition penalty. Order, as in transformers 4.57: repetition penalty, temperature, top-k, top-p, min-p.">
+  <DecodeSliders client:visible />
+</Figure>
+
+With no setting changed, the three prompts have entropies (P1.E2) of $0.10$, $5.22$ and $8.77$ bits. The last is like choosing among about $2^{8.77}\approx436$ equally likely tokens (P1.E5). Things to try:
+
+1. **Open prompt, nothing changed.** The best token, “␣Paris” (␣ marks the leading space of GPT-2 tokens), has $6.4\%$, the 12 listed tokens hold $29.8\%$, and the other 50,245 hold $70.2\%$.
+2. **Temperature $2$ on the confident prompt.** “␣much” falls from $99.2\%$ to $31.9\%$, and the others rise to $60.7\%$.
+3. **Top-p $0.9$ and min-p $0.05$.** Top-p keeps $1$, $90$ and $953$ tokens on the three prompts. Min-p keeps $1$, $9$ and $48$.
+4. **Repetition penalty.** On the confident prompt, press “␣much” to mark it as already in the text. At $\theta=1.05$ its probability falls from $99.2\%$ to $92.4\%$, and at $\theta=1.2$ to $1.3\%$.
+
+## Greedy decoding
+
+**Greedy decoding** takes the most probable token, $\arg\max_i p_i$, at every step. It equals top-$k$ with $k=1$ and the limit of temperature $T\to0$. With the same logits it gives the same token, so the text is **deterministic**. It is cheap and often right when the model is sure: after “Thank you very” the model puts $99.2\%$ on “␣much”. Its weaknesses are two:
+
+- **Repetition.** The hook showed it. Holtzman et al. (2020) call this *degeneration*: maximization-based decoding gives text that is bland, incoherent, or stuck in repetitive loops (see the Go-deeper box below).
+- **Greedy is not the best sequence.** In the toy table of P6.11, greedy took $a$ then $c$ for a sequence probability of $0.6\cdot0.4\cdot1=0.24$, while $b$ then $c$ has $0.4\cdot0.9\cdot1=0.36$. The character model of P6.10 has the same limit.
+
+## Sampling, and the long tail
+
+**Pure sampling** (ancestral sampling) draws from the model’s probabilities $p_i$ unchanged: a token with $6.4\%$ is drawn $6.4\%$ of the time. Its weakness is the opposite one. Each tail token is rarely drawn, but there are tens of thousands of them, and together they hold a lot of probability. After “The best thing about summer is”, the tokens ranked after the first 50 hold $12.9\%$. If every step had that tail mass (the real mass changes from step to step), the chance of at least one tail token in 40 steps would be $1-0.871^{40}\approx99.6\%$. Holtzman et al. call this the **unreliable tail** and propose to truncate it. A draw that lands there makes the next step harder, because the text so far is now unusual. The methods below keep the randomness and cut the tail.
+
+## Temperature
+
+**Temperature** $T>0$ divides the logits before the softmax:
+
+$$
+p_i(T)=\frac{e^{z_i/T}}{\sum_{j}e^{z_j/T}}.
+$$
+
+P3.A8 introduced this, and P1.D9 and P1.E2 gave the numbers for the logits $(2,1,0)$, repeated here because they are the whole idea:
+
+| $T$ | Probabilities | Entropy (bits) |
+|---|---|---|
+| $0.5$ | $0.867,\ 0.117,\ 0.016$ | $0.636$ |
+| $1$ | $0.665,\ 0.245,\ 0.090$ | $1.201$ |
+| $2$ | $0.506,\ 0.307,\ 0.186$ | $1.472$ |
+
+A **low** $T$ sharpens the distribution, and $T\to0$ is greedy decoding. A **high** $T$ flattens it, and $T\to\infty$ approaches the uniform distribution. $T=1$ leaves the model’s own probabilities. The order of the tokens never changes, because dividing by a positive number keeps the order of the logits. The ratio of two probabilities does change: $p_1/p_2=e^{(z_1-z_2)/T}$, which is $e^{2}\approx7.39$ at $T=0.5$ and $e\approx2.72$ at $T=1$.
+
+- **Temperature 0 is a special case.** The formula divides by zero. Many tools treat $T=0$ as greedy. In transformers 4.57 `generate` defaults to `do_sample=False` (greedy) unless the model’s own `generation_config` says otherwise, and a temperature acts only when `do_sample=True`.
+- **Temperature does not remove tokens.** At $T=0.5$ the open prompt still has $13.2\%$ of its probability on the unlisted tokens.
+- **Not calibration.** A classifier’s calibration temperature (P3.A10) is fitted to data; a decoding temperature is chosen for style. The division by $\sqrt{d_k}$ inside attention (P7.4) is a fixed temperature in the network, chosen for stable training, not set by you at decoding time.
+
+## Cutting the tail: top-k, top-p and min-p
+
+All three remove tokens, then renormalise (divide by the remaining sum) so the kept probabilities add up to 1, and draw. They differ in how they decide what to remove. A running example has six tokens with the probabilities $0.40$, $0.25$, $0.15$, $0.10$, $0.06$ and $0.04$.
+
+**Top-$k$.** Keep the $k$ most probable tokens. Fan et al. (2018) sampled from the 10 most likely words to generate stories. With $k=3$ the kept tokens hold $0.80$, and renormalising gives $(0.50,\ 0.3125,\ 0.1875)$. P6.10 did this with letters: after *ma*, $k=3$ kept $0.426$ and turned $(0.219,\ 0.115,\ 0.092)$ into $(0.514,\ 0.271,\ 0.215)$. The weakness is the fixed $k$. After “Thank you very”, $k=50$ keeps 49 other tokens, 47 of them under $0.1\%$. After “The Eiffel Tower is located in the city of”, $k=50$ cuts away half of the probability ($49.5\%$ is kept). No single $k$ suits both.
+
+**Top-$p$ (nucleus sampling).** Sort the tokens by probability and keep the **smallest set whose probability adds up to at least $\rho$**. Holtzman et al. define it exactly like this, in their Equation 2, and renormalise in Equation 3. In the example the running sums are $0.40$, $0.65$, $0.80$, $0.90$, $0.96$ and $1.00$. With $\rho=0.85$ the first four tokens are needed, and they become $(0.444,\ 0.278,\ 0.167,\ 0.111)$. The number of tokens **adapts**: 1 for the confident prompt, 90 and 953 for the other two at $\rho=0.9$. For the logits $(2,1,0)$ with sums $0.665,\ 0.910,\ 1$, $\rho=0.9$ keeps two tokens, as $(0.731,\ 0.269)$. The weakness: to collect $90\%$ of the flat open prompt you need 953 tokens, and many are poor.
+
+**Min-p.** Nguyen et al. (2024, published at ICLR 2025) keep the tokens whose probability is at least a fraction of the best token’s:
+
+$$
+p_i\ \ge\ \beta\,p_{\max}.
+$$
+
+The threshold is **relative**. In the example with $\beta=0.2$ it is $0.2\cdot0.40=0.08$, and the kept tokens are $0.40,\ 0.25,\ 0.15,\ 0.10$ (the same four as top-$p$ at $0.85$ here, a coincidence of this example). When the model is sure, $p_{\max}$ is large and the threshold is high, so few tokens survive. When the model is unsure, $p_{\max}$ is small and the threshold is low, so many survive. On the real prompts at $\beta=0.05$ it keeps 1, 9 and 48 tokens, far fewer than top-$p$ at $0.9$ on the flat ones, at these settings. The authors report that min-$p$ improves quality and diversity compared with methods such as top-$p$, especially at higher temperatures, in their benchmarks and a human study. A 2025 re-analysis by other authors (Schaeffer et al., arXiv 2506.13681) concluded that the original evidence does not support those claims. Treat min-$p$ as an option to try, not a proven best.
+
+<KeyIdea>
+Temperature reshapes the probabilities. Top-k, top-p and min-p remove tokens. Top-k removes by rank, top-p by running total, and min-p by comparison with the best token. The last two adapt to how sure the model is, and none of the three is best for every prompt.
+</KeyIdea>
+
+## Order matters
+
+Settings are applied one after the other, and the result depends on the order. In Hugging Face transformers 4.57 the order is: **repetition penalty and other score processors, then temperature, then top-k, then top-p, then min-p**, and then the softmax and the draw. Each step receives the scores left by the one before it, and a removed token has the score $-\infty$. The widget does the same.
+
+The six-token example shows the difference, at temperature $0.5$ and top-$p$ $0.7$:
+
+- **Temperature first (as in transformers).** $T=0.5$ gives $(0.615,\ 0.240,\ 0.086,\ \dots)$. The first token alone has $0.615<0.7$, the first two have $0.855$, so two tokens are kept: $(0.719,\ 0.281)$.
+- **Top-p first.** $0.40,\ 0.65,\ 0.80$ reaches $0.7$ with three tokens, and the temperature then sharpens them to $(0.653,\ 0.255,\ 0.092)$.
+
+On the real prompt “The best thing about summer is” the same two settings, $T=0.7$ and top-$p$ $0.9$, keep 8 tokens. Top-$p$ first would keep 90. Other libraries can use another order, so “top-p 0.9” in two tools is not automatically the same method.
+
+Top-$p$ counts probability **after** top-$k$ has cut and renormalised. Min-p is the exception: it compares each probability with the largest, and renormalising does not change that.
+
+## Keeping text from repeating
+
+Repetition has a cheap fix: lower the score of tokens that already appeared.
+
+**The CTRL repetition penalty.** Keskar et al. (2019) used it with the CTRL language model. For a list $g$ of tokens already generated and a penalty $\theta\ge1$ (the paper writes $I(i\in g)$ for what is called $I_i$ here), the probability is
+
+$$
+\begin{aligned}
+p_i&=\frac{e^{z_i/(T\,I_i)}}{\sum_j e^{z_j/(T\,I_j)}},\\
+I_i&=\begin{cases}\theta&\text{if }i\in g,\\1&\text{otherwise.}\end{cases}
+\end{aligned}
+$$
+
+The score of a token already seen is divided by $\theta$, and $\theta=1$ changes nothing. They report that greedy sampling with $\theta\approx1.2$ gave a good balance between truthful generation and lack of repetition.
+
+**The transformers version.** Dividing a **negative** logit by $\theta>1$ makes it **less** negative, so it would help a repeated token. The implementation in transformers 4.57 therefore divides a positive logit and **multiplies** a negative one:
+
+$$
+\begin{aligned}
+z_i&\leftarrow z_i/\theta&&\text{if }z_i\ge0,\\
+z_i&\leftarrow z_i\,\theta&&\text{if }z_i<0,
+\end{aligned}
+$$
+
+for each token $i$ already in the text.
+
+For a seen token, $z=2$ with $\theta=1.5$ becomes $1.33$, and $z=-2$ becomes $-3$. By default the “text so far” includes the prompt.
+
+A repetition penalty cannot tell a bad repeat from a needed one: a name, a variable in code or the word “the” must repeat, and a strong penalty makes the model avoid it. It also fixes a loop by making the model say something else, not by making it better informed (see the real run below).
+
+Other rules exist. `no_repeat_ngram_size` in transformers forbids any token that would complete an $n$-gram that already appeared. The OpenAI API reference describes a **frequency penalty** and a **presence penalty** as values from $-2.0$ to $2.0$ (default 0): positive values penalize tokens based on how often they appear in the text so far (frequency), or on whether they appear at all (presence). The exact formula of a service is in its documentation.
+
+<GoDeeper title="Why a repeated phrase becomes more probable">
+
+Holtzman et al. measured how the probability the model gives to a phrase changes as the phrase is repeated in the text. In their Figure 4, with the phrase “I don’t know.”, the probability of the repeated phrase increases with each repetition, which they call a positive feedback loop. They found the effect for the vast majority of phrases they tested, whether the phrases were taken from human text or sampled at random. A likely reason is that the model reads its own text as context, and a context that already repeats a phrase makes one more repeat look natural. This is why greedy decoding, which takes the best token every time, gets stuck, and why a penalty that lowers the probability of seen tokens can break the loop. In the same paper human text is not that repetitive and not that probable: their Section 4.3 shows that the per-token probability of natural text is on average much lower than that of text found by beam search, and they conjecture that people avoid stating the obvious.
+
+</GoDeeper>
+
+<GoDeeper title="Why the penalty depends on where the logits sit">
+
+The softmax does not change when every logit gets the same number added: only differences count. The transformers repetition penalty is not like that, because it **multiplies** or divides the raw logit. GPT-2’s logits after the medium prompt run from about $-85$ to $-115$. With “␣that” marked and $\theta=1.2$ the logit $-84.53$ becomes $-101.44$, a drop of $16.9$, and the token’s probability goes from $30.8\%$ to about $0\%$ (the widget shows $0.0\%$). Add $100$ to all the logits of this prompt (which changes no softmax) and the same penalty takes $15.47$ to $12.89$, a drop of $2.6$, leaving “␣that” with $3.3\%$. The same $\theta$ therefore has a different strength in different models, and sometimes at different prompts of one model. A tool that treats $\theta$ as a universal number, such as $1.2$, is relying on the typical logit sizes of the models it was tuned on.
+
+</GoDeeper>
+
+## Beam search
+
+**Beam search** (P6.11) keeps the best $B$ partial outputs by their total log-probability, extends each by every token, keeps the best $B$ extensions, and repeats. $B=1$ is greedy decoding. In the toy table of P6.11, $B=2$ beats greedy ($0.36$ against $0.24$). Two details:
+
+- **Length.** Every token multiplies the probability by a number below 1, so total log-probability favours short outputs. A common fix divides the sum by the length to a power; the transformers option `length_penalty` defaults to $1.0$. The Transformer paper (P7.9) used beam size 4 and a length penalty with $\alpha=0.6$ for translation, a different formula from the transformers one.
+- **Cost.** About $B$ times the work, and $B$ sets of stored keys and values (P10.C2).
+
+It does well when the output is **tightly scoped** by the input, as in translation or summarisation. For open-ended text it works against you: Holtzman et al. found that beam search on GPT-2 (large) gives repetitive, generic text, and argue this is not a search failure, because human text is not the most probable text. Below, beam search with $B=5$ found a continuation with a total log-probability of $-33.66$, much higher than the $-56.72$ of greedy decoding, so it searched better. The text asks “What are you doing here?”, gets an answer, and asks it again.
+
+## Real runs, one prompt
+
+The prompt is the hook’s, and each method adds 40 tokens (GPT-2 small, transformers 4.57.6, PyTorch 2.9.1, CPU). A sampled text is one sample, not an average. The bracketed number is the model’s total log-probability of the 40 tokens (natural logarithm, float64 sums; higher is more probable). Newlines are shown as ⏎.
+
+- **Greedy** ($-56.72$): the first text of this lesson, the loop.
+- **Beam search, $B=5$** ($-33.66$): walked in. ⏎ “What are you doing here?” she asked. ⏎ “I don’t know,” he said. ⏎ “What are you doing here?” she asked. ⏎
+- **Pure sampling, seed 0** ($-230.63$): the second text of this lesson, the nonsense.
+- **Top-$k$ $50$, seed 0** ($-94.56$): a bright light came on. ⏎ “Aye, the old lighthouse keeper, and welcome home.” Jaune looked over to hear a soft chuckle in the back of Ren’s ears. ⏎ “
+- **Min-p $0.05$, seed 0** ($-88.34$): a bright light came on. ⏎ “Aye, the old lighthouse keeper, and he is now a bit old-fashioned.” ⏎ The old lighthouse keeper let out a loud laugh and began
+
+Reading them with care:
+
+- The two search methods have the highest log-probabilities and both repeat. Pure sampling has the lowest. Higher log-probability is not better text.
+- Top-$k$ $50$ and min-$p$ $0.05$ at seed 0 start with the same words and then differ. A seed fixes the random numbers, not the text: a different rule changes which token the same numbers select.
+- Greedy with a repetition penalty $\theta=1.2$ ($-82.20$) leaves the loop and tells a different story: a man “with long black hair”, “dressed like an American soldier”. Greedy with `no_repeat_ngram_size=3` ($-60.73$) keeps the first story and moves on to a black beard.
+
+None of this ranks the methods. A real comparison needs many prompts, many samples and an evaluation (P10.G1).
+
+## Stopping, and getting the same answer twice
+
+**Stopping.** The model has no length in mind. Generation ends when the model produces the end-of-text token (GPT-2’s is `<|endoftext|>`, token 50256), when a maximum number of new tokens is reached (the default of `generate` in transformers 4.57 is a total `max_length` of 20 tokens unless the model’s `generation_config` says otherwise, so you normally set `max_new_tokens`), or when the text contains a **stop sequence** you chose. A text cut at the length limit can end mid-sentence, as the examples above do.
+
+**Repeating a result.** Greedy decoding on the same logits gives the same text: two greedy runs above gave the same text and log-probability. Sampling is repeatable when the generator is seeded (P1.G3) and the model, library version, settings and logits are the same. The logits can change in the last decimals with different hardware, batch sizes or kernels, because floating-point addition depends on the order, and a tiny change can flip a near-tie, so everything after it differs. Services differ in what they promise. A seed number also belongs to one generator: PyTorch’s generator with the widget’s seed gives different numbers.
+
+## Choosing settings
+
+Rules of thumb, not laws: they depend on the model and the task.
+
+- **A task with a right answer** (arithmetic, code, a fact): use low temperature or greedy decoding. The model can still be wrong (P10.G2): “␣London” has $4.6\%$ after the Eiffel Tower prompt.
+- **Variety wanted** (stories, brainstorming, several samples of one question as in P10.D5): sample with a temperature near 1 and a tail cut such as top-$p$ or min-$p$. A higher temperature needs a stronger cut.
+- **A cut changes the distribution.** To score text or train by sampling (P9.11), use temperature 1 and no cut. Use one cut, and repetition controls only against a loop you can see. Structured output forces tokens by a grammar (P10.E1); other rules (typical, epsilon and contrastive decoding, watermarking) are not taught here.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Picture the model as a **crowd of voters**, each holding a card with its probability. Greedy decoding listens only to the loudest voter, and pure sampling picks one at random, weighted by the cards. Temperature spreads the loudness out or concentrates it, and the cuts ask the quietest voters to leave first. The picture breaks in one place: once a token is chosen, the whole crowd changes, because the context changed.
+
+</Tab>
+<Tab name="Math">
+
+With logits $\mathbf{z}\in\mathbb{R}^V$, temperature $T>0$, top-$k$ with $k$, top-$p$ with $\rho$, min-$p$ with $\beta$ and tokens sorted by probability:
+
+$$
+\begin{aligned}
+p_i&=\frac{e^{z_i/T}}{\sum_j e^{z_j/T}},\\
+\mathcal{K}&=\{k\text{ largest }p_i\},\\
+\mathcal{P}&=\text{shortest top list}\\
+&\quad\text{with }\textstyle\sum_{i\in\mathcal{P}}p_i\ge\rho,\\
+\mathcal{M}&=\{i:\ p_i\ge\beta\,p_{\max}\}.
+\end{aligned}
+$$
+
+The drawn distribution is $p'_i=p_i/\sum_{j\in\mathcal{S}}p_j$ on the set $\mathcal{S}$ left after the cuts in the order of transformers ($\mathcal{K}$, then $\mathcal{P}$ on the renormalised kept tokens, then $\mathcal{M}$), and $0$ elsewhere. Limits: $T\to0$ gives $\arg\max$, $T\to\infty$ the uniform distribution, $k=1$ greedy; $\rho=1$ and $\beta=0$ remove nothing. Greedy decoding need not maximize $\prod_t p(y_t\mid y_{<t})$.
+
+</Tab>
+<Tab name="Code">
+
+In Hugging Face transformers the decoding settings are arguments of `generate`. This is how the runs of this lesson were made (static, because the page cannot load a model):
+
+```python
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer)
+import torch
+
+name = "openai-community/gpt2"
+tok = AutoTokenizer \
+    .from_pretrained(name)
+lm = AutoModelForCausalLM \
+    .from_pretrained(name)
+text = ("The old lighthouse "
+        "keeper opened the "
+        "door and")
+enc = tok(text,
+          return_tensors="pt")
+ids = enc.input_ids
+gen = lm.generate
+
+# greedy (the default)
+gen(ids, max_new_tokens=40)
+# beam search
+gen(ids, max_new_tokens=40,
+    num_beams=5)
+# nucleus sampling, no top-k
+torch.manual_seed(0)
+gen(ids, max_new_tokens=40,
+    do_sample=True, top_k=0,
+    top_p=0.9)
+# greedy, repetition penalty
+gen(ids, max_new_tokens=40,
+    repetition_penalty=1.2)
+```
+
+With `do_sample=True` the default `top_k=50` still applies, so sampling from the full distribution needs `top_k=0` (the pure-sampling and min-p runs used `top_k=0`; `min_p=0.05` is the min-p argument). The widget is the same pipeline in TypeScript.
+
+</Tab>
+</Depth>
+
+## Try it in Python
+
+The cell implements the four reshaping steps on the six-token example, shows that the order of temperature and top-$p$ matters, and draws 1000 tokens with a seed twice. Numbers print with two decimals.
+
+<CodeRunner client:visible title="Temperature, top-k, top-p and min-p on six tokens" code={`
+import numpy as np
+
+p = np.array(
+    [.40, .25, .15, .10, .06, .04])
+
+def renorm(q):
+    return q / q.sum()
+
+def temp(p, T):
+    return renorm(p ** (1 / T))
+
+def top_k(p, k):
+    q = p.copy()
+    q[np.argsort(-p)[k:]] = 0
+    return renorm(q)
+
+def top_p(p, rho):
+    o = np.argsort(-p)
+    c = np.cumsum(p[o])
+    n = np.searchsorted(
+        c, rho - 1e-12) + 1
+    q = np.zeros_like(p)
+    q[o[:n]] = p[o[:n]]
+    return renorm(q)
+
+def min_p(p, beta):
+    ok = p >= beta * p.max() - 1e-12
+    return renorm(np.where(ok, p, 0))
+
+def show(name, q):
+    print(f"{name:6}", q.round(2))
+
+show("orig", p)
+show("T=0.5", temp(p, 0.5))
+show("k=3", top_k(p, 3))
+show("p=0.85", top_p(p, 0.85))
+show("m=0.2", min_p(p, 0.2))
+
+# order matters
+t = temp(p, 0.5)
+show("T,p", top_p(t, 0.7))
+u = top_p(p, 0.7)
+show("p,T", temp(u, 0.5))
+
+# 1000 draws with a seed, twice
+q = top_p(p, 0.85)
+for _ in range(2):
+    rng = np.random.default_rng(0)
+    d = rng.choice(6, 1000, p=q)
+    print("counts", np.bincount(d))
+`} />
+
+Running it prints $0.61$, $0.24$, $0.09$, $0.04$, $0.01$, $0.01$ at $T=0.5$; $0.50$, $0.31$, $0.19$ for top-$k$ $3$; $0.44$, $0.28$, $0.17$, $0.11$ for top-$p$ $0.85$ and min-$p$ $0.2$; two kept tokens with temperature first and three with top-$p$ first; and the same counts $420$, $286$, $182$, $112$ in both draws.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that a lower temperature makes the model more accurate, or that the most probable text is the best text. A low temperature makes the choice more predictable, not more correct: the ranking does not change, and a confident wrong token is chosen more often. And the two search methods above found text with a much higher log-probability than any sampled text, and it was a repeated sentence.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'Greedy decoding on GPT-2 small wrote “He was wearing a black hat with a black belt.” twice in a row. Which explanation fits the lesson?',
+    options: [
+      'The loop feeds itself, because a phrase already in the text makes its own repeat likely, and greedy takes the top token',
+      'The weights were updated while generating, because the model learns from every token it has just written and reuses it',
+      'A poor random seed was chosen, because greedy decoding draws a random number at each step, like every other rule',
+      'The temperature was too high, because a high temperature makes the model favour the single most likely token at each step',
+    ],
+    answer: 0,
+    explain: 'After a phrase appears, the probability of repeating it goes up (Holtzman et al., Figure 4), and greedy decoding takes the top token at each step, so it follows the loop. Generation changes no weights. Greedy decoding draws nothing, so no seed is involved. A high temperature flattens the distribution and weakens the lead of the top token, and a low one is what approaches greedy decoding.',
+  },
+  {
+    q: 'The logits $(2,1,0)$ give the probabilities $(0.867,\\ 0.117,\\ 0.016)$ at $T=0.5$ and $(0.665,\\ 0.245,\\ 0.090)$ at $T=1$. What happens at $T=2$?',
+    options: [
+      'The top probability falls to $0.506$ and the order stays the same, because every logit is divided by one positive number',
+      'The top probability rises above $0.867$, because a higher temperature makes the model more sure of its best token',
+      'The order of the tokens reverses, because dividing by a number above one flips the sign of each difference between two logits',
+      'The probabilities stay at $0.665$, $0.245$ and $0.090$, because only the logit of the best token is divided by $T$ here',
+    ],
+    answer: 0,
+    explain: 'Dividing every logit by $T=2$ gives $(1,0.5,0)$, whose softmax is $(0.506,\\ 0.307,\\ 0.186)$: flatter, with the same order. A higher temperature lowers the confidence in the best token. The differences between logits are divided, not negated, so the order holds for any positive $T$. Every logit is divided, not only the largest, so the probabilities do change.',
+  },
+  {
+    q: 'For the six-token example of the lesson ($0.40$, $0.25$, $0.15$, $0.10$, $0.06$ and $0.04$) and min-$p$ with $\\beta=0.3$, how many tokens are kept?',
+    options: [
+      '3 tokens, because the threshold is $0.3\\times0.40=0.12$, which three of the probabilities reach or pass',
+      '1 token, because the threshold is $0.3$ itself and only $0.40$ reaches it, so one token remains',
+      '4 tokens, because the threshold is $0.3\\times0.25=0.075$ and four reach it, taking $0.25$ as the largest',
+      '6 tokens, because min-$p$ only removes a token whose probability is exactly zero, so none is cut here',
+    ],
+    answer: 0,
+    explain: 'Min-$p$ compares each probability with $\\beta$ times the largest one, which is $0.40$, so the threshold is $0.12$, and $0.40$, $0.25$ and $0.15$ reach it while $0.10$ does not. The threshold is relative to the best token, not an absolute $0.3$. Using $0.25$ as the largest probability is a slip, because the largest is $0.40$. Tokens with a probability above zero but below the threshold are removed.',
+  },
+  {
+    q: 'In Hugging Face transformers 4.57 a token already in the text has the logit $-2$ and the repetition penalty is $\\theta=1.25$. What is its logit afterwards?',
+    options: [
+      '$-2.5$, because a negative logit is multiplied by $\\theta$, so it moves further below zero, not closer to it',
+      '$-1.6$, because every logit is divided by $\\theta$ whatever its sign, as in the original equation of the CTRL paper',
+      '$-2$, because the penalty acts on positive logits only and leaves negative ones as they are, so none moves',
+      '$-0.75$, because $\\theta$ is subtracted from the logit of a seen token as a fixed amount, which gives this',
+    ],
+    answer: 0,
+    explain: 'Dividing $-2$ by $1.25$ would give $-1.6$, a larger logit, which would make a repeated token more likely. The transformers code multiplies a negative logit by $\\theta$ instead, giving $-2.5$. The CTRL paper’s equation divides every seen token’s score by $\\theta$. The penalty acts on negative logits too, and $\\theta$ is a factor, not an amount to subtract (the additive rules are the frequency and presence penalties).',
+  },
+]} />
+
+## Exercises
+
+1. For the six-token example ($0.40$, $0.25$, $0.15$, $0.10$, $0.06$, $0.04$), with temperature $0.5$ and top-$p$ $0.7$, which tokens and probabilities remain if temperature is applied first, and if top-$p$ is applied first? <Answer>Temperature first: $p^2$ normalised is $0.615$, $0.240$, $0.086$, $0.038$, $0.014$, $0.006$, the first token has $0.615<0.7$, the first two have $0.855\ge0.7$, so two tokens remain: $(0.719,\ 0.281)$. Top-$p$ first: the running sums $0.40,\ 0.65,\ 0.80$ need three tokens, and temperature then gives $(0.653,\ 0.255,\ 0.092)$. The order changes how many tokens remain.</Answer>
+
+**Next:** P10.B1 starts pretraining, with the data a model learns from. P10.C2 shows the KV cache that makes a long loop of decoding steps affordable, P10.E1 uses these settings in prompting, and P10.F3 covers speculative decoding, which changes how the loop is run and not what it samples.
