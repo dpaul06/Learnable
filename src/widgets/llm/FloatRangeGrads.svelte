@@ -81,7 +81,7 @@
   const pOver = $derived(rects('over'));
 
   const ticks = [-12, -8, -4, 0, 4, 8];
-  const ROW0 = 140, ROWH = 20;
+  const ROW0 = 148, ROWH = 20;
   type Bar = { id: FormatId; label: string; y: number; sub: [number, number] | null; norm: [number, number]; left: boolean; right: boolean };
   const bars: Bar[] = FORMATS.map((ff, i) => {
     const lo = Math.log2(ff.minSub), mid = Math.log2(ff.minNorm), hi = Math.log2(ff.max);
@@ -146,11 +146,11 @@
     {/each}
   </div>
 
-  <svg class="plot" viewBox="0 0 320 250" role="img" aria-label={`A histogram of ${s.n} real gradient values on a log scale, multiplied by ${scaleText(k)}, above bars that show the range of fp32, bf16, fp16 and the two fp8 formats. ${verdict}`} data-testid="fr-plot">
+  <svg class="plot" viewBox="0 0 320 258" role="img" aria-label={`A histogram of ${s.n} real gradient values on a log scale, multiplied by ${scaleText(k)}, above bars that show the range of fp32, bf16, fp16 and the two fp8 formats. ${verdict}`} data-testid="fr-plot">
     <text x="2" y="12" class="t dim">Gradients × 2^{k}, counted by size</text>
     <rect x={X0} y={Y0} width={X1 - X0} height={H} class="frame" />
-    {#if gZero > X0 && gZero < X1}<line x1={gZero} x2={gZero} y1={Y0} y2={ROW0 + 5 * ROWH - 6} class="guide" />{/if}
-    {#if gOver > X0 && gOver < X1}<line x1={gOver} x2={gOver} y1={Y0} y2={ROW0 + 5 * ROWH - 6} class="guide over-l" />{/if}
+    {#if gZero > X0 && gZero < X1}<line x1={gZero} x2={gZero} y1={Y0} y2={Y0 + H} class="guide" /><line x1={gZero} x2={gZero} y1={ROW0} y2={ROW0 + 5 * ROWH - 6} class="guide" />{/if}
+    {#if gOver > X0 && gOver < X1}<line x1={gOver} x2={gOver} y1={Y0} y2={Y0 + H} class="guide over-l" /><line x1={gOver} x2={gOver} y1={ROW0} y2={ROW0 + 5 * ROWH - 6} class="guide over-l" />{/if}
     <path d={pLost} class="b-lost" />
     <path d={pSub} class="b-sub" />
     <path d={pNorm} class="b-norm" />

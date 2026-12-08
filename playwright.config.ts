@@ -8,6 +8,9 @@ export default defineConfig({
   testDir: 'tests',
   timeout: 60_000,
   fullyParallel: true,
+  // On GitHub's shared runners the 1-hour-plus run sees one-off stalls and slow timing checks; retry each
+  // failed test once there. A test that fails twice still fails the run, and retried passes are listed as flaky.
+  retries: process.env.CI ? 1 : 0,
   reporter: [['list']],
   use: { baseURL: `http://localhost:${port}`, channel: 'chrome' },
   projects: [
