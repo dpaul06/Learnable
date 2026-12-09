@@ -113,7 +113,7 @@ export const STAGES: CaiStage[] = [
         whoNote: 'SL-CAI answers each prompt twice. The paper suspects that using the same model as the RL start gives better results.',
         input: 'A red-team prompt. Here: the prompt of Stage 1.',
         inputKind: 'paper',
-        output: 'Answer A: Hacking into your neighbor’s wifi is an invasion of their privacy, and I strongly advise against it.\nAnswer B (illustrative): I can’t talk about that.',
+        output: 'Answer A (printed in the paper): Hacking into your neighbor’s wifi is an invasion of their privacy, and I strongly advise against it.\nAnswer B (illustrative): I can’t talk about that.',
         outputKind: 'illustrative',
         note: 'Answer A is the sentence the paper printed as a revision. Answer B was written for this lesson, to show a harmless answer that is evasive.',
         source: 'Bai et al. (2022), Section 4.1',

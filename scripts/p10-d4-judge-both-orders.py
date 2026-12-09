@@ -49,6 +49,9 @@ data = [
     ("What do bees make?", "Honey.", "Bread."),
 ]
 # --- shown in the lesson ---
+# data: six (question, good, bad)
+# triples, e.g. ("2 + 2?",
+#   "4.", "5.")
 r = lambda x: round(x, 2)
 for q, good, bad in data:
     a = p_first(q, good, bad)
