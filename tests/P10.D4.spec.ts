@@ -129,7 +129,7 @@ test.describe('P10.D4 cells and page', () => {
     await page.goto(URL);
     const runners = page.locator('.runner');
     for (const [k, exp] of [
-      [0, ['1st picked 0.862', 'acc, 1 order 0.615', 'acc, averaged 0.824', 'kept (same) 0.263', 'acc kept 0.931', 'acc, 1 order 0.746']],
+      [0, ['1st picked 0.862', 'acc, 1 order 0.615', 'acc, averaged 0.824', 'acc, averaged 0.827', 'kept (same) 0.263', 'acc kept 0.931', 'acc, 1 order 0.746']],
       [1, ['soft loss 0.611', 'hard loss 0.356', 'soft best margin 0.847', 'best margin 2.944', 'clamped to 0.600', 'best margin 0.405']],
     ] as [number, string[]][]) {
       const r = runners.nth(k === 0 ? 1 : 0);
