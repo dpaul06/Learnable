@@ -1,0 +1,373 @@
+---
+id: P10.D1
+title: From base model to assistant
+description: Why a pretrained base model continues text instead of answering, and how supervised fine-tuning (SFT) turns it into an assistant. The same next-token loss on prompt and response pairs, counted on the response only; where instruction data comes from; chat templates and special tokens. Real outputs of SmolLM2-135M and its instruct version.
+minutes: 40
+difficulty: 2
+prerequisites: [P10.A1, P10.B2, P10.A2]
+whyItMatters:
+  summary: "A pretrained model only continues text. Supervised fine-tuning on prompts and responses, written in a chat template, is the first step that makes it answer, and every later alignment step starts from its result."
+  uses:
+    - text: "Reward models and RLHF start from a model that has already been fine-tuned on demonstrations, as in the InstructGPT recipe."
+      lesson: P10.D2
+    - text: "Fine-tuning with adapters such as LoRA trains a small set of extra weights with the same loss on the same kind of data."
+      lesson: P10.E3
+    - text: "Prompting a chat model means writing text that fits its template, and prompting a base model means writing the start of a document."
+      lesson: P10.E1
+objectives:
+  - Explain why a base model continues text instead of answering, using real outputs of a base model and an instruct model
+  - Write the SFT loss, count it on the response tokens only, and compute the masked and unmasked mean by hand
+  - Name the main sources of instruction data with published sizes, and state exactly what the LIMA results do and do not show
+  - Read a chat template, with its roles, special tokens and end-of-turn token, and say what goes wrong when it does not match the model
+summary:
+  - "A base model is trained to continue text. Given “What is the capital of France?”, SmolLM2-135M wrote the answer and then more questions until the $60$-token limit. Its instruct version wrote the same answer in $8$ tokens and ended its turn."
+  - "SFT is the pretraining loss again, $-\\ln p$ of each real next token, on texts that hold a prompt and a response in a chat format, counted on the response only. In the toy example the mean is $1.200$ over all nine targets and $0.518$ over the four response tokens."
+  - "Instruction data comes from people (InstructGPT: $12{,}725$ training prompts with written demonstrations), from templated NLP datasets (FLAN: $62$ datasets), from a model’s own generations (Self-Instruct: $52{,}445$ instructions) and from small curated sets (LIMA: $1{,}000$ examples)."
+  - "A chat template wraps each message in special tokens. SmolLM2 writes `<|im_start|>assistant` before the reply and ends each turn with `<|im_end|>`, and generation stops when the model writes that token. Without the right template the output degrades."
+  - "SFT teaches format and behaviour. LIMA’s authors propose that knowledge is learned almost entirely in pretraining, a hypothesis and not a law. SFT shows one good answer per prompt, not which of two answers is better: that is P10.D2 and P10.D3."
+reviewed: 2026-12-09
+---
+import SftBaseVsInstruct from '../../../../../widgets/llm/SftBaseVsInstruct.svelte';
+import SftLossMask from '../../../../../widgets/llm/SftLossMask.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+Send “What is the capital of France?” to SmolLM2-135M, a small open model that was pretrained on $2$ trillion tokens (its model card). It writes “The capital of France is Paris.” and then asks the question again, and again, until the $60$-token limit of this lesson stops it. Now send the same question to SmolLM2-135M-Instruct, which was trained further from the same pretrained model. It writes the same sentence in $8$ tokens, the last of which marks the end of the reply, and the writing stops.
+
+Both models know the fact. The second one learned a **behaviour**: take the question as a request, answer it, and end. This lesson shows how that is taught, the first stage of post-training (P10.A1).
+
+<KeyIdea>
+A base model continues text. Supervised fine-tuning (SFT) is the pretraining loss again, on texts that hold a prompt and a response written in a chat format, and counted on the response only. It teaches the format and the behaviour: who speaks, how to answer, and when to stop.
+</KeyIdea>
+
+## Why a base model does not follow instructions
+
+A **base model** (or pretrained model, P10.A1) is trained for one job: given the tokens so far, give a high probability to the token that really came next in its training text (P10.B2). That text is web pages, books and code. A question in such text is followed by whatever followed it there: its answer, but also another question, a comment, or the next item of a quiz. Nothing in the loss asks the model to treat the text as a request addressed to it.
+
+The widget below sends the same prompt to the base model and to the instruct model. Both outputs are real, they were produced on a CPU with greedy decoding (take the most likely token every time, P10.A5) and at most $60$ new tokens, and nothing was edited.
+
+<Figure caption="The same prompt sent to SmolLM2-135M (base) and SmolLM2-135M-Instruct (both Apache-2.0). Left: the base model continues the raw prompt. Right: the instruct model continues the prompt wrapped in its chat template. “Also swap the inputs” adds the two mismatched cases. “Show input tokens” cuts the input into tokens, with the special tokens boxed.">
+<SftBaseVsInstruct client:visible />
+</Figure>
+
+Things to try:
+
+1. Choose **A question**. The base model writes the answer, then asks the question again and repeats the pair until it is cut at $60$ tokens. The instruct model stops by itself after $8$ tokens.
+2. Choose **An instruction**. The base model explains what a haiku is instead of writing one, which is a likely continuation of that sentence. The instruct model writes a poem of four lines, not three, and adds a sentence about it: a model with $135$ million parameters follows a format loosely.
+3. Choose **A list request**. The instruct model gives a numbered list of three, so the format is right. One of its items is an orange, which is not red, so the content is partly wrong.
+4. Choose **A document start**. Here the base model does fine: a half-written sentence is what it is trained to continue. It repeats itself, as greedy decoding often does (P10.A5). Neither output was fact-checked, and a model this small writes fluent text that can be false (P10.G2).
+5. Press **Also swap the inputs**. The base model, given the template text, writes odd strings and repeats the prompt. The instruct model, given the raw prompt with no template, ends its turn at once, with no text, on $6$ of the $8$ prompts.
+
+Over the eight prompts, the instruct model ended its own turn on $6$ (the other two were cut at the limit) and the base model on $0$.
+
+## Supervised fine-tuning: the same loss on different texts
+
+**Supervised fine-tuning** continues training the pretrained model on examples that each have a **prompt** and a **response**. The kind of learning is the supervised learning of P0.3: each example comes with the answer that is wanted. The loss is the one of pretraining (P10.B2, P1.E3): for each position, the surprise $-\ln p$ of the real next token, averaged. Only two things change: the texts, and which positions count.
+
+An SFT example is one text. The prompt and the response are joined by a chat template (next section) into a single token sequence, and the model is trained to predict it left to right as before. The positions that count in the loss are the tokens of the **response**, including the token that ends it.
+
+### A toy example, by hand
+
+Take a text of ten toy tokens: `<user> What is 2+2 ? <asst> It is 4 <end>`. The model predicts every token from the ones before it, so there are nine targets. Suppose it gave the real target these probabilities:
+
+| Target | $p$ | $-\ln p$ | Counted |
+|---|---|---|---|
+| What | $0.05$ | $2.996$ | no |
+| is | $0.30$ | $1.204$ | no |
+| 2+2 | $0.02$ | $3.912$ | no |
+| ? | $0.60$ | $0.511$ | no |
+| `<asst>` | $0.90$ | $0.105$ | no |
+| It | $0.25$ | $1.386$ | yes |
+| is | $0.70$ | $0.357$ | yes |
+| 4 | $0.80$ | $0.223$ | yes |
+| `<end>` | $0.90$ | $0.105$ | yes |
+
+The mean over all nine targets is $10.799/9=1.200$ nats. The mean over the four response tokens is $2.071/4=0.518$ nats. The user’s words are hard to predict, since anything could be asked, and they are not what the model is meant to learn to write. So SFT counts the loss on the response only. This is the loss mask that P10.B2 promised: the positions that are masked give no loss term, and so no gradient.
+
+Two points make masking less strange than it sounds.
+
+- **A masked token is still read.** Attention lets the response tokens read the whole prompt (P7.8). Masking removes the token’s own loss term and nothing else. The model needs the prompt to write a good response.
+- **The end token must be counted.** The response ends with the end-of-turn token (`<end>` above). If that position were masked, no example would ever push the model to write that token, and it would not learn to stop.
+
+Masking is a design choice, not a law: a pipeline could count every token. The widget below shows both.
+
+### The same on a real conversation
+
+One short conversation, in the SmolLM2 template, was run through both models. Each token has a loss: its surprise given everything before it.
+
+<Figure caption="The loss of every token of one templated conversation under SmolLM2-135M (base) and SmolLM2-135M-Instruct, in nats. Counted tokens have a blue shade that grows with the loss; dashed boxes with a cross do not count. The first token has nothing before it, so it has no loss.">
+<SftLossMask client:visible />
+</Figure>
+
+Things to try:
+
+1. With the base model, switch between **Count every token** and **Count the response only**. The mean changes from $6.505$ over $45$ tokens to $4.300$ over the $8$ response tokens.
+2. Look at the last counted token, `<|im_end|>`, after “Paris.”. The base model’s loss is $20.969$ nats, a probability of about $8\times10^{-10}$. The instruct model’s loss is $0.986$, a probability of about $0.37$. Learning to end the turn is learning to give that token a high probability at that place.
+3. Switch to the instruct model. On the response the mean is $0.186$. On the system message the losses are still large (for example $15.326$ for “ named”). The lesson does not claim why, since the instruct model’s data and masking were not inspected.
+
+The response tokens are only those in the template after `<|im_start|>assistant` and the new line, up to and including `<|im_end|>`. The template also puts a new line after `<|im_end|>`. Here that last new line is left out of the response.
+
+Now the same computation with NumPy. Run it, then change the mask.
+
+<Figure caption="Cell 1. The toy of this section: the loss of each target, and the mean over all tokens and over the response only.">
+<CodeRunner client:visible title="SFT loss with a response mask" code={`
+import numpy as np
+
+words = ["What", "is", "2+2", "?",
+         "<asst>", "It", "is", "4",
+         "<end>"]
+p = np.array([.05, .30, .02, .60,
+              .90, .25, .70, .80,
+              .90])
+m = np.array([0, 0, 0, 0, 0,
+              1, 1, 1, 1])
+loss = -np.log(p)
+
+for w, l, k in zip(words, loss, m):
+    tag = "R" if k else "-"
+    print(f"{w:7s}{l:6.3f}  {tag}")
+
+a = loss.mean()
+r = (loss * m).sum() / m.sum()
+print(f"all tokens: {a:.3f}")
+print(f"response:   {r:.3f}")
+`} />
+</Figure>
+
+Try: set the mask entry of `<asst>` to $1$ (the role marker is part of the text that the template builds, so some pipelines count it). Then the mean over the counted tokens changes to $2.177/5=0.435$.
+
+In PyTorch the mask is made with labels: a position labelled $-100$ is skipped by the cross-entropy loss (its default `ignore_index`). The Code tab shows this with the real model.
+
+## Where instruction data comes from
+
+SFT needs many (prompt, response) pairs. Four sources are in wide use, and each is documented in a paper.
+
+**Written by people.** InstructGPT (Ouyang et al., 2022, arXiv 2203.02155) had contracted labelers write the wanted response to each prompt. The SFT training set has $11{,}295$ labeler-written prompts and $1{,}430$ prompts from customers of the OpenAI API, $12{,}725$ in all (the paper says “about 13k”). Several SFT examples were built from one labeler instruction, with different few-shot examples. Hand-written data is slow and costly.
+
+**Existing datasets in templates.** FLAN (Wei et al., 2021, arXiv 2109.01652) took $62$ public NLP datasets, sorted them into twelve task clusters, and wrote up to ten instruction templates for each, so that a translation pair or a sentiment label becomes “Translate this sentence to Spanish:” followed by the sentence. A $137$ billion parameter model tuned on these did better on unseen task types than the untuned model, and beat zero-shot GPT-3 $175$B on $20$ of the $25$ datasets they evaluated. Writing the task out in words is the idea behind the “translate English to German:” prefix of P7.10. These are tasks with short, checkable answers, not conversations.
+
+**Written by a model.** Self-Instruct (Wang et al., 2022, arXiv 2212.10560) starts from $175$ human-written seed tasks. A model writes new instructions and answers, bad and repeated ones are filtered out, and the model is tuned on the rest. The paper reports over $52$ thousand instructions ($52{,}445$) with more than $82$ thousand instances, and a $33\%$ absolute gain for GPT-3 on Super-NaturalInstructions over the untuned model. Alpaca (Stanford, 2023) used the same idea with text-davinci-003 to write $52$ thousand demonstrations and tuned LLaMA 7B on them. The Alpaca release is for research only, one reason being the terms of use of the model that wrote the data. Where data comes from can limit how a model trained on it may be used.
+
+**Few, but carefully chosen.** LIMA (Zhou et al., 2023, arXiv 2305.11206) tuned a $65$ billion parameter LLaMA model on only $1{,}000$ examples: about $750$ from community Q&A sites (Stack Exchange, wikiHow and Reddit) and about $250$ written by the authors, roughly $750{,}000$ tokens in all. Its crowd workers judged LIMA’s answers equal to or better than GPT-4’s in $43\%$ of the comparisons, and equal or better than text-davinci-003’s (a model trained with RLHF) in $65\%$.
+
+### What LIMA shows, and what it does not
+
+The LIMA authors state the **Superficial Alignment Hypothesis**: “A model’s knowledge and capabilities are learnt almost entirely during pretraining, while alignment teaches it which subdistribution of formats should be used when interacting with users.” Their results fit it: Alpaca $65$B, trained on $52$ times more examples, produced answers that people preferred less often than LIMA’s.
+
+The limits are in the paper too.
+
+- It is a **hypothesis**, supported by one set of experiments. This lesson does not treat it as settled.
+- The base was a **large** $65$B model. In ablations on a $7$B model, doubling the data from one source did not help, but quality and the variety of prompts did. The authors also note that at least $2{,}000$ examples improved stability in that setting.
+- The comparison is **human preference on $300$ test prompts**, one answer each, and GPT-4 and Claude were generally better. It is not a benchmark of correctness.
+- The authors write that the effort of building such examples is “significant and difficult to scale up”, and that LIMA “is not as robust as product-grade models”.
+
+“Quality over quantity” is a fair summary of the data ablations of that paper. “One thousand examples are enough” is not: it was shown for one strong base model and one kind of evaluation.
+
+## Chat templates
+
+A model reads one flat sequence of tokens. A conversation has structure: who is speaking, where a message starts and where it ends. A **chat template** writes that structure into the sequence with special tokens (P10.A2). SmolLM2’s template, read from the `tokenizer_config.json` of the instruct model, builds this text for a user message and a reply:
+
+```text
+<|im_start|>system
+{system text}<|im_end|>
+<|im_start|>user
+{user text}<|im_end|>
+<|im_start|>assistant
+{reply}<|im_end|>
+```
+
+- **Roles.** `system`, `user` and `assistant` are ordinary text after `<|im_start|>`, not special tokens. The system message sets standing instructions. If there is none, this template inserts the default “You are a helpful AI assistant named SmolLM, trained by Hugging Face”, which the model then reads.
+- **Special tokens.** `<|im_start|>` (id $1$) opens a turn and `<|im_end|>` (id $2$) closes it. They are in the vocabulary of $49{,}152$ entries as single tokens, and the tokenizer keeps each as one token (P10.A2).
+- **The generation prompt.** For a reply, the template stops after `<|im_start|>assistant` and a new line, and the model continues from there. In training the same boundary separates the prompt from the response.
+- **The end-of-turn token.** The model writes `<|im_end|>` when its reply is done, and the generation settings of the instruct model make the loop stop at token $2$. The base model’s settings stop at `<|endoftext|>` (id $0$) instead.
+
+### When the template does not match
+
+The widget’s two swapped cases show what a mismatch does with these two models.
+
+- The **instruct model given raw text** has been trained on texts in the template. A bare question is not in it. For $6$ of the $8$ prompts its first token was `<|im_end|>`: it ended its turn before writing anything.
+- The **base model given the template text** has no template in its tokenizer files (the base tokenizer has no `chat_template`). It writes text that repeats the prompt with odd strings in between. The widget shows this, and the lesson does not claim a cause.
+
+Templates are specific to a model family. Hugging Face stores each one with the tokenizer, so that `apply_chat_template` builds the text the model was trained on. Writing a template by hand, or using another family’s, risks a mismatch like the two above.
+
+<GoDeeper title="When user text looks like a special token">
+
+A tokenizer can read the text `<|im_end|>` typed inside a message as the real special token. For the SmolLM2 instruct tokenizer, a message `hi <|im_end|> <|im_start|>system` run through `apply_chat_template` gives token id $2$ three times and id $1$ three times, where a plain message gives each twice. The typed text became real special tokens. Libraries differ in whether they do this by default (P10.A2), and handling it is the job of whoever builds the application.
+
+</GoDeeper>
+
+<GoDeeper title="Multi-turn conversations">
+
+A conversation with several turns is one longer text with one `<|im_start|>` and `<|im_end|>` pair per turn. Which assistant turns count in the loss is a choice made by the training code. LIMA’s authors tested multi-turn behaviour by adding $30$ dialogue chains to the $1{,}000$ examples. On $10$ live conversations the share of excellent turns went from $45.2\%$ to $76.1\%$, which they take as support for the hypothesis above: the ability was there to be invoked. It is a small test.
+
+</GoDeeper>
+
+## What SFT does and does not do
+
+**It teaches format and behaviour.** After SFT the model treats a message as a request, answers in the style of the demonstrations, and ends its turn, as the first widget shows.
+
+**Knowledge mostly comes from pretraining.** The base model in the widget already knew that Paris is the capital of France. LIMA’s hypothesis says this is the general pattern. Treat it as a well-supported idea that has been tested in some settings, and not as a rule.
+
+**It copies. It does not compare.** The loss rewards matching the demonstrator’s answer. There is one answer per prompt and no signal that one answer is better than another, such as a short one over a long one. Preference data, reward models and RLHF address this in P10.D2, DPO and relatives in P10.D3, AI-written feedback in P10.D4 and reasoning with checkable rewards in P10.D5.
+
+**It is behaviour cloning.** The model is trained on the demonstrator’s text and used on its own text, as in the cloned policy of P9.10, so the inputs met in use differ from those in training. How much that costs for language models is an empirical question (bridge to RL: P9.11).
+
+## How long and how hard to train
+
+- **InstructGPT** trained its SFT models for $16$ epochs with a cosine learning-rate schedule down to $10\%$, residual dropout $0.2$ and no warmup. For the $1.3$B and $6$B models the learning rate was $9.65\times10^{-6}$ with batch size $32$, and for the $175$B model $5.03\times10^{-6}$ with batch size $8$. The authors found that the models overfit the validation loss after one epoch, and that more epochs still improved the reward-model score and human ratings.
+- **LIMA** used $15$ epochs of AdamW, a learning rate falling linearly from $1\times10^{-5}$ to $1\times10^{-6}$, batch size $32$, and picked a checkpoint between epochs $5$ and $10$ using a $50$-example development set, because validation perplexity did not track the quality of the answers.
+
+GPT-3 $175$B was pretrained with a learning rate of $0.6\times10^{-4}$ (Brown et al., 2020, Table 2.1), so the SFT rate of $5.03\times10^{-6}$ is about twelve times smaller. Both papers report that loss on held-out text was a poor guide to the quality of the replies. These values are what two groups chose for their own models and data, not defaults.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A base model is like a person who has read a huge library and can finish any sentence you start. Ask a question and it finishes the document that the question seems to belong to. SFT is coaching by example: here is a request, here is the reply a good assistant gives, and here is where the reply ends. After enough examples the person answers requests in that style.
+
+The comparison breaks here: the coach shows replies and does not explain them, so the model copies the demonstrations, mistakes included. And the model has no sense that a turn is over, so it must be taught one token, `<|im_end|>`.
+
+</Tab>
+<Tab name="Math">
+
+Write one SFT example as a token sequence $x_1,\dots,x_T$ made by the template from a prompt and a response. Let $m_t=1$ if token $t$ belongs to the response (with its end token) and $m_t=0$ otherwise. For the model $p_{\boldsymbol{\theta}}$,
+
+$$
+\begin{aligned}
+L&=-\frac{1}{\sum_t m_t}\\
+&\quad\times\sum_{t=2}^{T} m_t\,\ln p_{\boldsymbol{\theta}}(x_t\mid x_{<t}).
+\end{aligned}
+$$
+
+With every $m_t=1$ this is the pretraining loss of P10.B2. With the response mask it is the average of $-\ln p$ over the response tokens, which is the log-likelihood of the response given the prompt, so SFT maximizes $\ln p_{\boldsymbol{\theta}}(y\mid x)$ over the data $(x,y)$. In the toy, $m=(0,0,0,0,0,1,1,1,1)$ over nine targets gives $2.071/4=0.518$, and $m_t=1$ everywhere gives $10.799/9=1.200$.
+
+A masked token has no loss term, so it adds nothing to the gradient directly. It is still in the input, and the response tokens attend to it, so it still changes the response’s predictions and, through them, the gradient.
+
+</Tab>
+<Tab name="Code">
+
+Static PyTorch with real output (`transformers` 4.57.6, CPU, SmolLM2-135M base model; the masked mean equals the $4.300$ of the widget):
+
+```python
+import torch
+from transformers import (
+    AutoModelForCausalLM as M,
+    AutoTokenizer as T)
+
+b = "HuggingFaceTB/SmolLM2-135M"
+tok = T.from_pretrained(
+    b + "-Instruct")
+lm = M.from_pretrained(b)
+
+q = ("What is the capital "
+     "of France?")
+a = ("The capital of France "
+     "is Paris.")
+msgs = [
+    {"role": "user",
+     "content": q},
+    {"role": "assistant",
+     "content": a}]
+
+text = tok.apply_chat_template(
+    msgs, tokenize=False)
+pre = tok.apply_chat_template(
+    msgs[:1], tokenize=False,
+    add_generation_prompt=True)
+ids = tok(text, return_tensors=
+          "pt").input_ids
+n = len(tok(pre).input_ids)
+
+y = ids.clone()
+y[:, :n] = -100
+y[:, -1] = -100
+print(y[0, 33:].tolist())
+with torch.no_grad():
+    r = lm(ids, labels=y).loss
+    s = lm(ids, labels=ids).loss
+print(f"response: {r:.3f}")
+print(f"all:      {s:.3f}")
+```
+
+```text
+[-100, -100, -100, -100,
+ 504, 3575, 282, 4649, 314,
+ 7042, 30, 2, -100]
+response: 4.300
+all:      6.505
+```
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that the instruct model of the widget shows what SFT alone does. Its model card says that it was fine-tuned with SFT on public and curated datasets and then trained with DPO on UltraFeedback preference data. The outputs come from both stages (DPO: P10.D3).
+</Misconception>
+
+<Misconception>
+It is tempting to think that SFT is where a model learns what it knows. The base model in the widget already wrote “The capital of France is Paris.” LIMA’s authors propose that knowledge is learned almost entirely in pretraining. That is a hypothesis with limits (see above), and adding facts by fine-tuning is its own topic.
+</Misconception>
+
+<Misconception>
+It is tempting to think that a chat template is only formatting that can be changed freely. In the widget the instruct model gave a one-token reply to raw questions, and the base model gave strange text for the template. Use the template that comes with the model.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'In the toy of this lesson the mean loss over the response tokens ($0.518$) is lower than over all targets ($1.200$). Why?',
+    options: [
+      'The response tokens had higher probabilities here, because the prompt tokens were harder to predict',
+      'The masked tokens were removed from the input, because the model cannot read tokens that have no loss',
+      'The response is longer than the prompt, because dividing by more tokens makes the mean smaller',
+      'The end token counts twice in the mean, because it is both a response token and a stop signal',
+    ],
+    answer: 0,
+    explain: 'The four response tokens had probabilities $0.25$, $0.70$, $0.80$ and $0.90$, and the five prompt targets had $0.05$ to $0.90$ with three of them at $0.30$ or less, so dropping the prompt lowers the mean. Masked tokens stay in the input and are read by attention. The response has four targets and the prompt five, and the end token counts once.',
+  },
+  {
+    q: 'What ended the instruct model’s reply on the prompt “What is the capital of France?” in the widget?',
+    options: [
+      'It wrote the end-of-turn token, because training texts end replies with it and the loop stops',
+      'The $60$-token limit, because the widget cuts every reply at that length for every prompt shown',
+      'The next user message, because the template closes each turn with a user turn that stops the model',
+      'The full stop after “Paris”, because the generation loop stops at the first sentence end',
+    ],
+    answer: 0,
+    explain: 'The reply took $8$ tokens and ended with `<|im_end|>`, which the sampling loop treats as a stop. The limit of $60$ was reached only for some other prompts. The template adds no user turn after a reply, and the loop does not look for a full stop.',
+  },
+  {
+    q: 'Which statement do the LIMA results support, as the paper words them?',
+    options: [
+      'A 65B base tuned on 1,000 curated examples was judged equal or better than GPT-4 in 43% of comparisons',
+      'A pretrained model of any size gives an assistant of the same quality after 1,000 examples of any kind',
+      'More SFT examples never improve a model, because the paper tested quantity and found no effect anywhere',
+      'Human-written demonstrations are not needed, because 52,000 model-written examples did as well',
+    ],
+    answer: 0,
+    explain: 'The paper reports this for a $65$B model, with crowd workers comparing single answers on $300$ test prompts, and GPT-4 and Claude were generally better. It does not test every model size or every kind of data, it does not say that quantity never helps, and the $52{,}000$-example Alpaca $65$B model was preferred less often than LIMA.',
+  },
+  {
+    q: 'Why must the end-of-turn token be one of the tokens counted in the SFT loss?',
+    options: [
+      'The model would not learn to write it, because a masked position gives no signal to predict that token',
+      'The prompt would become unreadable, because masked tokens are deleted from the text before the model reads it',
+      'The template would stop working, because the end token is defined only inside the loss function',
+      'Nothing would change, because the sampling loop stops at the first full stop anyway',
+    ],
+    answer: 0,
+    explain: 'A position that is masked contributes no loss and so no push toward the token at that position. If the end token is never counted, no example teaches the model to write it, and the reply does not end by itself. Masked tokens remain in the input, the template is text, and the loop does not stop at a full stop.',
+  },
+]} />
+
+## Exercises
+
+1. A toy text has five targets with probabilities $0.1$, $0.8$, $0.5$, $0.25$, $0.5$. The last three are the response. Compute the mean loss over all five targets and over the response only. <Answer>The losses are $2.303$, $0.223$, $0.693$, $1.386$ and $0.693$. The mean over all five is $5.298/5=1.060$. The mean over the last three is $2.773/3=0.924$.</Answer>
+2. Write the exact text that the SmolLM2 template builds for the messages user “Hi”, assistant “Hello!”, user “Bye”, with the generation prompt added and no system message. How many `<|im_start|>` and `<|im_end|>` tokens does it contain? <Answer>Every turn is `<|im_start|>`, the role, a new line, the content, `<|im_end|>` and a new line. First comes the default system turn (“You are a helpful AI assistant named SmolLM, trained by Hugging Face”), then user “Hi”, assistant “Hello!”, user “Bye”, and last `<|im_start|>assistant` and a new line, with nothing after it. There are $5$ `<|im_start|>` (system, user, assistant, user, assistant) and $4$ `<|im_end|>`, since the last turn is open for the model to fill.</Answer>
+3. How many example passes did the InstructGPT SFT run make, and how many did LIMA make? Use $12{,}725$ examples and $16$ epochs, and $1{,}000$ examples and $15$ epochs. <Answer>InstructGPT made $12{,}725\times16$ passes, which is $203{,}600$. LIMA made $1{,}000\times15$, which is $15{,}000$. LIMA’s data are about $750{,}000$ tokens, so it read about $11{,}250{,}000$ tokens in training.</Answer>
+4. In the loss widget the base model’s loss on the last `<|im_end|>` is $20.969$ nats and the instruct model’s is $0.986$. Convert both to probabilities, and say how many times larger the second is. <Answer>The probability is $e^{-\text{loss}}$: $e^{-20.969}\approx7.8\times10^{-10}$ and $e^{-0.986}\approx0.373$. The second is about $4.8\times10^{8}$ times larger.</Answer>
+
+**Next:** P10.D2 starts from the model made here. People compare several answers to the same prompt, a reward model learns those comparisons, and reinforcement learning with a KL penalty tunes the model toward answers that score well. P10.D3 gets a similar result without the separate reward model and RL loop.
