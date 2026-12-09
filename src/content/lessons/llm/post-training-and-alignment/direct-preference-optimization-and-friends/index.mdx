@@ -31,7 +31,7 @@ import DpoDerivation from '../../../../../widgets/llm/DpoDerivation.svelte';
 import DpoToyPolicy from '../../../../../widgets/llm/DpoToyPolicy.svelte';
 import CodeRunner from '../../../../../components/CodeRunner.svelte';
 
-P10.D2 ended with a heavy machine. A reward model learns from comparisons, then PPO tunes the language model against it, with four networks in memory and a response sampled at every step. Rafailov et al. (2023) start their paper from that cost: RLHF “is a complex and often unstable procedure”. Their method, **Direct Preference Optimization** (**DPO**), keeps the same comparison data and the same KL-penalised goal, but trains the language model with a single loss, in the way that P10.D1 trained it with SFT.
+P10.D2 ended with a heavy machine. A reward model learns from comparisons, then PPO tunes the language model against it, with four networks in memory and a response sampled at every step. Rafailov et al. (2023) start their paper from that cost: RLHF “is a complex and often unstable procedure”. Their method, **Direct Preference Optimization** (**DPO**), keeps the same comparison data and starts from the same KL-penalised goal, but trains the language model with a single loss, in the way that P10.D1 trained it with SFT.
 
 One real model shows the result. The model card of SmolLM2-135M-Instruct, the instruct model of P10.D1, says that it was built with SFT and that the authors then “applied Direct Preference Optimization (DPO)” using UltraFeedback. That dataset has prompts with four model answers each, scored by GPT-4. In its binarized version the best-scored answer is “chosen” and one of the other three, picked at random, is “rejected” (the dataset card): the pair of P10.D2.
 
@@ -47,10 +47,9 @@ Tap through the eight steps. Each has a one-line reason. Steps 1, 2 and 5 are re
 <DpoDerivation client:visible />
 </Figure>
 
-Two things happened that are worth saying plainly.
+A policy defines a reward by its own log-ratio to the reference: the **implicit reward** $\hat r_{\boldsymbol\theta}(x,y)=\beta\log\frac{\pi_{\boldsymbol\theta}(y\mid x)}{\pi_{\text{ref}}(y\mid x)}$. Training the policy on the DPO loss is the same as fitting a Bradley–Terry model whose reward is this number: the paper’s subtitle is “Your Language Model is Secretly a Reward Model”. The sum $Z(x)$ over every possible response is never computed, because it cancels. Nothing was lost by the change of variables (see the Go-deeper box on it).
 
-- **The reward was never learned.** A policy defines a reward by its own log-ratio to the reference: the **implicit reward** $\hat r_{\boldsymbol\theta}(x,y)=\beta\log\frac{\pi_{\boldsymbol\theta}(y\mid x)}{\pi_{\text{ref}}(y\mid x)}$. Training the policy on the DPO loss is the same as fitting a Bradley–Terry model whose reward is this number. That is the paper’s subtitle: “Your Language Model is Secretly a Reward Model”.
-- **The hard sum disappeared.** $Z(x)$ adds up an exponential over every possible response, so it cannot be computed in practice. It cancels because both responses of a pair answer the same prompt. Nothing was lost by the change of variables (see the Go-deeper box on it).
+DPO and RLHF share an optimum, not a training run. Under Bradley–Terry, with a policy that can represent the best policy and enough data, both reach the same answer (Rafailov et al., Section 5.1; Azar et al., Proposition 1). DPO has no explicit KL term: $\beta$ and the number of training steps decide how far the policy drifts, and IPO’s overfitting caveat below is the case in which that fails.
 
 ## The loss on real answers
 
@@ -71,7 +70,7 @@ $$
 
 Here is a pair with $\beta=0.5$. The chosen answer has four tokens. Under the policy their log-probabilities add up to $-4.5$, and under the reference to $-5.5$, so $a=+1.0$: the policy gives this answer more probability than the reference does. The rejected answer has five tokens, with sums $-10.0$ and $-8.9$, so $b=-1.1$. The implicit rewards are $0.5$ and $-0.55$, and the **margin** between them is $1.05$. The loss is $-\ln\sigma(1.05)=0.300$. At the start of training the policy equals the reference, so $a=b=0$, the margin is $0$ and the loss is $\ln2=0.693$.
 
-Cell 1 computes this, and then adds $\log Z=3.7$ to both implicit rewards: they become $4.20$ and $3.15$, but the margin and the loss do not change. That is the cancellation of the derivation, in numbers.
+Cell 1 computes this, and then adds a prompt-only constant, $\beta\log Z=3.7$, to both implicit rewards: they become $4.20$ and $3.15$, but the margin and the loss do not change. That is the cancellation of the derivation, in numbers.
 
 <Figure caption="Cell 1. The DPO loss of one pair at β = 0.5, the same loss after adding a prompt-only constant to both rewards, the IPO loss of the same pair, and two settings in which the chosen answer loses probability.">
 <CodeRunner client:visible title="DPO loss, implicit rewards, IPO" code={`
@@ -103,7 +102,7 @@ def dpo(a, b, beta, z=0):
 
 for z in (0, 3.7):
     u, v, m, L = dpo(a, b, beta, z)
-    print("log Z", z)
+    print("beta log Z", z)
     show("  reward, chosen", u)
     show("  reward, rejected", v)
     show("  margin", m)
@@ -155,7 +154,7 @@ This behaviour is documented in the papers. The KTO paper (Ethayarajh et al., Se
 
 **The reference model** is a frozen copy of the model at the start. It anchors every log-ratio. The pairs should look like answers of the reference, so the paper uses the SFT model when there is one. If there is none, it first fine-tunes on the chosen answers, which “helps mitigate the distribution shift” between the data and the reference. The reference is only run forward, never trained. The data are fixed, so its log-probabilities for them could be computed once before training (a consequence of the method, not a statement of the paper).
 
-**The value of $\beta$** is the coefficient of the KL penalty in the goal of step 1. It scales the margin $\beta(a-b)$. A small $\beta$ asks for a large log-ratio gap before the loss is low, so the policy may move far from the reference. A large $\beta$ gives a large margin, and a small gradient weight, from a small gap, so the policy stays close. In the widget, shifts that favour the chosen answer give a lower loss at $\beta=0.5$ than at $\beta=0.1$. The paper’s default is $\beta=0.1$, with $0.5$ for its summarization task, and it swept $0.05$ to $5$ in its sentiment experiment (Appendix B, Section 6.1). The alignment-handbook recipe for the $135$M and $360$M SmolLM2 models lists $\beta=0.5$ and a learning rate of $10^{-6}$ in its DPO configuration. It is an example configuration, and the model card does not state the settings of the released model.
+**The value of $\beta$** is the coefficient of the KL penalty in the goal of step 1. It scales the margin $\beta(a-b)$. A small $\beta$ asks for a large log-ratio gap before the loss is low, so the policy may move far from the reference. A large $\beta$ gives a large margin from a small gap, so the policy stays close. The paper’s default is $\beta=0.1$, with $0.5$ for its summarization task, and it swept $0.05$ to $5$ in its sentiment experiment (Appendix B, Section 6.1). The alignment-handbook recipe for the $135$M and $360$M SmolLM2 models lists $\beta=0.5$ and a learning rate of $10^{-6}$ in its DPO configuration. That is an example configuration; the model card does not state the settings of the released model.
 
 **The data are off-policy.** The pairs were written by other models, before training, and as the policy changes its own answers drift away from them. In the paper’s summarization experiment the preference data were gathered “on samples from a different, but similarly-trained, SFT model”. Guo et al. (2024) say in general that the responses “are often sampled from a language model distinct from the one being aligned, and since the model evolves over training, the alignment phase is inevitably off-policy”. PPO-based RLHF instead samples fresh answers from the current policy at every step, which costs a sampling pass. Methods that sample new pairs during training exist (Guo et al. propose one) and are outside this lesson. AI-written labels are in P10.D4.
 
@@ -164,13 +163,13 @@ This behaviour is documented in the papers. The KTO paper (Ethayarajh et al., Se
 These are the authors’ experiments, with models up to $6$B parameters, and the paper says so in its limitations. In the paper’s words and numbers:
 
 - **Sentiment on IMDb** (a classifier gives the true reward): “DPO provides the highest expected reward for all KL values”, and its reward and KL trade-off “strictly dominates” PPO’s, even when PPO has the true reward (Figure 2, Section 6.1).
-- **Reddit summaries** (GPT-J, judged by GPT-4 against reference summaries): about $61\%$ for DPO, against $57\%$ for PPO at its best temperature. In a human study, DPO samples were preferred to PPO samples in $58\%$ of comparisons. The authors “did not meaningfully tune DPO’s $\beta$”.
+- **Reddit summaries** (GPT-J, judged by GPT-4 against reference summaries): about $61\%$ for DPO, against $57\%$ for PPO at its best temperature. In a human study with $272$ respondents, DPO samples (temperature $0.25$) were preferred to PPO samples (temperature $0$) in $58\%$ of comparisons, and the paper reports that humans agree with GPT-4 about as often as they agree with each other (Section 6.4). The authors “did not meaningfully tune DPO’s $\beta$”.
 - **Helpfulness dialogues** (Pythia-2.8B): DPO was “the only computationally efficient method that improves over the preferred completions”. The authors could not get a public PPO model to beat the base model, so they use best-of-$128$ as a rough proxy for PPO.
-- **News articles** (summaries tuned on Reddit): win rates $0.36$ for DPO and $0.26$ for PPO, which the paper calls “initial evidence” of similar generalisation (Table 1).
+- **News articles** (summaries tuned on Reddit): GPT-4 win rates against the reference summaries, at temperature $0$, of $0.36$ for DPO and $0.26$ for PPO, which the paper calls “initial evidence” of similar generalisation (Table 1).
 
 ## Two models, not four
 
-In the all-$7$B example of P10.D2, PPO-based RLHF needs $252$ GB for the weights, gradients and optimizer states of four models. DPO keeps the **policy**, trained, and the **reference**, frozen. With the same byte counts (P10.B4), $16\times7+2\times7=126$ GB, half as much. There is no reward model and no value model: the paper says that the DPO reward needs no baseline, which is the job of the value model in PPO (Section 5.2). There is also no sampling from the policy during training: the data are a fixed file. In theory each pair costs four forward passes, two through the policy and two through the reference (ORPO paper, Section 7.3).
+In the all-$7$B example of P10.D2, PPO-based RLHF needs $252$ GB for the weights, gradients and optimizer states of four models. DPO keeps the **policy**, trained, and the **reference**, frozen. With the same byte counts (P10.B4), $16\times7+2\times7=126$ GB, half as much (same caveat as in P10.D2: no activations). There is no reward model and no value model: the paper says that the DPO reward needs no baseline, which is the job of the value model in PPO (Section 5.2). There is also no sampling from the policy during training: the data are a fixed file. In theory each pair costs four forward passes: the chosen and the rejected answer both go through the policy and through the reference (ORPO paper, Section 7.3).
 
 ## IPO: a target for the gap
 
@@ -200,7 +199,7 @@ $$
 
 A desirable answer is pushed to a log-ratio above the reference point $z_0$, an undesirable one below it. The sigmoid saturates, so one answer cannot dominate. The weights $\lambda_D$ and $\lambda_U$ play the part of loss aversion and default to $1$. The reference point $z_0$ is an estimate of the KL divergence of the policy from the reference, made from answers paired with the wrong prompts inside a batch, and no gradient flows through it (Section 4.1). With $z_0=0.2$ and $\beta=0.5$, the chosen answer of the worked example ($\rho=1.0$) has loss $0.401$ and the rejected one ($\rho=-1.1$) has loss $0.343$ (the Go-deeper box on worked numbers has the cell).
 
-What the paper reports: KTO “matches or exceeds” DPO at $1$B to $30$B parameters in its experiments, matches DPO with up to $90\%$ fewer desirable examples on one model (Llama-7B), and can skip SFT for a good enough pretrained model. It also concludes that “there is no one HALO that is universally superior” (HALO is its name for losses of this family, DPO included).
+What the paper reports: KTO “matches or exceeds” DPO at $1$B to $30$B parameters in its experiments and matches DPO with up to $90\%$ fewer desirable examples on one model (Llama-7B). It also concludes that “there is no one HALO that is universally superior” (HALO is its name for losses of this family, DPO included). On when to use it (Section 4.5), the paper says that “when human feedback is in a binary format, and especially when there is an imbalance between the number of desirable and undesirable examples, KTO is the natural choice”. For preference data it is “less clear”: if the data have sufficiently little noise and intransitivity, its analysis suggests that DPO will work better.
 
 ## ORPO: no reference model at all
 
@@ -215,21 +214,20 @@ $$
 
 $L_{\text{SFT}}$ is the usual negative log-likelihood of the chosen answer. The **odds** of an event of probability $P$ are $\frac{P}{1-P}$. Here $P$ is the probability of the answer with the log-probability **averaged** over its tokens (Equation 3), not summed as in DPO. In the worked example the chosen answer has mean token log-probability $-1.125$, so $P=0.325$ and odds $0.481$. The rejected answer has $-2.0$, so $P=0.135$ and odds $0.157$. The log odds ratio is $1.122$, $L_{\text{OR}}=0.282$, $L_{\text{SFT}}=1.125$, and with $\lambda=0.1$ the total is $1.153$. No reference model is needed, so the memory is that of one network, and half of the forward passes of DPO.
 
-The paper reports that ORPO-tuned Phi-2, Llama-2 and Mistral models (trained on UltraFeedback only) surpass some larger models on AlpacaEval 2.0, IFEval and MT-Bench. Comparisons between methods depend on the starting model, the data and the judge. In the KTO paper’s Table 2, which starts from an SFT model, ORPO and DPO score close to that SFT model on MMLU and HumanEval, and KTO scores higher on GSM8K.
+The paper reports that ORPO-tuned Phi-2, Llama-2 and Mistral models surpass some larger models on AlpacaEval 2.0, IFEval and MT-Bench. Comparisons between methods depend on the starting model, the data and the judge.
 
 ## The methods side by side
 
-- **RLHF with PPO (P10.D2).** Data: pairs for the reward model, then fresh samples. In memory: policy, value model, reference, reward model. Settings: $\beta$ and the PPO settings.
-- **DPO.** Data: pairs, fixed. In memory: policy (trained), reference (frozen). Settings: $\beta$.
-- **IPO.** Data: pairs. In memory: as DPO. Settings: $\beta$, which also sets the target $\frac{1}{2\beta}$.
-- **KTO.** Data: single answers labelled good or bad. In memory: as DPO, with an extra forward pass for $z_0$. Settings: $\beta$, $\lambda_D$, $\lambda_U$.
-- **ORPO.** Data: pairs. In memory: the policy only, and it also does the SFT. Settings: $\lambda$.
+- **RLHF with PPO (P10.D2).** Pairs, then fresh samples; four models in memory; $\beta$ and the PPO settings.
+- **DPO and IPO.** Fixed pairs; policy (trained) and reference (frozen); $\beta$ (which also sets IPO’s target $\frac{1}{2\beta}$).
+- **KTO.** Single labelled answers; as DPO, plus a forward pass for $z_0$; $\beta$, $\lambda_D$, $\lambda_U$.
+- **ORPO.** Pairs; the policy only, which also does the SFT; $\lambda$.
 
 No paper settles which is best. Each reports its own method doing well in its own setting, and the KTO paper’s conclusion is that the best loss depends on the setting. Which of these methods a closed model’s makers used is not public unless they say so, and this lesson does not guess. AI-written feedback is P10.D4, GRPO and verifiable rewards are P10.D5, reward hacking is P10.D6, and LoRA, which can make the reference cheap, is P10.E3.
 
 <GoDeeper title="Why the change of variables loses nothing">
 
-Two reward functions that differ only by a function of the prompt, $r'(x,y)=r(x,y)+f(x)$, give the same Bradley–Terry preferences (Lemma 1) and the same best policy (Lemma 2), because the extra term changes $Z(x)$ and $r$ together. So the data cannot tell them apart, and each such family has one member for which $\sum_y\pi_{\text{ref}}(y\mid x)\,e^{r(x,y)/\beta}=1$. For that member the best policy is $\pi=\pi_{\text{ref}}e^{r/\beta}$ with no normaliser, and $r=\beta\log\frac{\pi}{\pi_{\text{ref}}}$. Theorem 1 of the paper states that every reward family consistent with Bradley–Terry (or Plackett–Luce) has such a member, so the log-ratio form can represent any of them (Section 5.1, Equations 8 and 9).
+Two reward functions that differ only by a function of the prompt, $r'(x,y)=r(x,y)+f(x)$, give the same Bradley–Terry preferences (Lemma 1) and the same best policy (Lemma 2), because the extra term changes $Z(x)$ and $r$ together. So the data cannot tell them apart, and each such family has one member for which $\sum_y\pi_{\text{ref}}(y\mid x)\,e^{r(x,y)/\beta}=1$. For that member the best policy is $\pi=\pi_{\text{ref}}e^{r/\beta}$ with no normaliser, and $r=\beta\log\frac{\pi}{\pi_{\text{ref}}}$. Under mild assumptions, Theorem 1 of the paper states that every reward family consistent with Bradley–Terry (or Plackett–Luce) has such a member, so the log-ratio form can represent any of them (Section 5.1, Equations 8 and 9).
 
 </GoDeeper>
 
@@ -300,7 +298,7 @@ A tutor never gives marks. The tutor only says which of two drafts is better. Th
 - **Implicit reward:** $\hat r_{\boldsymbol\theta}(x,y)=\beta\log\frac{\pi_{\boldsymbol\theta}(y\mid x)}{\pi_{\text{ref}}(y\mid x)}$, with $\log\pi(y\mid x)=\sum_t\log\pi(y_t\mid x,y_{<t})$.
 - **DPO:** $L=-\log\sigma(\hat r_w-\hat r_l)$; gradient weight $\sigma(\hat r_l-\hat r_w)$.
 - **IPO:** $L=\bigl((a-b)-\frac{1}{2\beta}\bigr)^2$ with $a-b=\log\frac{\pi(y_w)\,\pi_{\text{ref}}(y_l)}{\pi(y_l)\,\pi_{\text{ref}}(y_w)}$.
-- **KTO:** $L=\lambda_y-v$, with $v=\lambda_D\sigma(\beta(\rho-z_0))$ or $\lambda_U\sigma(\beta(z_0-\rho))$.
+- **KTO:** $L=\lambda_y-v$, with $\rho=\log\frac{\pi_{\boldsymbol\theta}(y\mid x)}{\pi_{\text{ref}}(y\mid x)}$ and $v=\lambda_D\sigma(\beta(\rho-z_0))$ or $\lambda_U\sigma(\beta(z_0-\rho))$.
 - **ORPO:** $L=L_{\text{SFT}}+\lambda L_{\text{OR}}$, with odds $\frac{P}{1-P}$ and $P=\exp(\text{mean token log-prob})$.
 
 </Tab>
@@ -357,7 +355,7 @@ for ans in (good, bad):
 # 19 -43.08 -2.27
 ```
 
-Each line gives the number of tokens (the end-of-turn token included), the sum and the mean. The sum is the $\log\pi(y\mid x)$ of DPO, so the longer and odder answer has a far lower value ($-43.08$ against $-1.49$). ORPO uses the mean. The loss of the paper’s Appendix B, for the numbers of Cell 1:
+Each line gives the number of tokens (the end-of-turn token included), the sum and the mean. The sum is the $\log\pi(y\mid x)$ of DPO, so a longer answer tends to get a more negative sum (here $19$ tokens against $8$), and the odder one a far lower value ($-43.08$ against $-1.49$). ORPO uses the mean. The loss of the paper’s Appendix B, for the numbers of Cell 1:
 
 ```python
 import torch.nn.functional as F
@@ -401,19 +399,19 @@ It is tempting to read DPO as SFT on the chosen answers. SFT never looks at the 
   {
     q: "In the DPO derivation, why does the partition function $Z(x)$ cancel from the Bradley–Terry probability?",
     options: [
-      "It is added to one reward and subtracted from the other, because the prompt is shared",
+      "Both rewards contain the same term, because the prompt is shared, so the difference removes it",
       "It equals one for every prompt, because the reference is a probability distribution over answers",
       "It is averaged away over the batch, because it varies from prompt to prompt with mean zero",
       "It is absorbed into $\\beta$, because both are constants that only scale the margin of rewards",
     ],
     answer: 0,
-    explain: "$Z(x)$ depends on the prompt only, so the term $\\beta\\log Z(x)$ is the same in the reward of the chosen and of the rejected answer, and the difference removes it. It is not equal to one in general, it is not removed by averaging over a batch, and it is not a constant that $\\beta$ can absorb, since it changes from prompt to prompt.",
+    explain: "$Z(x)$ depends on the prompt only, so the term $\\beta\\log Z(x)$ is in the reward of the chosen and of the rejected answer alike, and the difference removes it. It is not equal to one in general, it is not removed by averaging over a batch, and it is not a constant that $\\beta$ can absorb, since it changes from prompt to prompt.",
   },
   {
     q: "During DPO training the loss falls from $0.693$ to $0.40$. Which statement about the chosen answer is supported?",
     options: [
-      "Its probability may have fallen, because the loss depends only on the gap of two log-ratios",
-      "Its probability must have risen, because the gradient raises the chosen log-probability",
+      "Its probability can have fallen, because the loss depends only on the gap of two log-ratios",
+      "Its probability must have risen, because the gradient can only raise the chosen log-probability",
       "Its probability is unchanged, because the frozen reference fixes the chosen log-ratio",
       "Its probability must have risen, because the loss is zero only if the chosen answer is certain",
     ],
