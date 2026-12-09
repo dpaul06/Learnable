@@ -107,7 +107,7 @@
   .rc-pill { min-height: 44px; min-width: 44px; padding: 0.2rem 0.6rem; font: 600 0.82rem var(--font-body, inherit); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
   .rc-ch { font-family: var(--font-mono); font-size: 0.95rem; }
   .rc-p { font-weight: 400; font-size: 0.72rem; }
-  .rc-pill[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .rc-pill[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   .rc-bars { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.3rem; }
   .rc-bars li { display: grid; grid-template-columns: 5.6rem 1fr 3.2rem; align-items: center; gap: 0.4rem; }
   .rc-name { font-size: 0.78rem; }

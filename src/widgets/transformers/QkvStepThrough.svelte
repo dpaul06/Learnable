@@ -280,19 +280,19 @@
   .qs-cap span { color: var(--text-muted); font-family: var(--font-mono); font-size: 0.72rem; }
   .qs-wgrid { display: grid; grid-template-columns: repeat(2, 2.9rem); gap: 2px; }
   .qs-wb { min-height: 44px; min-width: 0; padding: 0; font: 600 0.85rem var(--font-mono); font-variant-numeric: tabular-nums; color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
-  .qs-wb[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .qs-wb[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   .qs-wb.edited { border-style: dashed; border-color: var(--c-second); border-width: 2px; }
   .qs-wb.edited[aria-pressed='true'] { border-color: var(--c-value); }
   .qs-selinfo { font-size: 0.85rem; font-family: var(--font-mono); }
   .qs-toks { display: grid; gap: 2px; }
   .qs-tok { min-height: 44px; min-width: 0; padding: 0.2rem 0; font: 600 0.85rem var(--font-mono); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; overflow: hidden; }
   .qs-tok.small { min-height: 36px; padding: 0.2rem 0.7rem; }
-  .qs-tok.on { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .qs-tok.on { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   .qs-keys { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; margin-top: 0.6rem; }
   .qs-steps { display: grid; grid-template-columns: repeat(5, 1fr); gap: 2px; margin-top: 0.8rem; }
   .qs-nav { display: flex; gap: 0.5rem; margin-top: 0.4rem; }
   .qs-step { min-height: 44px; min-width: 0; padding: 0 0.1rem; font: 600 0.82rem var(--font-body, inherit); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
-  .qs-step.on { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .qs-step.on { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   .qs-steplab { display: none; margin-left: 0.25em; }
   .qs :global(.btn[aria-disabled='true']) { opacity: 0.5; cursor: not-allowed; }
   .qs-note { margin: 0.6rem 0 0; font-size: 0.88rem; }

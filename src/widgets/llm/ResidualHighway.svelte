@@ -193,7 +193,7 @@
   .rh-sub { font-weight: 400; color: var(--text-muted); font-size: 0.8rem; }
   .rh-row { display: flex; flex-wrap: wrap; gap: 0.4rem; }
   .rh-pill, .rh-step { min-height: 44px; min-width: 0; padding: 0.2rem 0.6rem; font: 600 0.82rem var(--font-body, inherit); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
-  .rh-pill[aria-pressed='true'], .rh-step[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .rh-pill[aria-pressed='true'], .rh-step[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   .rh-label { display: block; margin-top: 0.5rem; font-size: 0.82rem; color: var(--text-muted); }
   .rh-input { display: block; width: 100%; min-height: 44px; margin-top: 0.2rem; padding: 0.2rem 0.5rem; font: 0.9rem var(--font-mono); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); box-sizing: border-box; }
   .rh-steps { display: flex; flex-wrap: wrap; gap: 0.3rem; }

@@ -180,7 +180,7 @@
   .badge { font-size: 0.72rem; color: var(--text-muted); text-align: center; white-space: nowrap; }
   .rowwrap.used .badge { color: var(--text); font-weight: 700; }
   .o { font-size: 0.7rem; text-align: center; padding: 2px 0; border: 1px solid var(--c-grid); border-radius: 3px; color: var(--text-muted); }
-  .o.one { background: var(--c-value); color: #fff; font-weight: 700; border-color: var(--c-value); }
+  .o.one { background: var(--c-value); color: var(--bg); font-weight: 700; border-color: var(--c-value); }
   .panel { margin-top: 0.4rem; }
   .sel { font-size: 0.85rem; display: inline-flex; gap: 6px; align-items: center; }
   select { font: inherit; font-size: 0.85rem; padding: 3px 4px; background: var(--bg-elev); color: var(--text); border: 1px solid var(--c-grid); border-radius: 6px; }

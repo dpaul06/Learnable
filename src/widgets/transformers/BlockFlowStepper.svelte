@@ -145,7 +145,7 @@
   .bf-row { display: flex; flex-wrap: wrap; gap: 0.4rem; }
   .bf-toks { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.3rem; }
   .bf-pill, .bf-step { min-height: 44px; min-width: 0; padding: 0.2rem 0.5rem; font: 600 0.82rem var(--font-body, inherit); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
-  .bf-pill[aria-pressed='true'], .bf-step[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .bf-pill[aria-pressed='true'], .bf-step[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   .bf-vec { display: none; font-family: var(--font-mono); font-weight: 400; font-size: 0.72rem; }
   .bf-steps { display: flex; flex-wrap: wrap; gap: 0.3rem; }
   .bf-step.done { border-color: var(--c-value); }

@@ -195,7 +195,7 @@
   .dd-sub { font-weight: 400; color: var(--text-muted); font-size: 0.8rem; }
   .dd-row { display: flex; flex-wrap: wrap; gap: 0.4rem; }
   .dd-pill, .dd-step { min-height: 44px; min-width: 0; padding: 0.2rem 0.6rem; font: 600 0.82rem var(--font-body, inherit); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
-  .dd-pill[aria-pressed='true'], .dd-step[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .dd-pill[aria-pressed='true'], .dd-step[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   .dd-step.done { border-color: var(--c-value); }
   .dd-steps { display: flex; flex-wrap: wrap; gap: 0.3rem; }
   .dd-nav { margin-top: 0.4rem; }

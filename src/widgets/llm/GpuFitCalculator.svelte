@@ -147,7 +147,7 @@
   .gf-n, .gf-f { margin: 0.2rem 0; font-size: 0.88rem; overflow-wrap: anywhere; }
   .gf-row { display: flex; flex-wrap: wrap; gap: 0.4rem; }
   .gf-pill { min-height: 44px; min-width: 44px; padding: 0.2rem 0.6rem; font: 600 0.82rem var(--font-body, inherit); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
-  .gf-pill[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .gf-pill[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   .gf-pill:disabled { opacity: 0.45; cursor: not-allowed; }
   .gf-chk { display: flex; align-items: center; gap: 0.5rem; min-height: 44px; font-size: 0.84rem; }
   .gf-chk input { width: 1.2rem; height: 1.2rem; flex: none; }

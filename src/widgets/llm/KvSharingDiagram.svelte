@@ -156,7 +156,7 @@
   .row { display: flex; flex-wrap: wrap; gap: 0.4rem; }
   .pill { min-height: 44px; min-width: 44px; padding: 0.2rem 0.6rem; font: 600 0.82rem var(--font-body, inherit); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
   .pill.small { min-width: 44px; padding-inline: 0.5rem; }
-  .pill[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .pill[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   .pill[aria-disabled='true'] { opacity: 0.45; cursor: not-allowed; }
   .plot { display: block; width: 100%; height: auto; margin-top: 0.5rem; }
   .t { font: 10.5px var(--font-mono, monospace); fill: var(--text); }

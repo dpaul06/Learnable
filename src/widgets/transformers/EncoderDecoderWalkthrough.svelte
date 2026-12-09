@@ -140,7 +140,7 @@
   .ed-row { display: flex; flex-wrap: wrap; gap: 0.4rem; }
   .ed-pill, .ed-step { min-height: 44px; min-width: 0; padding: 0.2rem 0.6rem; font: 600 0.82rem var(--font-body, inherit); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
   .ed-step { min-width: 44px; padding: 0.2rem 0; }
-  .ed-pill[aria-pressed='true'], .ed-step[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .ed-pill[aria-pressed='true'], .ed-step[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   .ed-steps { display: flex; flex-wrap: wrap; gap: 0.3rem; }
   .ed-step.done { border-color: var(--c-value); }
   .ed-nav { margin-top: 0.4rem; }
@@ -159,7 +159,7 @@
   .ed-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.25rem; }
   .ed-box { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.1rem 0.4rem; padding: 0.3rem 0.5rem; font-size: 0.8rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-elev); color: var(--text-muted); }
   .ed-box.done { color: var(--text); }
-  .ed-box.now { background: var(--c-value); border-color: var(--c-value); color: #fff; font-weight: 600; }
+  .ed-box.now { background: var(--c-value); border-color: var(--c-value); color: var(--bg); font-weight: 600; }
   .ed-box.also { border: 2px dashed var(--c-value); color: var(--text); }
   .ed-tag { font: 0.7rem var(--font-mono); opacity: 0.85; }
   .ed-arrow { margin: 0.1rem 0; text-align: center; font: 600 0.78rem var(--font-mono); color: var(--c-value); }

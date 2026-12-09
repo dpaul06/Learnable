@@ -216,7 +216,7 @@
   .rr-cap { display: block; margin: 0.6rem 0 0.2rem; font-size: 0.82rem; font-weight: 600; color: var(--text-muted); }
   .rr-capb { margin-top: 0.7rem; }
   .rr .widget-row { margin-top: 0.25rem; }
-  .rr .btn[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .rr .btn[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   :global([data-theme='dark']) .rr .btn[aria-pressed='true'] { color: #0b1020; }
   .rr button:focus-visible, .rr input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .rr-pbtn { min-width: 2.75rem; min-height: 2.75rem; }

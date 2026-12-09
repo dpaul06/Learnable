@@ -174,7 +174,7 @@
   .kg-row { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
   .kg-gap { flex: 1 1 0.5rem; }
   .kg-pill { min-height: 44px; padding: 0.2rem 0.6rem; font: 600 0.82rem var(--font-body, inherit); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
-  .kg-pill[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .kg-pill[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   .kg-src { margin: 0.3rem 0 0; font-size: 0.76rem; color: var(--text-muted); }
   .kg-label { display: block; margin-top: 0.5rem; font-size: 0.84rem; }
   .kg-label input { display: block; width: 100%; min-height: 44px; margin: 0; }

@@ -234,7 +234,7 @@
   .dt-row { display: flex; flex-wrap: wrap; gap: 0.4rem; }
   .dt-gap { margin-top: 0.5rem; }
   .dt-pill { min-height: 44px; min-width: 0; padding: 0.2rem 0.6rem; font: 600 0.82rem var(--font-body, inherit); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
-  .dt-pill[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .dt-pill[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   .dt-nav { margin-top: 0.4rem; }
   .dt :global(.btn[aria-disabled='true']) { opacity: 0.5; cursor: not-allowed; }
   .dt-grid { display: block; width: 100%; height: auto; margin: 0.6rem 0 0; }

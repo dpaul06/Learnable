@@ -142,7 +142,7 @@
   .pe-cap { display: block; font-size: 0.82rem; font-weight: 600; color: var(--text-muted); }
   .pe-cap2 { margin: 0.6rem 0 0.2rem; }
   .pe .widget-row { margin-top: 0.25rem; }
-  .pe .btn[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .pe .btn[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   :global([data-theme='dark']) .pe .btn[aria-pressed='true'] { color: #0b1020; }
   .pe button:focus-visible, .pe input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .pe-sl { display: grid; gap: 0.1rem; margin-bottom: 0.2rem; }

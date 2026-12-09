@@ -77,7 +77,7 @@
 
 <style>
   .grp { display: flex; flex-wrap: wrap; gap: 0.35rem; margin: 0.3rem 0 0.5rem; }
-  .grp .btn.active { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .grp .btn.active { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   :global(html[data-theme='dark']) .grp .btn.active { color: #101216; }
   .note { font-size: 0.82rem; color: var(--text-muted); margin: 0.2rem 0.25rem 0.5rem; }
   .sent { margin: 0.3rem 0.25rem; font-size: 1rem; font-weight: 600; line-height: 1.5; overflow-wrap: anywhere; }

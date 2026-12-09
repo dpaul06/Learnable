@@ -56,12 +56,12 @@
   .rg-sub { font-weight: 400; color: var(--text-muted); font-size: 0.8rem; }
   .rg-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
   .rg-pill { min-height: 44px; padding: 0.2rem 0.6rem; font: 600 0.78rem var(--font-body, inherit); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; text-align: left; }
-  .rg-pill[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .rg-pill[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   .rg :global(.btn[aria-disabled='true']) { opacity: 0.5; cursor: not-allowed; }
   .rg-list { list-style: none; margin: 0.5rem 0 0; padding: 0; display: grid; gap: 2px; }
   .rg-line { display: grid; grid-template-columns: 1.6rem 6.4rem 1fr; align-items: baseline; gap: 0.3rem; width: 100%; min-height: 36px; padding: 0.15rem 0.4rem; text-align: left; font: 0.8rem var(--font-mono); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: 4px; cursor: pointer; }
   .rg-line.past { border-color: var(--c-value); }
-  .rg-line.now { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .rg-line.now { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   .rg-k { color: inherit; opacity: 0.75; }
   .rg-top { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .rg-p { font-weight: 400; }

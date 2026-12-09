@@ -204,7 +204,7 @@
   .sub { font-weight: 400; color: var(--text-muted); font-size: 0.8rem; }
   .row { display: flex; flex-wrap: wrap; gap: 0.4rem; }
   .pill { min-height: 44px; min-width: 0; padding: 0.2rem 0.6rem; font: 600 0.82rem var(--font-body, inherit); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
-  .pill[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .pill[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   .plot { display: block; width: 100%; height: auto; margin-top: 0.5rem; }
   .t { font: 10.5px var(--font-mono, monospace); fill: var(--text); }
   .t.dim { fill: var(--text-muted); }

@@ -162,7 +162,7 @@
   .sal-title { margin: 0.6rem 0 0.3rem; font-size: 0.88rem; font-weight: 600; }
   .sal-words { display: grid; gap: 2px; }
   .sal-word { min-height: 44px; min-width: 0; padding: 0.2rem 0; font: 600 0.85rem var(--font-mono); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; overflow: hidden; }
-  .sal-word.on { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .sal-word.on { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   .sal-strip { display: block; width: 100%; height: auto; margin-top: 2px; }
   .line { fill: none; stroke: var(--c-value); stroke-linecap: round; transition: stroke-width 0.2s, stroke-opacity 0.2s; }
   .sal-nums { display: grid; font: 600 0.72rem var(--font-mono); text-align: center; font-variant-numeric: tabular-nums; color: var(--text-muted); }

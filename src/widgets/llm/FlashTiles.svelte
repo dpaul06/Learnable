@@ -172,7 +172,7 @@
   .row.ctl { margin-top: 0.5rem; }
   .pill { min-height: 44px; min-width: 44px; padding: 0.2rem 0.6rem; font: 600 0.82rem var(--font-body, inherit); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
   .pill[disabled] { opacity: 0.45; cursor: not-allowed; }
-  .pill[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: #fff; }
+  .pill[aria-pressed='true'] { background: var(--c-value); border-color: var(--c-value); color: var(--bg); }
   .pill.primary { border-color: var(--c-value); }
   .plot { display: block; width: 100%; height: auto; margin-top: 0.5rem; }
   .t { font: 10.5px var(--font-mono, monospace); fill: var(--text); }
