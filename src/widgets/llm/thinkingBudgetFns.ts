@@ -24,7 +24,7 @@ const pts = (d: number) => {
 };
 
 /** One sentence about what the last step up in k bought, in percentage points. */
-export function gainText(ks: number[], ki: number, curves: Record<string, number[]>): string {
+export function gainText(ks: number[], ki: number, curves: Record<string, number[]>, spread: string = 'scattered'): string {
   if (ki === 0) {
     return 'With one sample the three methods are the same thing: the single answer. Raise k to see them separate.';
   }
@@ -33,6 +33,7 @@ export function gainText(ks: number[], ki: number, curves: Record<string, number
   const d = (name: string) => curves[name][ki] - curves[name][ki - 1];
   const times = Math.round((b / a) * 100) / 100;
   let s = `From k = ${a} to k = ${b} the cost grows ${times} times. Pass at k ${pts(d('pass'))} points, majority vote ${pts(d('vote'))}, verifier ${pts(d('verifier'))}.`;
-  if (d('vote') < -0.0005) s += ' The vote got worse: more samples make the popular wrong answer more certain to win.';
+  if (b === 2 && d('vote') < -0.0005) s += ' Two samples that disagree tie, and the tie is broken at random.';
+  else if (spread === 'trap' && b > 2 && d('vote') <= -0.005) s += ' The vote got worse: more samples make the popular wrong answer more certain to win.';
   return s;
 }

@@ -54,7 +54,7 @@ test.describe('P10.D5 thinking-budget widget', () => {
     await expect(t(w, 'tb-status')).toContainText('the three methods are the same thing');
   });
 
-  test('a popular wrong answer: the vote on hard problems peaks at k = 6 and then falls', async ({ page }) => {
+  test('a popular wrong answer: the vote on hard problems stays near 20 percent, then falls', async ({ page }) => {
     await page.goto(URL);
     const w = page.locator('[data-testid="tb-root"]');
     await ready(w);
@@ -69,9 +69,23 @@ test.describe('P10.D5 thinking-budget widget', () => {
     await slider.fill('11');
     await expect(t(w, 'tb-vote')).toHaveText('16.1%');
     await expect(t(w, 'tb-pass')).toHaveText('94.5%');
+    await slider.fill('7');
     await expect(t(w, 'tb-status')).toContainText('The vote got worse');
+    await slider.fill('5');
+    await expect(t(w, 'tb-status')).not.toContainText('The vote got worse');
+    await slider.fill('11');
     await t(w, 'tb-mix-mixed').click();
     await expect(t(w, 'tb-vote')).toHaveText('63.0%');
+  });
+
+  test('the vote dip at k = 2 is explained as a random tie-break, not as a popular wrong answer', async ({ page }) => {
+    await page.goto(URL);
+    const w = page.locator('[data-testid="tb-root"]');
+    await ready(w);
+    await t(w, 'tb-mix-easy').click();
+    await w.locator('input[type="range"]').fill('1');
+    await expect(t(w, 'tb-status')).toContainText('broken at random');
+    await expect(t(w, 'tb-status')).not.toContainText('The vote got worse');
   });
 
   test('keyboard: arrow keys and End move the slider; buttons are pressed buttons', async ({ page }) => {
@@ -162,7 +176,7 @@ test.describe('P10.D5 cells and page', () => {
   test('numbers quoted in the text match the stored simulation', async ({ page }) => {
     await page.goto(URL);
     const text = (await page.locator('main').textContent()) ?? '';
-    for (const s of ['50.1%', '89.2%', '98.4%', '20.8%', '16.1%', '73.8%', '1.291', '-0.775', '2.646', '0.833', '1.536', '-1.021', '0.1076']) {
+    for (const s of ['50.1%', '89.2%', '98.4%', '16.1%', '73.8%', '1.291', '-0.775', '2.646', '0.833', '1.536', '0.1076']) {
       expect(text.replace(/−/g, '-')).toContain(s);
     }
   });

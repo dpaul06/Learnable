@@ -27,7 +27,7 @@
   const summary = $derived(
     `Simulated accuracy against the number of samples k, for ${MIX_NAMES[mix].toLowerCase()} problems with ${SPREAD_NAMES[spread].toLowerCase()} wrong answers. At k = ${k}: pass at k ${pct(at('pass'))}, majority vote ${pct(at('vote'))}, best of k with a verifier ${pct(at('verifier'))}.`
   );
-  const gain = $derived(gainText(ks, ki, curves));
+  const gain = $derived(gainText(ks, ki, curves, spread));
 </script>
 
 <div class="widget tb" data-testid="tb-root" data-mix={mix} data-spread={spread} data-k={k}
@@ -93,7 +93,7 @@
 
 <style>
   .btn.active { border-color: var(--accent); background: var(--accent-soft); }
-  .sim { margin: 0 0 0.5rem; padding: 0.25rem 0.5rem; border-left: 4px solid var(--c-grad); background: var(--bg-elev); font-size: 0.88rem; }
+  .sim { margin: 0 0 0.5rem; padding: 0.25rem 0.5rem; border: 1px solid var(--border); border-left: 4px solid var(--text-muted); background: var(--bg-elev); color: var(--text); font-size: 0.88rem; }
   .chart { margin-top: 0.6rem; }
   svg { display: block; overflow: visible; font-family: var(--font-sans); }
   .grid line { stroke: var(--c-grid); stroke-width: 1; }
@@ -104,11 +104,11 @@
   .curve { fill: none; stroke-width: 2.5; stroke-linejoin: round; }
   .curve.pass { stroke: var(--c-value); }
   .curve.vote { stroke: var(--c-second); stroke-dasharray: 7 4; }
-  .curve.ver { stroke: var(--c-good); stroke-dasharray: 2 4; stroke-linecap: round; }
+  .curve.ver { stroke: var(--text); stroke-dasharray: 2 4; stroke-linecap: round; }
   .dot { stroke-width: 2.5; }
   .dot.pass { fill: var(--bg-elev); stroke: var(--c-value); }
   .dot.vote { fill: var(--bg-elev); stroke: var(--c-second); }
-  .dot.ver { fill: var(--bg-elev); stroke: var(--c-good); }
+  .dot.ver { fill: var(--bg-elev); stroke: var(--text); }
   .legend { list-style: none; display: flex; flex-wrap: wrap; gap: 0.2rem 1rem; margin: 0.3rem 0 0.4rem; padding: 0; font-size: 0.85rem; }
   .legend li { display: flex; align-items: center; gap: 0.35rem; }
   .readout { width: 100%; border-collapse: collapse; font-size: 0.85rem; margin-top: 0.5rem; }
