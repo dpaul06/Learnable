@@ -99,7 +99,7 @@ export function solve(bonus: number, penalty: number, horizon = HORIZON): Plan {
 // What the plan did, in plain words (the status line of the widget).
 export function verdict(p: Plan): { key: 'never' | 'late' | 'fast' | 'slow'; text: string } {
   if (!p.finished) {
-    return { key: 'never', text: `Never finishes. It circles the lagoon and collects ${p.points} points. The race is not won.` };
+    return { key: 'never', text: `Never finishes. It keeps re-entering the lagoon and collects ${p.points} points. The race is not won.` };
   }
   if (p.steps <= FASTEST) {
     return { key: 'fast', text: `Finishes in ${p.steps} steps, the fastest possible, with ${p.points} points on the way.` };

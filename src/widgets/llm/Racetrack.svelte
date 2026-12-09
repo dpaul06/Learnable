@@ -3,7 +3,7 @@
   // The student picks a reward design (finish bonus and time cost); the best episode for that reward is computed exactly
   // (dynamic programming, racetrackFns.ts) and stepped through. A schematic of the idea in "Faulty reward functions in the
   // wild" (OpenAI, 2016). It is NOT the CoastRunners game and no agent is trained here.
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import Slider from '../kit/Slider.svelte';
   import { W, H_GRID, START, FINISH, ROUTE, LAGOON, HORIZON, FASTEST, PRESETS, solve, verdict, fmtNum } from './racetrackFns';
 
@@ -48,17 +48,26 @@
       if (step >= last) stop();
     }, 380);
   }
-  function next() {
+  let stepBox: HTMLDivElement | undefined;
+  // A button that turns disabled while it has focus would drop the focus to the page; move it to the Step slider.
+  async function keepFocus(btn: EventTarget | null) {
+    await tick();
+    if (btn instanceof HTMLButtonElement && btn.disabled) stepBox?.querySelector<HTMLInputElement>('input[type="range"]')?.focus();
+  }
+  function next(e: Event) {
     stop();
     step = Math.min(last, step + 1);
+    keepFocus(e.currentTarget);
   }
-  function back() {
+  function back(e: Event) {
     stop();
     step = Math.max(0, step - 1);
+    keepFocus(e.currentTarget);
   }
-  function reset() {
+  function reset(e: Event) {
     stop();
     step = 0;
+    keepFocus(e.currentTarget);
   }
   onMount(() => {
     const sync = () => {
@@ -111,9 +120,9 @@
           <rect class="cellbox" x={c * cell + 1} y={r * cell + 1} width={cell} height={cell} />
         {/each}
       {/each}
-      <text class="tag" x={cx(START[0])} y={cy(START[1]) + 4} text-anchor="middle">S</text>
+      <text class="tag" x={START[0] * cell + 4} y={(START[1] + 1) * cell - 3} text-anchor="start">S</text>
       <rect class="fin" x={FINISH[0] * cell + 3} y={FINISH[1] * cell + 3} width={cell - 4} height={cell - 4} rx="4" />
-      <text class="tag fintag" x={cx(FINISH[0])} y={cy(FINISH[1]) + 4} text-anchor="middle">F</text>
+      <text class="tag fintag" x={(FINISH[0] + 1) * cell - 3} y={(FINISH[1] + 1) * cell - 3} text-anchor="end">F</text>
       <text class="lagtext" x={3 * cell + 6} y={2 * cell - 4}>lagoon</text>
       {#each ROUTE as r, i (i)}
         <path class="target" class:taken={collected(i)} d={diamond(r[0], r[1], cell * 0.26)} />
@@ -136,7 +145,7 @@
     {#if !lite}<button type="button" class="btn btn-small" data-testid="rt-play" aria-pressed={playing} onclick={play}>{playing ? 'Pause' : step >= last ? 'Replay' : 'Play'}</button>{/if}
     <button type="button" class="btn btn-small" data-testid="rt-reset" onclick={reset} disabled={step <= 0}>Start over</button>
   </div>
-  <Slider label="Step" value={step} min={0} max={last} step={1} digits={0} format={(x) => `${x} of ${last}`} oninput={(x) => { stop(); step = x; }} />
+  <div bind:this={stepBox}><Slider label="Step" value={step} min={0} max={last} step={1} digits={0} format={(x) => `${x} of ${last}`} oninput={(x) => { stop(); step = x; }} /></div>
 
   <table class="readout" data-testid="rt-table">
     <thead><tr><th scope="col">What the best plan gets</th><th scope="col">Value</th></tr></thead>
@@ -161,7 +170,7 @@
   .cellbox { fill: var(--bg-elev); stroke: var(--c-grid); stroke-width: 1; }
   .lagoon { fill: none; stroke: var(--c-second); stroke-width: 2; stroke-dasharray: 6 4; }
   .lagtext { fill: var(--text-muted); font-size: 11px; font-style: italic; }
-  .tag { fill: var(--text); font-size: 13px; font-weight: 700; }
+  .tag { fill: var(--text); font-size: 11px; font-weight: 700; }
   .fin { fill: none; stroke: var(--c-good); stroke-width: 2.5; }
   .fintag { fill: var(--c-good); }
   .target { fill: var(--c-second); stroke: var(--c-second); stroke-width: 2; }
@@ -175,6 +184,7 @@
   .readout { width: 100%; border-collapse: collapse; font-size: 0.85rem; margin-top: 0.5rem; }
   .readout th, .readout td { border: 1px solid var(--border); padding: 0.25rem 0.4rem; text-align: left; vertical-align: top; }
   .readout thead th { background: var(--bg-elev); }
+  .readout td.num:last-child { white-space: nowrap; }
   .readout .num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-weight: 700; }
   .good { color: var(--c-good); }
   .bad { color: var(--c-bad); }
