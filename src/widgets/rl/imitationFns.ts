@@ -149,16 +149,36 @@ export function meanSe(xs: number[]): { mean: number; se: number } {
 
 export type Row = { goal: number; pit: number; ret: number; unseen: number; labelled: number };
 /** For seeds 1..nSeeds: behaviour cloning on n0 expert episodes, then `iters` DAgger iterations; stats after every iteration (index 0 = behaviour cloning). */
-export function compare(n0: number, slip: number, nSeeds: number, iters: number, demoSlip = 0): Array<{ goal: ReturnType<typeof meanSe>; pit: ReturnType<typeof meanSe>; ret: ReturnType<typeof meanSe>; unseen: ReturnType<typeof meanSe>; labelled: number }> {
+export type CompareRow = { goal: ReturnType<typeof meanSe>; pit: ReturnType<typeof meanSe>; ret: ReturnType<typeof meanSe>; unseen: ReturnType<typeof meanSe>; labelled: number };
+export function compare(n0: number, slip: number, nSeeds: number, iters: number, demoSlip = 0): CompareRow[] {
+  const acc: Row[][] = Array.from({ length: iters + 1 }, () => []);
+  for (let seed = 1; seed <= nSeeds; seed++) compareSeed(acc, seed, n0, slip, iters, demoSlip);
+  return summarise(acc);
+}
+/**
+ * The same computation as `compare`, one seed per task, so a slow phone never freezes for the whole
+ * average. `pause` runs between seeds (e.g. a zero-delay timeout); `onSeed` reports progress.
+ * Returns null if `cancelled()` becomes true. The result is identical to `compare`.
+ */
+export async function compareInSteps(n0: number, slip: number, nSeeds: number, iters: number, demoSlip: number, pause: () => Promise<unknown>, onSeed: (done: number) => void, cancelled: () => boolean): Promise<CompareRow[] | null> {
   const acc: Row[][] = Array.from({ length: iters + 1 }, () => []);
   for (let seed = 1; seed <= nSeeds; seed++) {
-    const run = new ImitationRun(seed, slip, n0, demoSlip);
-    for (let k = 0; k <= iters; k++) {
-      if (k > 0) run.dagger();
-      const st = run.stats();
-      acc[k].push({ goal: st.goal, pit: st.pit, ret: st.ret, unseen: st.unseen, labelled: run.labelled });
-    }
+    await pause();
+    if (cancelled()) return null;
+    compareSeed(acc, seed, n0, slip, iters, demoSlip);
+    onSeed(seed);
   }
+  return summarise(acc);
+}
+function compareSeed(acc: Row[][], seed: number, n0: number, slip: number, iters: number, demoSlip: number) {
+  const run = new ImitationRun(seed, slip, n0, demoSlip);
+  for (let k = 0; k <= iters; k++) {
+    if (k > 0) run.dagger();
+    const st = run.stats();
+    acc[k].push({ goal: st.goal, pit: st.pit, ret: st.ret, unseen: st.unseen, labelled: run.labelled });
+  }
+}
+function summarise(acc: Row[][]): CompareRow[] {
   return acc.map((rows) => ({
     goal: meanSe(rows.map((r) => r.goal)), pit: meanSe(rows.map((r) => r.pit)),
     ret: meanSe(rows.map((r) => r.ret)), unseen: meanSe(rows.map((r) => r.unseen)),

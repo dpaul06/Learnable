@@ -5,8 +5,8 @@
   import { onMount } from 'svelte';
   import { ROWS, COLS, N_STATES, ACTION_ARROWS, START, GOAL, PIT, WALL, SLIP, rowOf, colOf, isTerminal, isWall, mulberry32 } from './gridworld';
   import {
-    ImitationRun, rollout, learnerAction, hasData, total, evaluate, compare, emptyCounts, A, DAGGER_EPISODES,
-    type Roll, type EvalStats,
+    ImitationRun, rollout, learnerAction, hasData, total, evaluate, compareInSteps, emptyCounts, A, DAGGER_EPISODES,
+    type Roll, type EvalStats, type CompareRow,
   } from './imitationFns';
 
   const CELL = 80;
@@ -30,7 +30,9 @@
   const intro = (r: ImitationRun, k: number) => `${k} expert ${k === 1 ? 'episode' : 'episodes'} recorded${demoSlipOn ? ' with slip' : ' without slip'}: ${r.labelled} labelled steps in ${r.seenStates} of 13 states. Press Roll out to see where the clone goes.`;
   let shown = $state<{ kind: 'demos' | 'clone' | 'dagger'; rolls: Roll[] }>({ kind: 'demos', rolls: run.demos });
   let clicks = 0;
-  let table = $state<null | ReturnType<typeof compare>>(null);
+  let table = $state<null | CompareRow[]>(null);
+  let averaging = $state(0); // seeds done while an average is running (0 = idle)
+  let job = 0; // bumped to cancel a running average when the settings change
   let tableFor = $state('');
   let message = $state(intro(run, 1));
 
@@ -39,6 +41,8 @@
   function rebuild() {
     run = new ImitationRun(seed, slip(), n0, demoSlip());
     clicks = 0;
+    job++;
+    averaging = 0;
     table = null;
     shown = { kind: 'demos', rolls: run.demos };
     message = intro(run, n0);
@@ -70,9 +74,18 @@
     ver++;
   }
   function reset() { rebuild(); }
-  function runCompare() {
-    table = compare(n0, slip(), SEEDS, ITERS, demoSlip());
-    tableFor = `${n0} expert ${n0 === 1 ? 'episode' : 'episodes'} recorded ${demoSlipOn ? 'with' : 'without'} slip, test slip ${slipOn ? 'on' : 'off'}`;
+  // One seed per task (identical numbers to compare()), so the page stays responsive on a slow phone.
+  async function runCompare() {
+    if (averaging) return;
+    const mine = ++job;
+    const label = `${n0} expert ${n0 === 1 ? 'episode' : 'episodes'} recorded ${demoSlipOn ? 'with' : 'without'} slip, test slip ${slipOn ? 'on' : 'off'}`;
+    table = null;
+    averaging = 0.5;
+    const res = await compareInSteps(n0, slip(), SEEDS, ITERS, demoSlip(), () => new Promise((r) => setTimeout(r, 0)), (d) => { if (mine === job) averaging = d; }, () => mine !== job);
+    if (res === null || mine !== job) return;
+    averaging = 0;
+    table = res;
+    tableFor = label;
   }
 
   const stats = $derived.by((): EvalStats => { void ver; return run.stats(); });
@@ -184,8 +197,9 @@
   </table>
 
   <div class="widget-row" role="group" aria-label="Average over seeds">
-    <button type="button" class="btn btn-small" data-testid="imd-compare" onclick={runCompare}>Average over {SEEDS} seeds: behaviour cloning, then {ITERS} DAgger iterations</button>
+    <button type="button" class="btn btn-small" data-testid="imd-compare" onclick={runCompare} aria-disabled={averaging > 0} class:busy={averaging > 0}>Average over {SEEDS} seeds: behaviour cloning, then {ITERS} DAgger iterations</button>
   </div>
+  {#if averaging > 0}<p class="widget-hint" data-testid="imd-progress" aria-live="polite">Averaging: seed {Math.max(1, Math.ceil(averaging))} of {SEEDS}…</p>{/if}
   {#if table}
     <table class="stats" data-testid="imd-table">
       <caption>Mean over seeds 1 to {SEEDS} ({tableFor}). &plusmn; is the standard error of the mean.</caption>
@@ -201,6 +215,7 @@
 </div>
 
 <style>
+  .busy { opacity: 0.6; cursor: progress; }
   .widget-row .active { border-color: var(--accent); background: var(--accent-soft); }
   .btn-primary.active { color: var(--bg); }
   .lab { font-size: 0.88rem; font-weight: 600; align-self: center; }
