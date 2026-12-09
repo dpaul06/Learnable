@@ -1,0 +1,101 @@
+// P10.D3: renders the formulas and reasons of the DPO derivation stepper to HTML with the site's KaTeX,
+// so the widget ships no KaTeX code. Run: node scripts/p10-d3-derivation-html.mjs
+// Writes src/widgets/llm/dpoDeriveData.ts (generated: edit this script, not the output).
+import katex from 'katex';
+import { writeFileSync } from 'node:fs';
+
+const T = '\\boldsymbol\\theta';
+
+// formula: LaTeX in display mode. \htmlClass{z}{...} marks the term that cancels (trusted, own strings only).
+const STEPS = [
+  {
+    key: 'objective',
+    title: 'The goal',
+    tag: 'from P9.11 and P10.D2',
+    formula: String.raw`\max_{\pi}\ \mathbb{E}_{y\sim\pi}\bigl[r(x,y)\bigr]-\beta\,\mathrm{KL}\bigl(\pi\,\|\,\pi_{\text{ref}}\bigr)`,
+    reason: 'The goal of RLHF: a high reward, but stay close to the reference model. $\\beta$ sets how close.',
+  },
+  {
+    key: 'best',
+    title: 'The best policy',
+    tag: 'derived in P9.11',
+    formula: String.raw`\begin{aligned}\pi^*(y\mid x)&=\frac{1}{Z(x)}\,\pi_{\text{ref}}(y\mid x)\,e^{r(x,y)/\beta},\\ Z(x)&=\sum_y \pi_{\text{ref}}(y\mid x)\,e^{r(x,y)/\beta}\end{aligned}`,
+    reason: 'The result of P9.11: the best policy re-weights the reference by $e^{r/\\beta}$. $Z(x)$ sums over every possible response, which is too many to compute.',
+  },
+  {
+    key: 'log',
+    title: 'Take logarithms',
+    tag: '',
+    formula: String.raw`\begin{aligned}\log\pi^*(y\mid x)&=\log\pi_{\text{ref}}(y\mid x)\\ &\quad+\frac{r(x,y)}{\beta}-\log Z(x)\end{aligned}`,
+    reason: 'A logarithm turns the product into a sum.',
+  },
+  {
+    key: 'solve',
+    title: 'Solve for the reward',
+    tag: 'DPO paper, Equation 5',
+    formula: String.raw`\begin{aligned}r(x,y)&=\beta\log\frac{\pi^*(y\mid x)}{\pi_{\text{ref}}(y\mid x)}\\ &\quad+\htmlClass{z}{\beta\log Z(x)}\end{aligned}`,
+    reason: 'Move $r$ to one side. The reward is $\\beta$ times a log-ratio, plus a term that depends on the prompt only.',
+  },
+  {
+    key: 'bt',
+    title: 'People choose by reward differences',
+    tag: 'Bradley–Terry, P9.11 and P10.D2',
+    formula: String.raw`\begin{aligned}P(y_w\succ y_l\mid x)&=\sigma\bigl(r(x,y_w)\\ &\qquad-r(x,y_l)\bigr)\end{aligned}`,
+    reason: 'The chance that a person prefers $y_w$ over $y_l$ depends only on the difference of the two rewards.',
+  },
+  {
+    key: 'sub',
+    title: 'Put the reward from step 4 into both places',
+    tag: '',
+    formula: String.raw`\begin{aligned}P(y_w\succ y_l\mid x)&=\sigma\Bigl(\beta\log\tfrac{\pi^*(y_w\mid x)}{\pi_{\text{ref}}(y_w\mid x)}\\ &\qquad+\htmlClass{z}{\beta\log Z(x)}\\ &\qquad-\beta\log\tfrac{\pi^*(y_l\mid x)}{\pi_{\text{ref}}(y_l\mid x)}\\ &\qquad-\htmlClass{z}{\beta\log Z(x)}\Bigr)\end{aligned}`,
+    reason: 'Every reward is replaced by its log-ratio form.',
+  },
+  {
+    key: 'cancel',
+    title: 'The hard part cancels',
+    tag: 'DPO paper, Equation 6',
+    formula: String.raw`\begin{aligned}P(y_w\succ y_l\mid x)&=\sigma\Bigl(\beta\log\tfrac{\pi^*(y_w\mid x)}{\pi_{\text{ref}}(y_w\mid x)}\\ &\qquad-\beta\log\tfrac{\pi^*(y_l\mid x)}{\pi_{\text{ref}}(y_l\mid x)}\Bigr)\end{aligned}`,
+    reason: 'Both responses answer the same prompt, so they share the same $Z(x)$. It is added once and subtracted once, and it disappears.',
+  },
+  {
+    key: 'loss',
+    title: 'Fit it to the data: the DPO loss',
+    tag: 'DPO paper, Equation 7',
+    formula: String.raw`\begin{aligned}\mathcal{L}_{\text{DPO}}&=-\,\mathbb{E}\,\log\sigma\Bigl(\beta\log\tfrac{\pi_{${T}}(y_w\mid x)}{\pi_{\text{ref}}(y_w\mid x)}\\ &\qquad-\beta\log\tfrac{\pi_{${T}}(y_l\mid x)}{\pi_{\text{ref}}(y_l\mid x)}\Bigr)\end{aligned}`,
+    reason: 'Replace the unknown $\\pi^*$ by a policy $\\pi_{\\boldsymbol\\theta}$ with weights to train, and minimise the negative log-likelihood of the recorded choices, as the reward model did. No reward model, no RL loop.',
+  },
+];
+
+function inline(text) {
+  // A formula and the punctuation right after it stay on one line (as in src/lib/inlineMarkup.ts).
+  const esc = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  const parts = text.split(/(\$[^$]+\$)/g);
+  const out = [];
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (/^\$[^$]+\$$/.test(p)) {
+      const math = katex.renderToString(p.slice(1, -1), { throwOnError: true, output: 'htmlAndMathml' });
+      const next = parts[i + 1] ?? '';
+      const close = next.match(/^[.,;:!?)]+/)?.[0] ?? '';
+      if (close) parts[i + 1] = next.slice(close.length);
+      out.push(close ? `<span class="nb">${math}${esc(close)}</span>` : math);
+    } else out.push(esc(p));
+  }
+  return out.join('');
+}
+
+const out = STEPS.map((s, i) => ({
+  key: s.key,
+  n: i + 1,
+  title: s.title,
+  tag: s.tag,
+  formula: katex.renderToString(s.formula, { displayMode: true, throwOnError: true, trust: true, strict: 'ignore', output: 'htmlAndMathml' }),
+  reason: inline(s.reason),
+}));
+
+const src =
+  '// GENERATED by scripts/p10-d3-derivation-html.mjs (KaTeX output of the P10.D3 derivation). Do not edit by hand.\n' +
+  'export type DeriveStep = { key: string; n: number; title: string; tag: string; formula: string; reason: string };\n' +
+  `export const DERIVE_STEPS: DeriveStep[] = ${JSON.stringify(out)};\n`;
+writeFileSync(new URL('../src/widgets/llm/dpoDeriveData.ts', import.meta.url), src);
+console.log('steps', out.length, 'bytes', src.length);
