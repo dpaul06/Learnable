@@ -172,6 +172,7 @@ test.describe('P10.E1 prompt playground', () => {
     await expect(t(w, 'pp-score')).toHaveText('1 of 12 (8%)');
     const phrase = Object.entries(DATA.tasks.math.configs).filter(([k]) => k.endsWith('rphrase')).map(([k]) => right(k, 'math'));
     expect(Math.max(...phrase)).toBe(3);
+    expect(Math.min(...phrase)).toBe(1);
     await expect(t(w, 'pp-fmt-0')).toHaveCount(0);
     await expect(t(w, 'pp-con-0')).toHaveCount(0);
   });
