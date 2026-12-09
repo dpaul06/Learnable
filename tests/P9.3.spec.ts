@@ -2,6 +2,7 @@ import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { buildModel, runSweeps, greedyActions, THETA, isActive, type PolicyKind } from '../src/widgets/rl/valueDp';
 import { SLIP, STEP_COST, START, GOAL, PIT, WALL, stateOf } from '../src/widgets/rl/gridworld';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/rl/value-functions-and-the-bellman-equation/';
 const REF = JSON.parse(readFileSync('tests/data/P9.3-reference.json', 'utf8'));
@@ -329,7 +330,7 @@ test('P9.3: a sweep updates in under 300 ms with the CPU slowed 4 times', async 
     return Math.max(...worst);
   });
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
-  expect(ms).toBeLessThan(300);
+  expect(ms).toBeLessThan(PHONE_MS);
 });
 
 test('P9.3: the backup diagram and the code cells are on the page, and the Python cells print the numbers of the lesson', async ({ page }) => {

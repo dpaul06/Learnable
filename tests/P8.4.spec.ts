@@ -1,5 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { ToyGan, X_LO, X_HI, realPdf } from '../src/widgets/generative/ganToyFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/generative/gans/';
 
@@ -265,7 +266,7 @@ test('P8.4: update time of the widget under 4x CPU throttling', async ({ page })
     return out;
   });
   console.log('P8.4 update times (ms, 4x throttle):', ms.map((x) => Math.round(x)).join(' '));
-  expect(Math.max(...ms)).toBeLessThan(300);
+  expect(Math.max(...ms)).toBeLessThan(PHONE_MS);
   // one animation frame of Play at 20 steps per frame
   await page.evaluate(() => (document.querySelector('[data-testid="gt-play"]') as HTMLButtonElement).click());
   const frame = await page.evaluate(async () => {
@@ -275,6 +276,6 @@ test('P8.4: update time of the widget under 4x CPU throttling', async ({ page })
     return out;
   });
   console.log('P8.4 frame gaps during Play at 20 steps per frame (ms):', frame.map((x) => Math.round(x)).join(' '));
-  expect(Math.max(...frame)).toBeLessThan(300);
+  expect(Math.max(...frame)).toBeLessThan(PHONE_MS);
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
 });

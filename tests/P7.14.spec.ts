@@ -3,6 +3,7 @@ import {
   DK, NPAIRS, theta, wavelength, seededVectors, totalScore, pairScore, angleBetween, shiftGap,
   alibiSlopes, alibiBias, biasOnlyWeights, rot,
 } from '../src/widgets/transformers/ropeFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/transformers/modern-positional-methods-rope-and-alibi/';
 
@@ -244,6 +245,6 @@ test('P7.14: update time of the widget under 4x CPU throttling', async ({ page }
     return out;
   });
   console.log('P7.14 update times (ms, 4x throttle):', ms.map((x) => Math.round(x)).join(' '));
-  expect(Math.max(...ms)).toBeLessThan(300);
+  expect(Math.max(...ms)).toBeLessThan(PHONE_MS);
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
 });

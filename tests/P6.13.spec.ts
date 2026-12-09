@@ -1,6 +1,7 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { dilations, rfFormula, reads, tree, taps, type DilMode } from '../src/widgets/sequences/tcnFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/sequences/temporal-convolutions-and-time-series/';
 
@@ -261,7 +262,7 @@ test('P6.13: the tree widget fits a phone, light and dark, and updates fast when
   });
   await client.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   console.log('P6.13 tree update, 4x throttled: ' + ms.toFixed(0) + ' ms');
-  expect(ms).toBeLessThan(300);
+  expect(ms).toBeLessThan(PHONE_MS);
   await expect(w).toHaveAttribute('data-k', '2');
 });
 
@@ -385,7 +386,7 @@ test('P6.13: the forecast widget updates fast when throttled, and a GoDeeper box
   });
   await client.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   console.log('P6.13 forecast update, 4x throttled: ' + ms.toFixed(0) + ' ms');
-  expect(ms).toBeLessThan(300);
+  expect(ms).toBeLessThan(PHONE_MS);
   await expect(w).toHaveAttribute('data-mode', 'day');
   // open every Go-deeper box: nothing may be wider than the screen
   await page.evaluate(() => document.querySelectorAll('details').forEach((d) => { d.open = true; }));

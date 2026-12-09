@@ -1,6 +1,7 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { MODEL, decode, nearestCode, lineBetween, parseDigits, classAnchor, neighbourAgreement } from '../src/widgets/generative/autoencoderDigitsFns';
 import spiral from '../src/widgets/generative/autoencoderSpiralData.json' with { type: 'json' };
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/generative/autoencoders/';
 
@@ -230,7 +231,7 @@ test('P8.2: a probe update takes under 300 ms at 4x CPU throttling', async ({ pa
   }
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   console.log('P8.2 update times at 4x throttle (ms):', times.map((x) => Math.round(x)).join(' '));
-  expect(Math.max(...times)).toBeLessThan(300);
+  expect(Math.max(...times)).toBeLessThan(PHONE_MS);
 });
 
 test('P8.2: the text quotes the numbers of the lesson', async ({ page }) => {

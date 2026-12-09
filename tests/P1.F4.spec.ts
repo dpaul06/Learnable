@@ -1,4 +1,5 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/math/optimization/stochastic-and-mini-batch-gradient-descent/';
 
@@ -168,7 +169,7 @@ test('P1.F4: an update stays fast with the CPU slowed 4x (phone speed)', async (
     times.push(ms);
   }
   console.log('update times at 4x CPU slowdown (ms):', times.map((v) => Math.round(v)).join(', '));
-  expect(Math.max(...times)).toBeLessThan(300);
+  expect(Math.max(...times)).toBeLessThan(PHONE_MS);
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   await expect(t(w, 'sgd-s-steps')).toHaveText('640');
 });

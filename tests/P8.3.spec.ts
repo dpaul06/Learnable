@@ -1,6 +1,7 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { decode, priorSamples, lerp, N_CODES, LABELS, MU, indicesOf } from '../src/widgets/generative/vaeFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/generative/variational-autoencoders/';
 const ref = JSON.parse(readFileSync('tests/data/P8.3-reference.json', 'utf8')) as { z: number[][]; probs: number[][] };
@@ -145,7 +146,7 @@ test('P8.3: an update takes under 300 ms with the CPU slowed 4 times', async ({ 
     return Math.max(...worst);
   });
   console.log('worst update (ms, 4x throttle):', Math.round(ms));
-  expect(ms).toBeLessThan(300);
+  expect(ms).toBeLessThan(PHONE_MS);
   await expect(t(w, 'vli-sample')).toHaveCount(16);
 });
 

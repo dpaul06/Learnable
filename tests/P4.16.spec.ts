@@ -1,5 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/neural-networks/vanishing-and-exploding-gradients/';
 // NumPy reference of the widget's stack (tests/data/P4.16-reference.py).
@@ -156,7 +157,7 @@ test('P4.16: widget fits a 360 px phone and shows no NaN, and the update is fast
     await new Promise((r) => requestAnimationFrame(() => r(null)));
     return performance.now() - t0;
   });
-  expect(ms).toBeLessThan(300);
+  expect(ms).toBeLessThan(PHONE_MS);
   expect(await w.innerText()).not.toMatch(/NaN|Infinity/);
   expect(errors).toEqual([]);
 });
@@ -178,7 +179,7 @@ test('P4.16: an update stays under 300 ms with the CPU slowed 4x at 360 px', asy
   await setRange(w, 'Depth (layers)', 30); // the deepest stack is the slowest case
   times.push(await click('gf-act-sigmoid'));
   console.log('update times at 4x CPU slowdown (ms):', times.map((v) => Math.round(v)).join(', '));
-  expect(Math.max(...times)).toBeLessThan(300);
+  expect(Math.max(...times)).toBeLessThan(PHONE_MS);
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
 });
 

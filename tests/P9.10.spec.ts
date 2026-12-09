@@ -2,6 +2,7 @@ import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { ImitationRun, expertPolicy, evaluate, compare, compareInSteps, emptyCounts, A, hasData } from '../src/widgets/rl/imitationFns';
 import { isTerminal, isWall, N_STATES } from '../src/widgets/rl/gridworld';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/rl/offline-rl-and-learning-from-demonstrations/';
 const REF = JSON.parse(readFileSync('tests/data/P9.10-reference.json', 'utf8'));
@@ -370,7 +371,7 @@ test('P9.10: the widget updates fast under 4x CPU throttling', async ({ page }) 
     return out;
   });
   console.log('P9.10 in-page update time (click to second frame) at 4x throttle:', JSON.stringify(worst));
-  for (const v of Object.values(worst)) expect(v).toBeLessThan(300);
+  for (const v of Object.values(worst)) expect(v).toBeLessThan(PHONE_MS);
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
 });
 

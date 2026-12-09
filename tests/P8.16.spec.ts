@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import {
   greenTable, cumulative, generate, edit, score, zScore, detectionRate, sample, entropyBits, V, TRIALS, type Dist,
 } from '../src/widgets/generative/watermarkFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/generative/ethics-of-generative-media/';
 const ref = JSON.parse(readFileSync('tests/data/P8.16-reference.json', 'utf8')) as {
@@ -126,7 +127,7 @@ test('P8.16: widgets fit a phone and update quickly under CPU throttling', async
     return performance.now() - t0;
   });
   console.log('P8.16 watermark update at 4x throttle (T=400):', Math.round(ms), 'ms');
-  expect(ms).toBeLessThan(300);
+  expect(ms).toBeLessThan(PHONE_MS);
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   const m = page.locator('[data-testid="hm-root"]');
   await ready(m);

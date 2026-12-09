@@ -1,4 +1,5 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/math/optimization/second-order-methods/';
 
@@ -334,7 +335,7 @@ test('P1.F6: an update stays under 300 ms with the CPU slowed down 4 times', asy
   });
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   console.log('P1.F6 update times at 4x throttle (ms):', times.map((x) => Math.round(x)).join(', '));
-  for (const x of times) expect(x).toBeLessThan(300);
+  for (const x of times) expect(x).toBeLessThan(PHONE_MS);
 });
 
 test('P1.F6: the error chart has no text inside the plot, and its axis titles touch no line or marker', async ({ page }) => {

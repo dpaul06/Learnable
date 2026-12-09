@@ -1,5 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/llm/adapting-and-using-llms/prompting-techniques/';
 const DATA = JSON.parse(readFileSync('src/widgets/llm/promptPlaygroundData.json', 'utf8'));
@@ -255,7 +256,7 @@ test.describe('P10.E1 prompt playground', () => {
       return performance.now() - t0;
     });
     await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
-    expect(dt).toBeLessThan(300);
+    expect(dt).toBeLessThan(PHONE_MS);
   });
 });
 
@@ -367,7 +368,7 @@ test.describe('P10.E1 mask stepper', () => {
       return performance.now() - t0;
     });
     await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
-    expect(dt).toBeLessThan(300);
+    expect(dt).toBeLessThan(PHONE_MS);
   });
 });
 

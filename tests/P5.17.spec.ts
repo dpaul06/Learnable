@@ -1,5 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/vision/adversarial-examples-and-robustness/';
 // Reference values from a NumPy run of the P4.10 network (scripts/p5-17-adversarial.py): probabilities before and after FGSM at eps 0.1.
@@ -113,7 +114,7 @@ test('P5.17: at 360 px nothing overflows and the widget answers within 300 ms wi
     return worst;
   });
   console.log('P5.17 worst slider update at 4x throttle (ms):', Math.round(ms));
-  expect(ms).toBeLessThan(300);
+  expect(ms).toBeLessThan(PHONE_MS);
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
 });
 

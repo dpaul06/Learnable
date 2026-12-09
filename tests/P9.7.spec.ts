@@ -2,6 +2,7 @@ import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { runAc, AC_DEFAULTS, vStarStart } from '../src/widgets/rl/acFns';
 import { lClip, slope, region, gae } from '../src/widgets/rl/ppoFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/rl/actor-critic-and-ppo/';
 const REF = JSON.parse(readFileSync('tests/data/P9.7-reference.json', 'utf8'));
@@ -162,7 +163,7 @@ test('P9.7: widget updates stay under 300 ms at 4x CPU throttling', async ({ pag
     return worstMs;
   });
   console.log('P9.7 clip plot step at 4x throttle:', Math.round(worst), 'ms');
-  expect(worst).toBeLessThan(300);
+  expect(worst).toBeLessThan(PHONE_MS);
   // the race: longest frame gap while the 20 seeds run again
   const gap = await page.evaluate(async () => {
     const root = document.querySelector('[data-testid="ac-root"]') as HTMLElement;
@@ -179,7 +180,7 @@ test('P9.7: widget updates stay under 300 ms at 4x CPU throttling', async ({ pag
     return { max: Math.max(...gaps.slice(1)), n: gaps.length, total: gaps.reduce((a, b) => a + b, 0) };
   });
   console.log('P9.7 race at 4x throttle: longest frame gap', Math.round(gap.max), 'ms, all 20 seeds in', Math.round(gap.total), 'ms');
-  expect(gap.max).toBeLessThan(300);
+  expect(gap.max).toBeLessThan(PHONE_MS);
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
 });
 

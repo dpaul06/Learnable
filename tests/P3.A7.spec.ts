@@ -1,5 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { PRESETS, newtonReference, stats, lineInBox, sigmoid } from '../src/widgets/ml/logisticRegressionFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/ml/core-concepts/logistic-regression/';
 
@@ -212,7 +213,7 @@ test('P3.A7: one update stays fast (4× CPU throttling)', async ({ page, browser
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     return performance.now() - t0;
   });
-  expect(ms).toBeLessThan(300);
+  expect(ms).toBeLessThan(PHONE_MS);
   void w;
 });
 

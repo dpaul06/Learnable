@@ -1,6 +1,7 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { PgAgent, defaultParams, exactJ, bestJ, runSeed, policyAt, initialTheta, CORRIDOR_OPT_P, CORRIDOR_OPT_J, type World } from '../src/widgets/rl/pgFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/rl/policy-gradients/';
 const REF = JSON.parse(readFileSync('tests/data/P9.6-reference.json', 'utf8'));
@@ -315,7 +316,7 @@ test('P9.6: the widget updates fast under 4x CPU throttling', async ({ page }) =
     return out;
   });
   console.log('P9.6 in-page update time (click to second frame) at 4x throttle, gridworld:', JSON.stringify(worst));
-  for (const v of Object.values(worst)) expect(v).toBeLessThan(300);
+  for (const v of Object.values(worst)) expect(v).toBeLessThan(PHONE_MS);
   await t(w, 'pg-world-corridor').click();
   const corr = await page.evaluate(async () => {
     const root = document.querySelector('[data-testid="pg-root"]') as HTMLElement;
@@ -334,7 +335,7 @@ test('P9.6: the widget updates fast under 4x CPU throttling', async ({ page }) =
     return out;
   });
   console.log('P9.6 in-page update time at 4x throttle, corridor:', JSON.stringify(corr));
-  for (const v of Object.values(corr)) expect(v).toBeLessThan(300);
+  for (const v of Object.values(corr)) expect(v).toBeLessThan(PHONE_MS);
   // the many-seeds computation never blocks the page for long: longest frame gap while it runs
   const gap = await page.evaluate(async () => {
     const root = document.querySelector('[data-testid="pg-root"]') as HTMLElement;

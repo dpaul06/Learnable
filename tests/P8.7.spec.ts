@@ -1,6 +1,7 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { ABAR, T, SIGNAL, NOISE, SNR, predictNoise, sample, noised, corr, runNoise } from '../src/widgets/generative/diffusionFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/generative/diffusion-intuition/';
 const ref = JSON.parse(readFileSync('tests/data/P8.7-reference.json', 'utf8')) as {
@@ -191,7 +192,7 @@ test('P8.7: an update takes under 300 ms with the CPU slowed 4 times', async ({ 
     return worst;
   });
   console.log('updates (ms, 4x throttle):', ms.map((v) => Math.round(v)).join(' '));
-  expect(Math.max(...ms)).toBeLessThan(300);
+  expect(Math.max(...ms)).toBeLessThan(PHONE_MS);
   await expect(w).toHaveAttribute('data-mode', 'remove');
 });
 

@@ -1,6 +1,7 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { qTrue, q1, q2, qMin, climb, gradient } from '../src/widgets/rl/continuousLandscape';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/rl/continuous-control-and-maximum-entropy-rl/';
 const REF = JSON.parse(readFileSync('tests/data/P9.9-reference.json', 'utf8'));
@@ -168,7 +169,7 @@ test('P9.9: widget fits a 360 px phone and updates fast under 4x CPU throttling'
     return out;
   });
   console.log('P9.9 in-page update time (click to second frame) at 4x throttle:', JSON.stringify(worst));
-  for (const v of Object.values(worst)) expect(v).toBeLessThan(300);
+  for (const v of Object.values(worst)) expect(v).toBeLessThan(PHONE_MS);
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
 });
 

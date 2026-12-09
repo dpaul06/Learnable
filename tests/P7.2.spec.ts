@@ -1,5 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { PRESETS, VECS, vectorsOf, attendRow, attendAll, softmax, permute } from '../src/widgets/transformers/selfattnFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/transformers/self-attention-intuition/';
 
@@ -152,7 +153,7 @@ test('P7.2: on a phone nothing sticks out, labels do not overlap, in light and d
   });
   await client.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   console.log('P7.2 selection update, 4x throttled: ' + ms.toFixed(0) + ' ms');
-  expect(ms).toBeLessThan(300);
+  expect(ms).toBeLessThan(PHONE_MS);
   await expect(w).toHaveAttribute('data-word', 'she');
 });
 

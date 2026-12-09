@@ -1,5 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/neural-networks/residual-connections/';
 // NumPy reference of the widget's stack (tests/data/P4.20-reference.py).
@@ -237,7 +238,7 @@ test('P4.20: widget fits a 360 px phone, shows no NaN, and updates are fast with
   await setRange(w, 'Blocks', 24);
   times.push(await click('rf-skip'));
   console.log('update times at 4x CPU slowdown (ms):', times.map((v) => Math.round(v)).join(', '));
-  expect(Math.max(...times)).toBeLessThan(300);
+  expect(Math.max(...times)).toBeLessThan(PHONE_MS);
   // training: the longest frame while a run is in progress
   const frame = await page.evaluate(async () => {
     const root = document.querySelector('[data-testid="rf-root"]')!;
@@ -254,7 +255,7 @@ test('P4.20: widget fits a 360 px phone, shows no NaN, and updates are fast with
     return worst;
   });
   console.log('longest frame while training at 4x CPU slowdown (ms):', Math.round(frame));
-  expect(frame).toBeLessThan(300);
+  expect(frame).toBeLessThan(PHONE_MS);
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   expect(await w.innerText()).not.toMatch(/NaN|Infinity/);
   expect(errors).toEqual([]);

@@ -1,6 +1,7 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { evaluate, generate, frechet, toyInception, precisionRecall, TEST, TRAIN, flags, medianNearest, type Setting } from '../src/widgets/generative/metricsFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/generative/evaluating-generative-models/';
 const REF = JSON.parse(readFileSync('tests/data/P8.15-reference.json', 'utf8'));
@@ -193,5 +194,5 @@ test('P8.15: update time of the widget under 4x CPU throttling', async ({ page }
     return out;
   });
   console.log('P8.15 update times (ms, 4x throttle):', ms.map((x) => Math.round(x)).join(' '));
-  expect(Math.max(...ms)).toBeLessThan(300);
+  expect(Math.max(...ms)).toBeLessThan(PHONE_MS);
 });

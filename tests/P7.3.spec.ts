@@ -1,5 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { DEFAULT_W, QKV_PRESETS, xOf, qkv, matmul, transpose, softmax } from '../src/widgets/transformers/qkvStepFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/transformers/queries-keys-and-values-step-by-step/';
 
@@ -172,7 +173,7 @@ test('P7.3: on a phone nothing sticks out in any step, light and dark, and updat
   });
   await client.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   console.log('P7.3 selection update, 4x throttled: ' + ms.toFixed(0) + ' ms');
-  expect(ms).toBeLessThan(300);
+  expect(ms).toBeLessThan(PHONE_MS);
   await expect(w).toHaveAttribute('data-sel', '2');
 });
 

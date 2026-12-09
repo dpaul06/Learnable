@@ -2,6 +2,7 @@ import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { decodeAttnModel, encode, attnDecode, sourceIds, translate, ruleSource, RECORDED_ATTN } from '../src/widgets/sequences/attnFns';
 import { RECORDED } from '../src/widgets/sequences/s2sFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/sequences/attention-bahdanau-and-luong/';
 // PyTorch reference (tests/data/P6.12-expected.json), built from the shipped weights: for 5 sources the scores, the
@@ -256,7 +257,7 @@ test('P6.12: a new source of 8 phrases is fast enough on a throttled phone', asy
   });
   await client.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   console.log('P6.12 new source of 8 phrases, 4x throttled: ' + ms.toFixed(0) + ' ms');
-  expect(ms).toBeLessThan(300);
+  expect(ms).toBeLessThan(PHONE_MS);
   await expect(w).toHaveAttribute('data-k', '8');
 });
 

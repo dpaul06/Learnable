@@ -2,6 +2,7 @@ import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { QAgent, optimalQ, greedyActions, type Params } from '../src/widgets/rl/qlearnFns';
 import { step as envStep, START, GOAL, PIT } from '../src/widgets/rl/gridworld';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/rl/q-learning/';
 const REF = JSON.parse(readFileSync('tests/data/P9.4-reference.json', 'utf8'));
@@ -375,7 +376,7 @@ test('P9.4: the widget updates fast under 4x CPU throttling', async ({ page }) =
     return out;
   });
   console.log('P9.4 in-page update time (click to second frame) at 4x throttle:', JSON.stringify(worst));
-  for (const v of Object.values(worst)) expect(v).toBeLessThan(300);
+  for (const v of Object.values(worst)) expect(v).toBeLessThan(PHONE_MS);
   await t(w, 'ql-play').click();
   await page.waitForTimeout(1500);
   const gaps = await page.evaluate(async () => {
@@ -385,7 +386,7 @@ test('P9.4: the widget updates fast under 4x CPU throttling', async ({ page }) =
     return Math.max(...g.slice(1));
   });
   console.log('P9.4 longest frame gap during Turbo play at 4x throttle:', Math.round(gaps), 'ms');
-  expect(gaps).toBeLessThan(300);
+  expect(gaps).toBeLessThan(PHONE_MS);
   await t(w, 'ql-play').click();
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
 });

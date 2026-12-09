@@ -1,6 +1,7 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { runTriad, factorPerUpdate, factorPerCopy } from '../src/widgets/rl/dqnTriad';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/rl/deep-q-networks/';
 const DATA = JSON.parse(readFileSync('src/widgets/rl/data/catch-dqn.json', 'utf8'));
@@ -359,8 +360,8 @@ test('P9.5: a Catch step and a two-state update take under 300 ms at 4x CPU thro
     const t0 = performance.now(); b.click(); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); return performance.now() - t0;
   });
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
-  expect(ms1).toBeLessThan(300);
-  expect(ms2).toBeLessThan(300);
+  expect(ms1).toBeLessThan(PHONE_MS);
+  expect(ms2).toBeLessThan(PHONE_MS);
   void w;
 });
 

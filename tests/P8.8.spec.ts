@@ -1,5 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { REFS, netEps, exactEps, Sampler, samplerStats, forwardChain, forwardStats, abar, ABAR_T, T } from '../src/widgets/generative/ddpmFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/generative/ddpm-the-math/';
 
@@ -206,6 +207,6 @@ test('P8.8: update time of the widget under 4x CPU throttling', async ({ page })
     return out;
   });
   console.log('P8.8 update times (ms, 4x throttle):', ms.map((x) => Math.round(x)).join(' '));
-  expect(Math.max(...ms)).toBeLessThan(300);
+  expect(Math.max(...ms)).toBeLessThan(PHONE_MS);
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
 });

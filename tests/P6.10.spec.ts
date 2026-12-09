@@ -2,6 +2,7 @@ import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { decodeModel, logitsAfter, nameLogProb, softmaxT, sampleName } from '../src/widgets/sequences/charlmFns';
 import { mulberry32 } from '../src/widgets/probability/dice';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/sequences/character-level-language-model/';
 // PyTorch reference (tests/data/P6.10-expected.json): logits for 12 prefixes, log-probabilities of 5 names, and the
@@ -191,7 +192,7 @@ test('P6.10: ten names are fast enough on a throttled phone', async ({ page }) =
   });
   await client.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   console.log('P6.10 ten names, 4x throttled: ' + ms.toFixed(0) + ' ms');
-  expect(ms).toBeLessThan(300);
+  expect(ms).toBeLessThan(PHONE_MS);
   await expect(w).toHaveAttribute('data-seed', '4');
 });
 

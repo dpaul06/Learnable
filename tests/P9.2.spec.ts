@@ -1,6 +1,7 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { mulberry32, makeBandit, mix, Agent, Testbed, Game, METHODS, type MethodId } from '../src/widgets/rl/banditFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/rl/exploration-vs-exploitation/';
 const REF = JSON.parse(readFileSync('tests/data/P9.2-reference.json', 'utf8'));
@@ -252,7 +253,7 @@ test('P9.2: the widgets update fast under 4x CPU throttling', async ({ page }) =
   await expect(w).toHaveAttribute('data-running', 'false', { timeout: 60_000 });
   const maxGap = await page.evaluate(() => { cancelAnimationFrame((window as any).__raf); return Math.max(...(window as any).__gaps.slice(1)); });
   console.log('P9.2 timing: longest frame gap while running 500 bandits', Math.round(maxGap), 'ms');
-  expect(maxGap).toBeLessThan(300);
+  expect(maxGap).toBeLessThan(PHONE_MS);
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
 });
 

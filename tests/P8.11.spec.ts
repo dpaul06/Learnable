@@ -1,6 +1,7 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { T, ABAR, N_FRAMES, frameInfo, predictNoise, sample, decode, runNoise, embed, NCLS } from '../src/widgets/generative/latentDiffusionFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/generative/latent-diffusion/';
 type Run = { y: number; s: number; zT: number[]; zs: number[][]; traj: number[][]; image: number[] };
@@ -203,7 +204,7 @@ test('P8.11: an update takes under 300 ms with the CPU slowed 4 times', async ({
     return worst;
   });
   console.log('updates (ms, 4x throttle):', ms.map((v) => Math.round(v)).join(' '));
-  expect(Math.max(...ms)).toBeLessThan(300);
+  expect(Math.max(...ms)).toBeLessThan(PHONE_MS);
   await expect(w).toHaveAttribute('data-prompt', '5');
 });
 

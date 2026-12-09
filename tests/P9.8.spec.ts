@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { Search, PRESETS, exactMoveValues } from '../src/widgets/rl/mctsFns';
 import { dynamics, ROWS, COLS } from '../src/widgets/rl/gridworld';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/rl/model-based-rl-and-planning/';
 const REF = JSON.parse(readFileSync('tests/data/P9.8-reference.json', 'utf8'));
@@ -240,7 +241,7 @@ test('P9.8: the widget updates fast under 4x CPU throttling', async ({ page }) =
     return out;
   });
   console.log('P9.8 in-page update time (click to second frame) at 4x throttle:', JSON.stringify(worst));
-  for (const v of Object.values(worst)) expect(v).toBeLessThan(300);
+  for (const v of Object.values(worst)) expect(v).toBeLessThan(PHONE_MS);
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
 });
 

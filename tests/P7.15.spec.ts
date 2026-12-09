@@ -1,5 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { windowCount, convLength, IMAGE_T, VIDEO_T, AUDIO_FRAMES, AUDIO_T, SERIES_T, DOMAINS } from '../src/widgets/transformers/beyondTextFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/transformers/transformers-beyond-text/';
 
@@ -161,6 +162,6 @@ test('P7.15: update time of the widget under 4x CPU throttling', async ({ page }
     return out;
   });
   console.log('P7.15 update times (ms, 4x throttle):', ms.map((x) => Math.round(x)).join(' '));
-  expect(Math.max(...ms)).toBeLessThan(300);
+  expect(Math.max(...ms)).toBeLessThan(PHONE_MS);
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
 });

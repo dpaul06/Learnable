@@ -1,6 +1,7 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { train, segmentation, encodeText, detokenize, normalise, vocabularySize } from '../src/widgets/llm/bpeEngine';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/llm/building-blocks/tokenization-deep-dive/';
 const REF = JSON.parse(readFileSync('tests/data/P10.A2-reference.json', 'utf8'));
@@ -175,7 +176,7 @@ test('P10.A2: widget at 360 px has no sideways overflow, and an update is fast w
       return performance.now() - t0;
     }, long);
     console.log(`P10.A2 timing: training on ${long.length} characters with 4x CPU throttling: ${ms.toFixed(0)} ms`);
-    expect(ms).toBeLessThan(300);
+    expect(ms).toBeLessThan(PHONE_MS);
     const ms2 = await page.evaluate(async () => {
       const b = document.querySelector('[data-testid="bpe-next"]') as HTMLButtonElement;
       const t0 = performance.now();
@@ -184,7 +185,7 @@ test('P10.A2: widget at 360 px has no sideways overflow, and an update is fast w
       return performance.now() - t0;
     });
     console.log(`P10.A2 timing: one Next press: ${ms2.toFixed(0)} ms`);
-    expect(ms2).toBeLessThan(300);
+    expect(ms2).toBeLessThan(PHONE_MS);
     await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   }
 });

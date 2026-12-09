@@ -1,5 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/llm/adapting-and-using-llms/in-context-learning/';
 const DATA = JSON.parse(readFileSync('src/widgets/llm/inductionGpt2.json', 'utf8'));
@@ -179,8 +180,8 @@ test.describe('P10.E2 toy induction circuit', () => {
     });
     await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
     console.log(`P10.E2 toy: step ${dt.toFixed(1)} ms, edit ${dt2.toFixed(1)} ms at 4x slowdown`);
-    expect(dt).toBeLessThan(300);
-    expect(dt2).toBeLessThan(300);
+    expect(dt).toBeLessThan(PHONE_MS);
+    expect(dt2).toBeLessThan(PHONE_MS);
   });
 });
 
@@ -327,8 +328,8 @@ test.describe('P10.E2 real GPT-2 heads', () => {
     });
     await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
     console.log(`P10.E2 GPT-2 heads: head change ${dt.toFixed(1)} ms, query change ${dt2.toFixed(1)} ms at 4x slowdown`);
-    expect(dt).toBeLessThan(300);
-    expect(dt2).toBeLessThan(300);
+    expect(dt).toBeLessThan(PHONE_MS);
+    expect(dt2).toBeLessThan(PHONE_MS);
   });
 });
 

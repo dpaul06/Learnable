@@ -1,5 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/neural-networks/activation-functions/';
 // NumPy reference: values and slopes, and the tiny network trained with the same seeds (see lesson-plans/P4.4.md).
@@ -179,7 +180,7 @@ test('P4.4: 360 px layout, keyboard on the activation buttons, and a new activat
     return { total, longest: Math.max(0, ...longest) };
   });
   console.log(`P4.4 new activation under 4x throttling: ${Math.round(r.total)} ms in all, longest single task ${Math.round(r.longest)} ms`);
-  expect(r.longest).toBeLessThan(300);
+  expect(r.longest).toBeLessThan(PHONE_MS);
   expect(r.total).toBeLessThan(1500);
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
 });

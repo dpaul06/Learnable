@@ -4,6 +4,7 @@ import {
   N_STATES, ACTION_NAMES, START, GOAL, PIT, WALL, stateOf, dynamics, step, move, discountedReturn, plainReturn, mulberry32,
   randomPolicy, shortestPathPolicy, runEpisode, newEpisode, takeAction, SPEC, MAX_STEPS,
 } from '../src/widgets/rl/gridworld';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/rl/the-rl-setup/';
 const REF = JSON.parse(readFileSync('tests/data/P9.1-reference.json', 'utf8'));
@@ -295,7 +296,7 @@ test('P9.1: a step updates in under 300 ms with the CPU slowed 4 times', async (
     return Math.max(...worst);
   });
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
-  expect(ms).toBeLessThan(300);
+  expect(ms).toBeLessThan(PHONE_MS);
 });
 
 test('P9.1: the loop diagram and the code cells are on the page', async ({ page }) => {

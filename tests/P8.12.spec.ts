@@ -4,6 +4,7 @@ import {
   velocityFlow, scoreDiff, driftPf, run, Study, slicedW1, onMode, straightness, normals, sampleData, abar, N_PROJ, STEP_CHOICES,
 } from '../src/widgets/generative/flowMatchingFns';
 import { mulberry32 } from '../src/widgets/probability/dice';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/generative/diffusion-transformers-and-flow-matching/';
 const REF = JSON.parse(readFileSync('tests/data/P8.12-reference.json', 'utf8'));
@@ -285,6 +286,6 @@ test('P8.12: update time of the widget under 4x CPU throttling', async ({ page }
     return out;
   });
   console.log('P8.12 update times (ms, 4x throttle):', ms.map((x) => Math.round(x)).join(' '));
-  expect(Math.max(...ms)).toBeLessThan(300);
+  expect(Math.max(...ms)).toBeLessThan(PHONE_MS);
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
 });

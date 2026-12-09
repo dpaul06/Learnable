@@ -2,6 +2,7 @@ import { test, expect, type Page, type Locator } from '@playwright/test';
 import {
   T_KEYS, D_VALUES, makeDraw, scores, softmax, jacobian, jacobianSize, jacobianMax, largest, averages, normals,
 } from '../src/widgets/transformers/scaledAttnFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/transformers/scaled-dot-product-attention/';
 
@@ -237,7 +238,7 @@ test('P7.4: on a phone nothing sticks out, light and dark, and updates are fast'
   });
   await client.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   console.log('P7.4 toggle update, 4x throttled: ' + ms.toFixed(0) + ' ms');
-  expect(ms).toBeLessThan(300);
+  expect(ms).toBeLessThan(PHONE_MS);
   await expect(w).toHaveAttribute('data-seed', '3');
 });
 

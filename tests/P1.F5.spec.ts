@@ -1,4 +1,5 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/math/optimization/momentum-and-adaptive-steps-preview/';
 
@@ -265,7 +266,7 @@ test('P1.F5: an update stays under 300 ms with the CPU slowed down 4 times', asy
   });
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   console.log('P1.F5 update times at 4x throttle (ms):', times.map((x) => Math.round(x)).join(', '));
-  for (const x of times) expect(x).toBeLessThan(300);
+  for (const x of times) expect(x).toBeLessThan(PHONE_MS);
 });
 
 test('P1.F5: mixed outcome is not red, and a start-up cut-off below the stable limit is described honestly', async ({ page }) => {

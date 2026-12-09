@@ -1,6 +1,7 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { Trainer, closedForm, metrics, J_REF, BETAS } from '../src/widgets/rl/lmKlToy';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/rl/rl-for-language-models-bridge/';
 const REF = JSON.parse(readFileSync('tests/data/P9.11-reference.json', 'utf8'));
@@ -228,7 +229,7 @@ test('P9.11: widgets fit a 360 px phone and update fast under 4x CPU throttling'
     return out;
   });
   console.log('P9.11 in-page update time (click to second frame) at 4x throttle:', JSON.stringify(worst));
-  for (const v of Object.values(worst)) expect(v).toBeLessThan(300);
+  for (const v of Object.values(worst)) expect(v).toBeLessThan(PHONE_MS);
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
 });
 

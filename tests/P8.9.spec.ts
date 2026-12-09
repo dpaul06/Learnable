@@ -1,6 +1,7 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { ABAR, MOONS, BLOBS, Sampler, scoreAt, epsExact, sigmaOf, taus, annealLevels, T } from '../src/widgets/generative/scoreFieldFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/generative/score-based-view-and-faster-sampling/';
 const REF = JSON.parse(readFileSync('tests/data/P8.9-reference.json', 'utf8'));
@@ -246,7 +247,7 @@ test('P8.9: update time of the widget under 4x CPU throttling', async ({ page })
     return out;
   });
   console.log('P8.9 update times (ms, 4x throttle):', ms.map((x) => Math.round(x)).join(' '));
-  expect(Math.max(...ms)).toBeLessThan(300);
+  expect(Math.max(...ms)).toBeLessThan(PHONE_MS);
   await page.evaluate(() => (document.querySelector('[data-testid="sf-play"]') as HTMLButtonElement).click());
   const gaps = await page.evaluate(async () => {
     const out: number[] = [];
@@ -255,7 +256,7 @@ test('P8.9: update time of the widget under 4x CPU throttling', async ({ page })
     return out;
   });
   console.log('P8.9 frame gaps during Play (ms):', gaps.map((x) => Math.round(x)).join(' '));
-  expect(Math.max(...gaps)).toBeLessThan(300);
+  expect(Math.max(...gaps)).toBeLessThan(PHONE_MS);
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
 });
 

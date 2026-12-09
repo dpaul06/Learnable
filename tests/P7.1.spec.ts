@@ -1,5 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { WORDS, rnnSteps, attnSteps, rnnDone, attnDone, rnnHops, attnHops, ordered, attnPairs, rnnState } from '../src/widgets/transformers/whyFns';
+import { PHONE_MS } from './phone-budget';
 
 const URL = '/transformers/why-transformers/';
 
@@ -154,7 +155,7 @@ test('P7.1: the widget fits a phone in light and dark, and updates fast when thr
   });
   await client.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   console.log('P7.1 step update, 4x throttled: ' + ms.toFixed(0) + ' ms');
-  expect(ms).toBeLessThan(300);
+  expect(ms).toBeLessThan(PHONE_MS);
   await expect(w).toHaveAttribute('data-step', '3');
 });
 
