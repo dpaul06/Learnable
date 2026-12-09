@@ -1,0 +1,440 @@
+---
+id: P10.E1
+title: Prompting techniques
+description: "How to write the text a model continues. The parts of a prompt and chat roles, zero-, one- and few-shot, how much the order of examples can matter, recipes for chain of thought, least-to-most and self-consistency, structured output from asking for JSON to masking tokens with a finite-state machine, and how to test a prompt. A playground shows real pre-computed outputs of a 135M model."
+minutes: 40
+difficulty: 2
+prerequisites: [P10.A1, P10.A5, P10.D1]
+whyItMatters:
+  summary: "When the weights of a model cannot be changed, the prompt is the one thing a user controls, and small changes to it can move the results a lot. Prompts need to be designed, tested and checked like any other part of a system."
+  uses:
+    - text: "An agent asks the model for a structured call that a program parses and runs, which is structured output."
+      lesson: P10.E6
+    - text: "A benchmark score belongs to one model with one prompt format, so prompt choices can change a leaderboard."
+      lesson: P10.G1
+    - text: "An AI judge is a prompt with a rubric and an output format, and the order of the two answers inside it matters."
+      lesson: P10.D4
+objectives:
+  - Name the parts of a prompt, tell zero-, one- and few-shot apart, and say which choices in few-shot prompts were found to change accuracy
+  - Write chain-of-thought, least-to-most and self-consistency prompts as recipes, and say what each one costs
+  - Explain how a token mask built from a finite-state machine forces a format, compute masked probabilities by hand, and say what a mask does not guarantee
+  - Test a prompt on a fixed set of items, with an interval around the score
+summary:
+  - "A prompt is one token sequence with up to five parts: instruction, context, examples, input and output format. Chat roles are text inside it (P10.D1). Zero-, one- and few-shot count the examples, and no weight changes (Brown et al., 2020)."
+  - "Few-shot prompts can be sensitive. For GPT-3 2.7B, changing only the order of four examples moved SST-2 accuracy from $54.3\\%$ to $93.4\\%$ (Zhao et al., 2021). Random labels cost only $0$ to $5\\%$ on the models of Min et al. (2022)."
+  - "Chain of thought, least-to-most and self-consistency are recipes: write the steps and a fixed answer line, split a problem, or vote over sampled chains. They cost more tokens, and how much they help is P10.D5."
+  - "Structured output has three levels: ask, check and retry, or mask the logits so that only tokens a finite-state machine allows can be chosen. A mask guarantees the format, not the values."
+  - "Test a prompt on a fixed set of items, with one scoring rule, an interval and a paired test. In the playground a 360M-parameter model went from $8$ to $16$ of $16$ with one line asking for a one-word reply."
+reviewed: 2026-12-09
+---
+import PromptPlayground from '../../../../../widgets/llm/PromptPlayground.svelte';
+import PromptMaskStepper from '../../../../../widgets/llm/PromptMaskStepper.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+You cannot change the weights of the model behind a chat window, but you can change the text you send. In the playground below, a small model gets $8$ of $16$ reviews right when it is given the review alone, and $16$ of $16$ when one line asks for a one-word reply. **Prompting** is the craft of choosing that text. This lesson treats it as an experiment, because the same words can help one model, do nothing for a second and hurt a third.
+
+<KeyIdea>
+A prompt does not change the weights. It changes which continuation is likely. Every technique here makes the wanted continuation more likely or easier to read, and the only way to know that it worked is to measure it on many items.
+</KeyIdea>
+
+## What a prompt is made of
+
+A language model sees one sequence of tokens and continues it (P10.A1). The **prompt** is that whole sequence, and it holds everything the model can use: the model keeps no memory between calls. A prompt can have up to five parts, and any of them may be missing:
+
+- **Instruction.** What to do: “Classify the review as positive or negative.”
+- **Context.** Facts the model needs, such as a passage to read. Fetching them automatically is retrieval (P10.E5).
+- **Examples.** Pairs of an input and the wanted output, called **demonstrations**.
+- **Input.** The item to process now.
+- **Output format.** What the answer looks like: “Reply with one word.”
+
+```text
+Classify the review as
+positive or negative.
+
+Review: Great value.
+Sentiment: positive
+
+Review: It broke in a day.
+Sentiment:
+```
+
+This prompt has an instruction, one example and the input. Its last line, “Sentiment:”, is also a format cue: the likeliest continuation is a label.
+
+A chat model reads messages with roles (P10.D1): the **system** message holds standing instructions, the **user** message the request, and the **assistant** turn is where the model writes. The roles are text after marker tokens, so the five parts end up in one token sequence whichever message holds them.
+
+Instructions and data share that one stream, so pasted text can contain instructions of its own, and the model may follow them. Delimiters make a prompt easier to read and do not make it safe (P10.G3).
+
+Spelling a word out or writing a number with commas changes the tokens the model receives (P10.A3 explains and tests this), so such habits belong in a prompt only if a test on your own items shows they help.
+
+## Zero-shot, one-shot and few-shot
+
+Brown et al. (2020, Section 2) define three settings by the number of demonstrations in the prompt, with **no weight update** in any of them:
+
+- **Few-shot:** a few demonstrations at inference time. They typically used $K$ from $10$ to $100$, “as this is how many examples can fit in the model’s context window” of $2048$ tokens.
+- **One-shot:** one demonstration, plus a natural-language description of the task.
+- **Zero-shot:** only the description.
+
+A “shot” is an example written in the text, and the paper calls the effect **in-context learning**. Why a model can use examples at all is P10.E2. To write them: cover every label, make them look like the real inputs, and use one format (the same field names and separators) in every example and the input. Each example is read again on every call, so it costs time and context.
+
+## How much do small choices matter?
+
+Three papers measured this, each with particular models.
+
+**Order.** Zhao et al. (2021) used GPT-3 2.7B on SST-2, a sentiment task, with four examples (their Section 3). Changing only their order moved accuracy from near chance, $54.3\%$, to near state-of-the-art, $93.4\%$. Lu et al. (2022) tried $24$ orders of four examples on models from $0.1$ to $175$ billion parameters (their Figure 1): on SST-2 some orders gave over $85\%$ and others about $50\%$ for models up to $2.7$ billion parameters, while the spread was small at $13$ and $175$ billion. It stayed wide on another task, Subj, for models with billions of parameters, and a good order for one model did not transfer to another.
+
+**Common label, last label.** Zhao et al. (Section 4) trace the swings to biases. **Majority label bias:** the model leans towards answers that are frequent in the prompt. **Recency bias:** it leans towards answers near the end. In their Figure 4, three positive examples and a negative one last led to nearly $90\%$ negative predictions.
+
+**What the examples contribute.** Min et al. (2022) tested $12$ models ($6$ language models, including GPT-3, each used in $2$ ways) with $16$ demonstrations. Random labels instead of correct ones lowered the score by only $0$ to $5\%$ (absolute) for nearly all models, on average $2.6\%$ on classification and $1.7\%$ on multiple-choice tasks. What mattered was that the demonstrations showed the **label space** (the possible answers), the **kind of input text** and the **format**: for direct models, random English words as labels cost another $5$ to $16\%$ (absolute). This holds for those models and tasks, and does not say that labels never matter.
+
+In practice: **balance the labels and test two or three orders**, **keep the format identical**, **do not expect a prompt to carry over** to another model, and **do not trust a small difference** on a small test set (the last section shows why).
+
+<GoDeeper title="Format, and two fixes from the papers">
+
+Zhao et al. also wrote $14$ more templates for SST-2 (their Section 3). Some formats were better on average, and every format still varied a lot across sets of examples. They estimate the bias by asking for a prediction on a content-free input such as “N/A”, then correct the scores so that this input gets equal scores for all answers. This **calibration** raised the average accuracy of GPT-3 and GPT-2 by up to $30.0\%$ absolute and reduced the variance across prompts. Lu et al. let the model write an unlabelled probing set and ranked the orders by the entropy of the labels predicted on it, which gave a $13\%$ relative improvement on average over eleven classification tasks. A third bias that Zhao et al. name, **common token bias**, favours answer words that are frequent in the pretraining data. They also report that adding examples can hurt: on DBpedia the mean accuracy fell from $36.0\%$ to $25.9\%$ from zero to one example (their Section 3), which they trace to the model repeating the class of the single example (Section 4). In a chat model the same text can go in the system message or in the user message, and the template places them differently (P10.D1), so test both places.
+
+</GoDeeper>
+
+## The playground: one very small model
+
+Every output in the widget was written by SmolLM2-360M-Instruct ($360$ million parameters) with greedy decoding (P10.A5), for the prompt shown and SmolLM2’s default system message, which is not shown. Nothing runs in your browser. The fixed items are $16$ reviews to label, $12$ sentences to turn into JSON, $12$ two-step word problems. Toggle the instruction, the examples, the reasoning (the phrase “Let’s think step by step.” or worked steps), a format request, and constrained decoding (taught below). The table gives the score and a $95\%$ range: if many fresh sets of similar items were scored, about $95\%$ of such ranges would contain the true accuracy. Greedy decoding is not random: the uncertainty comes from the choice of author-written items.
+
+<Figure caption="Prompt playground. Real greedy outputs of SmolLM2-360M-Instruct for every setting. Choose a task, toggle the parts, select an item.">
+<PromptPlayground client:visible />
+</Figure>
+
+Things to try, for this model and these items only. A reply whose first line repeats a prompt line counts as wrong, so that copying is not scored as success; otherwise the first label word counts, so a rambling reply can score right.
+
+- **Reviews.** Nothing on: $8$ of $16$, with $8$ replies holding no label. Instruction only: $10$, with $14$ replies saying negative. Format request only: $16$. Three examples and nothing else: $0$, because every reply repeats a prompt line.
+- **Order.** Instruction, mask and three examples, format request off: order A gives $12$ of $16$ and order B gives $8$, with all $16$ replies of B saying negative, the label of its first two examples. Its last example, positive, is not followed, so this is not recency bias; copying the first example and following the majority label both fit. With the format request on, both orders give $15$. The sign test on $7$ items against $3$ gives $p=0.34$ (Code tab): the order is not shown to matter.
+- **JSON.** Plain: $0$ of $12$. Ten replies parse, but none equals the wanted object (extra keys, an age written as text, another key name). The mask alone, or the format request alone, gives $12$. With the instruction and three examples: $12$ without the mask and $9$ with it, where $3$ replies repeat the first example (Hugo Martin, $29$).
+- **Word problems.** Plain: $3$ of $12$. Three examples with worked steps: $7$ without the instruction and $6$ with it, against $1$ and $0$ for examples with answers only. The phrase “Let’s think step by step.” gives $0$ to $3$, and $10$ or $11$ of its $12$ replies hit the $128$-token limit in every setting.
+
+This is a small model, and its failures need not be those of large models. Every score rests on $12$ or $16$ items, so these are examples of how to look, and not a ranking of techniques.
+
+## Chain of thought as a recipe
+
+P10.D5 explains why written steps can help, and how large the gain was in the papers. Here is how to write the prompt. Models trained to reason (P10.D5) write chains by themselves, so test whether “think step by step” still helps them, and follow the documentation of the service in use.
+
+**Zero-shot chain of thought** adds a trigger after the question. Kojima et al. (2022) used “Let’s think step by step.” after “A:”, in two prompts: the first makes the model write its reasoning, and the second (the question, that reasoning and an **answer trigger** such as “Therefore, the answer (arabic numerals) is”) extracts the final answer. **Few-shot chain of thought** (Wei et al., 2022) puts worked examples in the prompt, each with its steps and then its answer, so the model continues in the same style. In the playground this is “Worked steps in the examples”.
+
+- **Fix the last line.** End every worked example with the same sentence, such as “The answer is 8.”, and take the answer from it.
+- **Leave room.** If the output limit cuts the text before the answer line, the answer is lost. A chain can also be fluent and wrong (P10.D5).
+
+## Breaking a problem into parts
+
+**Least-to-most prompting** (Zhou et al., 2022) targets problems harder than the examples. It uses two stages: ask the model to split the problem into easier subproblems, then solve them in order, with each answer added to the prompt for the next one. On the SCAN benchmark, GPT-3 code-davinci-002 with least-to-most prompting reached at least $99\%$ with $14$ exemplars on any split, including the length split, where chain of thought reached $16\%$ (the paper’s abstract). One model call per stage gives places to check intermediate results.
+
+## Self-consistency as a recipe
+
+Greedy decoding writes one chain. **Self-consistency** (Wang et al., 2022) samples several chains and combines their answers. Use a prompt that ends in a parseable answer line, sample $n$ replies with a temperature above $0$ (P10.A5), extract each reply’s final answer, drop replies that have none, and take the most common answer. Wang et al. sampled at temperatures of $0.5$ to $0.7$, with top-$k$ of $40$ for some models (their Section 3.1). At temperature $0$ the $n$ chains are identical copies, and the vote adds nothing. The vote needs answers that can be compared exactly (a number, a label), and it costs $n$ times the tokens. How much it helps is P10.D5. Cell 1 runs the recipe on real samples of the playground model.
+
+<Figure caption="Cell 1. A vote over real samples (ten per item, temperature 0.7). Reviews: instruction only. Problems: instruction and three worked examples.">
+<CodeRunner client:visible title="Self-consistency on real samples" code={`
+from collections import Counter
+# 10 samples per item, T = 0.7
+# x = no usable answer
+rev = """
+nnnnnnnxnp xnxnxnnnnn pppppnpppp
+nnnnnnnnnn pnpnnnnnpn nnnnnnnnnn
+xpnnnnpnnn nnnnnnnnnn pxnnpxnnnn
+nnnnnnnpnn nppnpppppp npnnnnnnnn
+pnnnnnnnpp nnnnnnnnnn npnxnpnnnp
+nnnnnnnnnn
+""".split()
+rev = [list(s) for s in rev]
+gold_r = list("pn" * 8)
+# word problems (x: no answer)
+prob = [
+  "15 15 15 15 15 9 9 25 15 12",
+  "28 9 x 0.4 27 6 27 27 27 27",
+  "16 40 17 17 17 16 4 17 24 24",
+  "30 10 13 18 10 7 20 4 18 18",
+  "13 14 13 13 16 5 17 13 13 13",
+  "17 17 68 22 17 17 x 17 29 8",
+  "13 0 23 -4 106 5 4 10 -9 24",
+  "9 21 21 21 21 45 -3 21 21 21",
+  "8 6 56 16 6 11 2 6 18 20",
+  "23 23 23 23 47 47 143 23 23 23",
+  "25 23 67 80 8 240 248 120 55 55",
+  "25 2 16 9 12 10 3 10 9 10",
+]
+prob = [s.split() for s in prob]
+gold_p = ("15 27 17 10 17 17 13 21 "
+          "8 23 55 16").split()
+
+
+def vote(ans):
+    c = Counter(a for a in ans
+                if a != "x")
+    if not c:
+        return None
+    top = max(c.values())
+    win = [a for a in c
+           if c[a] == top]
+    if len(win) == 1:
+        return win[0]  # else: a tie
+
+
+def hits(rs, gs):
+    return [sum(a == y for a in r)
+            for r, y in zip(rs, gs)]
+
+
+def report(name, rs, gs, g):
+    n = len(gs)
+    pairs = list(zip(rs, gs))
+    one = sum(hits(rs, gs)) / 10 / n
+    win = sum(vote(r) == y
+              for r, y in pairs)
+    print(name, "%d/%d" % (g, n),
+          "%.2f" % one,
+          "%d/%d" % (win, n))
+
+
+print("task greedy one vote")
+report("reviews", rev, gold_r, 10)
+report("problems", prob, gold_p, 6)
+`} />
+</Figure>
+
+The columns are the greedy score from the playground, the average accuracy of one sample, and the number of items whose most common answer is right.
+
+- **Reviews.** One sample is right $66\%$ of the time, and the vote is right on $10$ of $16$, the same as greedy decoding. The prompt leans towards “negative”: all $8$ negative reviews come out right and only $2$ of $8$ positive ones do.
+- **Word problems.** One sample is right $35\%$ of the time, the vote is right on $7$ of $12$ and greedy decoding on $6$. One more item on $12$ is not proof, and the vote costs ten times the tokens.
+
+## Structured output
+
+A person can read “Maria Lopez, 34”. A program wants `{"name": "Maria Lopez", "age": 34}`. **Structured output** means a reply that a program can parse, and there are three levels.
+
+**Level 1: ask for it.** Describe the format, show an example, and end the prompt where the reply starts, as with “JSON:”. It costs nothing and often works with a strong model, but guarantees nothing: typical failures are prose before the JSON, a code fence, a missing quote, wrong keys, extra fields, and a reply cut off by the output limit.
+
+**Level 2: check, then retry.** Parse the reply and check it against the schema (keys, types, ranges). If a check fails, call the model again, unchanged or with the error message added. Limit the retries: each costs a full call.
+
+**Level 3: constrain the decoder.** The model gives a score to every token at every step (P10.A5). Constrained decoding works out, at each step, which tokens keep the output a valid beginning of the wanted format, sets the scores of all other tokens to $-\infty$, and picks from what is left. After the softmax the blocked tokens have probability $0$ and the allowed ones are **renormalised** to sum to $1$:
+
+$$
+\tilde p(i)=\frac{e^{z_i}\,m_i}{\sum_j e^{z_j}\,m_j},\qquad m_i\in\{0,1\}.
+$$
+
+Here $z_i$ is the logit of token $i$, and $m_i=1$ if the format allows token $i$ now. Willard and Louf (2023) write this as a boolean mask on the next-token distribution.
+
+How does the decoder know which tokens fit? The format is written as a **regular expression**, which becomes a **finite-state machine**: a few states, with an arrow for each character allowed in a state. A token is allowed if reading its characters one by one never leaves the machine. Willard and Louf build, before generation, an index from each state to its allowed tokens, so each step is a lookup and not a scan of the vocabulary. Nested formats, such as a general JSON grammar, need a machine with a stack, which the same paper covers. One token can span several characters of the format (a single token may be `{"`), and the end token is allowed only where the format is complete.
+
+Cell 2 does the arithmetic on a toy: six steps of a grammar for `{"age": 42}`, with invented logits.
+
+<Figure caption="Cell 2. A toy grammar with invented logits: the allowed tokens at each step, and probabilities before and after the mask.">
+<CodeRunner client:visible title="A token mask on a toy vocabulary" code={`
+import numpy as np
+vocab = ["Sure", "{", '"age"', ":",
+         "7", "42", "}", "<end>"]
+# tokens the grammar allows per step
+# for  { "age" : digits }  then end
+allowed = [{"{"}, {'"age"'}, {":"},
+           {"7", "42"}, {"}"},
+           {"<end>"}]
+# invented logits, one row per step
+logits = np.array([
+  [2.5, 1, .2, 0, .1, 0, 0, .3],
+  [1.2, .3, 2, .4, 0, 0, 0, .1],
+  [.5, 0, .3, 1.8, 0, 0, .2, .1],
+  [.4, 0, 0, .2, 1.1, 1.6, .9, .5],
+  [.3, 0, 0, 0, .2, .1, 2.2, 1],
+  [.1, 0, 0, 0, 0, 0, .5, 2.4],
+])
+
+
+def softmax(z):
+    e = np.exp(z - z.max())
+    return e / e.sum()
+
+
+print("t top p kept pick p")
+for t, z in enumerate(logits):
+    p = softmax(z)
+    ok = [w in allowed[t]
+          for w in vocab]
+    m = np.where(ok, z, -np.inf)
+    q = softmax(m)
+    print(t, vocab[p.argmax()],
+          round(p.max(), 2),
+          round(p[ok].sum(), 2),
+          vocab[q.argmax()],
+          round(q.max(), 2))
+`} />
+</Figure>
+
+The columns are the step, the token the model prefers and its probability, the probability held by the allowed tokens (“kept”), and the token picked after the mask with its renormalised probability. At step $0$ the model prefers “Sure” ($0.56$), which is blocked; the only allowed token, `{`, held $0.13$ and gets $1.0$. At step $3$ two digits are allowed, and “42” goes from $0.30$ to $0.62$, which is $e^{1.6}/(e^{1.1}+e^{1.6})$. A mask only removes tokens: it cannot make a blocked token likely, and it can make an allowed token that the model disliked the only choice.
+
+The stepper uses a real model and a grammar written for this lesson: `{"name": "`, letters, spaces and hyphens, `", "age": `, digits, then `}` and the end, with no spaces or new lines between the parts. The prompt is the plain one. Without the mask the model wrote a pretty-printed object with an age as text and an extra field.
+
+<Figure caption="Constrained decoding of SmolLM2-360M-Instruct, one token at a time. Real probabilities, computed beforehand. Move the Step slider.">
+<PromptMaskStepper client:visible />
+</Figure>
+
+- **Step 1.** Two tokens are allowed, `{` and `{"`, holding $76.7\%$ of the probability. After renormalising, `{` has $81.0\%$.
+- **Step 2.** The model alone wants a new line ($62.4\%$), which has no place in the grammar. The one allowed token, the quote mark, held under $0.01\%$ and is chosen.
+- **Steps 6 to 8, the name.** About $47{,}000$ tokens are allowed, holding at least $99.95\%$: the mask changes nothing.
+- **Step 12.** The model alone wants a space and a quote, writing the age as text ($66.7\%$). Only the space is allowed ($33.2\%$), so the age becomes a number.
+- **Step 15.** The model alone wants a comma ($99.5\%$), to add a field. The closing brace held $0.43\%$ and now has $99.87\%$.
+- In the “Sentiment label” trace the prose that the model prefers (“The”, “I”, “Sent”) is blocked. The $18$ allowed tokens hold $0.18\%$, and “negative” goes to $42.9\%$ against $33.5\%$ for “positive”.
+
+What a mask does not do:
+
+- **It does not make values right.** The mask gave valid JSON for all $12$ items in every setting, but with the instruction and three examples only $9$ were right, where the same prompt without the mask gave $12$.
+- **It can hide a failure.** With three examples in order A, no instruction, no format request and the mask on, all $16$ reviews got a label and $8$ were right: every label was positive, the first example’s. Without the mask all $16$ replies repeated a prompt line.
+- **It can fight the model.** When the allowed tokens hold a tiny share of the probability, as at step 2, the format and the model disagree. That share is a warning sign, and a grammar that allows optional spaces and new lines can help.
+- **It can cut off the end.** If the output limit comes before the format is complete, the text is invalid.
+- **It has a cost.** The index is built once per grammar and tokenizer, some grammars are slow to compile, and a mask changes the sampling distribution.
+
+Services and libraries offer constrained decoding under several names, and what each guarantees (a schema, or only valid JSON) is in its documentation. Function calling, which uses structured output to name a tool and its arguments, is P10.E6.
+
+## Testing a prompt
+
+One good answer proves little, so test a prompt as you would a model.
+
+1. **Collect a test set** of tens of items at least, with right answers, that look like the real inputs and are not in the prompt’s examples.
+2. **Fix a scoring rule** before you read the outputs (the last number, the first label, a parsed field).
+3. **Compare on the same items,** one change at a time, and with a paired test: overlapping intervals alone are not a test (Code tab).
+4. **Report the uncertainty.** A score on $n$ items is a sample: the $95\%$ Wilson interval (Go deeper, and the Code tab) for $10$ of $16$ runs from $38.6\%$ to $81.5\%$.
+5. **Keep a final set.** After tuning on the test items, their score no longer says how the prompt does on new items.
+6. **Re-test when anything changes:** the model, its version or the decoding settings.
+
+An answer that no rule can check, such as a summary, needs a person or a judge model (P10.D4); benchmarks are P10.G1. Decoding settings belong to the prompt: greedy decoding is the most repeatable for labels and arithmetic, and self-consistency needs sampling (P10.A5).
+
+<GoDeeper title="The Wilson interval">
+
+For $k$ successes in $n$ trials, $\hat p=k/n$ and $z=1.96$ for a $95\%$ interval, the Wilson interval is
+
+$$
+\frac{\hat p+\frac{z^2}{2n}\pm z\sqrt{\frac{\hat p(1-\hat p)}{n}+\frac{z^2}{4n^2}}}{1+\frac{z^2}{n}}.
+$$
+
+Unlike the simple formula $\hat p\pm z\sqrt{\hat p(1-\hat p)/n}$, it stays inside $[0,1]$, and it does not collapse to a point at $\hat p=0$ or $\hat p=1$. For $12$ of $12$ it runs from $75.7\%$ to $100\%$.
+
+</GoDeeper>
+
+<GoDeeper title="A mask on logits, and a reasoning field">
+
+Setting a blocked logit to $-\infty$ gives $e^{-\infty}=0$ in the softmax. Multiplying the probabilities by $m_i$ and dividing by their sum gives the same $\tilde p$, because the common factor $\sum_k e^{z_k}$ cancels, but working on logits avoids dividing by a tiny number when the allowed tokens hold almost no probability. If every token were blocked the sum would be $0$, so a grammar must always leave one allowed.
+
+A grammar built from a schema usually fixes the order of the keys. A schema with `"reasoning"` first and `"answer"` second makes the model write its reasoning inside the format before it answers, and one with the answer first leaves no room to reason. Whether the extra field helps depends on the model and the task: test it.
+
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A prompt is the start of a document that the model finishes. If the start looks like a form with one field left blank, the likeliest continuation fills in the field, and examples are earlier entries of the form. The analogy breaks where the model also copies: a sloppy form can make it copy the wrong entry.
+
+</Tab>
+<Tab name="Math">
+
+- **Mask:** $\tilde p(i)=\dfrac{e^{z_i}m_i}{\sum_j e^{z_j}m_j}$; the allowed mass $a=\sum_i p_i m_i$ is the share of probability the grammar keeps.
+- **Finite-state machine:** states $Q$, alphabet $\Sigma$, transition $\delta$, start state $q_0$, accepting states $F$. A token $w$ is allowed in state $q$ if reading its characters from $q$ never leaves the machine.
+- **Vote:** $\hat a=\arg\max_a\sum_{s=1}^n\mathbf{1}[a_s=a]$ over the extracted answers $a_s$.
+- **Wilson interval** for $k$ of $n$: see the Go-deeper box.
+
+</Tab>
+<Tab name="Code">
+
+A Wilson interval and a paired count on the stored playground results for two settings of the reviews task (instruction and mask on, format request off, three examples in order A and in order B). `a` and `b` mark which of the $16$ items each setting got right.
+
+```python
+from math import sqrt, comb
+
+def wilson(k, n, z=1.96):
+    p = k / n
+    d = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / d
+    s = p * (1 - p) / n
+    s += z * z / (4 * n * n)
+    h = z * sqrt(s) / d
+    return c - h, c + h
+
+a = "1111011110101011"
+b = "0101010101010101"
+for s in (a, b):
+    k = s.count("1")
+    lo, hi = wilson(k, 16)
+    print(k, "of 16: %.3f-%.3f"
+          % (lo, hi))
+pairs = list(zip(a, b))
+oa = sum(x > y for x, y in pairs)
+ob = sum(x < y for x, y in pairs)
+m = oa + ob
+t = max(oa, ob)
+r = range(t, m + 1)
+tail = sum(comb(m, i) for i in r)
+p = 2 * tail / 2**m
+print("only A", oa, "only B", ob)
+print("sign test p = %.2f" % p)
+```
+
+Output on the machine used for this lesson:
+
+```text
+12 of 16: 0.505-0.898
+8 of 16: 0.280-0.720
+only A 7 only B 3
+sign test p = 0.34
+```
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that a prompt that gave the right answer once is a good prompt, and that more examples always help. The papers and the playground say otherwise: the order and wording of examples can change accuracy a lot, and a small model may copy an example instead of answering. A prompt is good when it scores well on many items it was not tuned on.
+</Misconception>
+
+## Try it
+
+In the playground, choose the reviews task, switch the instruction and constrained decoding on, choose three examples in order A, then in order B, and compare the tables. Then switch the format request on. What changes, and what can you say with only $16$ items? <Answer>With the format request off, order A scores $12$ of $16$ and order B scores $8$, and all replies of order B say negative, the label of its first two examples and not of its last one, so this is not recency bias. The paired sign test on the Code tab gives $p=0.34$, so $7$ items against $3$ is not enough to show that the order matters. With the format request on, both orders score $15$.</Answer>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: "Zhao et al. (2021) gave GPT-3 2.7B four SST-2 examples: three positive, then a negative one last. What did it mostly predict?",
+    options: [
+      "Negative, because it favours answers near the end of the prompt",
+      "Positive, because it favours the answer most frequent in the prompt",
+      "An even mix, because the order of the examples does not matter",
+      "Positive, because it favours label words common in training text",
+    ],
+    answer: 0,
+    explain: "In their Figure 4 nearly $90\\%$ of the predictions were negative, although three of the four examples were positive. Recency bias outweighed majority label bias in this prompt. The option about the most frequent label describes the majority label bias, which is real but was outweighed here. The bias towards common label words does not depend on the order. An even mix contradicts the finding that the order changes the predictions.",
+  },
+  {
+    q: "At one step a model has the logits $2.0$, $1.0$ and $3.0$ for the tokens A, B and C. A grammar allows only A and B. What probability does A get after masking and renormalising?",
+    options: [
+      "$0.73$, because only A and B remain so it is $e^{2}/(e^{2}+e^{1})$",
+      "$0.24$, because $e^{2}$ is divided by the sum over all three tokens",
+      "$0.67$, because the logits $2$ and $1$ are divided by their sum, $3$",
+      "$0.50$, because masking makes the remaining tokens equally likely",
+    ],
+    answer: 0,
+    explain: "Blocking C removes $e^{3}$ from the sum. What is left is $e^{2}/(e^{2}+e^{1})=7.389/10.107=0.731$. The value $0.24$ is the probability of A before the mask, with C still in the sum. The value $0.67$ divides logits, which are not probabilities. Masking does not equalise the allowed tokens: the one with the larger logit keeps its advantage.",
+  },
+  {
+    q: "Prompt A gets $9$ of $12$ items right and B gets $7$, on the same items. A wins on $4$ items and B on $2$, where only one is right. What follows?",
+    options: [
+      "Neither is shown better, because chance often gives a $4$ to $2$ split",
+      "A is better, because $75\\%$ is higher than $58\\%$ on the same items",
+      "B is worse, because it is wrong on $5$ items and A is wrong on only $3$",
+      "They are equal, because both of them get more than half of the items right",
+    ],
+    answer: 0,
+    explain: "Only the $6$ items where the prompts differ carry information. A paired sign test asks how often a $4$ to $2$ split or a more lopsided one appears when each prompt is equally likely to win: the two-sided $p$ is $0.69$, so chance explains it easily. Reading $75\\%$ against $58\\%$ as a difference treats the sample as exact. Counting wrong items is the same comparison in other words. Both being above half does not show that they are equal.",
+  },
+]} />
+
+## Exercises
+
+1. A decoder has logits $1.5$ for “yes”, $0.5$ for “no” and $2.0$ for “maybe”. The grammar allows only “yes” and “no”. Give the probabilities before the mask, the share that the allowed tokens hold, and the probabilities after the mask. <Answer>Before: $0.331$, $0.122$ and $0.547$. The allowed tokens hold $0.331+0.122=0.454$. After the mask only $e^{1.5}$ and $e^{0.5}$ remain: “yes” $0.731$ and “no” $0.269$, a ratio of $e^{1}=2.72$ that the mask did not change.</Answer>
+2. You have four labelled reviews, two positive and two negative, and want a three-example prompt. Which sets and orders would you test, and why? <Answer>Three examples cannot be balanced, so use both $2$ positive and $1$ negative, and $2$ negative and $1$ positive, and put the single label first in one order and last in another. The papers found majority label bias (the frequent label is favoured) and recency bias (the last label is favoured), and the playground model followed the first example in some settings, so the test should show whether the score moves with the set or the order. Score every variant on the same held-out items.</Answer>
+
+**Next:** P10.E2 asks why a model can use examples in the prompt at all, and links in-context learning to the induction heads of P10.G4. P10.E5 builds the context part of a prompt automatically, P10.E6 uses structured output to call tools, and P10.G1 returns to testing, with benchmarks and judges.
