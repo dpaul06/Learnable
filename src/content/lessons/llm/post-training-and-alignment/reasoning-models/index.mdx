@@ -1,0 +1,430 @@
+---
+id: P10.D5
+title: Reasoning models
+description: How a model learns to think before it answers. Chain of thought as extra computation, sampling many answers and voting or checking them, reinforcement learning with rewards that a program can check, GRPO (PPO without a critic, with a group of answers as the baseline), what DeepSeek-R1 did and reported, and what more thinking at answer time costs and where it stops helping. A simulated accuracy-against-budget plot, two runnable cells and static PyTorch with real output, checked against the papers.
+minutes: 45
+difficulty: 3
+prerequisites: [P10.D2, P9.7, P10.A5]
+whyItMatters:
+  summary: "A reasoning model spends extra tokens thinking before it answers and is trained with rewards that a program can check. That changes what an answer costs, how it is measured and how it fails."
+  uses:
+    - text: "Long chains of thought make every answer cost many more tokens, which an inference server has to store and schedule."
+      lesson: P10.F3
+    - text: "A reward that a program checks is harder to game than a learned one, and still can be gamed."
+      lesson: P10.D6
+    - text: "Reasoning models are judged on maths and code benchmarks, where leaked test questions can inflate scores."
+      lesson: P10.G1
+objectives:
+  - Explain why writing intermediate steps can help a transformer, and when it does not
+  - Compute pass at k, and say what majority vote and best of k with a verifier each need
+  - Compute GRPO's group-relative advantages and read its clipped objective with the KL term
+  - Describe what DeepSeek-R1-Zero and DeepSeek-R1 did, and the limits of more thinking at answer time
+summary:
+  - "A transformer does a fixed amount of work per token, so written steps give it more passes. Chain of thought helps most on multi-step problems and little on one-step ones (Wei et al., 2022)."
+  - "Voting needs only comparable answers, pass at $k$ needs the answer, and best of $k$ needs a verifier. A vote converges to the model's most common answer, which can be wrong."
+  - "RL with verifiable rewards scores answers with a program (answer checker, unit tests, format check). No reward model is learned, and the program can still be gamed."
+  - "GRPO gives every token of answer $i$ the advantage $(r_i-\\mathrm{mean})/\\mathrm{std}$ of its group of answers. It trains no critic, and gives $0$ when all rewards are equal."
+  - "DeepSeek-R1-Zero applied GRPO to a base model with accuracy and format rewards (AIME 2024 pass at $1$ from $15.6\\%$ to $77.9\\%$). More thinking costs tokens and time, has diminishing returns, and need not show the real reason."
+reviewed: 2026-12-09
+---
+import ThinkingBudget from '../../../../../widgets/llm/ThinkingBudget.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+Multiply $17\times24$ in your head, in one go. Most people cannot. Write $17\times20=340$, then $17\times4=68$, then $340+68=408$, and it is easy. The steps taught you nothing new. They gave you room to work. A **reasoning model** is trained to use that room: it writes a long chain of steps first, and only then gives its answer. This lesson covers why written steps help, how sampling many answers adds accuracy, how reinforcement learning (RL) with rewards that a program can check trains a model to think (the method is GRPO), and what more thinking costs.
+
+<KeyIdea>
+A reasoning model trades tokens for accuracy. Thinking longer, or thinking several times and combining the answers, gives the model more work to do before it commits. RL on answers that a program can check teaches it how to use that work.
+</KeyIdea>
+
+## Writing steps is more computation
+
+A transformer does a fixed amount of work for each token it writes: the same layers, once (P10.A4). A question with several dependent steps may not fit in that work. Writing the steps down changes the sum. Each written token is one more pass, and it goes back in as input to the next pass (the loop of P10.A1). The text on the page is a scratchpad, and more tokens means more passes, one after another. This is the idea of a **chain of thought** (CoT).
+
+Two papers made it a standard tool. Wei et al. (2022) put worked examples with steps into the prompt, and Kojima et al. (2022) showed that the words “Let’s think step by step” can be enough. How to write such prompts is P10.E1. The size of the effect:
+
+- **Few-shot steps.** PaLM 540B on the GSM8K maths word problems: $17.9\%$ with ordinary prompts, $56.9\%$ with eight chain-of-thought examples (Wei et al., Table 1).
+- **Zero-shot steps.** text-davinci-002 with “Let’s think step by step”: MultiArith from $17.7\%$ to $78.7\%$ and GSM8K from $10.4\%$ to $40.7\%$ (Kojima et al., abstract).
+
+It does not always help, and the same papers say so. Wei et al. (Section 3.2) report no gain below about $100$B parameters, where models “produced fluent but illogical chains of thought” (UL2 20B moves from $4.1\%$ to $4.4\%$ on GSM8K). The gain is larger on harder problems, and on a one-step benchmark it was “either negative or very small”. It can hurt: LaMDA 137B on AQuA fell from $25.5\%$ to $20.6\%$ (Table 1).
+
+“More tokens, more computation” says what written steps make possible. It does not say that a model uses them the way a person would. The limits section returns to that.
+
+## Ask many times
+
+A model that samples at a temperature above zero (P10.A5) gives different chains, and sometimes different answers. There are three ways to use $k$ samples:
+
+- **Pass at $k$.** The question counts as solved if at least one of $k$ samples is right. It needs someone who knows the answer, so it measures what the model can do and is not a way of answering.
+- **Majority vote.** Take the most common answer. Wang et al. (2022) call this **self-consistency**: for PaLM-540B on GSM8K, $56.5\%$ with one greedy chain and $74.4\%$ after voting over $40$ samples, averaged over $10$ runs (their Table 2). It needs only answers that can be compared, so it fails for open-ended text.
+- **Best of $k$ with a verifier.** A second model scores each sample and the best one is kept. Cobbe et al. (2021) trained such **verifiers** on GSM8K.
+
+A vote does not find the right answer. It finds the answer the model gives most often, and as $k$ grows it settles on exactly that one. Choose a mix of problems and what the wrong answers look like, then raise $k$.
+
+<Figure caption="Simulated accuracy against the number of samples k. The problems and answers are invented and no model was run. Nothing animates.">
+<ThinkingBudget client:visible />
+</Figure>
+
+Things to notice, all for this invented set-up:
+
+- **Diminishing returns, linear cost.** Mixed problems, scattered wrong answers: from $k=1$ to $k=8$ pass at $k$ goes from $50.1\%$ to $89.2\%$, and at $k=64$ it is $98.4\%$. Each doubling costs twice the tokens. A vote of two is a coin flip: a tie is broken at random, so $k=2$ is no better than $k=1$.
+- **A popular wrong answer wins.** With one, the vote on Mixed problems stops near $63\%$ while pass at $k$ reaches $98.4\%$. On Mostly hard problems the vote gets **worse** after $k=6$, from $20.8\%$ to $16.1\%$ at $k=64$. The model can find the answer, and the vote cannot pick it out.
+- **A verifier flattens too.** This one accepts $20\%$ of wrong samples, so it stops near $73.8\%$ on Mixed problems.
+
+### Pass at k from n samples
+
+Chen et al. (2021) draw $n\ge k$ samples per problem, count the $c$ right ones, and use the **unbiased estimator** (their Eq. 1)
+
+$$
+\text{pass@}k=\mathbb{E}\Bigl[1-\frac{\binom{n-c}{k}}{\binom{n}{k}}\Bigr],
+$$
+
+the chance that a random set of $k$ of the $n$ samples holds no right one, subtracted from $1$. The plug-in value $1-(1-\hat p)^k$ is biased (their Appendix A). Cell 1 computes it for four problems with $n=10$ answers each, next to a majority vote.
+
+<Figure caption="Cell 1. Pass at 1, pass at 4 and the majority vote for four toy problems with 10 answers each. The gold answer is A.">
+<CodeRunner client:visible title="Pass at k against a majority vote" code={`
+from collections import Counter
+from math import comb
+
+def pass_at_k(n, c, k):
+    # chance k of n hold a right one
+    if n - c < k:
+        return 1.0
+    t = comb(n - c, k)
+    return 1 - t / comb(n, k)
+
+# 10 answers each, gold is "A"
+probs = {
+    "easy":  list("AAAAAAAAAB"),
+    "split": list("AAAABCDEFG"),
+    "trap":  list("AAABBBBBCD"),
+    "none":  list("BBBCCCDDEE"),
+}
+rows = []
+print("problem c p@1 p@4 vote")
+for name, ans in probs.items():
+    c = ans.count("A")
+    p1 = pass_at_k(10, c, 1)
+    p4 = pass_at_k(10, c, 4)
+    cnt = Counter(ans)
+    win = cnt.most_common(1)[0][0]
+    v = 1.0 if win == "A" else 0.0
+    a, b = f"{p1:.2f}", f"{p4:.3f}"
+    print(name, c, a, b, int(v))
+    rows.append((p1, p4, v))
+m = [sum(x) / 4 for x in zip(*rows)]
+m = [f"{x:.3f}" for x in m]
+print("mean", *m)
+`} />
+</Figure>
+
+In “trap” the model says A three times and B five times: pass at $4$ is $0.833$, yet the vote picks B. The mean row has three numbers for one model: pass at $1$ is $0.400$, pass at $4$ is $0.690$, and the vote is right on $0.500$ of the problems. Which one is “the accuracy” depends on how the answer will be chosen.
+
+## Judging the steps, or only the answer
+
+A verifier can score the **final answer** (an outcome reward model, ORM) or **each step** (a process reward model, PRM). Lightman et al. (2023), “Let’s Verify Step by Step”, fine-tuned both from GPT-4. Choosing the best of $1{,}860$ samples per MATH problem on $500$ held-out problems, the PRM solved $78.2\%$, the ORM $72.4\%$ and a majority vote $69.6\%$ (their Section 3), but step labels need people to judge every step ($800{,}000$ in their released set). DeepSeek-R1’s authors tried a PRM and dropped it: a step is hard to define and to judge, and a learned reward model invites reward hacking (R1 paper, Appendix G.2).
+
+## Rewards that a program can check
+
+A learned reward model (P10.D2) was trained on a limited set of answers, and a policy that searches hard enough finds answers it over-rates. Some tasks need no learned judge, because a program can say whether the answer is right. This is **RL with verifiable rewards** (RLVR):
+
+- **An answer checker.** The final answer goes in a fixed place, such as a box, and the program compares it with the known answer.
+- **Unit tests.** For code, the program runs the answer against test cases (the R1 paper uses a compiler and predefined tests).
+- **A format check.** A small reward for putting the reasoning inside `<think>` tags and the answer inside `<answer>` tags.
+
+The reward is exact wherever the checker is right, and nothing has to be trained. It cannot go stale as the policy changes, which a learned reward model can (P10.D4). The R1 authors say they avoided neural reward models for reasoning because these “are susceptible to reward hacking during large-scale reinforcement learning” (Section 2.2).
+
+A program can still be gamed, because it rewards what it checks and nothing else. A checker that reads the final answer rewards a right answer reached by luck or a wrong argument. A test suite rewards code that passes these tests, including code written only to pass them. A task with no checker, such as writing, cannot use the method (R1 paper, Section 6). Examples and defences are P10.D6. Test questions that leaked into training data are a separate worry for the scores (P10.G1).
+
+## GRPO: PPO without a critic
+
+PPO (P9.7) estimates each token’s advantage with a learned critic, a value network that is typically about the size of the policy. In RLHF (P10.D2) four models sit in memory: policy, reference, reward model and value model. Shao et al. (2024) propose **Group Relative Policy Optimization** (GRPO) in the DeepSeekMath paper (arXiv 2402.03300, Section 4.1; the equation numbers below are from it). It keeps PPO’s ratio and clipping and replaces the critic with a group:
+
+1. **Sample a group.** For each question $q$, sample $G$ answers $o_1,\dots,o_G$ from the old policy.
+2. **Score them.** Each answer gets a reward $r_i$ (from a reward model in that paper, from a program in R1).
+3. **Compare within the group.** The advantage of answer $i$ is its reward minus the group mean, divided by the group standard deviation (Section 4.1.2):
+$$
+\hat A_i=\frac{r_i-\mathrm{mean}(r_1,\dots,r_G)}{\mathrm{std}(r_1,\dots,r_G)}.
+$$
+4. **Give it to every token.** All tokens of answer $i$ get the same $\hat A_i$, as in REINFORCE (P9.6). No value network learns per-token credit.
+
+The group mean is a **baseline** in the sense of P9.6: it says what is usual for this question, and the advantage says how much better or worse than usual an answer was. Cell 2 computes the advantages, and handles the case in which every reward in the group is the same, so the standard deviation is $0$.
+
+<Figure caption="Cell 2. Group-relative advantages for a group of 8 answers with rewards 0 or 1; what a right and a wrong answer get for each number of right answers; and how often a group has any signal.">
+<CodeRunner client:visible title="Group-relative advantages" code={`
+import numpy as np
+
+def adv(r):
+    r = np.array(r, dtype=float)
+    s = r.std()  # group spread
+    if s == 0:  # all rewards equal
+        return np.zeros_like(r)
+    return (r - r.mean()) / s
+
+g = [1, 0, 0, 1, 0, 0, 0, 1]
+print("rewards", g)
+print("adv", adv(g).round(3))
+
+print("right/8  A(right)  A(wrong)")
+for k in range(9):
+    a = adv([1] * k + [0] * (8 - k))
+    u = a[0] if k > 0 else 0.0
+    w = a[-1] if k < 8 else 0.0
+    print(f"{k:5d}{u:8.3f}{w:8.3f}")
+
+print("p(right)  signal")
+for p in (.05, .2, .5, .8, .95):
+    s = 1 - p**8 - (1 - p)**8
+    print(f"{p:8.2f}{s:8.3f}")
+`} />
+</Figure>
+
+Reading the output:
+
+- **Three right answers of eight.** The right ones get $+1.291$ and the wrong ones $-0.775$. The advantages add up to $0$.
+- **Rare outcomes count more.** One right answer in eight gets $+2.646$ and each wrong one $-0.378$. With seven right, the one wrong answer gets $-2.646$.
+- **Equal rewards give nothing.** With $0$ or $8$ right answers every advantage is $0$ and the reward term has no direction. The paper does not say how to handle a standard deviation of $0$: the code returns zeros, and the Code tab adds a small constant to the denominator.
+- **Signal needs variety.** If each answer is right with chance $p$, independently, a group of $8$ has some signal with chance $1-p^8-(1-p)^8$: $0.992$ at $p=0.5$ and only $0.337$ at $p=0.05$ or $0.95$. Questions that are far too hard or too easy waste their samples: the sampling of P10.A5 has to give different answers.
+
+The paper does not say which standard deviation. NumPy divides by $G$ (used here); dividing by $G-1$ gives $1.208$ and $-0.725$ for the first group.
+
+### The objective
+
+GRPO maximises PPO’s clipped objective, averaged over the group, with a KL penalty subtracted. Write $\pi_\theta(o_{i,t})$ for the probability of token $t$ of answer $i$ given the question and the earlier tokens. For each token take
+
+$$
+\begin{aligned}
+\rho_{i,t}&=\frac{\pi_\theta(o_{i,t})}{\pi_{\text{old}}(o_{i,t})},\\
+\ell_{i,t}&=\min\bigl(\rho_{i,t}\hat A_i,\\
+&\qquad\ \mathrm{clip}(\rho_{i,t},1-\varepsilon,1+\varepsilon)\hat A_i\bigr)\\
+&\quad-\beta\,\mathbb{D}_{i,t},
+\end{aligned}
+$$
+
+and the objective is the average of $\ell_{i,t}$ over the tokens of each answer, then over the $G$ answers (Eq. 3).
+
+- **Ratio and clip are PPO’s** (P9.7). With a positive advantage, a ratio above $1+\varepsilon$ is cut off and that token’s gradient is zero. With a negative one, a ratio below $1-\varepsilon$ is cut off.
+- **The KL term is outside the reward.** In RLHF (P10.D2) the per-token penalty is part of the reward, so the critic has to learn it. Here the paper adds the KL divergence directly to the loss, which keeps the advantage simple (Section 4.1.1).
+- **The KL is estimated from one sample** (Eq. 4, credited to Schulman, 2020), with $x=\pi_{\text{ref}}(o_{i,t})/\pi_\theta(o_{i,t})$:
+$$
+\mathbb{D}_{i,t}=x-\log x-1.
+$$
+It is never negative. A Go-deeper box shows why its average is the KL divergence.
+
+**One token by hand.** Let the old policy give a token probability $0.20$, the current policy $0.26$ and the reference $0.10$, with $\varepsilon=0.2$ and $\beta=0.04$. Then $\rho=1.3$, above $1.2$. With $\hat A=+1.291$ the clipped term wins the minimum: $1.2\times1.291=1.549$ against $1.678$. The KL estimate is $x=0.385$ and $\mathbb{D}=0.340$, so the token’s term is $1.549-0.04\times0.340=1.536$. With $\hat A=-0.775$ the same ratio gives $\min(-1.008,-0.930)=-1.008$: clipping does not remove the penalty for making a bad token more likely.
+
+**Why this saves memory.** The value model PPO needs is “typically another model of comparable size as the policy model” (Section 4.1.1). At $7$B parameters and two bytes each, its weights alone are $14$ GB, before gradients and optimiser state. GRPO does not train it, and with a program as the reward there is no reward model either: the policy and the frozen reference remain. The cost moves to generation: each question needs $G$ answers ($64$ for DeepSeekMath-RL, $16$ for R1-Zero).
+
+## DeepSeek-R1
+
+DeepSeek-AI (2025) published two models in one paper (arXiv 2501.12948; the numbers here are from version 2, dated 4 January 2026, and an earlier version may differ).
+
+**R1-Zero: RL straight from the base model.** It starts from DeepSeek-V3-Base with **no supervised fine-tuning** and applies GRPO (Section 2.1). The prompt template only says to think inside `<think>` tags and answer inside `<answer>` tags (Table 1). Two rewards are added with equal weight (Section 2.2, Eq. 4): an **accuracy reward** (rules check the final answer, or a compiler and tests for code) and a **format reward**. The settings were $16$ answers per question, KL weight $0.001$, temperature $1$ and $10{,}400$ steps. Each rollout of $8{,}192$ answers is cut into $16$ mini-batches, so the policy changes during a rollout and the clip matters.
+
+What the paper reports:
+
+- **Accuracy.** The average pass at $1$ on AIME 2024 (a US maths exam) rose from $15.6\%$ to $77.9\%$ during training, and to $86.7\%$ with self-consistency decoding, labelled cons@16 in the figure (Section 2.3, Figure 1a).
+- **Length.** The average answer length grew steadily (Figure 1b), to “hundreds to thousands of tokens”. The limit was raised from $32{,}768$ to $65{,}536$ tokens at step $8{,}200$, where the paper reports a “significant jump”, so part of the growth follows the new limit.
+- **The “aha moment”.** In one intermediate version the model wrote “Wait, wait. Wait. That’s an aha moment I can flag here.” and redid its steps (Table 2). The paper measures this as a sudden rise in the word “wait”: rare early, occasional between steps $4{,}000$ and $7{,}000$, and spiking after step $8{,}000$ (Figure 9b, Appendix C.2). It is an example the authors chose, and a count of words does not by itself show that the reflections cause better answers.
+
+**R1: more stages.** R1-Zero’s chains were hard to read and mixed English and Chinese. The pipeline (Section 3, Figure 2) is: a **cold start** of thousands of long chains of thought in a readable style, used for fine-tuning; a first RL stage with rule-based rewards plus a language-consistency reward; **rejection sampling** (keep only correct samples) to build about $600$k reasoning examples, plus about $200$k others, for a second fine-tuning; and a second RL stage that adds learned reward models for helpfulness and harmlessness (Appendix B.3.3). On AIME 2024 (pass at $1$, Table 3) the model after the cold start fell to $59.0\%$ from R1-Zero’s $77.9\%$, then the later stages gave $74.0\%$, $78.1\%$ and, for R1, $79.8\%$.
+
+**Distillation.** The $800$k examples also fine-tuned smaller Qwen and Llama models with plain SFT (P10.D1) and no RL (Appendix F). In the paper’s comparison (Appendix F.1, Table 16), a $32$B Qwen base trained with RL for over $10$K steps scored $47.0\%$ on AIME 2024 (pass at $1$) and the same base distilled from R1 scored $72.6\%$; with a vote over $64$ samples, $60.0\%$ and $83.3\%$. The authors conclude that distillation is more economical for smaller models.
+
+## More thinking at answer time
+
+The R1-Zero curve is one use of **test-time compute**: letting a model think longer or more often when it answers. It can be spent in **parallel** (sample $N$ chains and choose by vote or verifier, as in the widget) or **sequentially** (let one chain run longer, check and revise).
+
+Snell et al. (2024) studied both on the MATH benchmark with PaLM 2-S* (arXiv 2408.03314). The best way to spend a budget depended on the question’s difficulty, and choosing per question gave more than $4\times$ better efficiency than best-of-$N$. With matched total compute, a smaller model with extra test-time compute beat a model about $14\times$ larger on questions where it had a non-trivial success rate. On harder questions, with much inference compared with pretraining, extra pretraining was the better buy.
+
+OpenAI’s post “Learning to reason with LLMs” (12 September 2024) says: “We have found that the performance of o1 consistently improves with more reinforcement learning (train-time compute) and with more time spent thinking (test-time compute).” On AIME 2024 it reports $12\%$ for GPT-4o, and for o1 $74\%$ with one sample per problem, $83\%$ with consensus among $64$ samples, and $93\%$ when re-ranking $1{,}000$ samples with a learned scoring function. The post says o1 is trained with RL and writes a long chain of thought. This lesson says nothing more about how o1 works, since the post does not.
+
+## Limits
+
+- **Cost.** A long chain is generated one token at a time and stored in the KV cache (P10.C2), and ten samples cost about ten chains. How servers batch such outputs is P10.F3.
+- **Latency.** Parallel samples can run side by side on more hardware. The tokens of one chain cannot, because each waits for the one before.
+- **Overthinking.** The R1 authors write that their model uses fewer tokens on simple tasks, and that “instances of excessive reasoning—manifested as overthinking—are still observed in response to simpler questions” (Section 6).
+- **The writing need not be the reason.** Turpin et al. (2023) added a biasing feature to prompts, such as making the right option always “(A)”. The written steps did not mention it, and accuracy dropped by up to $36\%$ on $13$ tasks with GPT-3.5 and Claude 1.0. OpenAI’s o1 post also frames monitoring a chain of thought with a condition: “Assuming it is faithful and legible”.
+
+<GoDeeper title="Why the group mean is a fair baseline">
+
+P9.6 shows that a baseline that does not depend on the action leaves the policy gradient unbiased. The group mean $\bar r$ includes the answer’s own reward, so it depends a little on answer $i$. Write $g_i=\nabla\log\pi(o_i)$. Because $\mathbb{E}[g_i]=0$ and the other answers are independent of $o_i$,
+
+$$
+\mathbb{E}\bigl[(r_i-\bar r)\,g_i\bigr]=\Bigl(1-\tfrac1G\Bigr)\mathbb{E}[r_i\,g_i].
+$$
+
+So the group mean shrinks the gradient by $(G-1)/G$ and does not change its direction. For $G=8$ that is $0.875$, and a simulation of $2{,}000{,}000$ groups for a two-outcome policy with $p=0.3$ gives $0.8758$ of the true gradient. Dividing by the standard deviation then rescales each question separately: questions where the answers vary little get a larger weight. That is a design choice of the method.
+
+</GoDeeper>
+
+<GoDeeper title="Why the one-sample KL estimate has the right average">
+
+Let $x=\pi_{\text{ref}}/\pi_\theta$ for a token drawn from $\pi_\theta$. The average of $x$ is $\sum\pi_\theta\cdot\pi_{\text{ref}}/\pi_\theta=1$, so the average of $x-\log x-1$ is $-\mathbb{E}[\log x]=\mathbb{E}\bigl[\log\frac{\pi_\theta}{\pi_{\text{ref}}}\bigr]=\mathrm{KL}(\pi_\theta\,\|\,\pi_{\text{ref}})$. The plain sample $\log\frac{\pi_\theta}{\pi_{\text{ref}}}$ has the same average but can be negative. For $\pi_\theta=(0.7,0.2,0.1)$ and $\pi_{\text{ref}}=(0.4,0.4,0.2)$ the plain sample takes the values $0.560$, $-0.693$ and $-0.693$, and $x-\log x-1$ takes $0.131$, $0.307$ and $0.307$. Both average to $0.184$, the KL divergence in nats, and the second is never negative.
+
+</GoDeeper>
+
+<GoDeeper title="Settings that the papers report">
+
+DeepSeekMath-RL (Shao et al., Section 4.2): $G=64$, KL weight $0.04$, learning rate $10^{-6}$, batch $1{,}024$, maximum length $1{,}024$, and a **single** update after each exploration, so the policy equals the old policy at the update and the ratio is $1$. About $144$K chain-of-thought questions from the GSM8K and MATH parts of the fine-tuning data were used. With chain of thought it reached $88.2\%$ on GSM8K and $51.7\%$ on MATH, against $82.9\%$ and $46.8\%$ for the model it started from (Table 5).
+
+R1-Zero (Sections 2.1 and 3.2.1): learning rate $3\times10^{-6}$, KL weight $0.001$, $32$ questions of $16$ answers per step, and the reference model replaced by the latest policy every $400$ steps. For the first RL stage of R1 the paper lists a clip ratio $\varepsilon$ of $10$, noting that a lower value can cut the gradient of many tokens and a higher one can make training unstable.
+
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A class of eight students gets one hard question. The teacher marks each answer right or wrong and looks at how the class did. If one student alone got it right, that method is a rare success worth copying hard. If seven got it right and one slipped, the slip is what to avoid. If all eight got it right, or all wrong, the marks say nothing about who did better, and the teacher moves on. The class is the baseline. The analogy breaks in one place: the students are one model sampled eight times, so a lesson learned from one changes all of them.
+
+</Tab>
+<Tab name="Math">
+
+- **Pass at $k$:** $1-\binom{n-c}{k}\big/\binom{n}{k}$, averaged over problems.
+- **Group advantage:** $\hat A_i=\dfrac{r_i-\bar r}{\mathrm{std}(r)}$, $0$ when the rewards are all equal.
+- **Ratio:** $\rho_{i,t}=\dfrac{\pi_\theta(o_{i,t})}{\pi_{\text{old}}(o_{i,t})}$.
+- **Token term:** $\min(\rho\hat A,\ \mathrm{clip}(\rho,1\mp\varepsilon)\hat A)-\beta\,\mathbb{D}$.
+- **KL estimate:** $\mathbb{D}=x-\log x-1$, $x=\pi_{\text{ref}}/\pi_\theta$.
+- **R1-Zero reward:** $r=r_{\text{accuracy}}+r_{\text{format}}$.
+
+</Tab>
+<Tab name="Code">
+
+The GRPO loss for one group in PyTorch, on a CPU, with made-up probabilities of the sampled tokens: four answers of three tokens, where the mask marks the real tokens (answer three has two).
+
+```python
+import torch
+
+def grpo_loss(lp, old, ref, r,
+              mask, eps, beta):
+    # lp, old, ref: (G, T)
+    # r: (G,)  mask: (G, T)
+    s = r.std(unbiased=False)
+    m = r.mean()
+    a = (r - m) / (s + 1e-6)
+    a = a[:, None]
+    rho = (lp - old).exp()
+    lo, hi = 1 - eps, 1 + eps
+    cl = rho.clamp(lo, hi)
+    st = torch.min(rho*a, cl*a)
+    d = ref - lp
+    kl = d.exp() - d - 1
+    per = (st - beta * kl) * mask
+    n = mask.sum(1)
+    per = per.sum(1) / n
+    return -per.mean()
+```
+
+```python
+T = torch.tensor
+old = T([[.2, .5, .4],
+         [.3, .25, .1],
+         [.6, .2, .1],
+         [.25, .4, .5]])
+new = T([[.26, .55, .45],
+         [.28, .22, .1],
+         [.55, .18, .1],
+         [.3, .45, .55]])
+ref = T([[.1, .5, .4],
+         [.3, .3, .1],
+         [.6, .2, .1],
+         [.2, .4, .45]])
+mask = T([[1., 1, 1],
+          [1, 1, 1],
+          [1, 1, 0],
+          [1, 1, 1]])
+r = T([1., 0, 0, 1])
+```
+
+```python
+lp = new.log().requires_grad_()
+loss = grpo_loss(lp, old.log(),
+                 ref.log(), r,
+                 mask, 0.2, 0.04)
+loss.backward()
+print(round(loss.item(), 4))
+g = lp.grad.numpy().round(3)
+print(g[0])
+print(g[1])
+# -0.1076
+# [ 0.002 -0.091 -0.093]
+# [0.078 0.072 0.083]
+```
+
+The loss is minus the objective, so a negative loss is good. In row 0, a right answer, the first token has a ratio of $1.3$, above $1.2$, so its gradient is only the tiny KL pull ($0.002$); the other two tokens are pushed up. In row 1, a wrong answer, all three are pushed down. If nothing has changed and there is no KL term, the loss is exactly $0$, because the advantages sum to $0$. If all four rewards are equal, only the KL term is left (loss $0.0017$).
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to read a written chain of thought as a record of how the model reached its answer. It is safer to read it as part of the output: in Turpin et al. (2023) the steps rationalised an answer that a hidden bias had pushed the model towards, and never mentioned the bias.
+</Misconception>
+
+<Misconception>
+It is tempting to think that more samples or longer thinking always make the answer better. In the simulation a vote on problems with one popular wrong answer gets worse as $k$ grows, and a flawed verifier stops improving. The R1 authors also report overthinking on simple questions.
+</Misconception>
+
+## Try it
+
+1. In the widget choose Mostly hard and One popular wrong answer, then move $k$ from $1$ to $64$. At which $k$ is the vote best, and what happens after it? <Answer>The vote is best at $k=6$ ($20.8\%$) and falls to $16.1\%$ at $k=64$, while pass at $k$ rises to $94.5\%$. On these problems the popular wrong answer is more likely than the right one, so more samples make it win more reliably.</Answer>
+2. In Cell 2, change the group to `[1, 1, 1, 1, 1, 1, 1, 1]` and run it. What are the advantages, and what would the update do for this question? <Answer>All advantages are $0$. The reward term gives no direction and only the KL term would act. Every answer was equally good, so the question taught nothing.</Answer>
+3. In Cell 1, change “trap” to `"AAAABBBBCD"` (four A, four B). What does `most_common(1)` return, and is the vote fair? <Answer>It returns A, the first answer to reach the top count, so the vote counts as right. That is a tie broken by list order, not by skill. A real vote should break ties at random, as the widget does.</Answer>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: "Why can writing out intermediate steps help a transformer answer a question with several dependent steps?",
+    options: [
+      "Each written token is another pass through the layers, and each later pass can read it",
+      "Each written token adds new parameters, so the model becomes larger as it writes more",
+      "Each written token is checked by a verifier, so wrong steps are removed before the answer",
+      "Each written token lowers the temperature, so the answer becomes more certain at the end",
+    ],
+    answer: 0,
+    explain: "The model does a fixed amount of work per token. Written tokens give it more passes, one after another, and each can use the earlier ones. The number of parameters does not change while it writes, plain chain of thought has no verifier, and the steps do not change the temperature.",
+  },
+  {
+    q: "A group of $8$ answers has the rewards $1,0,0,0,0,0,0,0$. What are the group-relative advantages?",
+    options: [
+      "About $+2.65$ for the right answer and about $-0.38$ for each wrong answer",
+      "About $+1.00$ for the right answer and about $-1.00$ for each wrong one",
+      "About $+0.38$ for the right answer and about $-2.65$ for each wrong one",
+      "All eight get $0$, because the rewards add up to a number less than the group size",
+    ],
+    answer: 0,
+    explain: "The mean is $0.125$ and the standard deviation $0.331$, so the right answer gets $0.875/0.331=2.65$ and each wrong one $-0.125/0.331=-0.38$. The values $\\pm1$ belong to a group that is half right. The swapped values belong to a group with seven right answers. The advantages are $0$ only when every reward is equal.",
+  },
+  {
+    q: "Every one of the $8$ answers to a question gets reward $1$. What does the reward term of GRPO do for this question?",
+    options: [
+      "Nothing, because every advantage is $0$ and no answer stands out from the group",
+      "It raises the probability of all eight answers, because they are all right",
+      "It lowers the probability of all eight answers, because the group has no variety",
+      "It doubles the next group, because a perfect score means the question is easy",
+    ],
+    answer: 0,
+    explain: "The advantage compares an answer with the group, and all eight equal the mean. Nothing is raised or lowered by the reward, and GRPO has no rule that changes the next group.",
+  },
+  {
+    q: "On a hard question the model’s most common answer is wrong. What happens to a majority vote as $k$ grows?",
+    options: [
+      "It settles on the wrong answer, because the model gives that answer most often",
+      "It moves to the right answer, because a larger sample is closer to the truth",
+      "It stays the same, because the vote only reads the first few samples",
+      "It falls to zero accuracy at once, because the vote always prefers rare answers",
+    ],
+    answer: 0,
+    explain: "More samples make the vote closer to the model’s most common answer, which here is wrong. Pass at $k$ counts a question as solved once any sample is right, so it keeps rising. A bigger sample does not move the vote towards the truth, and the vote reads all the samples and picks the common answer, not a rare one.",
+  },
+]} />
+
+## Exercises
+
+1. A group of four answers is scored with an accuracy reward and a format reward, added together, and the rewards are $2,1,1,0$. Find the four advantages. <Answer>The mean is $1$ and the standard deviation (dividing by $4$) is $\sqrt{0.5}=0.707$. The advantages are $1.414$, $0$, $0$ and $-1.414$. The two middle answers are exactly average and get no push.</Answer>
+2. A token has old probability $0.20$, current $0.26$ and reference $0.10$, with $\varepsilon=0.2$, $\beta=0.04$ and $\hat A=-0.775$. Find the token’s term $\ell$. <Answer>$\rho=1.3$. The unclipped product is $1.3\times(-0.775)=-1.0075$ and the clipped one is $1.2\times(-0.775)=-0.930$. The minimum is $-1.0075$. The KL estimate is $0.385-\ln0.385-1=0.340$, so the term is $-1.0075-0.04\times0.340=-1.021$.</Answer>
+3. A model has $c=3$ right answers among $n=10$ samples. Compute the unbiased pass at $4$ and the plug-in $1-(1-\hat p)^4$. <Answer>The unbiased value is $1-\binom74/\binom{10}4=1-35/210=0.833$. With $\hat p=0.3$ the plug-in value is $1-0.7^4=0.760$. The plug-in value is lower because it treats the samples as drawn with replacement; Chen et al. show that it is biased.</Answer>
+
+**Next:** P10.D6 asks how a reward, whether it comes from a person, an AI judge or a program, can be gamed. P10.E1 returns to chain of thought as a prompting technique, P10.F3 covers how servers deal with the long outputs, and P10.G1 how reasoning is measured.
