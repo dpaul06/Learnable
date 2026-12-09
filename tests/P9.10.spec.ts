@@ -1,6 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
-import { ImitationRun, expertPolicy, evaluate, compare, emptyCounts, A, hasData } from '../src/widgets/rl/imitationFns';
+import { ImitationRun, expertPolicy, evaluate, compare, compareInSteps, emptyCounts, A, hasData } from '../src/widgets/rl/imitationFns';
 import { isTerminal, isWall, N_STATES } from '../src/widgets/rl/gridworld';
 
 const URL = '/rl/offline-rl-and-learning-from-demonstrations/';
@@ -87,6 +87,16 @@ test('P9.10: the 20-seed table and the 100-seed averages match the reference', (
       expect(g.labelled).toBeCloseTo(ref[k].labelled, 9);
     });
   }
+});
+
+test('P9.10: the widget\'s step-by-step average equals compare()', async () => {
+  for (const [n0, slip, demo] of [[1, 0.2, 0], [1, 0.2, 0.2], [3, 0, 0]] as const) {
+    const done: number[] = [];
+    const got = await compareInSteps(n0, slip, 20, 5, demo, () => Promise.resolve(), (d) => done.push(d), () => false);
+    expect(got).toEqual(compare(n0, slip, 20, 5, demo));
+    expect(done).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+  }
+  expect(await compareInSteps(1, 0.2, 20, 5, 0, () => Promise.resolve(), () => {}, () => true)).toBeNull();
 });
 
 test('P9.10: every number quoted in the lesson text is in the reference data', () => {
@@ -331,7 +341,7 @@ test('P9.10: the widget updates fast under 4x CPU throttling', async ({ page }) 
     const root = document.querySelector('[data-testid="imd-root"]') as HTMLElement;
     const btn = (id: string) => root.querySelector(`[data-testid="${id}"]`) as HTMLButtonElement;
     const out: Record<string, number> = {};
-    for (const [id, n] of [['imd-roll', 5], ['imd-dagger', 5], ['imd-compare', 3]] as const) {
+    for (const [id, n] of [['imd-roll', 5], ['imd-dagger', 5]] as const) {
       let worstMs = 0;
       for (let i = 0; i < n; i++) {
         const t0 = performance.now();
@@ -340,6 +350,22 @@ test('P9.10: the widget updates fast under 4x CPU throttling', async ({ page }) 
         worstMs = Math.max(worstMs, performance.now() - t0);
       }
       out[id] = worstMs;
+    }
+    // The 20-seed average runs one seed per task: the page must keep painting while it runs
+    // (longest gap between frames), and the first feedback must appear at once.
+    for (let i = 0; i < 2; i++) {
+      const t0 = performance.now();
+      btn('imd-compare').click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      out['imd-compare-feedback'] = Math.max(out['imd-compare-feedback'] ?? 0, performance.now() - t0);
+      let last = performance.now(), gap = 0;
+      while (!root.querySelector('[data-testid="imd-table"]')) {
+        await new Promise((r) => requestAnimationFrame(r));
+        const now = performance.now(); gap = Math.max(gap, now - last); last = now;
+        if (now - t0 > 30000) break;
+      }
+      out['imd-compare-frame-gap'] = Math.max(out['imd-compare-frame-gap'] ?? 0, gap);
+      if (!root.querySelector('[data-testid="imd-table"]')) out['imd-compare-never-finished'] = 99999;
     }
     return out;
   });
