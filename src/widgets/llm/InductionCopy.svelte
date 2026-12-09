@@ -150,7 +150,7 @@
     <span class="count" data-testid="ic-count">Step {step} of 4</span>
   </div>
   {#if lite}<p class="widget-hint" data-testid="ic-lite">Lite Mode or reduced motion is on: Play is off. Use Next and Back.</p>{/if}
-  <p class="widget-hint">Tokens are compared exactly, so “The” and “the” are different. Only earlier positions are searched.</p>
+  <p class="widget-hint">Tokens are compared exactly, so “The” and “the” are different. Only earlier positions are searched. Tokens after the 14th are dropped.</p>
 </div>
 
 <style>
