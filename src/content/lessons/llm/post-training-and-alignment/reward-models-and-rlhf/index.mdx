@@ -24,7 +24,7 @@ summary:
   - "A reward model is a language model with a one-number head read at the last token, trained with $-\\log\\sigma\\bigl(r(x,y_w)-r(x,y_l)\\bigr)$. Adding a constant to every score leaves the loss unchanged, so the zero is set by hand."
   - "All comparisons of one prompt form one batch element, and the reward model trains for one epoch, because shuffled pairs made it overfit."
   - "In the RL step the score arrives at the last token and every token pays $\\beta$ times its log-ratio to the frozen reference. In the toy, the response with the highest score ($2.0$) has the lowest total ($0.25$) at $\\beta=0.5$."
-  - "PPO needs four networks: policy and value model trained, reference and reward model frozen. InstructGPT mixed pretraining updates into PPO to reduce an alignment tax. P10.D6 covers over-optimizing the reward model."
+  - "In the InstructGPT recipe, RLHF with PPO keeps four networks in memory: policy and value model trained, reference and reward model frozen. InstructGPT also mixed pretraining updates into PPO to reduce an alignment tax. P10.D6 covers over-optimizing the reward model."
 reviewed: 2026-12-09
 ---
 import RlhfPipeline from '../../../../../widgets/llm/RlhfPipeline.svelte';
@@ -47,9 +47,9 @@ P9.11 gave the bridge from reinforcement learning to language models: the Bradle
 
 ## Preference data
 
-Writing the best possible answer is hard, and giving a score from 1 to 7 is unreliable because people use the scale differently. Saying which of two answers is better is easier. This is a reasoning, not a measurement made here, but the papers act on it: Stiennon et al. (footnote 6) say that choosing comparisons over Likert scores (rating scales) is supported by recent work.
+Writing the best answer is hard, and scores from 1 to 7 are unreliable because people use the scale differently. Saying which of two answers is better is easier. This is a reasoning, not a measurement made here; Stiennon et al. (footnote 6) cite recent work in support of comparisons over rating scales.
 
-One record of **preference data** is a prompt $x$, a response $y_w$ that a person preferred (“winner”), and a response $y_l$ that the person did not prefer (“loser”). Where do the responses come from? In the InstructGPT recipe they are sampled from the SFT model, several per prompt, and shown to a labeler, who ranks them. Most comparison data came from the SFT policies, with some from PPO policies, and steps 2 and 3 can be repeated as the policy improves. The reward-model dataset had $33{,}207$ training prompts (Table 6). Earlier work was smaller: Ziegler et al. (2019) used $5{,}000$ comparisons for style tasks and $60{,}000$ for summaries, and Stiennon et al. (2020) released $64{,}832$ summary comparisons.
+One record of **preference data** is a prompt $x$, a response $y_w$ that a person preferred (“winner”), and a response $y_l$ that the person did not prefer (“loser”). Where do the responses come from? In the InstructGPT recipe they are sampled from the SFT model, several per prompt, and shown to a labeler, who ranks them. Most comparison data came from the SFT policies, with some from PPO policies, and steps 2 and 3 can be repeated as the policy improves. The reward-model dataset had $33{,}207$ training prompts (Table 6). A reward model can also be used without RL: sample $n$ answers and keep the best-scored one (best-of-$n$, or rejection sampling; Gao et al., 2022, study it).
 
 ### From a ranking to pairs
 
@@ -74,8 +74,6 @@ A **reward model** reads a prompt and a response and outputs one number, $r_{\bo
 3. Add a linear layer from the hidden vector to **one** number. Stiennon et al. (Section 3.4) use “a randomly initialized linear head that outputs a scalar value”.
 4. Feed the prompt and the response together, and read the number at the **last token**. The causal mask (P7.8) means that the last position is the only one that has seen the whole text.
 
-The output is one number for a finished response, not a next-token distribution.
-
 ### The loss, and one batch element per prompt
 
 Each comparison uses the Bradley–Terry loss of P9.11. For a prompt with $K$ ranked answers, InstructGPT averages it over all $\binom{K}{2}$ pairs (Ouyang et al., Equation 1):
@@ -89,11 +87,11 @@ $$
 
 Here is a prompt with four answers, ranked A best to D worst by a labeler. A reward model scored them $1.5$, $0.5$, $0.8$ and $-1.0$. The scores almost agree with the ranking: the model put C above B. The six pairs give these losses: A over B $0.313$, A over C $0.403$, A over D $0.079$, B over C $0.854$, B over D $0.201$ and C over D $0.153$. The mean is $2.004/6=0.334$, and $5$ of the $6$ pairs are in the right order. Only the pair B over C is wrong, and it has the largest loss.
 
-**Why all pairs in one batch element?** Shuffling the six pairs into the dataset as separate examples made the reward model overfit in a single pass, the paper says: the comparisons of one prompt are strongly correlated, and each answer takes part in $K-1$ pairs, so it would be used for $K-1$ gradient updates. Instead the paper trains “on all $\binom{K}{2}$ comparisons from each prompt as a single batch element”. This is also cheaper: each of the $K$ answers goes through the network once ($4$ passes for $K=4$, against $12$ to score both answers of all $6$ pairs separately). The paper reports a much better validation accuracy and log loss. The final reward model trained for **one epoch**, $64$ prompts per batch (Appendix C.2), because “multiple epochs quickly overfit the model to the training data”. A batch can hold up to $64\times36=2{,}304$ comparisons.
+**Why all pairs in one batch element?** Shuffling the six pairs into the dataset as separate examples made the reward model overfit in a single pass, the paper says: the comparisons of one prompt are strongly correlated, and each answer takes part in $K-1$ pairs, so it would be used for $K-1$ gradient updates. Instead the paper trains “on all $\binom{K}{2}$ comparisons from each prompt as a single batch element”. This is also cheaper: each of the $K$ answers goes through the network once ($4$ passes for $K=4$). The paper counts $\binom{K}{2}$ forward passes for the separate-pairs method ($6$); scoring both answers of each pair as its own example costs $2\binom{K}{2}=12$. The paper reports a much better validation accuracy and log loss. The final reward model trained for **one epoch**, $64$ prompts per batch (Appendix C.2), because “multiple epochs quickly overfit the model to the training data”. A batch can hold up to $64\times36=2{,}304$ comparisons.
 
 ### The scale has no zero
 
-Add the same number to every score and every difference stays the same, so the loss stays the same, as Cell 1 shows. A different shift for each prompt also changes nothing, because the loss only compares answers to the same prompt. The loss cannot say where zero is, nor whether $1.5$ is “good”. So both RLHF papers fix the zero by hand after training: InstructGPT adds a bias so that the labeler demonstrations average $0$ before RL, and Stiennon et al. do the same with the reference summaries. A negative reward does not mean a bad answer.
+Add the same number to every score and every difference stays the same, so the loss stays the same, as Cell 1 shows. A different shift for each prompt also changes nothing, because the loss only compares answers to the same prompt. The loss cannot say where zero is, nor whether $1.5$ is “good”. So both RLHF papers fix the zero by hand after training: InstructGPT adds a bias so that the labeler demonstrations average $0$ before RL, and Stiennon et al. do the same with the reference summaries. A negative reward does not mean a bad answer. The scale is also fixed because PPO’s value model has to learn it.
 
 <Figure caption="Cell 1. The six pairs of the ranking A, B, C, D with scores 1.5, 0.5, 0.8 and −1.0, their losses, and the same loss after adding 7 to every score.">
 <CodeRunner client:visible title="Pairs from a ranking, and the shift" code={`
@@ -129,7 +127,7 @@ Try: change the scores to $1.5$, $1$, $0.5$ and $0$, so that all six pairs are i
 
 <GoDeeper title="How accurate can a reward model be?">
 
-The reward model learns from noisy labels, so its accuracy is limited by how much labelers agree. InstructGPT’s five-fold test split the labelers into $5$ groups and trained on four of them. The models predicted the choices of the held-out group $69.6\pm0.9\%$ of the time, against $72.4\pm0.4\%$ for the groups they were trained on (Ouyang et al., Section 4.1). In Stiennon et al. (Section 4.3), doubling the amount of comparison data raised the accuracy on held-out comparisons by about $1.1$ points, and doubling the model size by about $1.8$ points, and their $6.7\mathrm{B}$ reward model approached the accuracy of a single human. These are results for two particular datasets, not general laws.
+The reward model learns from noisy labels, so its accuracy is limited by how much labelers agree. InstructGPT’s five-fold test split the labelers into $5$ groups and trained on four of them. The models predicted the choices of the held-out group $69.6\pm0.9\%$ of the time, against $72.4\pm0.4\%$ for the groups they were trained on (Ouyang et al., Section 4.1). In Stiennon et al. (Section 4.3), doubling the amount of comparison data raised the accuracy on held-out comparisons by about $1.1\%$, and doubling the model size by about $1.8\%$, and their $6.7\mathrm{B}$ reward model “begins approaching” the accuracy of a single human (Figure 6). These are results for two particular datasets, not general laws.
 
 A reward model also has biases. Stiennon et al. found their $6.7\mathrm{B}$ reward model was biased towards longer summaries: it preferred an edit that made a summary shorter only $62.6\%$ of the time, against $76.4\%$ for humans.
 
@@ -137,7 +135,7 @@ A reward model also has biases. Stiennon et al. found their $6.7\mathrm{B}$ rewa
 
 <GoDeeper title="The same formula ranks models">
 
-Bradley–Terry is not special to reward models. Christiano et al. (Section 2.2.3) compare it to the Elo rating system of chess: the difference in Elo points of two players predicts the chance that one beats the other, and the difference in predicted reward of two clips predicts which one a person chooses. In chess a difference of $100$ Elo points means the higher-rated player is expected to score about $0.64$, and a reward difference of $1$ means a chance of $\sigma(1)=0.731$. The two use different scales for the same idea. Model arenas use the same idea to rank chatbots from many pairwise votes (P10.G1), and P8.15 described the same rating idea for generative models. What differs is the object being scored: a response to one prompt, or a whole model.
+Bradley–Terry also ranks models. Christiano et al. (Section 2.2.3) compare it to chess Elo ratings. A difference of $100$ Elo points means the higher-rated player is expected to score about $0.64$, and a reward difference of $1$ means a chance of $\sigma(1)=0.731$: the same idea on different scales. Model arenas use it to rank chatbots from pairwise votes (P10.G1), and P8.15 described it for generative models.
 
 </GoDeeper>
 
@@ -160,7 +158,7 @@ $$
 
 where $\cdot$ stands for the prompt and the earlier tokens, $x,y_{<t}$. The indicator $\mathbb{1}[t=T]$ is $1$ at the last token and $0$ elsewhere, so the reward model’s score is added at the last token only.
 
-Every token pays the KL cost, and the last token also receives the reward model’s score, because the reward model scores a finished response. Stiennon et al. take “each time step” to be one BPE token, and Ouyang et al. “add a per-token KL penalty from the SFT model at each token”. With no discount, the **return** from token $t$ onward is $G_t=\sum_{k\ge t}R_k$. The KL terms add up to the log-ratio of the whole response, so the total is $r_{\boldsymbol\phi}(x,y)-\beta\log\frac{\pi_{\boldsymbol\theta}(y\mid x)}{\pi_{\text{ref}}(y\mid x)}$, as in P9.11. Responses are sampled from the policy, so the average of this log-ratio over many samples is $\mathrm{KL}(\pi_{\boldsymbol\theta}\,\|\,\pi_{\text{ref}})$ with the tuned model first (P1.E4), the order that can be estimated from the policy’s own samples.
+Every token pays the KL cost, and the last token also receives the reward model’s score, because the reward model scores a finished response. Stiennon et al. take “each time step” to be one BPE token, and Ouyang et al. “add a per-token KL penalty from the SFT model at each token”. With no discount, the **return** from token $t$ onward is $G_t=\sum_{k\ge t}R_k$. The KL terms add up to P9.11’s total. One sampled log-ratio can be negative and noisy; only the average over the policy’s own samples is $\mathrm{KL}(\pi_{\boldsymbol\theta}\,\|\,\pi_{\text{ref}})$, tuned model first (P1.E4).
 
 ### Three responses, two values of $\beta$
 
@@ -176,6 +174,7 @@ lr = [[.1, .4, .2, .3],
       [0, .1, -.1],
       [.5, .9, .7, .8, .6]]
 
+print("rows: score, sum, total")
 for b in (0.1, 0.5):
     print("beta", b)
     for r, x in zip(rm, lr):
@@ -196,13 +195,13 @@ Try: set $\beta=0.02$, the value used for InstructGPT (Appendix C.4). The totals
 
 ### Why the penalty is there
 
-P9.11 gave the argument. Stiennon et al. say the KL term “ensures the policy doesn’t learn to produce outputs that are too different from those that the reward model has seen during training”, and InstructGPT added it “to mitigate over-optimization of the reward model”. It is a restraint, not a cure: in a synthetic setup where a fixed “gold” reward model played the role of humans, Gao et al. (2022) found that the gold reward first rose and later fell as a policy was optimised against a learned proxy. Over-optimization and other ways to game a reward are P10.D6.
+P9.11 gave the argument. InstructGPT added the penalty “to mitigate over-optimization of the reward model”. It is a restraint, not a cure: in a synthetic setup where a fixed “gold” reward model played the role of humans, Gao et al. (2022) found that the gold reward first rose and later fell as a policy was optimised against a learned proxy. That and other ways to game a reward are P10.D6.
 
 ### The loop, and the value model
 
-PPO (P9.7) runs in a loop. The policy samples responses to a batch of prompts. The reward model scores each one, the reference gives the per-token KL terms, and a **value model** predicts the return $G_t$ from each prefix, so that the advantages (P9.7) differ from token to token. A clipped PPO update then changes the policy. InstructGPT’s settings (Appendix C.4): $256$k episodes from about $31$k prompts, a batch of $512$ split into $8$ minibatches of $64$ and used for one pass, clip ratio $0.2$, sampling temperature $1$, no discount, $\beta=0.02$.
+PPO (P9.7) runs in a loop. The policy samples responses to a batch of prompts. The reward model scores each one, the reference gives the per-token KL terms, and a **value model** predicts the return $G_t$ from each prefix. It serves as a baseline, so the advantages (P9.7) have lower variance and differ from token to token. A clipped update then changes the policy. InstructGPT used $\beta=0.02$, clip ratio $0.2$, and batches of $512$ responses (Appendix C.4); P9.11 lists more settings. The policy started from a $2$-epoch SFT run with $10\%$ pretraining data, not from the $16$-epoch baseline (Appendix C.3), and that model gave the KL reward.
 
-Both papers start the value model from the reward model’s weights. Stiennon et al. (Section 3.4, Appendix G.1) give it parameters completely separate from the policy, to stop the value updates from partly destroying the pretrained policy early in training. Methods without a value model, such as GRPO, are P10.D5.
+Both papers start the value model from the reward model’s weights. Other setups differ: a value head on the policy’s body, a low-rank adapter whose “off” state is the reference, or reference log-probabilities computed ahead of time. Stiennon et al. (Section 3.4, Appendix G.1) give it parameters completely separate from the policy, to stop the value updates from partly destroying the pretrained policy early in training. Methods without a value model, such as GRPO, are P10.D5.
 
 ## What PPO-ptx adds: the alignment tax
 
@@ -220,28 +219,28 @@ The last term is the language-modelling log-likelihood on text from the pretrain
 
 ## Four models in memory
 
-During the PPO stage four networks are needed at once. Two are **trained** and two are **frozen**:
+In the InstructGPT recipe, four networks are needed at once during the PPO stage. Two are **trained** and two are **frozen**:
 
 - the **policy**, trained, and it writes the responses;
 - the **reference**, frozen, a copy of the SFT model that gives the denominators of the KL terms;
 - the **reward model**, frozen, which scores each finished response;
 - the **value model**, trained, which predicts returns.
 
-In Stiennon et al.’s experiments “the reward model, policy, and value function are the same size”. InstructGPT used a $6\mathrm{B}$ reward model and value model for every policy size, so for the $175\mathrm{B}$ policy the reference is also $175\mathrm{B}$. With the rule of P10.B4 (about $16$ bytes per parameter for a model trained with Adam, $2$ for a frozen one in 16 bits), the weights need:
+In Stiennon et al.’s experiments “the reward model, policy, and value function are the same size”. InstructGPT used a $6\mathrm{B}$ reward model and value model for every policy size, so for the $175\mathrm{B}$ policy the reference is also $175\mathrm{B}$. With the rule of P10.B4 (about $16$ bytes per parameter for a model trained with Adam, $2$ for a frozen one in 16 bits), the weights, gradients and optimizer states need:
 
 <Figure caption="The weights, gradients and optimizer states of the four models of PPO, from the byte counts of P10.B4. The paper gives no memory total, so these are calculations. Choose the sizes.">
 <RlhfMemory client:visible />
 </Figure>
 
-With every model at $7\mathrm{B}$ parameters, $16\times7+2\times7+16\times7+2\times7=252$ GB, more than three 80 GB GPUs hold. This leaves out activations, the batch and the cache of the sampling step. Sampling is another cost: the policy writes each response one token at a time (P10.A5, with the cache of P10.C2), and a response must be finished before it can be scored.
+With every model at $7\mathrm{B}$ parameters, $16\times7+2\times7+16\times7+2\times7=252$ GB, more than three 80 GB GPUs hold. This leaves out activations, the batch and the cache of the sampling step. Sampling adds cost: each response is written one token at a time (P10.A5, P10.C2) before it can be scored.
 
-In compute, InstructGPT’s RLHF was small next to pretraining. The paper reports $4.9$ petaflops/s-days to train the $175\mathrm{B}$ SFT model and $60$ for the $175\mathrm{B}$ PPO-ptx model, against $3{,}640$ for GPT-3 itself (Section 5.1), so PPO-ptx took about $1.6\%$ of the pretraining compute.
+The paper reports $60$ petaflops/s-days for the $175\mathrm{B}$ PPO-ptx model, against $3{,}640$ for GPT-3 itself (Section 5.1): about $1.6\%$.
 
 ## A short history, and what is claimed
 
 - **Christiano et al. (2017).** Comparisons of pairs of 1 to 2 second clips taught Atari agents and simulated robots, with human feedback on less than $1\%$ of the interactions. About an hour of human time taught a backflip.
-- **Ziegler et al. (2019).** Reward learning from comparisons applied to language models, for stylistic continuation and summarization, with a KL term to the pretrained model.
-- **Stiennon et al. (2020).** Reddit summaries. Their $1.3\mathrm{B}$ model tuned with human feedback was preferred to reference summaries $61\%$ of the time, against $43\%$ for a supervised model ten times its size.
+- **Ziegler et al. (2019).** Reward learning from comparisons applied to language models, for stylistic continuation ($5{,}000$ comparisons, each the best of $4$ continuations) and summarization ($60{,}000$), with a KL term to the pretrained model.
+- **Stiennon et al. (2020).** Reddit summaries ($64{,}832$ comparisons released). Their $1.3\mathrm{B}$ model tuned with human feedback was preferred to reference summaries $61\%$ of the time, against $43\%$ for a supervised model ten times its size.
 - **Ouyang et al. (2022), InstructGPT.** The recipe of this lesson, on a broad range of prompts. On their prompt distribution, outputs from the $175\mathrm{B}$ InstructGPT were preferred to the $175\mathrm{B}$ GPT-3 outputs $85\pm3\%$ of the time, and to few-shot GPT-3 $71\pm4\%$ of the time.
 - **ChatGPT.** OpenAI’s post of 30 November 2022 says: “We trained this model using Reinforcement Learning from Human Feedback (RLHF), using the same methods as InstructGPT, but with slight differences in the data collection setup.” What other closed models do internally is not public, and this lesson does not guess.
 
@@ -264,7 +263,7 @@ A cook (the SFT model) knows the menu. Marks from 1 to 10 are unreliable, but a 
 </Tab>
 <Tab name="Code">
 
-A reward model is the transformer body plus a linear head, read at the last real token. On the machine used for this lesson (CPU, PyTorch 2.9.1), with SmolLM2-135M-Instruct as the body. The head is untrained, so its scores mean nothing; the code shows the shapes.
+A reward model is the transformer body plus a linear head, read at the last real token. The code below ran on a CPU with PyTorch 2.9.1, using SmolLM2-135M-Instruct as the body. The head is untrained, so its scores mean nothing; the code shows the shapes.
 
 ```python
 import torch
@@ -312,21 +311,20 @@ It is tempting to read the reward model as a measure of how good an answer is. I
 </Misconception>
 
 <Misconception>
-It is tempting to think that the KL penalty is what protects the model’s abilities on ordinary tasks. In InstructGPT, raising the KL weight to $2.0$, a hundred times the default, did not remove the drop on the public datasets (Appendix E.6). Mixing in the pretraining loss did.
+It is tempting to think that the KL penalty is what protects the model’s abilities on ordinary tasks. In an InstructGPT ablation on the $1.3\mathrm{B}$ model (Appendix E.6), raising the KL weight to $2.0$, a hundred times the default, did not remove the drop on the public datasets. Mixing in the pretraining loss did.
 </Misconception>
 
 ## Try it
 
 1. In the pipeline, step through the six stages. In which stage are all four models in memory, and in which are none used?
-2. In the memory calculator, compare a $175\mathrm{B}$ policy with $6\mathrm{B}$ reward and value models against $175\mathrm{B}$ for all four. Which models dominate the total?
-3. In Cell 1, set the score of C to $-0.5$, so that the scores agree with the ranking. How does the mean loss change ($0.334$ before)? Then add $100$ to every score.
-4. In Cell 2, find the value of $\beta$ at which responses 1 and 3 tie, and say which wins above it. (Hint: solve $1.2-\beta\cdot1.0=2.0-\beta\cdot3.5$.)
+2. In Cell 1, set the score of C to $-0.5$, so that the scores agree with the ranking. How does the mean loss change ($0.334$ before)? Then add $100$ to every score.
+3. In Cell 2, find the value of $\beta$ at which responses 1 and 3 tie, and say which wins above it. (Hint: solve $1.2-\beta\cdot1.0=2.0-\beta\cdot3.5$.)
 
 ## Quiz
 
 <Quiz questions={[
   {
-    q: "InstructGPT trained its reward model on all comparisons of one prompt as a single batch element instead of shuffling the pairs. What was the main reason?",
+    q: "InstructGPT trained its reward model on all comparisons of one prompt as a single batch element instead of shuffling the pairs. Which reason explains why shuffled pairs were a problem?",
     options: [
       "Shuffling made it overfit, since each answer sat in many pairs that were strongly correlated",
       "Shuffling made the loss depend on the zero point of the scores, which batching by prompt removes",
@@ -339,7 +337,7 @@ It is tempting to think that the KL penalty is what protects the model’s abili
   {
     q: "A reward model gives a response the score $-3$. What can be concluded?",
     options: [
-      "Nothing about its quality alone, because the loss does not fix the zero point of the scale",
+      "Nothing about its absolute quality, because the loss does not fix the zero point of scores",
       "That labelers would reject it, because a negative score means a predicted rejection by them",
       "That it is worse than the best answer, because the zero is defined as the best possible one",
       "That it is toxic, because negative scores are reserved for harmful responses in the design",
@@ -372,8 +370,8 @@ It is tempting to think that the KL penalty is what protects the model’s abili
   {
     q: "A paper states that outputs from the $1.3\\mathrm{B}$ InstructGPT model were preferred to outputs from the $175\\mathrm{B}$ GPT-3. Which reading is supported?",
     options: [
-      "Human evaluators on the paper’s prompts preferred them, which is not a claim about all prompts",
-      "The $1.3\\mathrm{B}$ model has more knowledge than GPT-3, because it saw far more pretraining data",
+      "Human evaluators on the paper’s prompts preferred its outputs, as measured in that particular study",
+      "The $1.3\\mathrm{B}$ model has more knowledge than GPT-3, since it saw far more pretraining data in all",
       "The smaller model is better at every task, including public NLP benchmarks, than the larger one",
       "Any $1.3\\mathrm{B}$ model tuned with RLHF will beat any $175\\mathrm{B}$ pretrained model on all prompts",
     ],
@@ -384,7 +382,7 @@ It is tempting to think that the KL penalty is what protects the model’s abili
 
 ## Exercises
 
-1. A labeler ranks $K=5$ answers. How many comparisons is that, and how many forward passes of the reward model does one batch element need if every answer is scored once? What is the most comparisons in a batch of $64$ prompts of $K=9$? <Answer>A ranking of $5$ answers gives $\binom52=10$ comparisons, and scoring each answer once needs $5$ forward passes (scoring both answers of each of the $10$ pairs separately would need $20$). A batch of $64$ prompts with $K=9$ has at most $64\times36=2{,}304$ comparisons, the figure in Appendix C.2.</Answer>
+1. A labeler ranks $K=5$ answers. How many comparisons is that, and how many forward passes of the reward model does one batch element need if every answer is scored once? What is the most comparisons in a batch of $64$ prompts of $K=9$? <Answer>A ranking of $5$ answers gives $\binom52=10$ comparisons, and scoring each answer once needs $5$ forward passes. Treating each pair as a separate example costs $2\times10=20$ scores (the paper counts $\binom{K}{2}=10$ passes). A batch of $64$ prompts with $K=9$ has at most $64\times36=2{,}304$ comparisons, the figure in Appendix C.2.</Answer>
 2. A reward model scores two answers to one prompt $3.0$ and $1.0$. What is the chance it assigns to the first being preferred, and the loss if the first was indeed preferred? What are they after adding $10$ to both scores? <Answer>The difference is $2$, so the probability is $\sigma(2)=0.881$ and the loss is $-\ln0.881=0.127$. After adding $10$ to both the difference is still $2$, so the probability and the loss are the same.</Answer>
 3. With $\beta=0.2$, a response has score $1.5$ and token log-ratios $0.3$, $0.6$ and $-0.1$. Find the reward at each token, the return from each token on, and the total. <Answer>The rewards are $-0.06$, $-0.12$ and $1.5+0.02=1.52$. The returns from the three tokens on are $1.34$, $1.40$ and $1.52$. The total is $1.34$, which equals $1.5-0.2\times0.8$.</Answer>
 

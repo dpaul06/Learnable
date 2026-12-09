@@ -2,7 +2,7 @@
 // Every number in STAGES comes from Ouyang et al. (2022, arXiv 2203.02155): Table 6 (prompt counts),
 // Section 3.4 (about 40 contractors), Section 3.5 and Appendix C.2 and C.4 (training details).
 
-export type ModelState = 'train' | 'frozen' | 'off';
+export type ModelState = 'train' | 'frozen' | 'kept' | 'off';
 export type ModelKey = 'policy' | 'ref' | 'rm' | 'value';
 
 export const MODEL_LABEL: Record<ModelKey, string> = {
@@ -35,7 +35,7 @@ export const STAGES: Stage[] = [
     note: 'The loss is the next-token cross-entropy on the answer tokens. One model is trained.',
     models: { policy: 'train', ref: 'off', rm: 'off', value: 'off' },
     modelNote: 'The model being trained is the future policy.',
-    paper: 'InstructGPT: about 13k training prompts (12,725 in Table 6), 16 epochs.',
+    paper: 'InstructGPT: about 13k training prompts (12,725 in Table 6). The evaluated SFT baseline ran 16 epochs; the PPO start was a 2-epoch run with 10% pretraining data (Appendix C.3).',
   },
   {
     key: 'sample',
@@ -45,7 +45,7 @@ export const STAGES: Stage[] = [
     gives: 'For each prompt, K different answers, written by sampling.',
     note: 'Nothing is trained. The answers differ because sampling is random (P10.A5).',
     models: { policy: 'off', ref: 'frozen', rm: 'off', value: 'off' },
-    modelNote: 'The SFT model only generates text here.',
+    modelNote: 'The SFT model only generates text here. The future policy and the reference are both this SFT model.',
     paper: 'InstructGPT: 33k training prompts for the reward model, K from 4 to 9.',
   },
   {
@@ -74,7 +74,7 @@ export const STAGES: Stage[] = [
     key: 'ppo',
     short: '5 PPO',
     title: 'PPO against the reward model, with a KL penalty',
-    takes: 'Prompts only (no new human labels), and four models in memory.',
+    takes: 'Prompts only (no new human labels), four models in memory, and for PPO-ptx batches of pretraining text (8 times as many examples as episodes).',
     gives: 'Updates to the policy, and to the value model that helps PPO.',
     note: 'The policy writes answers, the reward model scores each one, the reference gives the KL penalty, the value model predicts the return.',
     models: { policy: 'train', ref: 'frozen', rm: 'frozen', value: 'train' },
@@ -88,7 +88,7 @@ export const STAGES: Stage[] = [
     takes: 'The policy after PPO.',
     gives: 'The assistant that is kept and used. The reference, reward model and value model were scaffolding.',
     note: 'Steps 2 to 5 can be repeated with new comparisons collected on the current policy.',
-    models: { policy: 'frozen', ref: 'off', rm: 'off', value: 'off' },
+    models: { policy: 'kept', ref: 'off', rm: 'off', value: 'off' },
     modelNote: 'One model is kept.',
     paper: 'InstructGPT: steps 2 and 3 can be iterated; most comparisons came from the SFT policies.',
   },

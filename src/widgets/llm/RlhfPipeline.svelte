@@ -6,8 +6,8 @@
   let step = $state(0);
   const st = $derived(STAGES[step]);
   const inUse = $derived(MODEL_KEYS.filter((k) => st.models[k] !== 'off').length);
-  const stateText: Record<ModelState, string> = { train: 'trained', frozen: 'frozen', off: 'not in memory' };
-  const stateMark: Record<ModelState, string> = { train: '●', frozen: '◇', off: '–' };
+  const stateText: Record<ModelState, string> = { train: 'trained', frozen: 'frozen', kept: 'the result, kept', off: 'not in memory' };
+  const stateMark: Record<ModelState, string> = { train: '●', frozen: '◇', kept: '★', off: '–' };
 
   function go(i: number) {
     step = Math.max(0, Math.min(STAGES.length - 1, i));
@@ -54,7 +54,7 @@
     <ul class="rack" data-testid="rp-rack" aria-label="The four models of RLHF and their state in this stage">
       {#each MODEL_KEYS as k (k)}
         {@const s = st.models[k]}
-        <li class="chip" class:train={s === 'train'} class:frozen={s === 'frozen'} class:off={s === 'off'}
+        <li class="chip" class:train={s === 'train'} class:frozen={s === 'frozen'} class:kept={s === 'kept'} class:off={s === 'off'}
           data-testid={`rp-model-${k}`} data-state={s}>
           <span class="nm">{MODEL_LABEL[k]}</span>
           <span class="state"><span aria-hidden="true">{stateMark[s]}</span> {stateText[s]}</span>
@@ -89,6 +89,7 @@
   .chip { border: 2px solid var(--c-value); border-radius: var(--radius-sm); padding: 0.3rem 0.4rem; display: flex; flex-direction: column; gap: 0.1rem;
     background: color-mix(in srgb, var(--c-value) 14%, var(--bg-elev)); transition: background 0.2s, border-color 0.2s; }
   .chip.frozen { border: 2px dashed var(--c-value); background: var(--bg-elev); }
+  .chip.kept { border: 2px solid var(--c-good); background: color-mix(in srgb, var(--c-good) 14%, var(--bg-elev)); }
   .chip.off { border: 1px dashed var(--border-strong); background: var(--bg-sunken); color: var(--text-muted); opacity: 0.8; }
   .nm { font-weight: 700; font-size: 0.85rem; }
   .state { font-size: 0.8rem; color: var(--text-muted); }
