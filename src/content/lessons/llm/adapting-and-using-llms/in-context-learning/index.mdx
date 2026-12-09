@@ -1,0 +1,415 @@
+---
+id: P10.E2
+title: In-context learning
+description: "How a model with frozen weights can use examples in its prompt. What the term means, an induction circuit that copies patterns (a toy and the real heads of GPT-2 small), what the examples contribute (recognising a task versus learning a new mapping), three theories tested on toy settings (learning algorithms, Bayesian inference, data distribution), and the limits."
+minutes: 35
+difficulty: 3
+prerequisites: [P10.E1, P10.A4, P7.5]
+whyItMatters:
+  summary: "In-context learning is why one frozen model can do many tasks from a prompt. Knowing which mechanisms are established, which are shown only on toy settings and which are open tells you what a prompt can do and when to change the weights instead."
+  uses:
+    - text: "Choosing between examples in the prompt and a small trained adapter depends on what a prompt can change."
+      lesson: P10.E3
+    - text: "Retrieval puts documents into the context and relies on the model to use them."
+      lesson: P10.E5
+    - text: "Induction heads are one of the first circuits found inside a transformer."
+      lesson: P10.G4
+objectives:
+  - Define in-context learning, say what changes and what does not, and name its costs and limits
+  - Explain how two heads complete [A][B] … [A] → [B], and compute what a toy circuit predicts
+  - State what Olsson et al., Wei et al. and Pan et al. found, in which models, and how strong the evidence is
+  - Describe three theories as results on toy settings, and compute one gradient step as attention
+summary:
+  - "In-context learning (Brown et al., 2020): a model with fixed weights changes its behaviour because of its context. The activations change, not the weights, and they are gone when the context ends."
+  - "An induction circuit completes [A][B] … [A] → [B]: a previous-token head writes “the token before me” at every position, and a later induction head matches the current token with those notes and copies. On random words GPT-2 small has a loss of $13.25$ nats on the first copy and $0.94$ on the second."
+  - "Olsson et al. (2022) give “preliminary and indirect evidence” that induction heads make up most in-context learning in large models. Their strongest evidence, ablation, is for small models."
+  - "Examples do two jobs: task recognition and task learning. With all labels flipped, text-davinci-002 fell from $90.3\\%$ to $22.5\\%$ accuracy and small models did not flip (Wei et al., 2023). Recognition does not grow with scale and learning does (Pan et al., 2023)."
+  - "Gradient descent, Bayesian inference and the training data are theories tested on toy settings, not proofs about large models. One gradient step from zero weights equals one linear attention layer: $\\hat y=\\frac{\\eta}{N}\\sum_i y_i\\,\\mathbf{x}_i^\\top\\mathbf{x}_q$."
+reviewed: 2026-12-10
+---
+import InductionCopy from '../../../../../widgets/llm/InductionCopy.svelte';
+import InductionGpt2 from '../../../../../widgets/llm/InductionGpt2.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+Take GPT-2 small and show it a list of twelve random words. It cannot guess them: on words $2$ to $12$ its loss is $13.25$ nats per word, worse than the $9.68$ nats of a uniform guess among the $16{,}034$ words used here. Now show it the same twelve words again. On the second copy the loss is $0.94$ nats per word. No weight changed between the two copies. The model used the first copy as notes. This is **in-context learning**, and this lesson asks how it works and what is known about it.
+
+<KeyIdea>
+In-context learning changes the activations, not the weights. A copying circuit explains the repeated-list result. The examples in a prompt select a task and, for large enough models, can also teach a new mapping. How much each mechanism explains in large models is not settled.
+</KeyIdea>
+
+## What the term means
+
+Brown et al. (2020, abstract) applied GPT-3 “without any gradient updates or fine-tuning, with tasks and few-shot demonstrations specified purely via text interaction with the model”. They called the use of the context in this way **in-context learning**, the “inner loop” of a process whose outer loop is pretraining (their Figure 1.1 and footnote 1). P10.E1 taught how to write such prompts. This lesson asks why they work.
+
+- **The weights are fixed.** Nothing is trained. The prompt is a token sequence, processed like any other text (P10.A1).
+- **The activations change.** At every position each layer computes keys and values that later tokens read with attention. They are stored as the KV cache (P10.C2) and are gone when the call ends.
+- **Fine-tuning is different.** It changes the weights, so the change stays, at the cost of training data and compute (P10.D1, P10.E3).
+
+Two meanings are in use. The **few-shot** meaning (Brown et al.) asks whether examples of a task improve the answer. The **loss** meaning, used by Olsson et al. (2022) after Kaplan et al., asks whether tokens later in a context are easier to predict than earlier ones, whatever the text is. Brown et al. say that the term stays neutral on whether the model “learns new tasks from scratch at inference time or simply recognizes patterns seen during training” (their footnote 1), and much of this lesson is about that question. They also report that larger models make “increasingly efficient use of in-context information” (their Figure 1.2, a symbol-removal task).
+
+## Watch a circuit copy a pattern
+
+The simplest in-context skill is repetition: if “the cat sat” appeared earlier and the text now says “the cat”, “sat” is likely next. A pair of attention heads, the **induction circuit**, implements this rule. The figure below is a toy of it, written by hand. Step through it, pick another example or type your own tokens.
+
+<Figure caption="A toy induction circuit. The list shows the tokens, the note a previous-token head writes at each position, and the attention of the last token. Step through the four stages, pick an example or type tokens. Play is off in Lite Mode.">
+<InductionCopy client:visible />
+</Figure>
+
+Take the first example, “the cat sat on the mat . the cat”. The current token is the second “cat”. The only note equal to “cat” is at position $3$ (“sat”), because “sat” came right after the first “cat”. The head attends there with weight $100\%$ and copies “sat”. In “red fox red owl red” there are two earlier copies of “red”. They were followed by “fox” and by “owl”, so the toy gives $50\%$ to each. In the last example, “mat” has no earlier copy, and the circuit has nothing to say.
+
+## Two heads, one rule
+
+The residual stream (P10.A4) is the shared channel: each attention head reads from it and adds to it. The induction circuit uses two heads in two layers.
+
+1. A **previous-token head** in an earlier layer attends from each position to the one before it and writes a summary of that token there. Now the stream at position $j$ holds the token at $j$ and a note about its predecessor.
+2. An **induction head** in a later layer builds its query from the current token $A$, and its keys from the stream, which now holds those notes. The key at the position of $B$ says “I follow an $A$”, so it matches. The head attends there and its value vector carries $B$, so its output raises the score of $B$ through the unembedding.
+
+Two layers are needed, because the key at the position of $B$ is computed from the stream at that position, and before step 1 the stream knows nothing about $A$. A single head cannot compare the current token with the **token before** each earlier position. Olsson et al. (2022) note that induction heads do not occur in one-layer models, “because they require a composition of attention heads in different layers”.
+
+This is a rule, not a table of facts. It works whatever $A$ and $B$ are, even tokens that never appeared together in training. Olsson et al. say it is not “memorizing a fixed table of n-gram statistics”. Cell 1 compares the two on made-up data: a bigram table learned from $20{,}000$ tokens of text, and the induction rule, which has nothing learned.
+
+<Figure caption="Cell 1. A bigram table learned from text, against an induction rule that copies, on two kinds of data. Made-up tokens, 30 in the vocabulary.">
+<CodeRunner client:visible title="Bigram table against induction" code={`
+import numpy as np
+rng = np.random.default_rng(0)
+V = 30
+
+
+def rand():
+    return int(rng.integers(V))
+
+
+def nxt(a):
+    return (7 * a + 3) % V  # a rule
+
+
+def text(n):
+    # the rule, 80% of the time
+    t = [rand()]
+    for _ in range(n - 1):
+        if rng.random() < 0.8:
+            t.append(nxt(t[-1]))
+        else:
+            t.append(rand())
+    return t
+
+
+# a fixed bigram table, learnt from
+# 20,000 tokens of text
+cnt = np.zeros((V, V))
+tr = text(20000)
+for a, b in zip(tr, tr[1:]):
+    cnt[a, b] += 1
+bigram = cnt.argmax(1)
+
+
+def induction(seq):
+    # the token after the latest
+    # earlier copy of seq[-1]
+    n = len(seq)
+    for j in range(n - 2, -1, -1):
+        if seq[j] == seq[-1]:
+            return seq[j + 1]
+    return -1  # no earlier copy
+
+
+def score(make):
+    nb = ni = n = 0
+    for _ in range(1000):
+        s = make()
+        m = len(s) - 1
+        for t in range(10, m):
+            g = s[t + 1]  # the goal
+            n += 1
+            nb += bigram[s[t]] == g
+            h = induction(s[:t + 1])
+            ni += h == g
+    return nb / n, ni / n
+
+
+def repeated():
+    p = rng.permutation(V)[:10]
+    return list(p) * 2
+
+
+def plain():
+    return text(20)
+
+
+tests = {"text": plain,
+         "repeated": repeated}
+print("data     bigram induction")
+for k in tests:
+    b, i = score(tests[k])
+    print(f"{k:9}{b:6.2f}{i:9.2f}")
+`} />
+</Figure>
+
+The columns are the share of next tokens predicted right, for text and for a random list written twice (only its second copy is scored). On the repeated list the bigram table gets $0.04$, about the $1/30=0.03$ of chance, and the induction rule gets $1.00$. On text the table gets $0.81$ and the rule $0.45$, because most tokens there have no earlier copy to find. One tool remembers what was learned in training, the other uses what is in the context, and real models have both.
+
+<GoDeeper title="Fuzzy matches and what the heads copy">
+
+Olsson et al. define induction heads by their behaviour on repeated random tokens: **prefix matching** (the head attends to the token that followed an earlier copy of the current token, or of the last few tokens) and **copying** (its output raises the score of the token it attends to). They then suggest that in large models the same heads do a “fuzzy” version, $[A^*][B^*] \ldots [A] \to [B]$ with $A^*\approx A$ and $B^*\approx B$ in some embedding space. In their $40$-layer model (Argument 4) they show a head in layer $7$ that attends to words that semantically come next while translating between English, French and German, and a head in layer $26$ that, on synthetic lines of the form “(month) (animal): 0”, puts about $65\%$ of its attention from the colons on the correct earlier lines. Both also pass the repeated-random-tokens test. The authors call this evidence of plausibility. It is not a proof that these heads do it in general.
+
+</GoDeeper>
+
+## Real heads in GPT-2 small
+
+GPT-2 small has $12$ layers with $12$ heads each. To find induction heads, feed it a start token, $12$ random words and the same $12$ words again, and score every head by the mean attention from each second-copy word to the word after its first copy. This is the test of Olsson et al., and random words rule out any explanation other than copying. Over $200$ lists the top heads are $5.5$, $6.9$, $5.1$, $7.10$ and $7.2$ (layer, head, counting from $0$), with scores from $0.90$ down to $0.68$. The best previous-token head (mean attention from each token to the one before it) is $4.11$ at $0.98$. Wang et al. (2022), who traced a different behaviour in GPT-2 small, also list $5.5$ and $6.9$ as induction heads and $2.2$ and $4.11$ as previous-token heads. The indices here come from this measurement, compared with their list.
+
+<Figure caption="Six real heads of GPT-2 small on one list of 12 random words, written twice. Pick a head, move the query position, and read the weights. Pre-computed on a CPU.">
+<InductionGpt2 client:visible />
+</Figure>
+
+Try head $5.5$ with the query at position $17$ (the fifth word of the second copy, “belong”). It puts $0.96$ of its attention on position $6$, “worsened”, the word that followed “belong” the first time. Head $4.11$ puts nearly all its attention on the position just before the query. Head $0.1$ has both scores near $0$. In this list heads $5.5$, $6.9$ and $7.10$ put their largest weight on the induction target for all $11$ second-copy queries from position $13$ to $23$, and head $5.1$ for $10$ of them. In the first copy, where no earlier copy exists, these four heads put at least $0.80$ of their weight on the start token at every position from $2$ to $12$.
+
+The bars show the loss. Averaged over $200$ lists, the loss on words $2$ to $12$ is $13.25$ nats in the first copy and $0.94$ in the second, and the model's top choice is the right word for $94.8\%$ of the second-copy words and none of the first-copy words. The first word of the second copy, at $10.01$ nats, is the exception: its current token is the last word of the first copy, which has no earlier copy. Other heads and later layers also matter, so the loss does not isolate one head.
+
+This is a behaviour on an artificial test. It shows that the circuit exists and copies. It does not show how much of the in-context learning on real prompts goes through it.
+
+## Do induction heads explain in-context learning?
+
+Olsson et al. (2022) present “preliminary and indirect evidence for a tantalizing hypothesis: that induction heads might constitute the mechanism for the actual majority of all in-context learning in large transformer models”. They measure in-context learning as the drop in loss between the $50$th and the $500$th token of a context, give six arguments, and rate their own evidence by model size. The ratings differ a lot:
+
+- **A phase change in training (Argument 1).** In a narrow window early in training, roughly $2.5$ to $5$ billion tokens, in-context learning goes from under $0.15$ nats to about $0.4$ nats and stays there, for models of many sizes. Induction heads form in the same window, which shows as a bump on the loss curve, the only place where the loss is not convex. Rating for large models: “Medium, Correlational”.
+- **Changing the architecture (Argument 2).** When they changed the architecture in a way that shifts when induction heads form, the jump moved with them. Rating for large models: “Weak, Interventional”.
+- **Ablation (Argument 3).** Removing induction heads at test time greatly reduced in-context learning in small models, and removed almost all of it in small attention-only models. This is their strongest evidence (“Strong, Causal”), and they have no ablations for full-scale models.
+- **Arguments 4 to 6.** Examples of abstract behaviour, a mechanistic argument for small models, and smooth change from small to large models. For large models Argument 6 is an analogy, because the evidence there is “not as strong”.
+
+So the claim is strong for small attention-only models and a well-motivated hypothesis for large ones. P10.G4 studies the heads in depth.
+
+<GoDeeper title="Why ablations in models with MLPs are harder to read">
+
+In an attention-only model the logits are, up to a rescaling, a sum of contributions from the attention heads and a path from the current token alone, which cannot depend on the context. So all in-context learning must come through heads, and removing a head measures its share. With MLP layers, in-context learning could also come from an MLP reading what several heads wrote, so removing one head might change a mechanism it is only part of. Olsson et al. note that ablating most other heads sometimes increases the in-context score, because tokens that normal prediction no longer handles are left for in-context prediction. For this reason they call the ablations in models with MLPs only “suggestive”, and rate them “Medium, Causal” for the claim of a majority.
+
+</GoDeeper>
+
+## What do the examples contribute?
+
+P10.E1 gave the finding of Min et al. (2022): for the models they tested, replacing correct labels by random ones lowered scores very little, and what mattered was that the examples showed the label space, the kind of input and the format. Two later papers asked how that depends on model size. Both separate two jobs of the examples:
+
+- **Task recognition.** The examples tell the model which task this is, so it applies what it already knows from pretraining.
+- **Task learning.** The examples teach a mapping that pretraining did not link to these inputs.
+
+**Wei et al. (2023).** They used GPT-3, InstructGPT, Codex, PaLM and Flan-PaLM on seven classification tasks, with $16$ examples per class and $100$ test items per task (Sections 2 and 3). With **flipped labels** in the examples, a model that follows the examples scores below $50\%$ on a two-class task, because the test labels are not flipped. Small models stayed near or above chance. text-davinci-002 went from $90.3\%$ with no flipped labels to $22.5\%$ with all labels flipped (average over the tasks except TREC, Section 3), and all GPT-3 models behaved like small ones. With **semantically unrelated labels** (“foo” and “bar” for “negative” and “positive”) the model must learn the mapping: small models lost much more accuracy than large ones, and on some tasks only large models beat chance (RTE and ETHOS, Figure 5). Instruction tuning strengthened both abilities, “more of the former”, meaning the use of prior knowledge.
+
+**Pan et al. (2023).** They tested $16$ classification datasets with GPT-3 (350M to 175B), LLaMA (7B to 65B) and OPT (350M to 66B), in three settings: correct labels (Gold), random labels (Random, which keeps only task recognition) and abstract symbols such as numbers in place of the labels (Abstract, which needs task learning). Random stayed roughly flat as models and numbers of examples grew. Abstract rose with both: with $16$ examples, OPT-66B and davinci matched Gold while using a new label mapping (averages over the $16$ datasets, Section 4.1). Even the smallest models recognised the task: with $8$ examples Random led random guessing by about $10$ points for GPT-3 ada and $5$ for OPT-350M. Pan et al. note that Min et al. mostly tested models up to $13$B, and find that Gold improves with scale while Random does not, so the cost of random labels grows with size.
+
+So examples do both jobs, and the balance depends on the model and the task. Whether such scale effects are sudden or smooth depends partly on the metric (Schaeffer et al., 2023; P10.A1 and P10.B3 discuss emergence), and accuracy on $100$ test items per task is a coarse metric.
+
+## Three theories, tested on toy settings
+
+Induction heads describe copying. Three other lines of work try to say what in-context learning computes. Each proves or measures something in a **toy setting**: none is a proof about a large language model trained on web text.
+
+**1. A learning algorithm inside the forward pass.** Garg et al. (2022) trained standard transformers from scratch on prompts of pairs $(\mathbf{x}, f(\mathbf{x}))$ and a query, with $f$ drawn from a function class. For linear functions in $20$ dimensions the trained model reached an error comparable to the optimal least-squares estimator on new functions, and they report similar results for sparse linear functions (comparable to Lasso), two-layer ReLU networks and depth-4 decision trees. Akyürek et al. (2022) proved by construction that a transformer can implement gradient descent and closed-form ridge regression, and found that trained models match gradient descent, ridge regression or exact least squares depending on depth and noise. von Oswald et al. (2023) gave the simplest construction: **one step of gradient descent equals one linear self-attention layer.**
+
+Here is the construction with numbers. The context holds $N$ pairs $(\mathbf{x}_i, y_i)$ and a query $\mathbf{x}_q$. A linear model $\hat y=\mathbf{w}^\top\mathbf{x}$ has the loss $\mathcal{L}(\mathbf{w})=\frac{1}{2N}\sum_i(\mathbf{w}^\top\mathbf{x}_i-y_i)^2$. At $\mathbf{w}=\mathbf{0}$ its gradient is $-\frac1N\sum_i y_i\mathbf{x}_i$, so one step with learning rate $\eta$ gives $\mathbf{w}_1=\frac{\eta}{N}\sum_i y_i\mathbf{x}_i$, and the prediction is
+
+$$
+\hat y=\mathbf{w}_1^\top\mathbf{x}_q=\frac{\eta}{N}\sum_{i=1}^{N} y_i\,\bigl(\mathbf{x}_i^\top\mathbf{x}_q\bigr).
+$$
+
+Read it as attention without a softmax: the score of context item $i$ is the dot product of its input with the query, its value is $y_i$, and the sum is scaled by $\eta/N$. Take three pairs $(1,2)$, $(2,4)$, $(3,6)$, $\eta=0.1$ and the query $x_q=4$. The scores are $4$, $8$, $12$, so the sum is $4\cdot2+8\cdot4+12\cdot6=112$ and $\hat y=\frac{0.1}{3}\cdot112=3.73$. Least squares would give exactly $8$, since $y=2x$. One step goes only part of the way: the weight is $0.93$ and not $2$.
+
+Cell 2 checks this on random tasks: the gradient step, the attention form and exact least squares.
+
+<Figure caption="Cell 2. A gradient step from zero weights, the same computation written as attention, and exact least squares. Random linear tasks with 3 inputs and 8 context pairs.">
+<CodeRunner client:visible title="One gradient step is attention" code={`
+import numpy as np
+rng = np.random.default_rng(1)
+d, N, eta = 3, 8, 0.3
+
+
+def task():
+    w = rng.normal(size=d)
+    X = rng.normal(size=(N, d))
+    e = 0.1 * rng.normal(size=N)
+    xq = rng.normal(size=d)
+    return w, X, X @ w + e, xq
+
+
+def one_step(X, y, xq):
+    # a gradient step from w = 0 on
+    # L(w) = sum((X w - y)**2) / 2N
+    w0 = np.zeros(d)
+    g = X.T @ (X @ w0 - y) / N
+    return (w0 - eta * g) @ xq
+
+
+def attention(X, y, xq):
+    # score x_i . xq, value y_i,
+    # no softmax, scale eta / N
+    s = X @ xq
+    return eta / N * np.sum(s * y)
+
+
+def lstsq(X, y, xq):
+    f = np.linalg.lstsq
+    w = f(X, y, rcond=None)[0]
+    return w @ xq
+
+
+w, X, y, xq = task()
+a = one_step(X, y, xq)
+b = attention(X, y, xq)
+print("true value %.4f" % (w @ xq))
+print("one step   %.4f" % a)
+print("attention  %.4f" % b)
+c = lstsq(X, y, xq)
+print("lstsq      %.4f" % c)
+print("same:", np.isclose(a, b))
+
+err = np.zeros(3)
+for _ in range(2000):
+    w, X, y, xq = task()
+    p = [0, attention(X, y, xq),
+         lstsq(X, y, xq)]
+    t = w @ xq
+    err += (np.array(p) - t) ** 2
+err /= 2000
+print("mean squared error")
+print("predict 0  %.3f" % err[0])
+print("one step   %.3f" % err[1])
+print("lstsq      %.3f" % err[2])
+`} />
+</Figure>
+
+For the first task the true value is $-0.7378$, the gradient step and the attention form both give $-0.1476$ (the cell prints `same: True`) and least squares gives $-0.8199$. Over $2000$ tasks the mean squared error is $2.940$ for always predicting $0$, $1.601$ for one step and $0.008$ for least squares. One step helps, and exact least squares is far better. von Oswald et al. show that deeper trained models do better than plain gradient descent by a learned correction (GD++), but their experiments use small attention-only transformers on regression tasks, and they state that their findings “are restricted to small Transformers and simple regression problems”. In their set-up a first attention layer also had to learn to copy each label next to its input (their Section 4), which links this theory back to induction heads.
+
+**2. Bayesian inference over concepts.** Xie et al. (2021) start from the fact that pretraining text has long-range coherence, so a model must infer a hidden, document-level “concept” (topic, style, task) to predict well. A prompt of examples that share a concept lets it infer that concept. They prove conditions under which in-context learning arises when the pretraining data is a mixture of hidden Markov models, even though prompts differ from pretraining text. Their small synthetic dataset, GINC, shows in-context learning in transformers and LSTMs, with effects seen in large models: better results with larger models at the same pretraining loss, sensitivity to the order of examples, and cases where zero-shot beats few-shot. This fits the finding of Min et al. that the label space and format matter, since both help identify the task. It is a model of the data and not an observation of GPT-3.
+
+**3. The data distribution.** Chan et al. (2022) trained transformers on sequences of image and label pairs from the Omniglot dataset and changed the training data. In-context learning appeared when the data had **burstiness** (the same items appear in clusters, as words do in a document) and many rarely occurring classes, and more strongly when the meaning of an item can change. At first it traded off against learning in the weights, and both could co-exist when the classes followed a skewed (Zipf) distribution. Recurrent models did not show it on this data. So the training data matters, not only the architecture.
+
+These do not compete in a simple way. Copying circuits, recognising tasks, learning algorithms and the shape of the data may all contribute, in different amounts for different models and prompts.
+
+<GoDeeper title="Where the gradient-descent picture stops">
+
+The construction makes four choices. The weights are set by hand, and trained models found the same weights only in small attention-only transformers with linear attention on regression tasks. The tokens put the input and the label side by side, which a language model must first arrange, perhaps by the copying described above. Softmax attention is only approximately a linear attention layer. A deep model with MLP layers and a vocabulary of tokens, trained on text, is far from this setting. The result tells us that attention can implement a learning step, and not that GPT-3 does.
+
+</GoDeeper>
+
+## Limits and costs
+
+- **Context length.** The examples must fit in the context window, and a model may not use a long context evenly (P10.C6).
+- **Cost.** The examples are read again on every call, and attention costs more as the prompt grows (P7.12, P10.C2).
+- **Sensitivity.** Order, label balance and wording can change the result a lot (P10.E1). Xie et al. reproduce order sensitivity in GINC.
+- **No memory.** Nothing carries over to the next call. To keep what a prompt taught, fine-tune (P10.E3), or put the information in the context again, perhaps by retrieval (P10.E5).
+- **Open questions.** Which mechanism carries most of in-context learning in large models, and whether abilities appear suddenly or smoothly with scale, are still discussed.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Think of the context as a notebook that the model rereads at every step, and of an induction head as a finger that finds the last time the current word appeared and reads the word next to it. The notebook is erased after each call. The picture breaks in three places: real heads match softly, so similar tokens can match; notes are written in many layers; and the model also uses what it learned in training.
+
+</Tab>
+<Tab name="Math">
+
+- **Induction rule:** for a sequence $t_1,\dots,t_n$, find $j\ge 1$ with $t_{j}=t_n$, $j<n$, and predict $t_{j+1}$ (the toy splits weight equally over all such $j$).
+- **Circuit sketch (one layer of each head):** the previous-token head adds $\mathbf{u}_j=f(\mathbf{x}_{j-1})$ at position $j$. The induction head uses the query $\mathbf{q}_t=\mathbf{W}_Q\mathbf{x}_t$ and the key $\mathbf{k}_j=\mathbf{W}_K(\mathbf{x}_j+\mathbf{u}_j)$, with weights $a_{tj}=\mathrm{softmax}_j\bigl(\mathbf{q}_t\cdot\mathbf{k}_j/\sqrt{d_k}\bigr)$ and output $\sum_j a_{tj}\mathbf{W}_{OV}\mathbf{x}_j$. The score is large when $\mathbf{W}_K^\top\mathbf{W}_Q$ pairs the note $f(\mathbf{x}_{j-1})$ with the current token $\mathbf{x}_t$.
+- **One gradient step as attention:** $\hat y=\frac{\eta}{N}\sum_i y_i\,\mathbf{x}_i^\top\mathbf{x}_q$ (von Oswald et al., 2023).
+- **Bayesian view:** $p(\text{answer}\mid\text{prompt})=\sum_{\theta}p(\text{answer}\mid\theta,\text{prompt})\,p(\theta\mid\text{prompt})$, $\theta$ a latent concept (Xie et al., 2021).
+
+</Tab>
+<Tab name="Code">
+
+How the scores and the losses of the figure were computed, with the real output on the machine used for this lesson. `out` is the output of GPT-2 small with `output_attentions=True` on $200$ lists, each a start token and the same $12$ words twice.
+
+```python
+L = 12  # words in one copy
+att = torch.stack(out.attentions)
+# att[layer, batch, head, q, key]
+q = torch.arange(L + 1, 2 * L)
+k = torch.arange(2, L + 1)
+a5 = att[:, :, :, q, k]
+ind = a5.mean((1, 3))
+top = ind.flatten().topk(5)
+for v, i in zip(top.values,
+                top.indices):
+    l, h = divmod(int(i), 12)
+    print(f"{l}.{h} {v:.2f}")
+lg = out.logits[:, :-1]
+lp = lg.log_softmax(-1)
+t = ids[:, 1:, None]
+nll = -lp.gather(2, t)[..., 0]
+a = nll[:, 1:L].mean()
+b = nll[:, L + 1:].mean()
+print("copy 1: %.2f" % a)
+print("copy 2: %.2f" % b)
+```
+
+Output:
+
+```text
+5.5 0.90
+6.9 0.88
+5.1 0.82
+7.10 0.80
+7.2 0.68
+copy 1: 13.25
+copy 2: 0.94
+```
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that in-context learning “is” gradient descent, or that induction heads “are” in-context learning. The first is an exact equivalence for one hand-built linear attention layer, matched by small transformers trained on regression. The second is strongly supported for small attention-only models and a hypothesis for large ones. Neither is established for a model like GPT-3.
+</Misconception>
+
+<Misconception>
+It is tempting to think that examples in the prompt either teach the model or do nothing. The papers above show both: examples can select a task, which small models use, and large enough models can also learn a mapping that contradicts or lacks a meaning from pretraining. Which dominates depends on the model and the task.
+</Misconception>
+
+## Try it
+
+1. In the toy figure choose “Two earlier copies” and step to the end. What does the circuit predict, and why? Then type `to be or not to be that is the question to`. <Answer>For “red fox red owl red”, two positions have the note “red” (positions $2$ and $4$), so the weight is split and “fox” and “owl” get $50\%$ each. For the typed sequence the current token is “to”. The positions that follow an earlier “to” hold “be” (position $2$) and “be” (position $6$), so both matches vote for the same token and “be” gets $100\%$.</Answer>
+2. In the GPT-2 figure choose head $4.11$, then $5.5$, and move the query through the second copy. What is each head's rule? <Answer>Head $4.11$ puts nearly all its weight on the position just before the query, in both copies: a previous-token head. Head $5.5$ puts its weight on the word that followed the query word in the first copy (from position $13$ on), and on the start token for queries in the first copy: an induction head. The pink frame marks where an induction head should look.</Answer>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: "A model has read “the blue sky” and later reads “the blue”. Which mechanism lets an induction circuit predict “sky”?",
+    options: [
+      "A previous-token head and a later head, because the key at “sky” must say that it follows “blue”",
+      "One first-layer head that copies the closest match, because attention scores measure how similar tokens are",
+      "A gradient step on the earlier pair, because the model must store “blue sky” to use it later",
+      "A table of word pairs from pretraining, because common pairs are stored there",
+    ],
+    answer: 0,
+    explain: "The key at the position of “sky” must say that it follows “blue”, and a previous-token head writes that there, so two layers are needed. Copying the closest match would predict “blue” again, not the token after it. Nothing is trained during the call, so no gradient step happens. A table of pairs cannot explain the result on random words, which the circuit completes although they never occurred together in training.",
+  },
+  {
+    q: "In Wei et al. (2023), all labels in the examples were flipped while the test labels were not. What did they report for text-davinci-002?",
+    options: [
+      "Accuracy fell from $90.3\\%$ to $22.5\\%$, because a large model can follow the examples against its prior",
+      "Accuracy stayed near $90\\%$, because models ignore the labels of the examples",
+      "Accuracy fell to about $50\\%$, because flipped labels carry no usable information about the task",
+      "Accuracy rose above $90\\%$, because flipping the labels makes the task clearer to a model with strong priors",
+    ],
+    answer: 0,
+    explain: "Accuracy below $50\\%$ on a two-class task means the model followed the flipped mapping, which is what the large models did. Staying near $90\\%$ is what a model that ignored the labels would show, and the large models did not. Falling to about $50\\%$ is what random labels would give. A rise above $90\\%$ would mean that flipped labels helped, and the paper reports a fall for the large models.",
+  },
+  {
+    q: "The context holds the pairs $(1,3)$ and $(2,6)$. One gradient step from $w=0$ with $\\eta=0.1$ on the loss $\\frac{1}{2N}\\sum_i(wx_i-y_i)^2$ is used to predict $y$ for $x_q=3$. What is the prediction?",
+    options: [
+      "$2.25$, because $w_1=\\frac{0.1}{2}\\cdot15=0.75$, so $0.75\\cdot3$ is the answer",
+      "$9.00$, because the data lie on $y=3x$ and one step from zero finds that line",
+      "$0.75$, because the prediction is the change in the weight after the step",
+      "$4.50$, because the sum is multiplied by $\\eta$ and not divided by the number of pairs $N$",
+    ],
+    answer: 0,
+    explain: "With $N=2$, $\\sum_i y_ix_i=3+12=15$, so $w_1=\\frac{0.1}{2}\\cdot15=0.75$ and the prediction is $0.75\\cdot3=2.25$. The value $9.00$ is the least-squares answer, which needs many steps or a direct solve. The value $0.75$ is the weight and not the prediction. The value $4.50$ forgets that the gradient is an average over the $N$ pairs.",
+  },
+]} />
+
+## Exercises
+
+1. Why can one attention layer not implement the induction rule, and what does the previous-token head add? <Answer>The key at a position is computed from the residual stream at that position. Before any head has moved information, the stream at the position of $B$ holds $B$ and its place in the sequence, and nothing about the token $A$ before it, so no query for “I am $A$” can match it. The previous-token head writes $A$ into the stream at the position of $B$, in an earlier layer, and then the induction head in a later layer can match on it. Olsson et al. note that one-layer models have no induction heads.</Answer>
+2. You want to test whether a model learns a new input–label mapping from examples, and not only recognises a task. What would you change in the prompt, and what result would show learning? <Answer>Replace the label words by symbols that carry no meaning for the task, such as numbers or “foo” and “bar” (semantically unrelated labels, Wei et al.; abstract labels, Pan et al.), or flip the labels in the examples while scoring against the true ones. If the accuracy is clearly above chance with unrelated labels, or clearly below chance with flipped labels, the model used the mapping in the examples. If it stays at chance with unrelated labels and above chance with flipped ones, it relied on what the label words meant. Use many test items, since $100$ items give a coarse score.</Answer>
+
+**Next:** P10.E3 changes the weights a little with LoRA and other parameter-efficient methods, which is what to do when a prompt cannot teach the model enough. P10.E5 puts retrieved documents into the context, and P10.G4 returns to induction heads and traces circuits in depth.
