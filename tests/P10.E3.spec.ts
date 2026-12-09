@@ -181,6 +181,7 @@ test.describe('P10.E3 LoRA rank lab, whole model', () => {
     await expect(t(w, 'lm-cap')).toHaveCount(0);
     await t(w, 'lm-r-256').click();
     await expect(t(w, 'lm-cap')).toBeVisible();
+    await expect(t(w, 'lm-cap')).toContainText('(192 here)');
     await t(w, 'lm-r-16').click();
     await expect(t(w, 'lm-cap')).toHaveCount(0);
   });

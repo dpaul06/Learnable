@@ -46,7 +46,8 @@
   const chosen = $derived(MODS.filter((m) => mods[m]));
   const N = $derived(totalParams(model));
   const T = $derived(loraTotal(model, wr, chosen));
-  const capped = $derived(MODS.some((m) => mods[m] && wr > Math.min(...modShape(model, m))));
+  const capMin = $derived(Math.min(...MODS.filter((m) => mods[m]).map((m) => Math.min(...modShape(model, m)))));
+  const capped = $derived(wr > capMin);
   const rows = $derived([
     { key: 'full', name: 'Full fine-tuning', m: memFull(model) },
     { key: 'lora', name: 'LoRA', m: memLora(model, wr, chosen) },
@@ -120,7 +121,7 @@
   </div>
 
   {#if !bad && capped}
-    <p class="lr-warn" role="status" data-testid="lm-cap">Rank {wr} is above min(d, k) for a ticked matrix (192 here), and B·A cannot have a rank above min(d, k), so those extra numbers add no capacity.</p>
+    <p class="lr-warn" role="status" data-testid="lm-cap">Rank {wr} is above min(d, k) for a ticked matrix ({capMin} here), and B·A cannot have a rank above min(d, k), so those extra numbers add no capacity.</p>
   {/if}
   {#if bad}
     <p class="lr-warn" role="status" data-testid="lm-none">Tick at least one matrix.</p>
