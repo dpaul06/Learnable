@@ -1,5 +1,5 @@
 <script lang="ts">
-  // P10.E1: step through constrained decoding with REAL numbers from SmolLM2-135M-Instruct (greedy, precomputed).
+  // P10.E1: step through constrained decoding with REAL numbers from SmolLM2-360M-Instruct (greedy, precomputed).
   // At every step: the model's own top 5 tokens, which of them the grammar allows, and the top 5 after the mask.
   import data from './promptMaskTraces.json';
   import Slider from '../kit/Slider.svelte';
@@ -30,7 +30,7 @@
 
 <div class="widget pm" data-testid="pm-root" data-trace={tr.id} data-step={step} data-n={N} data-changed={changed}>
   <p class="widget-title">Constrained decoding, one token at a time</p>
-  <p class="sim" data-testid="pm-note"><b>Real model, pre-computed.</b> SmolLM2-135M-Instruct, greedy. The grammar is a small finite-state machine written for this lesson.</p>
+  <p class="sim" data-testid="pm-note"><b>Real model, pre-computed.</b> SmolLM2-360M-Instruct, greedy. The grammar is a small finite-state machine written for this lesson.</p>
   <div class="widget-row" role="group" aria-label="Example">
     {#each traces as t, i (t.id)}
       <button type="button" class="btn btn-small" class:active={ti === i} aria-pressed={ti === i} data-testid={`pm-trace-${t.id}`} onclick={() => pick(i)}>{t.name}</button>
@@ -71,14 +71,14 @@
   </ul>
   <p class="status" data-testid="pm-status" aria-live="polite">{changed ? 'The mask changed the choice: the model alone would have picked a blocked token.' : 'The model alone would have picked the same token.'}</p>
   <p class="sr">{label}</p>
-  <p class="widget-hint">Spaces are shown as ␣ and new lines as ↵. Probabilities are the softmax of the model's logits, before and after setting the blocked logits to minus infinity.</p>
+  <p class="widget-hint">Spaces are shown as ␣ and new lines as ↵.</p>
 </div>
 
 <style>
   .btn.active { border-color: var(--accent); background: var(--accent-soft); }
   .sim { margin: 0 0 0.5rem; padding: 0.25rem 0.5rem; border: 1px solid var(--border); border-left: 4px solid var(--text-muted); background: var(--bg-elev); color: var(--text); font-size: 0.88rem; }
   .lab2 { font-size: 0.85rem; margin: 0.7rem 0.1rem 0.25rem; font-weight: 600; }
-  .box { max-height: 6rem; overflow: auto; border: 1px solid var(--border); border-radius: 6px; padding: 0.35rem 0.5rem; background: var(--bg-elev); }
+  .box { max-height: 4.5rem; overflow: auto; border: 1px solid var(--border); border-radius: 6px; padding: 0.35rem 0.5rem; background: var(--bg-elev); }
   .box.so { background: var(--bg); }
   pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: 0.78rem; background: none; border: 0; padding: 0; }
   .cur { color: var(--c-value); }
@@ -87,7 +87,7 @@
   .tok { grid-area: tok; font-family: var(--font-mono); font-size: 0.78rem; overflow-wrap: anywhere; }
   .bar { grid-area: bar; height: 12px; background: var(--bg-elev); border: 1px solid var(--border); border-radius: 3px; overflow: hidden; }
   .fill { display: block; height: 100%; background: var(--c-value); }
-  .fill.after { background: var(--c-good); }
+  .fill.after { background: var(--c-second); }
   .pv { grid-area: pv; text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
   .mark { grid-area: mark; font-size: 0.74rem; color: var(--text-muted); margin-top: -0.1rem; }
   .blocked .tok { text-decoration: line-through; }

@@ -4,7 +4,7 @@ from data import *
 
 S = "raw/"
 W = "../../src/widgets/llm/"
-snap = glob.glob(os.path.expanduser("~/.cache/huggingface/hub/models--HuggingFaceTB--SmolLM2-135M-Instruct/snapshots/*"))[0].split("/")[-1]
+snap = glob.glob(os.path.expanduser("~/.cache/huggingface/hub/models--HuggingFaceTB--SmolLM2-360M-Instruct/snapshots/*"))[0].split("/")[-1]
 
 
 from scoring import *
@@ -47,7 +47,7 @@ tasks = {
     "math": {"items": [q for q, _ in MATH_TEST], "gold": [str(a) for _, a in MATH_TEST], "configs": compact(load("math"))},
 }
 meta = {
-    "model": "HuggingFaceTB/SmolLM2-135M-Instruct",
+    "model": "HuggingFaceTB/SmolLM2-360M-Instruct",
     "snapshot": snap,
     "decoding": "greedy (argmax), no sampling, float32, CPU",
     "maxNew": {"sent": 40, "json": 100, "math": 128},

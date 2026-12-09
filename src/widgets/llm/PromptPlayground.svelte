@@ -1,6 +1,6 @@
 <script lang="ts">
   // P10.E1 signature visual: a prompt playground with PRE-COMPUTED outputs. Nothing runs in the browser.
-  // Every output is the real greedy output of SmolLM2-135M-Instruct for the exact prompt shown (data built offline).
+  // Every output is the real greedy output of SmolLM2-360M-Instruct for the exact prompt shown (data built offline).
   import data from './promptPlaygroundData.json';
   import {
     TASK_INFO, ORDER_NOTE, REASON_OPTIONS, PLAIN, keyOf, count, wilson, pct,
@@ -50,7 +50,7 @@
   const constrainedNote = $derived(
     task === 'sent'
       ? 'Allowed by the mask: only the words positive or negative (with or without a leading space), then the end token.'
-      : 'Allowed by the mask: only text that fits {"name": "letters", "age": digits}, then the end token.'
+      : 'Allowed by the mask: only text that fits {"name": "letters, spaces or hyphens", "age": digits}, then the end token.'
   );
   const summary = $derived(
     `${info.name}. ${right} of ${n} test items correct, ${pct(right / n)}.` +
@@ -60,7 +60,7 @@
 
 <div class="widget pp" data-testid="pp-root" data-task={task} data-key={key} data-right={right} data-n={n} data-valid={valid} data-idx={idx}>
   <p class="widget-title">Prompt playground: the same model, different prompts</p>
-  <p class="sim" data-testid="pp-note"><b>Pre-computed.</b> Nothing runs here: real greedy outputs of SmolLM2-135M-Instruct.</p>
+  <p class="sim" data-testid="pp-note"><b>Pre-computed.</b> Nothing runs here: real greedy outputs of SmolLM2-360M-Instruct, which also received its default system message (not shown).</p>
 
   <div class="widget-row" role="group" aria-label="Task">
     {#each TASK_INFO as t (t.id)}
@@ -133,7 +133,7 @@
   <p class="gold">Expected: <code data-testid="pp-gold">{T.gold[idx]}</code></p>
   {#if st.con}<p class="hint" data-testid="pp-con-note">{constrainedNote}</p>{/if}
   <p class="sr" aria-live="polite">{summary}</p>
-  <p class="widget-hint">Scoring: {task === 'math' ? 'the last number in the output must equal the answer' : task === 'sent' ? 'a reply that repeats a line of the prompt is wrong, otherwise the first of the words positive or negative decides' : 'the text from the first { to the last } must parse as JSON and equal the expected object'}. Output limit: {data.meta.maxNew[task]} tokens.</p>
+  <p class="widget-hint">Scoring: {task === 'math' ? 'the last number in the output must equal the answer' : task === 'sent' ? 'a repeated prompt line is wrong, else the first label word decides' : 'the text from the first { to the last } must parse as JSON and equal the expected object'}. Output limit: {data.meta.maxNew[task]} tokens.</p>
 </div>
 
 <style>
@@ -152,15 +152,15 @@
   .chip.good { border-color: var(--c-good); }
   .chip.bad { border-color: var(--c-bad); border-style: dashed; }
   .chip.sel { background: var(--accent-soft); outline: 2px solid var(--accent); outline-offset: 1px; }
-  .prompt { max-height: 11rem; overflow: auto; border: 1px solid var(--border); border-radius: 6px; padding: 0.3rem; background: var(--bg-elev); }
+  .prompt { max-height: 8rem; overflow: auto; border: 1px solid var(--border); border-radius: 6px; padding: 0.3rem; background: var(--bg-elev); }
   .seg { border-left: 4px solid var(--border); padding: 0.1rem 0.4rem; margin: 0.25rem 0; }
-  .seg.ins { border-left-color: var(--c-value); }
-  .seg.fmt { border-left-color: var(--c-grad); }
-  .seg.ex { border-left-color: var(--c-second); }
-  .seg.q { border-left-color: var(--c-good); }
+  .seg.ins { border-left-color: var(--c-neutral); }
+  .seg.fmt { border-left-color: var(--c-neutral); }
+  .seg.ex { border-left-color: var(--c-neutral); }
+  .seg.q { border-left-color: var(--c-neutral); }
   .tag { font-size: 0.72rem; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.03em; }
   pre { margin: 0.1rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: 0.78rem; background: none; border: 0; padding: 0; }
-  .outbox { max-height: 9rem; overflow: auto; border: 1px solid var(--border); border-radius: 6px; padding: 0.35rem 0.5rem; background: var(--bg); }
+  .outbox { max-height: 6.5rem; overflow: auto; border: 1px solid var(--border); border-radius: 6px; padding: 0.35rem 0.5rem; background: var(--bg); }
   .gold { font-size: 0.82rem; margin: 0.3rem 0.1rem 0; overflow-wrap: anywhere; }
   .good { color: var(--c-good); }
   .bad { color: var(--c-bad); }

@@ -1,7 +1,7 @@
 import torch, json, re, time, sys
 from transformers import AutoTokenizer, AutoModelForCausalLM
 
-MODEL = "HuggingFaceTB/SmolLM2-135M-Instruct"
+MODEL = "HuggingFaceTB/SmolLM2-360M-Instruct"
 tok = AutoTokenizer.from_pretrained(MODEL)
 model = AutoModelForCausalLM.from_pretrained(MODEL, torch_dtype=torch.float32).eval()
 EOS = tok.eos_token_id

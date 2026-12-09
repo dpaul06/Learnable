@@ -1,5 +1,5 @@
 // P10.E1 prompt playground: helpers shared by the widget and its tests.
-// The data file (promptPlaygroundData.json) holds REAL greedy outputs of SmolLM2-135M-Instruct, computed offline.
+// The data file (promptPlaygroundData.json) holds REAL greedy outputs of SmolLM2-360M-Instruct, computed offline.
 
 export type TaskId = 'sent' | 'json' | 'math';
 export type Seg = [string, string];
