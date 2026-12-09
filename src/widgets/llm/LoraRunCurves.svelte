@@ -1,5 +1,5 @@
 <script lang="ts">
-  // P10.E3: validation-loss curves of a real run (LoRA by hand on SmolLM2-135M, CPU, an invented task), from loraRun.json.
+  // P10.E3: evaluation-loss curves of a real run (LoRA by hand on SmolLM2-135M, CPU, an invented task), from loraRun.json.
   // Pick which runs to show, move the step marker, read the loss of each run at that step.
   import data from './loraRun.json';
 
@@ -41,7 +41,7 @@
     {/each}
   </div>
 
-  <svg class="lc-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Validation loss (logarithmic scale) against training step for the runs that are switched on">
+  <svg class="lc-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Evaluation loss (logarithmic scale) against training step for the runs that are switched on">
     {#each yTicks as t (t)}
       <line x1={L} x2={W - R} y1={Y(t)} y2={Y(t)} class="lc-grid" />
       <text x={L - 4} y={Y(t) + 3} class="lc-tick" text-anchor="end">{t}</text>

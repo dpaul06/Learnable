@@ -174,6 +174,17 @@ test.describe('P10.E3 LoRA rank lab, whole model', () => {
     await expect(t(w, 'lm-n')).toHaveText('361,821,120');
   });
 
+  test('rank 256 on SmolLM2-135M (k_proj and v_proj are 192 wide) shows the rank-cap note, rank 16 does not', async ({ page }) => {
+    await page.goto(URL);
+    const w = lab(page);
+    await ready(w);
+    await expect(t(w, 'lm-cap')).toHaveCount(0);
+    await t(w, 'lm-r-256').click();
+    await expect(t(w, 'lm-cap')).toBeVisible();
+    await t(w, 'lm-r-16').click();
+    await expect(t(w, 'lm-cap')).toHaveCount(0);
+  });
+
   test('nothing is wider than the widget at the phone width, and updates take under the phone budget at 4x CPU slowdown', async ({ page }) => {
     await page.goto(URL);
     const w = lab(page);

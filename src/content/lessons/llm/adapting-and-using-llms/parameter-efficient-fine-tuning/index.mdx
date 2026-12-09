@@ -21,7 +21,7 @@ objectives:
   - Choose rank, matrices, scale and learning rate, and say when LoRA may fall short
 summary:
   - "Full fine-tuning needs a gradient and two Adam states per weight (about $16$ bytes per parameter, P10.B4) and a full copy per task. LoRA trains $\\Delta\\mathbf{W}=\\frac{\\alpha}{r}\\mathbf{B}\\mathbf{A}$ instead, $r(d+k)$ numbers rather than $dk$, with $\\mathbf{B}$ starting at zero. It can be merged into $\\mathbf{W}$ at no inference cost."
-  - "Whether a low rank is enough is empirical: $r=1$ worked on two GPT-3 tasks, but on code and mathematics LoRA falls behind full fine-tuning and forgets less."
+  - "Whether a low rank is enough is empirical: $r=1$ worked on two GPT-3 tasks, but in continued pretraining on code and mathematics LoRA falls behind full fine-tuning and forgets less, while instruction fine-tuning nearly closes the gap."
   - "Adapters add layers, prefix and prompt tuning add vectors, QLoRA puts LoRA on a frozen 4-bit model. Adapt all linear layers and tune the learning rate."
 reviewed: 2026-12-10
 ---
@@ -73,11 +73,11 @@ Hu et al. start $\mathbf{A}$ as a random Gaussian matrix and $\mathbf{B}$ at zer
 
 ### The scale $\alpha/r$
 
-The paper says that with Adam, tuning $\alpha$ is roughly like tuning the learning rate, that they “simply set $\alpha$ to the first $r$ we try and do not tune it”, and that the scaling “helps to reduce the need to retune hyperparameters when we vary $r$”. For Llama-2-7B at $r=256$, Biderman et al. (2024, Section 4.7) found $\alpha=512$ (that is, $\alpha=2r$) much better than $\alpha=256$ or $32$ at every learning rate in their sweep.
+The paper says that with Adam, tuning $\alpha$ is roughly like tuning the learning rate, that they “simply set $\alpha$ to the first $r$ we try and do not tune it”, and that the scaling “helps to reduce the need to retune hyperparameters when we vary $r$”. For Llama-2-7B at $r=256$ on code instruction data, Biderman et al. (2024, Section 4.7) found $\alpha=512$ (that is, $\alpha=2r$) much better than $\alpha=256$ or $32$ at every learning rate in their sweep.
 
 ### Merging: no extra inference cost
 
-After training, $\mathbf{W}'=\mathbf{W}+\frac{\alpha}{r}\mathbf{B}\mathbf{A}$ has the shape of $\mathbf{W}$, so the model has the size and speed of the original. The paper says this “guarantees that we do not introduce any additional latency during inference compared to a fine-tuned model by construction” (Section 4.1). Switching tasks means subtracting one update and adding another. The limit (Section 4.2): after merging, one batch cannot mix inputs for different adapters. Cell 1 counts parameters, and Cell 2 checks the start, the merge and the rank on small random matrices.
+After training, $\mathbf{W}'=\mathbf{W}+\frac{\alpha}{r}\mathbf{B}\mathbf{A}$ has the shape of $\mathbf{W}$, so the model has the size and speed of the original. The paper says this “guarantees that we do not introduce any additional latency during inference compared to a fine-tuned model by construction” (Section 4.1). Switching tasks means subtracting one update and adding another. For DPO (P10.D3), the reference model is the same base weights with the adapter switched off: no second copy. The merge is exact in full precision, but merging into a BFloat16 or 4-bit base rounds the result, so a QLoRA adapter cannot be merged losslessly. The limit (Section 4.2): after merging, one batch cannot mix inputs for different adapters. Cell 1 counts parameters, and Cell 2 checks the start, the merge and the rank on small random matrices.
 
 <Figure caption="Cell 1. Numbers in the update of one 4,096 × 4,096 matrix, at several ranks.">
 <CodeRunner client:visible title="Parameters of a LoRA pair" code={`
@@ -124,7 +124,7 @@ It prints that the start equals $\mathbf{W}\mathbf{x}$, merged equals separate, 
 
 ## Which matrices, and how many numbers
 
-The paper adapted attention matrices, mostly $\mathbf{W}_q$ and $\mathbf{W}_v$ (Sections 4.2, 5.1). With a budget of $18$M parameters on GPT-3 175B, $\mathbf{W}_q$ alone at $r=8$ gave $70.4\%$ on WikiSQL and $\mathbf{W}_q$ with $\mathbf{W}_v$ at $r=4$ gave $73.7\%$ (Table 5): “it is preferable to adapt more weight matrices than adapting a single type of weights with a larger rank”. Later work adapts all linear layers: QLoRA (Dettmers et al., 2023, Section 4) found this was needed to match 16-bit full fine-tuning. Libraries choose matrices by name (`q_proj`, `v_proj`, `down_proj`), which is why P10.C8 read the module tree.
+The paper adapted attention matrices, mostly $\mathbf{W}_q$ and $\mathbf{W}_v$ (Sections 4.2, 5.1). With a budget of $18$M parameters on GPT-3 175B, $\mathbf{W}_q$ alone at $r=8$ gave $70.4\%$ on WikiSQL and $\mathbf{W}_q$ with $\mathbf{W}_v$ at $r=4$ gave $73.7\%$ (Table 5): “it is preferable to adapt more weight matrices than adapting a single type of weights with a larger rank”. Later work adapts all linear layers: QLoRA (Dettmers et al., 2023, Section 4) found this was needed to match 16-bit full fine-tuning.
 
 Each adapted $d\times k$ matrix adds $r(d+k)$ numbers. The share of a model depends on its size: rank $16$ on all seven linear layers is $0.58\%$ of Mistral-7B-v0.3 and $3.63\%$ of SmolLM2-135M (Part 2 of the figure). For GPT-3 175B with $\mathbf{W}_q$ and $\mathbf{W}_v$ in $96$ layers ($192$ matrices of width $12{,}288$), $r=4$ gives $18{,}874{,}368$ numbers, $37.7$ MB in $16$ bits. The paper says roughly $35$ MB, a $10{,}000$-fold cut from $350$ GB.
 
@@ -214,35 +214,35 @@ class LoRALinear(nn.Module):
         return y + self.scale * z
 ```
 
-The task is invented, so the model cannot have seen it: $48$ imaginary weather stations, each with a code, a keeper’s name, a height, an opening year and an instrument. Every line states three or four facts of one station in one of four templates, such as “Station K7 is kept by Orla Venn. It stands at 412 m and opened in 1954.” (an example, not the real table). The loss is the usual next-token cross-entropy (as in P10.D1). Even a model that knows the table cannot know which station and template a line uses, so the lowest loss is $\ln48+\ln4$ nats per line: $0.196$ nats per token on the $64$ validation lines used here ($1{,}717$ tokens). Call it the floor.
+The task is invented, so the model cannot have seen it: $48$ imaginary weather stations, each with a code, a keeper’s name, a height, an opening year and an instrument. Every line states three or four facts of one station in one of four templates, such as “Station K7 is kept by Orla Venn. It stands at 412 m and opened in 1954.” (an example, not the real table). The loss is the usual next-token cross-entropy (as in P10.D1). Even a model that knows the table cannot know which station and template a line uses, so the lowest loss is $\ln48+\ln4$ nats per line: $0.196$ nats per token on the $64$ evaluation lines used here ($1{,}717$ tokens). Call it the floor. They come from the same $192$-line table that the model trains on, so this run measures how fast a fixed table is learned, not generalisation.
 
-**Settings for all four runs:** $300$ steps of $8$ lines, AdamW without weight decay, $10$ warm-up steps then a linear decay to $10\%$ of the learning rate, gradient norm clipped at $1$, fp32, $8$ CPU threads, seed $0$. LoRA: learning rate $10^{-3}$, $\alpha=16$ (so $\alpha/r$ is $16$, $4$, $1$ for $r=1$, $4$, $16$), $\mathbf{A}$ Gaussian with standard deviation $1/\sqrt{k}$, $\mathbf{B}$ zero. Full fine-tuning: learning rate $5\times10^{-5}$. The rates were not tuned, and each run was done once.
+**Settings for all four runs:** $300$ steps of $8$ lines, AdamW without weight decay, a learning rate that warms up over $10$ steps and falls linearly from step $0$ to a floor of $10\%$ of itself, reached at step $270$ (flat for the last $30$), gradient norm clipped at $1$, fp32, $8$ CPU threads, seed $0$. LoRA: learning rate $10^{-3}$, $\alpha=16$ (so $\alpha/r$ is $16$, $4$, $1$ for $r=1$, $4$, $16$), $\mathbf{A}$ Gaussian with standard deviation $1/\sqrt{k}$, $\mathbf{B}$ zero. Full fine-tuning: learning rate $5\times10^{-5}$. The rates were not tuned, and each run was done once.
 
-<Figure caption="Validation loss in the real run: full fine-tuning and LoRA with ranks 16, 4 and 1 (alpha 16, all linear layers). The loss axis is logarithmic. Switch runs on and off and move the step marker. One seed, CPU, an invented task.">
+<Figure caption="Evaluation loss in the real run: full fine-tuning and LoRA with ranks 16, 4 and 1 (alpha 16, all linear layers). The loss axis is logarithmic. Switch runs on and off and move the step marker. One seed, CPU, an invented task.">
 <LoraRunCurves client:visible />
 </Figure>
 
 Before training the loss is $4.388$ nats per token. After $300$ steps it is $0.315$ for full fine-tuning, $0.347$ for LoRA with $r=4$, $0.375$ for $r=1$ and $0.381$ for $r=16$, against the floor of $0.196$. Nothing has converged. Read this with care:
 
-- **Rank did not order the runs.** The three LoRA runs end within $0.034$ of each other (rank $4$ best, rank $16$ worst), and with one seed and an untuned rate nothing can be read from that, except that on this easy task a small rank is enough, as in Table 6 of the paper. Full fine-tuning ended $0.032$ to $0.066$ lower.
-- **Time and size.** The LoRA runs took $219$ to $234$ s and full fine-tuning $330$ s, on a machine also used for other work. The runs trained $305{,}280$, $1{,}221{,}120$ and $4{,}884{,}480$ numbers ($r=1$, $4$, $16$) against $134{,}515{,}008$. The rank-$16$ adapter is $19.5$ MB in fp32, the model $538$ MB.
+- **Rank did not order the runs.** The three LoRA runs end within $0.033$ of each other (rank $4$ best, rank $16$ worst). With one seed, an untuned rate and a scale $\alpha/r$ that differs between them, the three ranks cannot be told apart here. Full fine-tuning ended $0.032$ to $0.066$ lower, and none reached the floor.
+- **Time and size.** The LoRA runs took $218$ to $234$ s and full fine-tuning $330$ s, on a machine also used for other work. The runs trained $305{,}280$, $1{,}221{,}120$ and $4{,}884{,}480$ numbers ($r=1$, $4$, $16$) against $134{,}515{,}008$. The rank-$16$ adapter is $19.5$ MB in fp32, the model $538$ MB.
 - **The full update is not low rank.** Approximating the update of full fine-tuning in each of the $210$ layers by its best rank-$r$ matrix (P1.B13) leaves a relative error, averaged over the layers, of $0.887$ ($r=1$), $0.763$ ($r=4$) and $0.567$ ($r=16$). LoRA still came within $0.07$ nats: it only has to find some rank-$r$ update that lowers the loss.
 
 <GoDeeper title="Two checks on the trained adapters">
-After the rank-$16$ run, $\frac{\alpha}{r}\mathbf{B}\mathbf{A}$ was added to every base weight and every $\mathbf{B}$ set to zero. On $8$ validation lines the logits changed by at most $0.00011$, where the largest logit is $48.1$: fp32 rounding, as the merging section predicts. The largest rank among the $210$ products $\mathbf{B}\mathbf{A}$ (SVD, tolerance $10^{-4}$ of the largest singular value) was $16$, $4$ and $1$ for the three runs.
+After the rank-$16$ run, $\frac{\alpha}{r}\mathbf{B}\mathbf{A}$ was added to every base weight and every $\mathbf{B}$ set to zero. On $8$ evaluation lines the logits changed by at most $0.00011$, where the largest logit is $48.1$: fp32 rounding, as the merging section predicts. The largest rank among the $210$ products $\mathbf{B}\mathbf{A}$ (SVD, tolerance $10^{-4}$ of the largest singular value) was $16$, $4$ and $1$ for the three runs.
 </GoDeeper>
 
-What the run does not show: one invented task that a $135$M-parameter model learns in minutes, one seed, no learning-rate search, and a fixed $\alpha$ that makes the scale differ between ranks. It is a working example of the method, not a benchmark of LoRA against full fine-tuning.
+It is a working example of the method, not a benchmark of LoRA against full fine-tuning.
 
 ## Other ways to add a few parameters
 
 - **Adapters** (Houlsby et al., 2019) insert small bottleneck layers (features down to $m\ll d$, a nonlinearity, back up to $d$, added to the input) twice in every transformer layer, starting close to the identity. They sit in the path of every token, so unlike LoRA they cannot be merged away and they add inference latency.
 - **Prefix tuning** (Li and Liang, 2021) trains a short sequence of vectors that acts at **every layer**, as if later tokens attended to extra tokens. The prefix takes up part of the context length.
 - **Prompt tuning** (Lester et al., 2021) trains vectors only at the **input embedding** layer. As T5 models exceed billions of parameters it “closes the gap” and matches full model tuning (abstract). Small models are the weak spot.
-- **Others.** BitFit trains only the bias vectors, (IA)$^3$ (Liu et al., 2022) rescales activations by learned vectors, and DoRA (Liu et al., 2024) splits a weight into magnitude and direction and uses LoRA for the direction. Each paper reports its own method doing well on its own tasks, and no single comparison settles which is best.
+- **Others.** BitFit trains only the bias vectors, (IA)$^3$ (Liu et al., 2022) rescales activations by learned vectors, and DoRA (Liu et al., 2024) splits a weight into magnitude and direction and uses LoRA for the direction.
 
 <GoDeeper title="Numbers for adapters, prefix tuning and prompt tuning">
-- **Adapters.** An adapter has $2md+d+m$ parameters including biases. On GLUE with BERT-large the paper reports a total score of $80.0$ against $80.4$ for full fine-tuning (Table 1; bottleneck sizes between $8$ and $256$ chosen per task): within $0.4\%$, with $3.6\%$ of the parameters trained per task.
+- **Adapters.** An adapter has $2md+d+m$ parameters including biases. On GLUE with BERT-large the paper reports a total score of $80.0$ against $80.4$ for full fine-tuning (Table 1; bottleneck sizes between $8$ and $256$ chosen per task): within $0.4$ points, with $3.6\%$ of the parameters trained per task.
 - **Adapter latency.** Hu et al. (Table 1) measured GPT-2 medium with batch size $1$ and $128$ tokens: $19.8$ ms for a plain forward pass, and $23.9$ ms ($+20.7\%$) or $25.8$ ms ($+30.3\%$) with two adapter designs. The cost is largest in the short, small-batch case.
 - **Prefix tuning** trained about $0.1\%$ of the parameters of GPT-2 (table-to-text) and BART (summarisation) and is comparable to fine-tuning with all the data and better with little data. Training the prefix directly was unstable, so it is trained through a small MLP and only the prefix is kept (Section 4.3). Hu et al. call it “difficult to optimize” and note that its performance “changes non-monotonically in trainable parameters”. In their Table 4 for GPT-3, prefix-embedding tuning with $3.2$M parameters scores $63.1\%$ on WikiSQL, below LoRA with $4.7$M ($73.4\%$); that table does not settle whether this holds for other models.
 - **Prompt tuning.** At T5-XXL ($11$ billion parameters) it matches the stronger multi-task model-tuning baseline on SuperGLUE with over $20{,}000$ times fewer task-specific parameters. A prompt of $5$ tokens is $20{,}480$ numbers.
@@ -254,22 +254,22 @@ LoRA shrinks gradients and optimizer states, but the frozen weights stay at $2$ 
 
 - **4-bit storage, 16-bit computation.** Frozen weights are stored in a 4-bit format called **NormalFloat (NF4)**. Each time a weight is used it is converted to BFloat16 and the product is computed in 16 bits (Section 3). The LoRA matrices are 16-bit in the paper’s equation.
 - **Double quantization.** Blocks of $64$ values need a 32-bit scale each, $32/64=0.5$ bits per weight. Quantizing the scales too gives $0.127$ bits, saving $0.373$ bits per weight (about $3$ GB for 65B). The calculator therefore counts $4.127$ bits per frozen linear weight, and charges adapters at fp32, about $0.17$ GB more than BF16 for the 7B case.
-- **Paged optimizers.** Optimizer states can move to CPU RAM when the GPU runs out, which survives short memory spikes.
+- **Paged optimizers.** Optimizer states can move to CPU RAM when the GPU runs out.
 
 The paper’s own limit (Section 8): “we did not establish that QLoRA can match full 16-bit finetuning performance at 33B and 65B scales”. Every use of a frozen weight includes a conversion to 16 bits, and the stored weights only approximate the 16-bit ones.
 
 <GoDeeper title="What the QLoRA paper measures">
-- **Where the memory goes (Section 2).** For a 7B model with LoRA weights at about $0.2\%$ of the model, the LoRA weights took $26$ MB and the 4-bit base model $5{,}048$ MB, while the gradients with respect to the inputs of the LoRA layers took $567$ MB at batch size $1$, and $18$ MB per sequence with gradient checkpointing. The frozen weights and the activations, not the adapters, are the large part.
-- **Table 3.** Against 16-bit full fine-tuning of RoBERTa-large and T5 models from $80$M to $3$B parameters, the paper says the 4-bit adapter methods “replicate the performance of the fully finetuned 16-bit baseline”. For T5-780M on Super-NaturalInstructions the RougeL is $48.0$ for the BF16 baseline row and $47.7$ for NF4 with double quantization.
+- **Where the memory goes (Section 2).** For a 7B model with LoRA weights at about $0.2\%$ of the model, the LoRA weights took $26$ MB and the 4-bit base model $5{,}048$ MB, while the gradients with respect to the inputs of the LoRA layers took $567$ MB at batch size $1$, and $18$ MB per sequence with gradient checkpointing. The frozen weights and the input gradients, not the adapters, are the large part.
+- **Table 3.** Against 16-bit full fine-tuning of RoBERTa-large and T5 models from $125$M to $3$B parameters, the paper says the 4-bit adapter methods “replicate the performance of the fully finetuned 16-bit baseline”. For T5-780M on Super-NaturalInstructions the RougeL is $48.0$ for the BF16 row (the table’s 16-bit fully fine-tuned baseline) and $47.7$ for NF4 with double quantization.
 - **Table 4.** Full fine-tuning is out of reach at larger sizes, so for LLaMA $7$B to $65$B the comparison is with 16-bit **LoRA**. The mean 5-shot MMLU accuracy over the eight settings (Alpaca or FLAN v2 data) is $53.0$ for BFloat16, $53.1$ for NF4 with double quantization and $52.2$ for plain 4-bit floats.
 </GoDeeper>
 
 ## Choosing: prompt, adapter or full fine-tuning
 
-- **Prompt or adapter?** Examples in a prompt can select a task and, in large models, teach a mapping (P10.E2), but only activations change and the effect ends with the call. Liu et al. (2022) estimate that, leaving out the quadratic cost of attention, $k$ examples in the prompt make each prediction about $k+1$ times as expensive as the input alone, while an adapter pays once in training. They report that PEFT “offers better accuracy as well as dramatically lower computational costs” than few-shot in-context learning (abstract). Try a prompt first. Use an adapter for a task you run often, or with more labelled examples than fit in a prompt.
-- **Rank and layers.** Start at $r=8$ to $16$ on all linear layers. $r=1$ was enough on the LoRA paper’s GPT-3 tasks, and QLoRA found $r$ unrelated to final performance with adapters on all layers (searched $8$ to $256$, Appendix). Biderman et al. found attention alone worse than MLP layers or all layers, and recommend rank $256$ on all modules for code with instruction data, where ranks $16$ to $64$ did not suffice.
-- **Scale and learning rate.** Keep $\alpha/r$ fixed while changing $r$ (or use $\alpha=2r$) and tune the learning rate. The best LoRA rates of Biderman et al. were about ten times those of full fine-tuning, $5\times10^{-5}$ to $5\times10^{-4}$. The real run above used $10^{-3}$ and $5\times10^{-5}$, untuned.
-- **When LoRA falls short.** For Llama-2-7B, Biderman et al. report that on continued pretraining for code and mathematics (billions of tokens) LoRA underperformed full fine-tuning even at high rank, while on instruction fine-tuning (about $100$ thousand examples) high ranks matched it, and LoRA forgot less of what the base model could do. One model family at one size: evidence of a trade-off, not a rule.
+- **Prompt or adapter?** Examples in a prompt can select a task and, in large models, teach a mapping (P10.E2), but only activations change and the effect ends with the call. Liu et al. (2022) estimate that, leaving out the quadratic cost of attention, $k$ examples in the prompt make each prediction about $k+1$ times as expensive as the input alone, while an adapter pays once in training. They report that PEFT “offers better accuracy as well as dramatically lower computational costs” than few-shot in-context learning (abstract). Try a prompt first. Use an adapter for a task you run often.
+- **Rank and layers.** Start at $r=8$ to $16$ on all linear layers. $r=1$ was enough on the LoRA paper’s GPT-3 tasks, and QLoRA found $r$ unrelated to final performance with adapters on all layers (searched $8$ to $256$, Appendix). Biderman et al. found attention alone worse than MLP layers or all layers.
+- **Scale and learning rate.** Keep $\alpha/r$ fixed while changing $r$ (or use $\alpha=2r$) and tune the learning rate. The best LoRA rates of Biderman et al. for instruction fine-tuning were about ten times those of full fine-tuning, often $5\times10^{-5}$ to $5\times10^{-4}$. The real run above used $10^{-3}$ and $5\times10^{-5}$, untuned.
+- **When LoRA falls short.** For Llama-2-7B, Biderman et al. report that on continued pretraining for code and mathematics (billions of tokens) LoRA underperformed full fine-tuning even at high rank and forgot less of what the base model could do. On instruction fine-tuning (about $100$ thousand examples) high ranks nearly matched it, and on math a rank-$256$ LoRA “forgets nearly as much as full finetuning” (Section 4.2). One model family at one size: evidence of a trade-off, not a rule.
 
 ## Depth: three ways to see it
 
@@ -326,7 +326,7 @@ It is tempting to think that rank $r$ means the adapted weight has rank $r$. Onl
 
 1. In Part 1 choose the $12{,}288\times12{,}288$ matrix (GPT-3 175B). How many numbers does rank $4$ train, and what fraction of the matrix is that? <Answer>$4\cdot(12288+12288)=98{,}304$ numbers, which is $0.065\%$ of the $150{,}994{,}944$ numbers of the matrix, about one in $1{,}536$. A model that adapts $192$ such matrices ($\mathbf{W}_q$ and $\mathbf{W}_v$ in $96$ layers) trains the $18{,}874{,}368$ numbers above.</Answer>
 2. In Part 2 choose Mistral-7B-v0.3, rank $16$, and untick everything but `q_proj` and `v_proj`. What happens to the adapter size and the LoRA memory? Then tick all seven. <Answer>With two matrices the adapters hold $6{,}815{,}744$ numbers ($0.094\%$) and with all seven $41{,}943{,}040$ ($0.579\%$). The LoRA memory barely moves, from $14.6$ GB to $15.2$ GB, because the frozen weights ($14.5$ GB) are almost all of it. QLoRA takes $4.8$ GB with all seven.</Answer>
-3. In the curves figure show only full fine-tuning and rank $1$, and move to step $50$. Which has the lower loss, and which trains more numbers? <Answer>Full fine-tuning is lower, but only by $0.006$ ($1.026$ against $1.032$), which is no real difference in one run. It trains $134{,}515{,}008$ numbers against $305{,}280$ for rank $1$, about $440$ times as many.</Answer>
+3. In the curves figure show only full fine-tuning and rank $1$, and move to step $50$. Which has the lower loss, and which trains more numbers? <Answer>Full fine-tuning is lower, but only by about $0.005$ ($1.026$ against $1.032$), which is no real difference in one run. It trains $134{,}515{,}008$ numbers against $305{,}280$ for rank $1$, about $440$ times as many.</Answer>
 
 ## Quiz
 
@@ -351,7 +351,7 @@ It is tempting to think that rank $r$ means the adapted weight has rank $r$. Onl
       "The LoRA matrices are stored in 4 bits, the pretrained weights are trained in 16 bits",
     ],
     answer: 0,
-    explain: "QLoRA stores the frozen base weights in a 4-bit format (NF4), converts them to BFloat16 when a layer is used, and trains LoRA adapters through them. The pretrained weights stay frozen, the adapters stay in 16 bits, and quantizing optimizer states does not replace adapters.",
+    explain: "QLoRA stores the frozen base weights in a 4-bit format (NF4), converts them to BFloat16 when a layer is used, and trains LoRA adapters through them. The pretrained weights stay frozen, in the paper’s memory equation the adapters are 16-bit, and quantizing optimizer states does not replace adapters.",
   },
   {
     q: "Biderman et al. (2024) trained Llama-2-7B on code and mathematics. Which statement matches what they report?",
@@ -362,7 +362,7 @@ It is tempting to think that rank $r$ means the adapted weight has rank $r$. Onl
       "LoRA beat full fine-tuning on every task, and rank one was always enough",
     ],
     answer: 0,
-    explain: "For continued pretraining the gap did not close even at high rank, and LoRA forgot less (“LoRA Learns Less and Forgets Less”). On instruction fine-tuning, high ranks could match full fine-tuning. Full fine-tuning found updates of much higher rank than typical LoRA settings, not lower.",
+    explain: "For continued pretraining the gap did not close even at high rank, and LoRA forgot less (“LoRA Learns Less and Forgets Less”). On instruction fine-tuning, high ranks nearly matched full fine-tuning. Full fine-tuning found updates of much higher rank than typical LoRA settings, not lower.",
   },
 ]} />
 
@@ -372,4 +372,4 @@ It is tempting to think that rank $r$ means the adapted weight has rank $r$. Onl
 2. A task has inputs of about $50$ tokens. You can put $20$ examples of about $50$ tokens each in every prompt, or train and merge an adapter. Roughly how does the compute per prediction compare, and what does the adapter cost instead? <Answer>With the estimate of Liu et al. (2022), a prompt with $k=20$ examples makes each prediction about $k+1=21$ times as expensive as the input alone ($21\cdot50=1{,}050$ tokens against $50$), leaving out the quadratic part of attention. The merged adapter costs the same per prediction as the original model, and the price is paid once: labelled data and a training run.</Answer>
 3. A server must answer requests for ten different adapters in the same batch. What does merging do to this, and what does the unmerged alternative cost? <Answer>A merged weight $\mathbf{W}+\frac{\alpha}{r}\mathbf{B}\mathbf{A}$ holds one adapter, so a batch cannot mix adapters (Hu et al., Section 4.2). Unmerged, each request uses its own pair, at an extra $2r(d+k)$ FLOPs per token for every adapted matrix on top of $2dk$.</Answer>
 
-**Next:** P10.E4 turns text into vectors for search, and P10.E5 puts retrieved documents into the prompt, the other way to give a frozen model new information. P10.F1 explains quantization, which this lesson used as a black box, and P10.F3 covers serving many adapters.
+**Next:** P10.E4 turns text into vectors for search, and P10.E5 puts retrieved documents into the prompt, the other way to give a frozen model new information. P10.F1 explains quantization, which this lesson used as a black box, and serving models efficiently is P10.F3.
