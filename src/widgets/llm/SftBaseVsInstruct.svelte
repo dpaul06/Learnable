@@ -12,11 +12,11 @@
   type Card = { key: CellKey; model: string; input: string; templated: boolean };
   const MAIN: Card[] = [
     { key: 'baseRaw', model: 'Base model', input: 'the raw prompt', templated: false },
-    { key: 'instTmpl', model: 'Instruct model', input: 'the chat template', templated: true },
+    { key: 'instTmpl', model: 'Instruct model (SFT + DPO)', input: 'the chat template', templated: true },
   ];
   const EXTRA: Card[] = [
     { key: 'baseTmpl', model: 'Base model', input: 'the chat template', templated: true },
-    { key: 'instRaw', model: 'Instruct model', input: 'the raw prompt', templated: false },
+    { key: 'instRaw', model: 'Instruct model (SFT + DPO)', input: 'the raw prompt', templated: false },
   ];
   const cards = $derived(mismatch ? [...MAIN, ...EXTRA] : MAIN);
 

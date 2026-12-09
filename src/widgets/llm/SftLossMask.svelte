@@ -22,7 +22,7 @@
     <button type="button" class="btn btn-small" class:active={model === 'base'} aria-pressed={model === 'base'}
       data-testid="slm-model-base" onclick={() => (model = 'base')}>Base model</button>
     <button type="button" class="btn btn-small" class:active={model === 'inst'} aria-pressed={model === 'inst'}
-      data-testid="slm-model-inst" onclick={() => (model = 'inst')}>Instruct model</button>
+      data-testid="slm-model-inst" onclick={() => (model = 'inst')}>Instruct model (SFT + DPO)</button>
   </div>
   <div class="grp" role="group" aria-label="Choose which tokens count">
     <button type="button" class="btn btn-small" class:active={mode === 'all'} aria-pressed={mode === 'all'}
@@ -46,7 +46,7 @@
         <span class="tk" class:sp={t.sp} class:resp={i >= LOSS.nPrompt && i < LOSS.respEnd}
           style={on ? `--w:${tint(loss[i - 1])}%` : ''}>{t.sp ? '◆ ' : ''}{showTok(t.s)}</span>
         <span class="ls" data-testid="slm-loss">{i === 0 ? 'start' : nf(loss[i - 1], 2)}</span>
-        <span class="mk" aria-hidden="true">{on ? '' : '×'}</span>
+        <span class="mk" aria-hidden="true">{on ? '' : '×'}</span>{#if !on}<span class="sr">(not counted)</span>{/if}
       </li>
     {/each}
   </ol>
@@ -71,5 +71,7 @@
   .cell.off .tk { border: 1px dashed var(--c-neutral); background: transparent; color: var(--text-muted); }
   .ls { font: 0.7rem/1.2 ui-monospace, monospace; color: var(--text-muted); font-variant-numeric: tabular-nums; }
   .mk { font-size: 0.7rem; line-height: 1; min-height: 0.7rem; color: var(--text-muted); }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .cell { position: relative; }
   :global(html[data-lite='true']) .slm * { transition: none; animation: none; }
 </style>
