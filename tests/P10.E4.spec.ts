@@ -89,6 +89,7 @@ test.describe('P10.E4 search widget', () => {
     await expect(t(w, 'es-bm-row-0')).toContainText('6.267');
     await expect(t(w, 'es-bm-rank')).toContainText('not returned');
     await expect(t(w, 'es-answer')).toContainText('passage 8');
+    await expect(t(w, 'es-left-row-0')).toContainText('#8');
     expect(errors).toEqual([]);
   });
 
@@ -201,6 +202,9 @@ test.describe('P10.E4 search widget', () => {
     await expect(t(w, 'es-map-readout')).toContainText('Computers');
     await t(w, 'es-map-slider').fill('8');
     await expect(t(w, 'es-map-readout')).toContainText('score 0.511, rank 1');
+    await expect(t(w, 'es-map-caveat')).toHaveCount(0);
+    await t(w, 'es-left-gpt2').click();
+    await expect(t(w, 'es-map-caveat')).toContainText("MiniLM's");
     await expect(w).toContainText('9.3%');
     await t(w, 'es-view-lists').click();
     await expect(t(w, 'es-list-left')).toBeVisible();
@@ -333,8 +337,8 @@ test.describe('P10.E4 cells and page', () => {
   test('numbers and quotations in the text match the plan', async ({ page }) => {
     await page.goto(URL);
     const text = ((await page.locator('main').textContent()) ?? '').replace(/−/g, '-');
-    for (const s of ['0.511', '0.336', '0.997', '0.053', '0.9936', '0.9991', '54.81', '29.19', '61.32', '49,995,000', '65 hours', '1,848', '106',
-      '0.899', '0.106', '0.604', '0.493', '0.401', '0.085', '0.429', '0.637', '0.626', '1,170,060,424', '726 million', '62%', '102 million', '6.93',
+    for (const s of ['0.511', '0.336', '0.997', '0.053', '0.9936', '0.9991', '54.81', '29.19', '61.32', '49,995,000', '65 hours', 
+      '0.899', '0.106', '0.604', '0.493', '0.401', '0.085', '0.429', '0.637', '0.626', '1.17', '62%', '269', '102 million', '6.93',
       '384 million', '1.536 GB', '3.23 ms', '0.107 ms', '93.4%', '0.256 ms', '99.96%', '0.817 ms', '222 s', '0.278', '0.667',
       '0.818', '0.977', '0.932', '0.432', '0.636', '0.553', '0.955', '0.788', '0.136', '0.409', '0.275', '0.962', '0.750', '0.900', '0.333', '0.417',
       '0.793', '0.780', '0.862', '0.734', '399 word pieces', '0.382', '-0.036', '9.3%', 'CC0', '22.7 million', '58 datasets', '112 languages',

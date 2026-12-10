@@ -84,6 +84,7 @@
           <li class:ans={rel.has(p)} class:both={bmTop.includes(p)} data-testid={`es-left-row-${i}`} data-p={p}>
             <span class="rk">{i + 1}</span><span class="sc">{fmtScore(left, leftScores[p])}</span>
             <span class="tags">
+              <span class="t-id">#{p}</span>
               {#if rel.has(p)}<b class="t-ans">✓ answer</b>{/if}
               <span class="t-both">{bmTop.includes(p) ? 'in both lists' : 'only here'}</span>
             </span>
@@ -104,6 +105,7 @@
             <li class:ans={rel.has(p)} class:both={leftTop.includes(p)} data-testid={`es-bm-row-${i}`} data-p={p}>
               <span class="rk">{i + 1}</span><span class="sc">{f3(bmScores[p])}</span>
               <span class="tags">
+                <span class="t-id">#{p}</span>
                 {#if rel.has(p)}<b class="t-ans">✓ answer</b>{/if}
                 <span class="t-both">{leftTop.includes(p) ? 'in both lists' : 'only here'}</span>
               </span>
@@ -142,6 +144,7 @@
       <p class="es-read" data-testid="es-map-readout">
         <b>Passage {sel}</b> ({DATA.topics[DATA.topic_of[sel]]}), score {fmtScore(left, leftScores[sel])}, rank {leftRank.indexOf(sel) + 1}: {DATA.passages[sel]}
       </p>
+      {#if left !== 'mini'}<p class="es-note" data-testid="es-map-caveat">The positions are always MiniLM's. Only the rings, squares and scores belong to {METHOD_LABEL[left]}.</p>{/if}
       <p class="es-note">Two numbers keep only {(100 * (DATA.pca.var[0] + DATA.pca.var[1])).toFixed(1)}% of the variance of the 384, so the map is a distorted picture: two points that look close here can have a low cosine, and the reverse.</p>
     </section>
   {/if}
@@ -177,6 +180,7 @@
   .tags { display: flex; flex-wrap: wrap; gap: 0 0.5rem; font-size: 0.76rem; align-self: center; }
   .t-ans { color: var(--c-good); }
   .t-both { color: var(--text-muted); }
+  .t-id { color: var(--text-muted); font-weight: 600; }
   .es-note { color: var(--text-muted); font-size: 0.82rem; }
   .es-svg { width: 100%; height: auto; touch-action: manipulation; }
   .es-frame { fill: var(--bg-elev); stroke: var(--border); }
