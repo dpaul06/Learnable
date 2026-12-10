@@ -1,0 +1,363 @@
+---
+id: P10.E4
+title: Embedding models and semantic search
+description: "How a model turns a text into one vector so that texts with similar meaning point the same way, and how to search with it. Mean pooling, the bi-encoder against the cross-encoder, contrastive training with in-batch and hard negatives, cosine against dot product against Euclidean distance, exact and approximate search, recall@k and MRR, and where embeddings fail. A widget searches 84 passages with 22 prepared queries and compares MiniLM, mean-pooled GPT-2 and BM25 keywords."
+minutes: 40
+difficulty: 2
+prerequisites: [P1.B3, P8.13, P7.10]
+whyItMatters:
+  summary: "An embedding model gives every text one vector, so that finding texts with a similar meaning becomes finding nearby vectors. That one step turns a pile of documents into something a program can search by meaning."
+  uses:
+    - text: "Retrieval-augmented generation finds the passages to put in the prompt by the cosine between the question's vector and stored vectors."
+      lesson: P10.E5
+    - text: "CLIP is trained with the same loss, with pictures on one side, and is used to search pictures by text."
+      lesson: P8.13
+    - text: "Approximate search is the k-nearest-neighbors rule with a shortcut, so that millions of stored vectors can be searched in milliseconds."
+      lesson: P3.B1
+objectives:
+  - Say why a model not trained for similarity gives poor sentence vectors, and what a bi-encoder changes
+  - Compute an in-batch contrastive loss by hand, and say what in-batch and hard negatives are
+  - Show that cosine, dot product and Euclidean distance rank the same for unit vectors, and say what exact and approximate search cost
+  - Compute recall@k and MRR, and name where embedding search fails and keyword search wins
+summary:
+  - "An **embedding model** turns a text into one vector (a transformer, mean pooling, unit length). A model trained only to predict words gives vectors that point almost the same way: $0.997$ average cosine between two passages for mean-pooled GPT-2, $0.053$ for MiniLM."
+  - "A **bi-encoder** embeds each text alone, so the corpus is embedded once and a query costs one forward pass plus a dot product per stored vector. A **cross-encoder** reads the pair together: more exact, but a network run for every pair."
+  - "**Contrastive training** treats the other pairs in the batch as negatives: a softmax over the batch of cosines times a scale, as in CLIP. Bigger batches and hard negatives help."
+  - "For unit vectors, cosine, dot product and Euclidean distance rank the same, because $\\lVert\\mathbf{a}-\\mathbf{b}\\rVert^2=2-2\\cos$. Exact search costs $N\\cdot d$ multiply-adds per query; graph indexes such as HNSW trade a little recall for a large speed-up."
+  - "Measure a search with **recall@k** and **MRR**. Embeddings win on paraphrases and lose on negation, rare codes and text past the length limit; keyword search is the mirror image, and hybrid search combines them."
+reviewed: 2026-12-10
+---
+import EmbedSearch from '../../../../../widgets/llm/EmbedSearch.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+Search a small collection of $84$ passages for “my computer is running too warm”. The best keyword match is a passage about bread dough, because it contains the word “warm”. The passage that answers the question, about cleaning the fan vents of a hot laptop, shares no word with it. A model trained on pairs of related texts puts the laptop passage first, with a cosine of $0.511$ against $0.336$ for the next passage. How does a model learn that, and what does it still get wrong?
+
+<KeyIdea>
+An embedding model maps a text to one vector, trained so that texts that belong together get vectors that point the same way. Search then becomes arithmetic: embed the corpus once, embed the query, and return the stored vectors with the highest cosine. The training, not the architecture, makes the vectors useful for search.
+</KeyIdea>
+
+## One vector per text
+
+A word embedding gives each word one vector (P6.3, P6.4). A **sentence embedding** gives a whole sentence or passage one vector of fixed length, and texts with a similar meaning should get vectors with a high cosine (P1.B3). The pieces are those of the encoder family (P7.10): a transformer **encoder** turns the $T$ word pieces of the text into $T$ vectors; **pooling** turns them into one, by averaging all of them (**mean pooling**) or taking the first token’s vector, `[CLS]`; and the result is usually divided by its length, so that it is a unit vector.
+
+The model used here, `all-MiniLM-L6-v2` (Apache-2.0), is exactly this: a small BERT-style encoder with $6$ layers and about $22.7$ million parameters, mean pooling, unit-length vectors of $384$ numbers. Its model card says input longer than $256$ word pieces is cut off.
+
+Why not average the outputs of a model that already exists, such as GPT-2? The widget below tries it (last hidden state, averaged over the tokens). GPT-2 was trained to predict the next word, not to place similar texts near each other, and the result is poor in a particular way. Over the $84$ passages, the cosine between two different passages averages $0.997$ for mean-pooled GPT-2 and $0.053$ for MiniLM. Nearly all of GPT-2’s vectors point the same way, so for the query above all $84$ cosines lie between $0.9936$ and $0.9991$. This is called **anisotropy**: the vectors fill a narrow cone instead of all directions. Ethayarajh (2019) reports that in the last layer of GPT-2 two random words have, on average, almost perfect cosine similarity. Here, three of the $768$ coordinates hold $96\%$ of the squared length of the average vector. Raw BERT is weak too: in the Sentence-BERT paper (Reimers and Gurevych, 2019, Table 1), averaged BERT vectors score $54.81$ on average over seven similarity benchmarks and the `[CLS]` vector $29.19$, both below averaged GloVe vectors ($61.32$; Spearman correlations times $100$). Training for the task fixes this.
+
+## Search a small corpus
+
+<Figure caption="84 passages, 22 prepared queries. Compare the top 5 of a meaning method with the top 5 of BM25. A solid blue edge: in both lists; dashed grey: in one. Scores were computed ahead of time.">
+<EmbedSearch client:visible />
+</Figure>
+
+The corpus is $84$ passages of one or two sentences on ten everyday topics, written for this lesson and released under CC0. The $22$ queries and their right answers were also written by hand: $13$ paraphrases that share few words with the answer, $2$ with a negation, $5$ with a rare code, name or number, and $2$ plain ones. **BM25**, the standard keyword score, counts query words in a passage; a passage with no query word scores zero and is not returned. The set was built to contain failures of both kinds, so it says nothing about how often each happens. Things to try:
+
+- **Paraphrase.** “biggest creature ever”: BM25 returns nothing, because the answer says “largest animal”. MiniLM puts it first ($0.497$).
+- **A rare code.** “E-4091”: BM25 finds the one passage that contains it. MiniLM puts the look-alike code E-4910 first ($0.398$) and the right passage second ($0.361$).
+- **Negation.** “sleep tips that do not involve screens”: MiniLM puts the blue-light-from-screens passage first ($0.482$) and the right one second ($0.364$).
+- **GPT-2 and the map.** The GPT-2 scores are all within a hair of $1$. On the map, two numbers keep only $9.3\%$ of the variance of the $384$, so a nearby point can have a low cosine.
+
+**BM25** (Robertson and Zaragoza, 2009, describe the family) adds up, for each query word in a passage, a number that grows with how often the word occurs there, is larger for **rare** words and is damped for long passages. It needs exact word matches, so it cannot connect “creature” to “animal”. The version here (Math tab) has no stemming and uses the usual settings $k_1=1.5$ and $b=0.75$, not tuned.
+
+## Bi-encoder or cross-encoder
+
+There are two ways to score how well a query matches a passage with a transformer.
+
+- A **cross-encoder** reads the query and the passage together, as one input, and outputs a score. Every word of one can attend to every word of the other, so it can be very exact. But a passage has no score until a query arrives: to search $N$ passages the network runs $N$ times for every query.
+- A **bi-encoder** (also *siamese* or *dual* encoder) embeds the query and the passage **separately** and compares the two vectors with a cosine. All passage vectors can be computed once and stored. A query costs one forward pass and then cheap arithmetic. CLIP (P8.13) is a bi-encoder too.
+
+Sentence-BERT (Reimers and Gurevych, 2019) put this in numbers. Finding the most similar pair among $n=10{,}000$ sentences with a BERT cross-encoder needs $n(n-1)/2=49{,}995{,}000$ network runs, about $65$ hours on a V100 GPU (Section 1). With Sentence-BERT the $10{,}000$ embeddings take about $5$ seconds and the cosines about $0.01$ seconds. The widget’s $22$ queries over $84$ passages would cost $22\times84=1{,}848$ cross-encoder runs against $84+22=106$ embeddings. The price: query and passage never meet until the final cosine, so fine detail such as a negation is lost. A common design uses both: the bi-encoder finds candidates and a cross-encoder re-scores only those, the reranking of P10.E5.
+
+## Contrastive training
+
+How does the network learn that “gets very hot” and “is running too warm” belong together? From **pairs**: a question and its answer, a title and its abstract, two duplicate questions. The loss pulls the two vectors of a pair $(\mathbf{q}_i, \mathbf{p}_i)$ together and pushes other texts away: the CLIP lesson’s loss (P8.13), with texts on both sides.
+
+Take a batch of $B=3$ pairs. The $3\times3$ matrix of cosines is the CLIP lesson’s matrix with images replaced by queries: row $i$ is query $i$, column $j$ is passage $j$.
+
+$$
+\mathbf{C}=\begin{pmatrix}0.8&0.3&0.1\\0.4&0.5&0.2\\0.0&0.6&0.7\end{pmatrix}.
+$$
+
+The diagonal holds the true pairs. The other cells are **in-batch negatives**: for query $i$, the passages of the other pairs in the batch serve as wrong answers, at no extra cost to embed. Divide by a temperature $\tau$ (a scale $1/\tau$), take a softmax over each row, and the loss for query $i$ is minus the log of the probability on its own passage. With $\tau=0.2$ (a scale of $5$) the softmax of row $1$ is $(0.899, 0.074, 0.027)$ and the three row losses are $0.106$, $0.604$ and $0.493$, mean $0.401$: the row half of the CLIP lesson’s example. At a scale of $20$ the mean is $0.085$. This is **InfoNCE** (P1.E5, P5.16) in one direction; averaging the column direction as well gives CLIP’s symmetric loss, $0.429$ at a scale of $5$. In general, with unit vectors and scale $s=1/\tau$,
+
+$$
+\begin{aligned}
+\ell_i&=-\log\frac{e^{\,s\,\mathbf{q}_i\cdot\mathbf{p}_i}}{\sum_{j=1}^{B}e^{\,s\,\mathbf{q}_i\cdot\mathbf{p}_j}},\\
+\mathcal{L}&=\frac1B\sum_{i=1}^{B}\ell_i .
+\end{aligned}
+$$
+
+The Sentence Transformers library calls this `MultipleNegativesRankingLoss`, with cosine similarity and a default scale of $20$ (version 3.3.1). Henderson and colleagues (2017, Smart Reply) and Karpukhin and colleagues (2020, passage retrieval) trained bi-encoders with in-batch negatives and a dot-product score.
+
+<Figure caption="Cell 1. The loss above at two scales, then with one extra passage that is a hard negative. Made-up cosines; the first rows repeat the CLIP lesson’s numbers.">
+<CodeRunner client:visible title="In-batch negatives, by hand" code={`
+import numpy as np
+def softmax(z):
+    z = z - z.max(1)[:, None]
+    e = np.exp(z)
+    return e / e.sum(1)[:, None]
+def loss(C, s):
+    P = softmax(C * s)
+    return -np.log(np.diag(P))
+C = np.array([[0.8, 0.3, 0.1],
+              [0.4, 0.5, 0.2],
+              [0.0, 0.6, 0.7]])
+np.set_printoptions(
+    precision=3, suppress=True)
+for s in [5, 20]:
+    L = loss(C, s)
+    print(s, L, L.mean().round(3))
+# a near-miss passage as column 4
+new = [[0.75], [0.2], [0.1]]
+H = np.hstack([C, new])
+L = loss(H, 5)
+print("hard", L, L.mean().round(3))
+`} />
+</Figure>
+
+The extra passage in the last lines is almost as close to query $1$ as its true partner ($0.75$ against $0.8$). Query $1$’s loss jumps from $0.106$ to $0.637$ and the batch mean from $0.401$ to $0.626$. That is a **hard negative**: a passage that looks right but is not. Random negatives are mostly easy ($\cos\approx0$). Hard negatives, often the high-ranked wrong results of a keyword search, make the task harder. In Karpukhin and colleagues’ ablation (Section 5.2), adding one BM25 negative to in-batch training improved top-$k$ accuracy substantially and a second did not help further; their best model uses the gold passages of the same batch and one BM25 negative (Section 3.2). The danger is a **false negative**, a good answer labelled as a negative, which pulls the model the wrong way.
+
+### What makes the vectors good
+
+- **Many pairs.** The model card of `all-MiniLM-L6-v2` says it started from a pre-trained MiniLM and was fine-tuned with a contrastive objective on more than $1$ billion sentence pairs (its table lists $1{,}170{,}060{,}424$ from $32$ datasets, the largest being Reddit comments with $726$ million, $62\%$), for $100{,}000$ steps at batch size $1{,}024$: at most about $102$ million pairs were seen.
+- **A large batch.** Each query is compared with $B$ passages, so a larger batch means more negatives. The E5 paper (Wang et al., 2022) varied the batch size of contrastive pre-training from 1K to 32K and found consistent gains on all six datasets it tried (Table 5). The bound of P1.E5 says the same: InfoNCE certifies at most $\ln B$ nats, $\ln1024=6.93$ for this model card’s batch size.
+- **Pooling and normalising** are part of the model and must be used the same way at search time. MiniLM and Sentence-BERT (Section 3) use mean pooling.
+
+## Cosine, dot product or Euclidean distance
+
+The dot product $\mathbf{a}\cdot\mathbf{b}$ grows with the vectors’ lengths, the cosine ignores lengths (P1.B3), and the Euclidean distance $\lVert\mathbf{a}-\mathbf{b}\rVert$ (P1.B4) falls as they get closer. Expand the squared distance of two **unit** vectors:
+
+$$
+\begin{aligned}
+\lVert\mathbf{a}-\mathbf{b}\rVert^2&=\lVert\mathbf{a}\rVert^2-2\,\mathbf{a}\cdot\mathbf{b}+\lVert\mathbf{b}\rVert^2\\
+&=2-2\cos\theta .
+\end{aligned}
+$$
+
+The distance falls as the cosine rises, and for unit vectors the dot product **is** the cosine. So the three give the same ranking, and a library can use whichever is fastest. For other lengths they can disagree: the dot product favours long vectors (Cell 2).
+
+<Figure caption="Cell 2. One query and four stored vectors in 2-D. Raw, the three scores rank differently; scaled to length 1, they agree. Made-up numbers.">
+<CodeRunner client:visible title="Three scores, one ranking" code={`
+import numpy as np
+q = np.array([1.0, 2.0])
+D = np.array([[2.0, 4.1],
+              [10.0, 0.0],
+              [0.5, 0.6],
+              [-1.0, 3.0]])
+def unit(x):
+    n = np.linalg.norm(x, axis=-1)
+    return x / n[..., None]
+def rank(s):
+    return np.argsort(-s)
+eu = np.linalg.norm(D - q, axis=1)
+d, u = unit(D), unit(q)
+c = d @ u
+print("raw dot  ", rank(D @ q))
+print("cosine   ", rank(c))
+print("euclid   ", rank(-eu))
+e2 = ((d - u) ** 2).sum(axis=1)
+print("unit dot ", rank(c))
+print("unit euc ", rank(-e2))
+print(np.allclose(e2, 2 - 2 * c))
+`} />
+</Figure>
+
+Raw, the dot product puts the long vector $(10,0)$ second though it points $63^\circ$ away from the query. Scaled to length $1$, all three rank the vectors $0, 2, 3, 1$. The practical rule: use the similarity the model was trained with (MiniLM’s model card uses cosine on normalised vectors). Karpukhin and colleagues, who trained with a dot product, found cosine worse than dot product or L2 in their ablation (Section 5.2), so the choice is not always neutral.
+
+## Searching millions of vectors
+
+**Exact search** compares the query with every stored vector: $N\cdot d$ multiply-adds per query. For $N=10^6$ and $d=384$ that is $384$ million, plus $1.536$ GB to hold the vectors in 32-bit floats. This is the $O(Nd)$ cost of k-NN (P3.B1). For a thousand passages it is nothing; at millions it is too slow for a web application. **Approximate nearest-neighbour** (ANN) search trades a little accuracy for a lot of speed: it returns neighbours that are *almost always* the true ones. Three ideas:
+
+- **Inverted file (IVF).** Cluster the vectors with k-means ahead of time. A query is compared with the cluster centres, and only the nearest few clusters are searched.
+- **Graph indexes, HNSW.** Link every vector to some near neighbours. A search starts at one node and keeps hopping to the neighbour closest to the query. Hierarchical Navigable Small World graphs (Malkov and Yashunin, 2016) add layers: the top ones hold few nodes with long links, like highways, the bottom one holds all of them with short links, like streets. The search enters at the top, finds the best node there, drops a layer and repeats, so the number of hops grows slowly (the abstract reports logarithmic complexity scaling). A setting called $\text{ef}$ is the length of the candidate list kept at the bottom: larger means slower and more accurate.
+- **Product quantization.** Store each short piece of a vector as a small code, so that millions of vectors fit in memory.
+
+Each has a knob that trades **recall** (the share of the true top-$k$ that is found) against time. A measurement with the FAISS library on one CPU thread, with $200{,}000$ synthetic unit vectors of $384$ numbers (random, around $1{,}000$ cluster centres; not real text) and $500$ queries, $k=10$: exact search took $3.23$ ms per query. An HNSW index (links per node $32$, built with a list of $200$) took $0.107$ ms with $\text{ef}=16$ and found $93.4\%$ of the true ten neighbours on average, $0.256$ ms with $\text{ef}=64$ and found $99.96\%$, and $0.817$ ms with $\text{ef}=256$ and found all of them: $30$, $13$ and $4$ times faster. Building it took $222$ s, once. The times belong to one machine and one synthetic set; the shape (more accuracy costs more time) is the point. Vector databases are part of P10.E5.
+
+<GoDeeper title="Where the extra recall goes">
+A graph search is greedy: it follows the best-looking link and can stop where no neighbour is closer to the query although a better node exists elsewhere. A longer candidate list lets it look at more alternatives before stopping, which is why $\text{ef}$ raises the recall. IVF fails in a different way: a true neighbour in a cluster the query does not visit is missed, so searching more clusters raises the recall.
+</GoDeeper>
+
+## How to measure a search
+
+Take queries with known right answers and measure where the answers land:
+
+- **recall@$k$**: for each query, the share of its right passages that are among the top $k$; averaged over queries.
+- **MRR** (mean reciprocal rank): for each query, $1$ divided by the rank of the first right passage ($0$ if none is returned); averaged over queries.
+
+Recall@$k$ fits when a later stage reads $k$ results (P10.E5); MRR rewards putting the answer first. Cell 3 computes both.
+
+<Figure caption="Cell 3. Three ranked lists of passage ids and the set of right ids for each. Made-up numbers.">
+<CodeRunner client:visible title="recall@k and MRR" code={`
+ranked = [[7, 3, 9, 1, 4],
+          [2, 8, 5, 6, 0],
+          [4, 1, 3, 9, 2]]
+good = [{3}, {5, 0}, {8}]
+def recall(k):
+    out = []
+    for r, g in zip(ranked, good):
+        hit = len(set(r[:k]) & g)
+        out.append(hit / len(g))
+    return sum(out) / len(out)
+def rr(r, g):
+    for i, p in enumerate(r):
+        if p in g:
+            return 1 / (i + 1)
+    return 0.0
+for k in [1, 3, 5]:
+    r = recall(k)
+    print("recall@", k, round(r, 3))
+rrs = []
+for r, g in zip(ranked, good):
+    rrs.append(rr(r, g))
+print([round(x, 3) for x in rrs])
+print("MRR", round(sum(rrs) / 3, 3))
+`} />
+</Figure>
+
+Query $1$ has its right passage at rank $2$ (reciprocal rank $0.5$), query $2$ has its first right passage at rank $3$ ($0.333$), and query $3$ has none in the list ($0$): MRR $=0.278$. Recall@$1$ is $0$, recall@$3$ is $0.5$ (one of query $2$’s two right passages is in the top three) and recall@$5$ is $0.667$.
+
+The same two numbers on the $22$ queries of the widget, from the stored scores (hybrid is MiniLM and BM25 fused, below):
+
+| Method | recall@1 | recall@5 | MRR |
+|---|---|---|---|
+| MiniLM | 0.818 | 0.977 | 0.932 |
+| BM25 | 0.432 | 0.636 | 0.553 |
+| Hybrid | 0.636 | 0.955 | 0.788 |
+| GPT-2 | 0.136 | 0.409 | 0.275 |
+
+(Recall@10 is $1.000$, $0.659$, $1.000$ and $0.614$ in the same order.) Read it with care: $22$ queries written by one author, $13$ of them paraphrases, a mix that favours embeddings. By type, MiniLM’s MRR is $0.962$ on the paraphrases, $0.750$ on the two negations, $0.900$ on the five rare codes and names and $1.000$ on the two plain queries; BM25’s is $0.333$, $0.417$, $1.000$ and $1.000$. This does not predict another corpus. The standard comparison of embedding models is the Massive Text Embedding Benchmark (MTEB; Muennighoff et al., 2022): $8$ task types over $58$ datasets in $112$ languages, whose authors find that no text embedding method dominates across all tasks. Leaderboards change, so none is quoted.
+
+## Where embeddings fail, and what to do
+
+- **Negation.** In MiniLM “The film was good.” and “The film was not good.” have cosine $0.793$, higher than the $0.780$ of “The film was good.” and the paraphrase “I enjoyed the movie.” “Take this medicine with food.” against “Do not take this medicine with food.” gives $0.862$, against $0.734$ for the paraphrase “Swallow this pill during a meal.” Texts about the same thing sit close even when they say opposite things; a cross-encoder sees the difference better.
+- **Rare names, codes and numbers.** A code such as E-4091 is cut into word pieces that carry little meaning of their own, and a look-alike code is nearly as close. Exact words are what BM25 does well.
+- **Length.** Everything after the limit is ignored. A text of $399$ word pieces (the first $14$ passages, then the sentence about E-4091) has cosine $1.0000$ with the same text without that sentence, because the cut at $256$ word pieces removes it. The sentence alone has cosine $0.382$ with the query “E-4091”; the long text only $-0.036$. Long documents are split before embedding (chunking, P10.E5).
+- **Domain and language.** The model card lists English. A corpus unlike the training pairs (another language, a field with its own jargon) can behave quite differently, and a multilingual model is a different model. Test with your own queries, as above.
+- **Prefixes.** Some models need a marker for whether a text is a query or a passage. E5 (Wang et al., 2022) puts “query: ” or “passage: ” before the text (Appendix B) and says this asymmetric design is important for some retrieval tasks where paraphrases of the query exist in the corpus (Section 4.1). MiniLM uses none; read the model card.
+- **Hybrid search.** Run both searches and combine the two ranked lists, for example by **reciprocal rank fusion** (Cormack and others, 2009): each passage gets $\frac{1}{60+\text{rank}}$ for each list it appears in, and the scores are added (the constant $60$ is a common choice). Here it fixes E-4091 (rank $1$ instead of $2$) but costs MRR overall ($0.788$ against $0.932$), because BM25 is poor on most of these queries; it pays off when many queries need exact matches.
+
+<GoDeeper title="Smaller vectors: Matryoshka training">
+Stored vectors cost memory and search time in proportion to $d$. Matryoshka Representation Learning (Kusupati et al., 2022) trains the vector so that its first $m$ coordinates are already a good embedding for several nested values of $m$, each with its own loss. One model can then serve short and long vectors, and the user cuts the vector to the size needed. The abstract reports, for ImageNet-1K classification, up to $14\times$ smaller embeddings at the same accuracy. That result is for images; for text the saving depends on the model and the data.
+</GoDeeper>
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Picture a library where every book is placed by what it is about, not by its title. Embedding training teaches a librarian where each shelf is, by showing pairs of books that belong together and pairs that do not. A query is a new book whose place you work out, and you look at the nearest shelf. The picture breaks in two places: the shelves have hundreds of directions, not three, and a book about not doing something may sit beside the books about doing it.
+
+</Tab>
+<Tab name="Math">
+
+- **Embedding:** $\mathbf{e}=\dfrac{\bar{\mathbf{h}}}{\lVert\bar{\mathbf{h}}\rVert}$, with $\bar{\mathbf{h}}=\frac1T\sum_{t=1}^{T}\mathbf{h}_t$ the mean of the $T$ token vectors.
+- **In-batch loss:** $\ell_i=-\log\dfrac{e^{s\,\mathbf{q}_i\cdot\mathbf{p}_i}}{\sum_{j}e^{s\,\mathbf{q}_i\cdot\mathbf{p}_j}}$, $s=1/\tau$. With one hard negative per query that every query can see (the library’s rule), the sum also runs over all $B$ hard negatives, so a query has $B-1+B=2B-1$ negatives.
+- **Upper limit of the bound:** the loss is at least $0$, so $\log N-\mathcal{L}\le\log N$ for $N$ candidates (P1.E5).
+- **Unit vectors:** $\lVert\mathbf{a}-\mathbf{b}\rVert^2=2-2\,\mathbf{a}\cdot\mathbf{b}$.
+
+**BM25 (as written here):**
+
+$$
+\begin{aligned}
+\text{score}(q,p)&=\sum_{w\in q}\text{idf}(w)\,t_w,\\
+t_w&=\frac{f_w\,(k_1+1)}{f_w+k_1 \lambda_p},\\
+\lambda_p&=1-b+b\,\frac{|p|}{\overline{|p|}},
+\end{aligned}
+$$
+
+with $f_w$ the count of $w$ in $p$ (the length factor $\lambda_p$ damps long passages), $\text{idf}(w)=\ln\!\left(1+\frac{N-n_w+0.5}{n_w+0.5}\right)$, $n_w$ the number of passages with $w$, $|p|$ the length of $p$ in words and $\overline{|p|}$ the average.
+
+- **Reciprocal rank fusion:** $\text{RRF}(p)=\sum_{\text{lists}}\dfrac{1}{60+\text{rank}(p)}$.
+- **Metrics:** recall@$k=\frac{|\text{top-}k\cap\text{right}|}{|\text{right}|}$; MRR $=\frac1Q\sum_q\frac{1}{\text{rank}_q}$.
+
+</Tab>
+<Tab name="Code">
+
+The library does the pooling and the normalising. The corpus is embedded once, then each query is one dot product per stored vector (static code, not run in the page):
+
+```python
+import sentence_transformers as S
+m = S.SentenceTransformer(
+    "all-MiniLM-L6-v2")
+P = m.encode(passages,
+    normalize_embeddings=True)
+q = m.encode([query],
+    normalize_embeddings=True)
+scores = (q @ P.T)[0]
+top5 = scores.argsort()[::-1][:5]
+
+# approximate search with FAISS
+import faiss
+idx = faiss.IndexHNSWFlat(
+    384, 32,
+    faiss.METRIC_INNER_PRODUCT)
+idx.add(P)
+idx.hnsw.efSearch = 64
+D, I = idx.search(q, 5)
+```
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to read a cosine as a percentage: “0.5 means 50% similar”. The scale depends on the model. For MiniLM on this page the cosines of the right answers range from $0.28$ to $0.77$, while the average cosine between two different passages is $0.05$. For mean-pooled GPT-2 two different passages are at $0.997$. Compare scores of one model on one query, use the ranking, and pick any cut-off by testing it on your own data.
+</Misconception>
+
+<Misconception>
+It is tempting to think that semantic search makes keyword search obsolete. On the paraphrase queries of this page MiniLM wins by a wide margin, but BM25 ranked E-4091 first, and MiniLM did not. The two make different mistakes. Many real systems run both.
+</Misconception>
+
+## Try it
+
+1. In the widget choose “E-4091”. Which list has the right passage first, and what is the first passage of the other list? <Answer>BM25 has it first (score $3.627$, the only passage that contains the code). MiniLM puts passage $81$, the printer message with the code E-4910, first ($0.398$) and the right passage $10$ second ($0.361$).</Answer>
+2. Choose “my savings are losing value over time”. Which list finds the passage about inflation first, and why might it? <Answer>BM25 does (score $5.877$, with the savings-account passage second at $4.308$): the inflation passage shares “over” and “time” with the query. MiniLM puts the savings-account passage first ($0.439$) and the inflation one second ($0.340$): it is the closer topic. A search can be right by luck of shared words and wrong by being on topic.</Answer>
+3. Choose “GPT-2 mean-pooled” for “my computer is running too warm”. Where is the laptop passage (passage $8$)? <Answer>At rank $8$. The $84$ cosines all lie between $0.9936$ and $0.9991$, so the order is decided by differences in the third decimal.</Answer>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: "A cross-encoder scores a query and a passage together. Why is it not used alone to search a million stored passages?",
+    options: [
+      "Nothing can be precomputed, so the network runs once per passage for every query",
+      "It can only score texts of a single word, so a whole passage is cut to its first word",
+      "It cannot attend across the two texts, so its scores are less exact than a bi-encoder's",
+      "Its scores are unit vectors, which cannot be ranked without a separate index",
+    ],
+    answer: 0,
+    explain: "A cross-encoder reads the pair as one input, so there is nothing to precompute for the passage: a query needs a network run for every stored passage. It does attend across the two texts, which is why it can be more exact than a bi-encoder. It outputs a score for the pair, not vectors, and it is not limited to one word. This is why it is used to re-score a few candidates.",
+  },
+  {
+    q: "In a contrastive batch of $B$ query-passage pairs trained with in-batch negatives, what are the negatives for query $i$?",
+    options: [
+      "The $B-1$ passages that belong to the other queries of the batch",
+      "Every passage in the corpus except the right one, found by a search",
+      "The $B-1$ other queries of the batch, compared with query $i$",
+      "Only passages that a keyword search returned for query $i$ that are wrong",
+    ],
+    answer: 0,
+    explain: "In-batch negatives reuse the other pairs: the passages of the other $B-1$ pairs serve as wrong answers for query $i$, so no extra passage has to be embedded. Searching the whole corpus is far more costly. Other queries are not candidates for the answer to this query. Passages returned by a keyword search and judged wrong are hard negatives, an additional option, not the in-batch kind.",
+  },
+  {
+    q: "All 84 passage vectors of mean-pooled GPT-2 have cosines between $0.9936$ and $0.9991$ with the query. What does that tell you?",
+    options: [
+      "One dominant direction is shared, so the cosine barely separates passages",
+      "All 84 passages are almost exact copies of the query in meaning",
+      "The model is so accurate that every passage is nearly the right answer here",
+      "The cosine is being computed on vectors that were not normalised",
+    ],
+    answer: 0,
+    explain: "A model trained to predict words, then averaged, gives vectors that point almost the same way (anisotropy), so differences appear only in the third decimal and the ranking is close to arbitrary. It says nothing about the passages being copies or right. The vectors were normalised, so the narrow range is not a matter of vector length.",
+  },
+]} />
+
+## Exercises
+
+1. A collection has $10^6$ passages, each embedded as $384$ numbers in 32 bits. How many multiply-adds does one exact query take, and how much memory do the vectors need? On the $200{,}000$-vector test above, exact search took $3.23$ ms per query and HNSW with $\text{ef}=64$ took $0.256$ ms, on one thread. About how many queries per second is that for each? <Answer>$10^6\times384=384$ million multiply-adds per query, and $10^6\times384\times4=1.536$ GB once. Queries per second: $1/0.00323\approx310$ for exact search and $1/0.000256\approx3{,}900$ for HNSW, about $12.6$ times as many. The faster one gave up $0.04\%$ of the true neighbours on average (recall $0.9996$) and about $222$ s of building time.</Answer>
+2. A batch has $B=256$ pairs and each query also has one hard negative of its own that every query in the batch can see. How many negatives does a query see, and what is the largest value of $\log N-\mathcal{L}$, the InfoNCE bound on mutual information, for $N$ candidates? <Answer>The $255$ other pairs’ passages plus the $256$ hard negatives give $511$ negatives. With the positive that is $N=512$ candidates, so the bound is at most $\ln512=6.24$ nats; with only in-batch negatives it is $\ln256=5.55$.</Answer>
+3. Three queries each have one right passage. A search puts the right passages at ranks $1$, $2$ and $10$. Compute recall@$5$ and MRR. Then say which one a system that sends the top $5$ to a language model should look at first. <Answer>Recall@$5=2/3=0.667$. MRR $=(1+0.5+0.1)/3=0.533$. Recall@$5$, because the model sees the top $5$: it says how often the right passage is among them. MRR rewards a rank of $1$ over $2$, which does not matter if all five are read.</Answer>
+
+**Next:** P10.E5 puts the passages found by a search into the prompt of a language model: how to cut documents into chunks, store the vectors, re-rank the candidates and test the whole pipeline. P10.E6 lets a model call tools.
