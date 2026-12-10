@@ -1,0 +1,334 @@
+---
+id: P10.F4
+title: Running LLMs locally
+description: "Will a model run on your machine, and how fast? The sum of weights, cache and overhead against the memory you have, the bandwidth ceiling on tokens per second, GPU memory, unified memory and system RAM, partial offload, choosing a file type and a context length, local runtimes described neutrally (llama.cpp, Ollama, LM Studio, vLLM, MLX, transformers), licences, privacy and file safety, a guided setup, and real CPU measurements on one machine."
+minutes: 45
+difficulty: 3
+prerequisites: [P10.F1, P10.C2, P10.F3]
+whyItMatters:
+  summary: "Whether a model runs on your own machine is mostly arithmetic: weights, cache and overhead must fit in memory, and decoding speed is capped by how fast that memory can be read. A few sums tell you what to download before you spend the time."
+  uses:
+    - text: "The weights term is the number of parameters times the bits per weight of a file type."
+      lesson: P10.F1
+    - text: "The cache term is the bytes per token of the KV cache times the context length, and grouped-query attention shrinks it."
+      lesson: P10.C3
+    - text: "A smaller or more compressed model that fits is only useful if it is good enough, which needs an evaluation on your own task."
+      lesson: P10.G1
+objectives:
+  - Estimate the memory of a model as weights plus cache plus overhead from its parameters, bits per weight, layers, key-value heads and context length
+  - Bound decoding speed by memory bandwidth, and say what changes between GPU memory, unified memory and system RAM, and what partial offload costs
+  - Choose a file type and a context length for a given machine, and say what each local runtime is and which file formats it reads
+  - Set up a small model on your own machine, and check the licence, the source and the file type before you run anything
+summary:
+  - "A model needs weights, $N\\,b/8$ bytes, plus a cache of $2\\,L_{\\text{layers}}\\,n_{\\text{kv}}\\,d_{\\text{head}}\\,\\beta$ bytes per token, plus runtime overhead. Mistral 7B at Q4_K_M with $8{,}192$ tokens needs $4.43+1.07$ GB, and about $6.5$ GB with $1$ GB of assumed overhead."
+  - "Decoding writes at most the bandwidth divided by the bytes read per token, in tokens per second. The ceiling for that model is $9$ tokens per second at $51$ GB/s, $22$ at $120$ GB/s and $183$ at $1{,}008$ GB/s. On one CPU the real runs reached $33\\%$ to $60\\%$ of the ceiling."
+  - "When layers spill out of GPU memory, each token reads them from system RAM. Qwen2.5 72B at Q4_K_M on a $24$ GB card keeps $39$ of $80$ layers on the card, and the RAM part takes $95\\%$ of the time: $2.0$ tokens per second."
+  - "Runtimes differ in convenience and in the file formats they read (GGUF, safetensors). Read the licence, download from a source you trust, and prefer safetensors or GGUF to pickle files. Running locally keeps prompts on your machine only if the tool does not send them elsewhere."
+reviewed: 2026-12-10
+---
+import LocalFit from '../../../../../widgets/llm/LocalFit.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+Take Mistral 7B v0.3, with $7.248$ billion weights (P10.C2). In 16 bits the weights are $14.50$ GB. In the Q4_K_M file type of llama.cpp (P10.F1) they are $4.43$ GB. A text of $8{,}192$ tokens adds $1.07$ GB of cache. Add $1$ GB for the runtime, a guess, and the total is $6.51$ GB: it fits a $16$ GB laptop or an $8$ GB graphics card. Writing a token reads $5.51$ GB, so memory that reads $51$ GB per second allows at most $9$ tokens per second, Apple's M4 at $120$ GB per second allows $22$, and an RTX 4090 at $1{,}008$ GB per second allows $183$. These are ceilings, not measurements. This lesson shows how to compute them for any model and machine, measures how close one CPU gets, and walks through running a small model yourself.
+
+<KeyIdea>
+Two sums decide what can run. **Memory:** weights, cache and overhead must fit. **Speed:** the bytes read for one token, divided by the memory bandwidth, set a ceiling on tokens per second. The runtime you pick decides convenience and which files it can open.
+</KeyIdea>
+
+## Three terms of memory
+
+**Weights.** $N$ parameters at $b$ bits per weight take $N\,b/8$ bytes. The bits per weight of a file type include its scales (P10.F1). The README of llama.cpp's `llama-quantize` lists them for Llama 3.1 8B, and the table uses them for two models. Other models differ a little: a real $8$-bit file of SmolLM2-360M weighs $386.4$ MB, $0.5\%$ more than $361.8$ million weights at $8.5008$ bits predict.
+
+| File type | Bits | 7.25B | 72.7B |
+|---|---|---|---|
+| F16 | $16.00$ | $14.50$ GB | $145.42$ GB |
+| Q8_0 | $8.50$ | $7.70$ | $77.26$ |
+| Q6_K | $6.56$ | $5.95$ | $59.65$ |
+| Q5_K_M | $5.70$ | $5.17$ | $51.84$ |
+| Q4_K_M | $4.89$ | $4.43$ | $44.48$ |
+| Q3_K_M | $4.00$ | $3.62$ | $36.32$ |
+| Q2_K | $3.16$ | $2.86$ | $28.71$ |
+
+The columns are Mistral 7B v0.3 ($7{,}248{,}023{,}552$ weights) and Qwen2.5 72B ($72{,}706{,}203{,}648$). Not every file follows its name's bits: the Q4_0 file of Qwen3.5-0.8B on Hugging Face is $5.83$ bits per parameter and its Q8_0 file $8.63$, counting the $772.8$ million parameters that the Hub lists for that GGUF (the cause was not checked).
+
+**Cache.** P10.C2 gives the bytes of cache for one token: $2\,L_{\text{layers}}\,n_{\text{kv}}\,d_{\text{head}}\,\beta$, with $n_{\text{kv}}$ key-value heads and $\beta=2$ bytes in 16 bits. It grows with the context length $s$ and does not depend on the quantization of the weights. Grouped-query attention (P10.C3) shares each key-value head among several query heads, so models differ a lot:
+
+| Model | Heads kept | Bytes per token | GB at $8$K and $32$K |
+|---|---|---|---|
+| SmolLM2 1.7B | $32$ of $32$ | $196{,}608$ | $1.61$ and $6.44$ |
+| Mistral 7B v0.3 | $8$ of $32$ | $131{,}072$ | $1.07$ and $4.29$ |
+| Qwen2.5 7B | $4$ of $28$ | $57{,}344$ | $0.47$ and $1.88$ |
+| Qwen2.5 72B | $8$ of $64$ | $327{,}680$ | $2.68$ and $10.74$ |
+
+Heads kept: key-value heads of query heads. $8$K is $8{,}192$ tokens, $32$K is $32{,}768$.
+
+The $1.7$B model keeps every head and needs $3.4$ times the cache of the $7$B Qwen model. At Q4_K_M its weights are $1.05$ GB, less than its $1.61$ GB of cache at $8{,}192$ tokens. For long contexts the cache can matter more than the model size. The options `--cache-type-k` and `--cache-type-v` of llama.cpp allow an 8-bit cache, `q8_0`, at $8.5$ bits per number, $53\%$ of 16 bits.
+
+**Overhead.** The runtime needs memory of its own: buffers for activations, the program, a graphics driver. There is no formula, so the widget below treats it as an assumption, $1$ GB by default, that you can change. For scale, a Python process with PyTorch and transformers held $0.78$ GB before any weights were loaded. The table gives the largest memory the process held (resident set size, RSS) while loading and writing $64$ tokens on a CPU, for SmolLM2 135M and 360M and GPT-2 (one machine, see below). "Extra" is the peak minus the $0.78$ GB baseline minus the weights:
+
+| Run | Weights | Peak RSS | Extra |
+|---|---|---|---|
+| 135M fp32 | $0.54$ GB | $1.65$ GB | $0.33$ GB |
+| 135M bf16 | $0.27$ | $1.12$ | $0.07$ |
+| 360M fp32 | $1.45$ | $3.01$ | $0.78$ |
+| 360M bf16 | $0.72$ | $1.57$ | $0.07$ |
+| GPT-2 fp32 | $0.50$ | $1.46$ | $0.18$ |
+| GPT-2 bf16 | $0.25$ | $1.65$ | $0.62$ |
+
+When the format in memory matched the file (the bf16 SmolLM2 files as bf16, GPT-2's fp32 file as fp32) the extra beyond the weights was $0.07$ to $0.18$ GB for a short text. When the loader changed the format (the bf16 SmolLM2 files as fp32, GPT-2's fp32 file as bf16) the peak was $0.33$ to $0.78$ GB higher, about the size of one extra copy of the weights; that explanation was not tested. Other runtimes have buffers of their own, so this is a scale and not a prediction.
+
+<GoDeeper title="Memory-mapped files">
+
+GGUF is designed to be loaded with `mmap`, the specification says: the operating system maps the file into memory and reads a page only when it is touched. Right after loading SmolLM2-135M in bf16, the process held only $0.86$ GB although its weights are $0.27$ GB on top of $0.78$ GB of baseline. It held $1.12$ GB after writing $64$ tokens. A memory monitor read before the first prompt can therefore look smaller than the real need, and the first tokens can be slow while pages are read from disk. The `--load-mode` option of llama.cpp has the modes `mmap` and `mlock`, and `mlock` forces the system to keep the model in RAM.
+
+</GoDeeper>
+
+<GoDeeper title="Other things that take memory">
+
+A mixture of experts (P10.C5) reads only a few experts per token but holds all of them in memory, so its file type and size are counted in full. A model with a vision part has an extra file: llama.cpp downloads the `mmproj` file automatically with `-hf` when one exists, unless `--no-mmproj` is given. A draft model for speculative decoding (P10.F3) is a second set of weights and a second cache. Several parallel requests multiply the cache (P10.F3).
+
+</GoDeeper>
+
+## Where the bytes live
+
+- **GPU memory** (VRAM) is read fastest, but a card has a fixed amount (24 GB for the RTX 4090 on NVIDIA's page) and the weights must be copied into it.
+- **System RAM** is larger and slower. Its peak rate is the number of channels times $8$ bytes times the transfer rate: two channels of DDR5-4800 give $2\cdot8\cdot4.8=76.8$ GB per second at most (derived, not measured). The machine of this lesson read $50.6$ GB per second (below).
+- **Unified memory** on Apple silicon is one pool for the CPU and the GPU, so a model needs no copy into a separate card. Apple lists up to $32$ GB and $120$ GB per second for the M4, up to $64$ GB and $273$ for the M4 Pro, and up to $128$ GB and up to $546$ for the M4 Max. The pool is shared with the system and your other programs. The mlx-lm README says a model that is large relative to the RAM can be slow, and describes raising the system's wired memory limit with `sudo sysctl iogpu.wired_limit_mb=N` (macOS 15 or newer).
+
+**Partial offload.** If a model does not fit in the GPU, the runtime can place some layers there and run the rest from system RAM (llama.cpp calls the number of GPU layers `--n-gpu-layers`; Ollama's `ollama ps` shows how a loaded model is split, as a percentage of CPU and GPU). Each token still passes through every layer, so the time is the sum over both memories:
+
+$$t=\frac{\text{bytes in GPU}}{\text{GPU bandwidth}}+\frac{\text{bytes in RAM}}{\text{RAM bandwidth}}.$$
+
+Take Qwen2.5 72B at Q4_K_M with $8{,}192$ tokens of cache on a $24$ GB card at $1{,}008$ GB/s, with $32$ GB of RAM at $51$ GB/s. Weights are $44.48$ GB and cache $2.68$ GB, so one token reads $47.17$ GB, $0.590$ GB per layer for $80$ layers. After $1$ GB of overhead the card holds $39$ layers, $23.0$ GB. The other $41$ layers, $24.17$ GB, are read from RAM. The card's part takes $0.023$ s and the RAM part $0.474$ s, so a token takes $0.497$ s: $2.0$ tokens per second, and $95\%$ of the time is spent in the slow memory. A CPU alone would be limited to $1.1$ tokens per second by the same sum. The slowest memory that a token touches sets the speed. Nothing fits entirely in $24$ GB here, so offload makes it possible and slow.
+
+## Speed: a ceiling from bandwidth
+
+Writing a token reads every weight and the whole cache (P10.F3), so $\text{tokens per second}\le \text{bandwidth}/(\text{weights}+\text{cache})$. Prefill (reading the prompt) shares each read of the weights among many tokens, so it is limited by arithmetic instead. A longer context lowers the ceiling: for the Mistral shape at Q4_K_M the cache read grows by $131$ MB per $1{,}000$ tokens, and at $32{,}768$ tokens it is $4.29$ GB against $4.43$ GB of weights, so the ceiling at $273$ GB/s falls from $49.6$ to $31.3$ tokens per second.
+
+The cell computes the ceilings of the first paragraph for any model, file type and context. Change the numbers to your own.
+
+<CodeRunner client:visible title="Weights, cache and ceiling" code={`
+n = 7.248e9    # parameters
+bpw = 4.8944   # Q4_K_M, bits
+kv = 131072    # cache bytes/token
+ctx = 8192
+w = n * bpw / 8 / 1e9
+c = kv * ctx / 1e9
+tot = w + c + 1    # 1 GB overhead
+print(round(w, 2), "GB weights")
+print(round(c, 2), "GB cache")
+print(round(tot, 2), "GB total")
+for bw in [51, 120, 1008]:
+    t = bw / (w + c)
+    print(bw, "GB/s", round(t, 1))
+`} />
+
+The cell prints $4.43$, $1.07$ and $6.51$ GB, then the ceilings $9.3$, $21.8$ and $183.0$ tokens per second, one line for each bandwidth.
+
+### One CPU, measured
+
+This is one machine, and the runs are CPU only: an AMD Ryzen 7 6800H (8 cores, 16 threads, 16 MiB of L3 cache) with $30$ GB of RAM, PyTorch 2.9.1 and transformers 4.57.6. **Bandwidth.** A $512$ MiB array of 32-bit numbers, much larger than the cache, read $7$ times (best time): NumPy's `sum` on one thread read $25.3$ GB per second, a NumPy copy moved $41.5$ GB per second counting reads and writes, and PyTorch's `sum` on $8$ threads read $50.6$ GB per second, with no gain from $2$ to $16$ threads ($50.0$ and $49.7$). The ceilings below use $50.6$.
+
+**Decode.** Each model wrote $64$ tokens greedily after a short prompt, one token per step with a cache, in a fresh process, twice. The table gives the median step as tokens per second, against the ceiling from the bytes read per step (every weight; for a model that does not share its embedding table with its output layer, not the table). Share is measured divided by ceiling:
+
+| Run (GB read per token) | Tokens/s: measured, ceiling | Share |
+|---|---|---|
+| 135M fp32 ($0.538$) | $30.6$, $94.1$ | $0.33$ |
+| 135M bf16 ($0.269$) | $74.2$, $188.2$ | $0.39$ |
+| 360M fp32 ($1.447$) | $15.8$, $35.0$ | $0.45$ |
+| 360M bf16 ($0.724$) | $42.1$, $70.0$ | $0.60$ |
+| GPT-2 fp32 ($0.498$) | $40.3$, $101.7$ | $0.40$ |
+| GPT-2 bf16 ($0.249$) | $6.4$, $203.4$ | $0.03$ |
+
+The two runs of each row agreed within about $5\%$. Three readings. No run reached the ceiling: the share was $0.33$ to $0.60$ for five of six. Halving the bytes made both SmolLM2 models $2.4$ and $2.7$ times faster, more than the factor $2$ that bytes give, so their fp32 kernels were further from the ceiling (the reason was not investigated). And GPT-2 in bf16, with half the bytes of fp32, was six times slower, at $0.03$ of its ceiling: fewer bytes only help if the code reads them well (also not investigated). The larger SmolLM2 was closer to its ceiling than the smaller, which a fixed cost per step, such as Python and kernel launches, would produce; it was not isolated.
+
+**Cache.** For SmolLM2-360M in bf16 the cache of a text of $128$, $512$, $1{,}024$ and $2{,}048$ tokens measured $5{,}242{,}880$, $20{,}971{,}520$, $41{,}943{,}040$ and $83{,}886{,}080$ bytes, exactly $40{,}960$ bytes per token ($32$ layers, $5$ key-value heads of size $64$). One decode step took $24.9$, $28.9$, $34.0$ and $43.9$ ms at those contexts. At $2{,}048$ tokens the cache is $12\%$ of the weights, which would raise a bytes ceiling by $12\%$, yet the step took $76\%$ longer. On this CPU the attention work costs more than its bytes. Prefill took $6.8$ ms per token at $128$ tokens and $7.4$ ms at $2{,}048$, against $24.9$ ms for one decode step at $128$.
+
+## Choosing a model, a file type and a context
+
+1. **Budget.** Take the memory you have (VRAM for a GPU; the pool for unified memory or CPU) and subtract what the system and other programs need. $4$ GB is a guess for a laptop.
+2. **Context.** Decide the longest text you need and compute the cache for it. A shorter context or an 8-bit cache is a cheap way to save memory.
+3. **Overhead.** Subtract it ($1$ GB is an assumption; check your runtime's memory).
+4. **Weights.** What is left is the budget for the file. Pick the largest model whose file type fits, usually from the table above.
+5. **Speed.** Divide the bandwidth by the bytes read per token. If that ceiling is too low, read fewer bytes: a smaller file type, a smaller model, a shorter context.
+
+For a given number of bytes, is a big model at few bits better than a small one at many? Dettmers and Zettlemoyer (2022) ran more than $35{,}000$ experiments. Their abstract notes that a $30$B model at 8 bits and a $60$B model at 4 bits have the same number of bits but can have very different zero-shot accuracies, and reports that 4-bit precision is almost universally optimal for total model bits and zero-shot accuracy, in the models and methods they tested. P10.F1 measured how quality falls as bits shrink on one small model. Every model and task differs, so treat the table as a starting point and check the result on your own task (P10.G1).
+
+Try the sums with the widget.
+
+<Figure caption="Weights, cache and overhead against a memory budget, and the bandwidth ceiling. Bits per weight come from llama.cpp's table for Llama 3.1 8B. Bandwidths are from the sources in the notes. The overhead and the share left for the system are assumptions. Not a measurement.">
+<LocalFit client:visible />
+</Figure>
+
+## Local runtimes
+
+A runtime is the program that loads the weights and writes tokens. This lesson does not rank them. All facts below come from each project's own documentation, read on 2026-12-10, and they change between versions.
+
+- **llama.cpp**: "LLM inference in C/C++" under the MIT licence. It reads GGUF files and offers a command-line chat and an OpenAI-compatible server. `-hf` downloads a model from Hugging Face; without a file type it picks Q4_K_M, or else the first file in the repository.
+- **Ollama**: runs models locally from a command line and a REST API. Its local server binds `127.0.0.1` port $11434$ by default, its model library lists tags with sizes, and its documentation has sections for importing safetensors weights and GGUF files. It also offers cloud-hosted models, which are not local.
+- **LM Studio**: a desktop app for macOS (Apple silicon), Windows and Linux with a command-line tool `lms` (MIT licence). Its docs say it can operate entirely offline once model files are present, and `lms get` searches GGUF or MLX models.
+- **vLLM**: described in its README as a library for LLM inference and serving, with PagedAttention and continuous batching (P10.F3). It lists NVIDIA, AMD and Intel GPUs and several kinds of CPU, and quantization formats such as GPTQ, AWQ and GGUF.
+- **MLX LM**: a Python package for generating text and fine-tuning on Apple silicon with MLX, using models from the Hugging Face Hub, many in the `mlx-community` organization.
+- **Hugging Face transformers**: a model-definition framework in PyTorch for inference and training. The measurements above used it.
+
+**File formats.** **GGUF** is a single file with metadata and tensors, built for fast loading with `mmap`; llama.cpp reads it, and Ollama and LM Studio list it in their docs. **safetensors** stores tensors "safely (as opposed to pickle)" and "still fast (zero-copy)", per its README. The SmolLM2 weights used for the measurements above are `model.safetensors` files, loaded with transformers. Hugging Face's pages say that pickle is the default format for PyTorch model weights.
+
+## Guided setup
+
+Run these steps on your own machine. The website runs none of them. The commands are copied from each project's own documentation, read on 2026-12-10, and options change between versions, so compare with the current docs before you type.
+
+**1. Size it.** Use the widget with your memory and your bandwidth. Choose a model that leaves room, and start with a small one: the steps below use files of $0.7$ to $1.8$ GB.
+
+**2. Check the source and the licence.** Open the model's page on Hugging Face. The **model card** says what the model is for, how it was trained and under which licence. The files should be `.safetensors` or `.gguf`. Check who published the repository: the model’s own authors, the maintainers of the runtime (ggml-org for llama.cpp), or a community account (mlx-community).
+
+**3. Install one runtime.** The usual route, with the project's own words:
+
+- llama.cpp: the install page lists `brew install llama.cpp` (macOS and Linux), `winget install llama.cpp` (Windows) and conda-forge. The README also shows a one-line installer that downloads a script and runs it at once; read the script first or use a package manager or the pre-built binaries on the releases page.
+- Ollama: download the installer from its site. For Linux the docs also give a one-line installer (download a script, run it), with manual install instructions as the alternative.
+- LM Studio: install the app from its site, then search and download models inside it (its docs: "Download an LLM").
+
+**4. Run a small model.**
+
+```sh
+llama cli -hf \
+  ggml-org/Qwen3.5-0.8B-GGUF:Q8_0
+```
+
+The `llama cli` line is the form in the llama.cpp README (older releases call it `llama-cli`; check `--help`). The repository holds the $0.83$ GB Q8_0 file of Qwen3.5-0.8B (Apache-2.0), which is $8.63$ bits per parameter. Or with Ollama:
+
+```sh
+ollama run smollm2:360m
+```
+
+Its library page lists $726$ MB for SmolLM2 360M, close to $16$ bits per weight. The SmolLM2 model cards on Hugging Face list Apache-2.0. With MLX on a Mac:
+
+```sh
+pip install mlx-lm
+mlx_lm.generate --prompt \
+  "How tall is Mt Everest?"
+```
+
+The first run downloads the default model, `mlx-community/Llama-3.2-3B-Instruct-4bit`: $1.81$ GB for $3.21$ billion parameters, $4.50$ bits per parameter, under the Llama 3.2 licence (read it). For a server on a GPU that vLLM supports:
+
+```sh
+uv pip install vllm
+vllm serve Qwen/Qwen2.5-1.5B-Instruct
+```
+
+That downloads $3.09$ GB of bf16 weights. Its docs have an installation page for each kind of hardware.
+
+**5. Watch the memory.** Compare the memory your runtime uses with the widget. Ollama's `ollama ps` shows how the loaded model is split between CPU and GPU. If your system monitor shows a smaller number than the file size right after loading, remember the memory map.
+
+**6. Change the context.** Ollama's FAQ says it uses a context of $4{,}096$ tokens by default and that `/set parameter num_ctx 4096` changes it inside `ollama run`. For llama.cpp add `-c`:
+
+```sh
+llama cli -hf \
+  ggml-org/Qwen3.5-0.8B-GGUF:Q8_0 \
+  -c 4096
+```
+
+Its docs say `-c` defaults to $0$, meaning the value in the model, and that `--fit`, on by default, adjusts unset settings to fit device memory, with $4{,}096$ as the smallest context it picks by default. The GGUF of this model records a context of $262{,}144$, so a fixed `-c` makes your memory use predictable. `-ngl` (`--n-gpu-layers`) takes a number of layers, `auto` or `all`.
+
+## Licences, privacy and safety
+
+**Licences.** A licence says what you may do. Hugging Face shows it in the model card's metadata. SmolLM2, Mistral 7B v0.3 and Qwen2.5 7B, 14B and 32B list Apache-2.0. Qwen2.5 72B lists "other": its LICENSE file, the Qwen LICENSE AGREEMENT of September 19, 2024, says a commercial product or service with more than $100$ million monthly active users must request a licence. **Open weights** means the parameters can be downloaded. The Open Source Initiative's Open Source AI Definition 1.0 asks for more: sufficiently detailed information about the training data, the complete training code, and the parameters, under approved terms. Downloadable weights are therefore not the same as open source. This is not legal advice: read the licence before you use a model for anything beyond a trial.
+
+**Privacy and offline use.** A local run keeps your prompts on your machine only if the tool does not send them elsewhere. Ollama's FAQ says that it runs locally and does not see your prompts or data when you run locally; with cloud-hosted models it processes prompts to provide the service. LM Studio's docs say it can operate entirely offline once the model files are present. Getting the model, updates and any cloud feature still need a network, and chat history stays in files on your disk. A local server is reachable by other machines if you tell it to listen on the network (Ollama's `OLLAMA_HOST` does that), and that is your decision. Check each tool's settings and documentation.
+
+**Safety of files.** Python's documentation warns that the `pickle` module is not secure and that a pickle can run code while it is loaded, so only load pickles you trust. Hugging Face's pages say the same about pickle and note that it is the default format for PyTorch model weights. A safetensors file holds tensors and no program. Prefer `.safetensors` and `.gguf` files from their authors' own repositories, and treat `.bin`, `.pt` and `.pkl` files from strangers like programs.
+
+<Depth>
+<Tab name="Intuition">
+
+Moving into a flat. The weights are furniture, fixed once you choose the model. The cache is boxes that pile up as the conversation grows. The runtime is the lorry and the ramp, which you also need room for. Bandwidth is the width of the door: every token, all the furniture goes through it once. A wide door (a GPU) lets you move fast; a narrow one (a CPU with two memory channels) makes every token slow, however strong you are. The analogy breaks in one place: furniture is not moved again for each word, and here every weight really is read for every token.
+
+</Tab>
+<Tab name="Math">
+
+$$
+\begin{aligned}
+W&=\tfrac{N\,b}{8},\\
+K&=2\,L_{\text{layers}}\,n_{\text{kv}}\,d_{\text{head}}\,\beta\,s,\\
+M&=W+K+O,\\
+\text{tokens/s}&\le\tfrac{\text{BW}}{W+K}.
+\end{aligned}
+$$
+
+Here $N$ is the parameter count, $b$ the bits per weight, $s$ the context length, $\beta$ the bytes per cache number, $O$ the overhead and $\text{BW}$ the bandwidth. With layers split, the time is $\sum_j(\text{bytes}_j/\text{BW}_j)$.
+
+</Tab>
+<Tab name="Code">
+
+```python
+def fits(n, b, kv, s, over, mem):
+    w = n * b / 8 / 1e9
+    k = kv * s / 1e9
+    return w + k + over <= mem
+```
+
+`kv` is the cache bytes per token, `mem` the budget in GB.
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that a model runs if its file is smaller than your memory. The cache grows with the context, the runtime needs room, and on a shared-memory machine the system needs some too. SmolLM2 1.7B at Q4_K_M is a $1.05$ GB file, yet its cache for $8{,}192$ tokens is $1.61$ GB.
+</Misconception>
+
+<Misconception>
+It is tempting to think that local means private and offline. The model, the updates and any cloud feature of a tool come over the network, and a local server can be opened to other machines. Privacy depends on what the tool does.
+</Misconception>
+
+## Try it
+
+1. In the widget choose Qwen2.5 72B, Q4_K_M, $8{,}192$ tokens and the RTX 4090. What is the verdict, and what limits the speed? <Answer>It fits only with partial offload: $39$ of $80$ layers sit on the card and the other $41$ are read from system RAM, giving a ceiling of $2.0$ tokens per second. The RAM part takes $95\%$ of the time.</Answer>
+2. Choose SmolLM2 1.7B and Qwen2.5 7B in turn at $32{,}768$ tokens (the first is trained for $8{,}192$, and the widget says so). Which has the larger cache? <Answer>SmolLM2 1.7B: $6.44$ GB against $1.88$ GB, because it keeps $32$ key-value heads and the $7$B model keeps $4$.</Answer>
+3. Choose Qwen2.5 14B, Q4_K_M and the cache at $16{,}384$ tokens on "Laptop CPU, 16 GB". Does it fit? What does the 8-bit cache change? <Answer>No: $9.04+3.22+1=13.26$ GB against a budget of $12$ GB. With the 8-bit cache the cache is $1.71$ GB and the total $11.75$ GB, which fits.</Answer>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: "SmolLM2 1.7B needs more cache per token than Qwen2.5 7B. What explains it?",
+    options: [
+      "It stores keys and values for all $32$ heads, while the $7$B model shares them among $4$ key-value heads",
+      "A model with fewer parameters has more layers, and every layer adds the same number of bytes of cache",
+      "Its weights are stored in more bits, and the cache is stored in the same number of bits as the weights",
+      "The cache grows with the parameters of each layer, and the $1.7$B model has wider layers than the $7$B model",
+    ],
+    answer: 0,
+    explain: "The cache holds keys and values for each key-value head of each layer, so the number of key-value heads is what differs: $32$ for SmolLM2 1.7B (no sharing) and $4$ for Qwen2.5 7B, which gives $196{,}608$ and $57{,}344$ bytes per token. SmolLM2 1.7B has $24$ layers and the Qwen model $28$, so layers do not explain it. The cache is written in its own format (16 bits by default in llama.cpp) whatever the weights use, and it depends on heads and head size, not on the parameter count or the width of the layers.",
+  },
+  {
+    q: "A token reads $40\\%$ of its bytes from a GPU at $1{,}000$ GB/s and $60\\%$ from RAM at $50$ GB/s. About what share of the time goes to the RAM part?",
+    options: [
+      "About $97\\%$, because time is bytes divided by bandwidth and the RAM is $20$ times slower per byte",
+      "About $60\\%$, because the time of each part is in direct proportion to its share of the bytes",
+      "About $50\\%$, because each memory is read once per token and the two reads take the same amount of time",
+      "About $3\\%$, because the GPU does the multiplications and the RAM only holds the numbers it needs",
+    ],
+    answer: 0,
+    explain: "The RAM part takes $0.6/50=0.012$ units and the GPU part $0.4/1000=0.0004$, so the RAM part is $0.012/0.0124=97\\%$ of the time. Time is not proportional to the bytes, since the bandwidths differ. The two reads do not take equal time for the same reason. Where the arithmetic happens does not matter here: the layers in RAM still have to be read through the slower memory.",
+  },
+  {
+    q: "You find the same model as a `.safetensors` file and as a `.bin` file from an unknown uploader. Which is the safer choice, and why?",
+    options: [
+      "The safetensors file, because it stores tensors only, and a pickle-based `.bin` can run code on loading",
+      "The `.bin` file, because every PyTorch tool reads it and so it is the format that has been tested most",
+      "Neither differs in safety, because the two files hold the same numbers and the numbers cannot run any code",
+      "The safetensors file, because a safetensors file is guaranteed to be the real model of the original authors",
+    ],
+    answer: 0,
+    explain: "A pickle can contain instructions that run during loading, which is why Python's documentation warns to unpickle only data you trust. A safetensors file holds tensors and no program. The numbers are the same, but the loading step differs, so the two are not equal in safety. A safe format says nothing about who made the file: it can still be a different or modified model, so the source and the licence still need checking.",
+  },
+]} />
+
+## Exercises
+
+1. Qwen2.5 14B has $48$ layers, $8$ key-value heads of size $128$ and $14.77$ billion weights. At Q4_K_M and $8{,}192$ tokens, what is the total on a machine with $16$ GB when $4$ GB is left for the system and $1$ GB is overhead? <Answer>Weights: $14.77\times10^9\cdot4.8944/8=9.04$ GB. Cache: $2\cdot48\cdot8\cdot128\cdot2=196{,}608$ bytes per token, $1.61$ GB for $8{,}192$ tokens. Total: $9.04+1.61+1=11.65$ GB, below $12$ GB, so it fits with $0.35$ GB spare.</Answer>
+2. For Mistral 7B v0.3 at Q4_K_M on an M4 Pro ($273$ GB/s), what ceiling does a context of $8{,}192$ tokens give, and one of $32{,}768$? <Answer>Bytes read: $4.43+1.07=5.51$ GB, so $273/5.51=49.6$ tokens per second; with $4.29$ GB of cache, $4.43+4.29=8.73$ GB, so $31.3$ tokens per second. The longer context costs $37\%$ of the speed.</Answer>
+3. Mistral 7B v0.3 at Q8_0 with $8{,}192$ tokens on an $8$ GB card at $300$ GB/s, with $1$ GB overhead and RAM at $51$ GB/s. How many of the $32$ layers fit, and what is the ceiling? <Answer>One token reads $7.70+1.07=8.78$ GB, $0.274$ GB per layer. The card holds $\lfloor7/0.274\rfloor=25$ layers ($6.86$ GB), leaving $1.92$ GB in RAM. Time: $6.86/300+1.92/51=0.0229+0.0376=0.0605$ s, so $16.5$ tokens per second against $34.2$ if everything were on the card. The RAM part is $62\%$ of the time.</Answer>
+
+**Next:** This closes Module 10F. P10.G1 covers how to evaluate a model, which tells you whether the small or heavily quantized model that fits your machine is good enough for your task.
