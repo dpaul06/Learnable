@@ -1,0 +1,369 @@
+---
+id: P10.F1
+title: Quantization
+description: "How to store a model's weights in 8, 4 or fewer bits. A scale and a rounding step, zero points, per-tensor, per-row and per-group scales and what they cost in bits, weight-only against weight-and-activation quantization, outliers (LLM.int8() and SmoothQuant), GPTQ, AWQ, NF4 with double quantization, the GGUF block formats, and what it costs in quality, measured on a real small model."
+minutes: 40
+difficulty: 3
+prerequisites: [P1.G1, P10.B4, P10.C2]
+whyItMatters:
+  summary: "Writing one token means reading every weight from memory, so fewer bits per weight means a smaller model that also runs faster. Quantization stores each weight as a small integer and a shared scale, and the work is in losing as little quality as possible."
+  uses:
+    - text: "QLoRA fine-tunes a large model on one GPU by training adapters on top of a frozen 4-bit copy."
+      lesson: P10.E3
+    - text: "A decode step is limited by memory traffic, so the bytes per weight set the best possible tokens per second."
+      lesson: P10.F3
+    - text: "Local runtimes load a quantized file, and the bytes per weight decide which model fits your machine."
+      lesson: P10.F4
+objectives:
+  - Quantize a list of weights with an absmax scale or a zero point, and compute the rounding error
+  - Count bits per weight including the scales for per-tensor, per-row and per-group quantization
+  - Explain why outliers hurt, and what LLM.int8(), SmoothQuant, GPTQ and AWQ each do about it
+  - Describe NF4, double quantization and the GGUF block formats, and read a perplexity table without overclaiming
+summary:
+  - "A quantized weight is a small integer $q$ and a shared scale $s$, $\\hat{w}=s\\,q$. With the absmax rule $s=\\max|w|/(2^{b-1}-1)$ the rounding error is at most $s/2$. One large weight inflates $s$ for everything that shares it, so scales are shared by a row or by a group of $128$, at $16/128=0.125$ extra bits per weight."
+  - "Decoding is limited by reading the weights, so bytes per weight set the best possible speed: $7.24$ billion weights take $14.48$ GB in 16 bits and about $3.7$ GB at $4.125$ bits per weight. Real speed also depends on the kernel, and the cache and the activations do not shrink."
+  - "LLM.int8() keeps the few outlier features in 16 bits, SmoothQuant moves activation outliers into the weights, GPTQ rounds weights while correcting the error with second-order information, AWQ protects the weight channels that see large activations, NF4 puts its 16 levels at the quantiles of a normal distribution."
+  - "In one run on SmolLM2-135M (one text, simulated quantization), 8 bits cost under $0.1$ perplexity with per-row or per-group scales, one scale per tensor was already poor at 6 bits, and 4 bits with group scales cost between about $3$ and $10$ points depending on the method. That is one small model, and a different model or task can differ."
+reviewed: 2026-12-10
+---
+import QuantHistogram from '../../../../../widgets/llm/QuantHistogram.svelte';
+import QuantTradeoff from '../../../../../widgets/llm/QuantTradeoff.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+Mistral 7B has $7.24$ billion weights. In 16 bits that is $14.48$ GB, and writing one token means reading all of them (P10.C2). On a made-up chip that reads $1$ TB per second, one step takes at least $14.5$ ms. Store each weight in about $4$ bits and the same read takes about $3.7$ ms, and the model fits in a laptop. The price is that every weight is rounded to one of a few values. How much does that damage the model, and how do the clever methods reduce the damage?
+
+<KeyIdea>
+Quantization stores each weight as a small integer and shares one real number, the scale, among a group of weights. It trades a rounding error for memory and memory traffic. One huge weight forces a big scale on everything that shares it, so most of the field is about where scales are shared, and how to cope with the few weights and channels that matter most.
+</KeyIdea>
+
+## Why fewer bits
+
+Part 1 showed the number formats (P1.G1) and P10.B4 counted bytes: a weight takes $2$ bytes in 16 bits, $1$ in 8 bits and half a byte in 4 bits. Two things follow.
+
+- **Fitting.** A $70$-billion-parameter model is $140$ GB in 16 bits, more than one $80$ GB GPU, and $36.1$ GB at $4.125$ bits per weight (4 bits plus the scales explained below).
+- **Speed.** One decode step reads every weight (P10.C2), so its time is at least bytes read divided by memory bandwidth. The cell uses P10.C2's made-up $1$ TB/s chip.
+
+<CodeRunner client:visible title="Bytes and best-case time" code={`
+bits = 4
+for g in [32, 64, 128, 256]:
+    plain = bits + 16 / g
+    withz = bits + (16 + bits) / g
+    print(g, plain, withz)
+
+n = 7.24e9   # parameters
+rate = 1000  # GB/s, a made-up chip
+for b in [16, 8, 4.125]:
+    gb = n * b / 8 / 1e9
+    ms = gb / rate * 1000
+    print(b, round(gb, 2), "GB")
+    print("   ", round(ms, 1), "ms")
+`} />
+
+The first four lines of the output belong to the section on groups. The rest is the arithmetic of the hook ($14.48$, $7.24$ and $3.73$ GB; $14.5$, $7.2$ and $3.7$ ms). These are ceilings: embeddings and norms are often left in 16 bits, a quantized weight must be unpacked before use, the cache is read too, and a real runtime reaches the ceiling only with good kernels (P10.F3, P10.F4).
+
+## Scale and round
+
+Take four weights, $-0.62$, $0.05$, $0.31$ and $0.9$, as in P1.G1, and store each in 8 bits. The largest size is $0.9$ and an 8-bit signed integer holds $-127$ to $127$, so choose the **scale** $s=0.9/127=0.007087$. Each weight becomes the integer $q=\mathrm{round}(w/s)$: $-87$, $7$, $44$ and $127$. To use a weight, multiply back: $\hat{w}=s\,q=-0.6165$, $0.0496$, $0.3118$, $0.9$. The errors, $\hat{w}-w$, are $0.0035$, $-0.0004$, $0.0018$ and $0$, never more than $s/2=0.0035$: half a step.
+
+This is **symmetric absmax quantization**. Now add one weight of $100$. The scale becomes $0.787$, and the other four weights become the integers $-1$, $0$, $0$ and $1$: they are stored as $-0.787$, $0$, $0$ and $0.787$. **One outlier ruined everyone who shares its scale.** Everything below is about this problem.
+
+<CodeRunner client:visible title="Absmax and zero point" code={`
+import numpy as np
+
+w = np.array(
+    [-0.62, 0.05, 0.31, 0.9])
+s = np.abs(w).max() / 127
+q = np.round(w / s).astype(int)
+print("scale", round(s, 6))
+print("q", q)
+print("error", np.round(s*q - w, 4))
+
+w2 = np.append(w, 100.0)
+s2 = np.abs(w2).max() / 127
+q2 = np.round(w2 / s2).astype(int)
+print("with outlier", q2)
+
+v = np.array([0.1, 0.4, 0.5, 1.9])
+sy = np.abs(v).max() / 127
+qy = np.round(v / sy)
+ey = np.abs(sy * qy - v).max()
+print("sym. step", round(sy, 5))
+lo, hi = v.min(), v.max()
+sa = (hi - lo) / 255
+z = round(-lo / sa)
+qa = np.round(v / sa) + z
+qa = np.clip(qa, 0, 255)
+ea = np.abs(sa * (qa - z) - v).max()
+print("zero point", z)
+print("codes", qa.astype(int))
+print("sym err", round(ey, 4))
+print("zp err", round(ea, 4))
+`} />
+
+The second half of the cell shows the **zero point**. The values $0.1$, $0.4$, $0.5$ and $1.9$ are all positive, so a symmetric grid wastes its negative integers. The asymmetric version maps the smallest value to code $0$ and the largest to $255$: $s=(w_{\max}-w_{\min})/255$, and $z=\mathrm{round}(-w_{\min}/s)$ is the integer that stands for the number $0$ (here $-14$, outside $0$ to $255$, because $0$ is outside the range of the values). It halves the step, from $0.01496$ to $0.00706$, and the largest error from $0.0063$ to $0.0024$. For weights centred on zero the gain is small, and the run below shows it for groups whose largest and smallest values differ in size.
+
+<Depth>
+<Tab name="Intuition">
+
+Quantization is snapping each weight to the nearest mark on a ruler. The **scale** is the spacing of the marks and the **bit width** $b$ is how many marks there are: $2^{b}$ codes. The ruler has to be long enough for the largest weight, so a large weight stretches all the marks apart, and the many small weights fall between them and snap to zero.
+
+The analogy breaks here: real weights are not evenly spread along the ruler, so equal spacing is a poor fit, and NF4 (below) spaces the marks to fit the shape.
+
+</Tab>
+<Tab name="Math">
+
+Symmetric, with $b$ bits and $q_{\max}=2^{b-1}-1$:
+
+$$
+\begin{aligned}
+s&=\frac{\max_i|w_i|}{q_{\max}},\\
+r_i&=\mathrm{round}\big(\tfrac{w_i}{s}\big),\\
+q_i&=\mathrm{clip}(r_i,\,-q_{\max},\,q_{\max}),\\
+\hat{w}_i&=s\,q_i.
+\end{aligned}
+$$
+
+Only $2^b-1$ integers are used, so at $b=2$ there are three levels, $-s$, $0$ and $s$. Without clipping, $|\hat{w}_i-w_i|\le s/2$. Asymmetric, with $r_i=\mathrm{round}(w_i/s)$ for its own $s$:
+
+$$
+\begin{aligned}
+s&=\frac{w_{\max}-w_{\min}}{2^b-1},\\
+z&=\mathrm{round}\Big(\frac{-w_{\min}}{s}\Big),\\
+q_i&=\mathrm{clip}(r_i+z,\,0,\,2^b-1),\\
+\hat{w}_i&=s\,(q_i-z).
+\end{aligned}
+$$
+
+</Tab>
+<Tab name="Code">
+
+```python
+def rtn(w, bits, g=128):
+    qmax = 2 ** (bits - 1) - 1
+    n, k = w.shape
+    w = w.reshape(n, k // g, g)
+    s = w.abs().amax(-1, True)
+    s = s / qmax
+    q = (w / s).round()
+    q = q.clamp(-qmax, qmax)
+    return (q * s).reshape(n, k)
+
+# 210 weights of SmolLM2-135M
+for m in linears:
+    w = m.weight.data
+    m.weight.data = rtn(w, 8)
+print(perplexity())  # 18.21
+```
+
+Round-to-nearest (RTN) is the simplest method. This version needs the width $k$ to be a multiple of $g$, and the run below pads the last group instead. The run reports $18.13$ in 16 bits.
+
+</Tab>
+</Depth>
+
+### Rounding error and clipping
+
+Each extra bit halves the step, and the squared error shrinks by about four: on the real slice below (rows with a scale of their own), going from 8 to 4 bits multiplied the error of the ordinary rows by $4.06$, $4.07$, $4.36$ and $4.52$ for each bit removed. **Clipping** picks a range smaller than the largest weight, so the step is finer for the many small weights, and the few weights beyond the range are cut to the edge. The figure lets you try it.
+
+## Who shares a scale?
+
+The scale costs memory too, and it decides how far one outlier spreads.
+
+- **Per tensor.** One scale for the whole matrix. Cheapest, and one outlier anywhere sets the step everywhere.
+- **Per channel.** One scale for each row, that is, for each output of the layer. The scale can be applied after the sum over the row, so it costs almost nothing at run time.
+- **Per group.** One scale for each run of $g$ consecutive weights in a row, with $g$ often $32$, $64$ or $128$. An outlier only spoils its own group.
+
+Each scale is a 16-bit number, so a group of $g$ weights adds $16/g$ bits per weight, and a zero point of $b$ bits adds $b/g$ more:
+
+$$\text{bits per weight}=b+\frac{16}{g}\quad(\text{or } b+\frac{16+b}{g}\text{ with a zero point}).$$
+
+For $b=4$ and $g=128$ that is $4+16/128=4.125$, the first lines of the cell above: $4.5$, $4.25$, $4.125$ and $4.0625$ for $g=32$, $64$, $128$ and $256$. A smaller group is more accurate and costs more bits.
+
+### A real weight matrix
+
+The figure uses a real slice of $24$ rows and $256$ columns of the feed-forward matrix `gate_proj` in layer 27 of SmolLM2-135M (the matrix is $1{,}536\times576$). Row 903 is far louder than the others: its largest weight is $9.31$, $16.7$ times the median row's largest ($0.559$), and the four weights above $5$ in the whole matrix are all in it. The pink bars are that row. The counts are on a square-root scale, so small groups show.
+
+<Figure caption="A slice of a real matrix (SmolLM2-135M, layer 27): its weights, the grid of levels, and what rounding does, simulated in the page. The perplexity is measured with the same setting on all 210 weight matrices of the model (symmetric absmax, one text).">
+<QuantHistogram client:visible />
+</Figure>
+
+Set $4$ bits with one scale per tensor. The step of $1.33$ is far larger than a typical weight, so $99.7\%$ of the weights in the 23 ordinary rows become exactly zero, and their mean squared error ($0.033$) equals their own mean square ($0.034$): the rows are erased. With one scale per row they survive (error $0.00057$), while the loud row keeps its error, since its own largest weight sets its step. Groups of $128$ change little here, because the louder weights of row 903 lie in several groups. When the outlier is a *column*, every row contains it and groups are what help (next cell).
+
+<CodeRunner client:visible title="One outlier column" code={`
+import numpy as np
+
+rng = np.random.default_rng(0)
+W = rng.normal(0, 0.2, (8, 128))
+W[:, 50] *= 10
+qmax = 7  # 4 bits, symmetric
+
+def quant(W, how):
+    G = W.reshape(8, 4, 32)
+    if how == "tensor":
+        s = np.abs(W).max()
+        X = W
+    elif how == "row":
+        s = abs(W).max(1)[:, None]
+        X = W
+    else:
+        s = abs(G).max(2)[..., None]
+        X = G
+    s = s / qmax
+    q = np.round(X / s)
+    q = np.clip(q, -qmax, qmax)
+    return (q * s).reshape(8, 128)
+
+keep = np.arange(128) != 50
+top = abs(W[:, 50]).max()
+print("outlier", round(top, 2))
+v0 = W[:, keep].var()
+print("plain var", round(v0, 4))
+names = ["tensor", "row", "group"]
+for how in names:
+    d = quant(W, how) - W
+    mse = (d[:, keep] ** 2).mean()
+    print(how, round(mse, 4))
+`} />
+
+The cell measures the error on the $127$ ordinary columns only. One column ten times larger raises the per-tensor error to $0.0232$, more than half of the plain variance of $0.0378$. Row scales give $0.0058$ and groups of $32$ give $0.0016$.
+
+## What is quantized, and when
+
+- **Weight-only or weights and activations.** Weight-only quantization (often written W4A16) stores the weights in few bits and turns them back into 16-bit numbers inside the kernel, so the multiplication is in 16 bits. It cuts the memory traffic that limits decoding. Quantizing the activations too (W8A8) lets the multiplication use integer hardware (Xiao et al., 2022), but the activations of large models have outliers, the next section.
+- **After training or during it.** **Post-training quantization** (PTQ) changes the weights of a trained model: round-to-nearest needs no data, and the methods below use a small **calibration set** of example inputs and no training. **Quantization-aware training** (QAT) rounds in the forward pass while training so the weights can adapt. Rounding has a zero gradient almost everywhere, so QAT passes the gradient through as if there were no rounding (the straight-through estimate). It costs a training run, so large models are mostly quantized after training.
+
+## Outliers: LLM.int8() and SmoothQuant
+
+Dettmers et al. (2022, “LLM.int8()”) looked at the *activations* that go into each linear layer: a matrix of tokens by hidden features. In larger models a few hidden features have values far above the rest, in every layer. They define an outlier feature as one with values of magnitude at least $6.0$ that appears in at least $25\%$ of the layers and at least $6\%$ of the positions (Section 4.1). Their findings:
+
+- Around $6.7$B parameters a phase shift occurs: outliers are present in all layers and $75\%$ of positions. At that scale, with sequences of $2{,}048$ tokens, there are about $150{,}000$ outliers per sequence, in only $6$ hidden dimensions, about $0.1\%$ of the features (Section 4.2).
+- They matter: setting the outlier dimensions to zero raises validation perplexity by $600$ to $1{,}000\%$, and zeroing as many random dimensions by about $0.1\%$.
+
+**LLM.int8()** is their fix. It quantizes with one scale per row of the input and per column of the weight (vector-wise), and the few input features with a value of magnitude at least $\alpha=6.0$ are split off and multiplied in 16 bits: mixed-precision decomposition, with about $0.1\%$ of the feature dimensions in 16 bits and the other $99.9\%$ in int8. Table 1 gives C4 perplexity for the $13$B model: $12.45$ in 32 bits; $19.08$ with plain int8 absmax, worse than the $14.59$ of the $6.7$B model with the same int8 absmax; $13.94$ with a zero point; and $12.45$ with LLM.int8().
+
+**SmoothQuant** (Xiao et al., 2022) uses another route to W8A8. Weights are easy to quantize and activations are not, so it divides each activation channel by a factor and multiplies the weights that read that channel by the same factor, which leaves the product unchanged. The factor $s_j=\max|X_j|^{\alpha}/\max|W_j|^{1-\alpha}$ moves the quantization difficulty from the activations to the weights, where $\alpha=0.5$ is the paper’s balanced choice (a larger $\alpha$ moves more difficulty to the weights). The division can usually be folded into the previous layer’s parameters, so it adds no run-time cost.
+
+The outlier in the figure above is of a different kind: a loud *weight* row, in a small model, and this lesson did not measure activations. Both are cases of a few channels carrying values far outside the rest.
+
+## GPTQ: round, then correct
+
+Rounding each weight on its own ignores that the layer's output depends on sums of products. **GPTQ** (Frantar et al., 2022) quantizes a layer to make the *output* right on example inputs. For a weight matrix $\mathbf{W}$ and calibration inputs $\mathbf{X}$ it looks for quantized $\hat{\mathbf{W}}$ minimizing $\lVert\mathbf{W}\mathbf{X}-\hat{\mathbf{W}}\mathbf{X}\rVert^2$. It rounds the columns of $\mathbf{W}$ one at a time, in the same order for every row, and after each one **adjusts the weights not yet rounded** to cancel the error just made, using the inverse of the Hessian $2\mathbf{X}\mathbf{X}^\top$ of that objective. It builds on Optimal Brain Quantization (OBQ), and becomes fast enough for large models by using one fixed order for all rows, updating in blocks of $128$ columns and a Cholesky form of the inverse.
+
+A tiny case shows the idea. Two weights $0.34$ and $0.34$ see the inputs $x_1=(1,2,3,4)$ and $x_2=(1,2,3,5)$ over four tokens, and the grid step is $0.1$. Plain rounding gives $(0.3,0.3)$ and a squared output error of $0.2192$. GPTQ rounds the first to $0.3$ (error $0.04$), and the update formula moves the second to $0.3749$, which rounds to $0.4$: weights $(0.3,0.4)$ and a squared error of $0.0252$, about nine times smaller. The inputs are almost the same, so the second weight can make up for the first.
+
+What the paper reports (Frantar et al., 2022): on one A100 GPU with $80$ GB, with $128$ random segments of $2{,}048$ tokens from C4 as calibration data, quantizing took $4.2$ hours for OPT-175B and $3.8$ hours for BLOOM-176B (Table 2). The grid is per-row asymmetric min-max. WikiText2 perplexity of OPT-175B (Table 3) is $8.34$ in 16 bits; at 4 bits $10.54$ with RTN and $8.37$ with GPTQ; at 3 bits $7.3\times10^3$ with RTN and $8.68$ with GPTQ, and $8.45$ with groups of $128$ (about $0.15$ extra bits). Larger models were generally easier to quantize, with OPT-66B an exception that the authors link to a significant fraction of dead units in its early layers.
+
+## AWQ: protect the channels that matter
+
+**AWQ** (Lin et al., 2023) starts from an observation about *which* weights matter. In Table 1 of the paper (OPT-6.7B, 3-bit weights, groups of $128$, WikiText perplexity), RTN gives $23.54$ against $10.86$ in 16 bits. Keeping only $1\%$ of the weight channels in 16 bits, chosen by the size of the **activations** they see, gives $11.39$. Choosing the same number of channels by the size of the **weights** gives $22.37$, and choosing at random $24.23$. Which channels matter is decided by the inputs, not by the weights.
+
+Mixed precision is awkward to run, so AWQ scales instead. Multiplying a salient weight channel by $s>1$ and dividing the input by $s$ leaves the product unchanged and lets the weight use more of its grid. In Table 2, scaling the $1\%$ channels by $s=2$ brings the perplexity from $23.54$ to $11.92$, and $s=4$ is worse ($12.36$): a large $s$ raises the error of the other channels in groups where the largest value grows. AWQ sets the scale of channel $j$ to the average activation magnitude of that channel raised to a power $\alpha$, searches $\alpha$ in $[0,1]$ on a calibration set, and also searches a clipping range, with no backpropagation. Its 3-bit OPT-6.7B perplexity is $11.39$, like the $1\%$ mixed-precision result (Table 3).
+
+## NF4 and double quantization
+
+Weights are roughly bell-shaped, but an integer grid is evenly spaced. QLoRA (Dettmers et al., 2023, Section 3) uses **4-bit NormalFloat (NF4)**: 16 levels placed at quantiles of a standard normal distribution, scaled to $[-1,1]$, so each level covers about the same share of weights if the weights are normal. They are not integers:
+
+$$
+\begin{aligned}
+&\mathord{-}1,\ -0.696,\ -0.525,\ -0.395,\\
+&\mathord{-}0.284,\ -0.185,\ -0.091,\ 0,\\
+&0.080,\ 0.161,\ 0.246,\ 0.338,\\
+&0.441,\ 0.563,\ 0.723,\ 1.
+\end{aligned}
+$$
+
+The levels are denser near $0$, and there is an exact $0$ (8 positive and 7 negative levels). Weights are scaled in blocks of $64$ by the block's largest magnitude, then each is stored as the index of the nearest level. In the paper's test on models from $125$M to $13$B (Table 2, mean Pile Common Crawl perplexity), 4-bit integers gave $34.34$, two 4-bit float formats $31.07$ and $29.48$, and NF4 with double quantization $27.41$.
+
+The block constants cost memory: a 32-bit constant for each block of $64$ is $32/64=0.5$ bits per weight. **Double quantization** quantizes the constants too: 8 bits each, in blocks of $256$, after subtracting their mean. That costs $8/64+32/(64\cdot256)=0.127$ bits, saving $0.373$, so NF4 with double quantization takes $4+0.127=4.127$ bits per weight, the figure P10.E3 uses for QLoRA.
+
+## GGUF and k-quants
+
+GGUF is the file format of GGML and llama.cpp. Its specification says it is a single file, loadable with `mmap`, with key-value metadata and tensors stored with a type code that names the format (F32, F16, BF16, and the quantized types, such as Q4_0, Q8_0, Q4_K and Q6_K). The block layouts are in the source (`ggml-common.h`), and the bits per weight follow from them:
+
+- **Q8_0:** blocks of $32$ int8 values with one 16-bit scale: $(32\cdot8+16)/32=8.5$ bits. **Q4_0:** blocks of $32$ with one 16-bit scale and $16$ bytes of 4-bit values: $4.5$ bits.
+- **Q4_K** (a *k-quant*): super-blocks of $256$ weights, each made of $8$ blocks of $32$ with a scale and a minimum quantized to 6 bits, plus two 16-bit numbers for the super-block. The source comment gives $4.5$ bits per weight, as does $(2\cdot16+12\cdot8+128\cdot8)/256$. The scales are themselves quantized, like double quantization.
+
+Names such as Q4_K_M name a mixture of types, not one: the README of `llama-quantize` has the option `--pure` to switch the mixtures off, and for Llama 3.1 8B it lists $4.8944$ bits per weight for Q4_K_M, above the $4.5$ of Q4_K, with $4.58$ GiB (against $14.96$ GiB in F16, $16.0005$ bits). Q8_0 is $8.5008$ bits, Q6_K $6.5633$ and Q2_K $3.1593$. The tool also accepts an optional importance matrix (`--imatrix`), data used “for quant optimizations” according to the README. How the tool picks a type for each tensor is not covered here.
+
+## What it costs: a measured run
+
+To see the trade in numbers, all $210$ weight matrices inside the $30$ layers of SmolLM2-135M ($106{,}168{,}320$ of its $134{,}515{,}008$ weights) were quantized, then dequantized, and the model run in 32-bit numbers on a CPU. The embedding matrix ($28{,}311{,}552$ weights, tied to the output, $21\%$ of the model) and the norms stay in their original values. The text is the novel *Pride and Prejudice* from Project Gutenberg (public domain), $32{,}768$ tokens in $64$ windows of $512$. It does not follow the standard WikiText setup and cannot be compared with published tables, and the model may have seen the book in training. GPTQ was calibrated on $16{,}384$ tokens from a different part of the book, far fewer than the paper's $262{,}144$ (GPTQ paper: $128\times2048$). The run measures quality, not speed.
+
+<Figure caption="Perplexity against bits per weight for every setting of the run (lower is better): one model, one text. RTN is round-to-nearest, with or without a zero point. Scales are counted in the bits. Dashed: 16 bits.">
+<QuantTradeoff client:visible />
+</Figure>
+
+What the run shows, for this model and this text only:
+
+- **8 bits is nearly free with finer scales.** Perplexity is $18.13$ in 16 bits. At 8 bits, one scale per row gives $18.20$, groups of $128$ give $18.21$, groups with a zero point $18.13$, and one scale per tensor $19.17$.
+- **At 6 bits one scale per tensor is already poor:** $37.47$, more than twice the 16-bit value, against $19.06$ per row, $18.86$ per group and $18.64$ with a zero point.
+- **At 4 bits the way scales are shared decides.** One scale per tensor gives $2.4\times10^6$, the collapse seen in the figure. One per row gives $46.4$, groups of $128$ $27.7$, groups of $64$ $25.1$ (at $4.25$ bits), and groups of $128$ with a zero point $23.9$.
+- **A better grid or better rounding helps at about the same bits.** NF4 with double quantization reaches $22.55$ at $4.127$ bits ($22.59$ with 32-bit constants at $4.5$ bits). GPTQ, on the same grids as the round-to-nearest rows, gives $21.55$ with a zero point (against $23.85$) and $24.40$ without (against $27.75$).
+- **Below 4 bits quality falls fast.** At 3 bits, round-to-nearest in groups gives $503$ without a zero point and $97.9$ with one, and GPTQ gives $70.5$ and $39.9$. At 2 bits the best result is GPTQ with a zero point, $2.2\times10^4$: the model no longer works.
+
+Read these as one model, one text and one run each, with no error bars, so large gaps mean more than small ones. Perplexity on a novel is a narrow test (P10.G1), and a larger model may behave differently: the GPTQ paper found larger models generally easier to quantize.
+
+## Beyond the weights
+
+- **The KV cache.** The cache of P10.C2 grows with length and users, and weight quantization does not shrink it. Storing it in 8 bits instead of 16 halves it, from $0.54$ GB to $0.27$ GB for $4{,}096$ tokens of Mistral 7B. Keys and values are activations, so the outlier problem applies, and the effect on quality has to be measured.
+- **fp8 and block formats.** P10.B5 describes fp8 (E4M3 and E5M2). For inference, fp8 weights take one byte like int8 but on a floating-point grid. The ggml source also defines MXFP4, blocks of $32$ 4-bit values with one 8-bit E8M0 scale ($4.25$ bits per weight), and NVFP4, blocks of $64$ values with four 8-bit scales ($4.5$ bits). Which formats a chip runs natively depends on the chip.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that a 4-bit model takes a quarter of the memory of a 16-bit one. The scales add bits ($4.125$ for groups of $128$), and embeddings, norms and outputs are often kept in 16 bits. In the run, the model went from $269$ MB to $112$ MB with $4.17$ bits per quantized weight: $2.4$ times smaller, not $4$.
+</Misconception>
+
+<Misconception>
+It is tempting to think that the quantized model computes in 4 bits. In weight-only quantization the weights are stored in 4 bits and turned back into 16-bit numbers inside the kernel, so the saving is in memory and memory traffic. It speeds up decoding only while decoding is limited by reading the weights.
+</Misconception>
+
+## Try it
+
+1. In the figure choose 4 bits and one scale per tensor, then switch to one scale per row. What happens to the error of the ordinary rows, and to the error of the loud row? <Answer>The error of the ordinary rows falls from $0.033$ to $0.00057$ and the weights stop collapsing to zero ($99.7\%$ before). The loud row keeps the same error, $0.13$, since its own largest weight, $9.31$, still sets its step.</Answer>
+2. Switch on clipping at 4 standard deviations with one scale per tensor. What improves, what gets worse, and does the measured perplexity change? <Answer>The ordinary rows improve a lot ($0.033$ to $0.0022$) because the step becomes $0.163$, but the loud row's error rises from $0.13$ to $0.62$ as its biggest weights are clipped. The measured perplexity does not change: it was measured with absmax scales and the figure says so. Clipping the outlier row is what LLM.int8() warns against.</Answer>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: "Why does a single huge weight make absmax quantization worse for all the weights that share its scale?",
+    options: [
+      "It sets the scale, so the step is large and most small weights round to zero or to a coarse value",
+      "It changes the number of bits that the other weights are stored with, so they lose precision",
+      "It is clipped to the edge of the range, and the clipping spreads error to every neighbouring weight",
+      "It makes the zero point move, and that shifts every other weight by the same amount",
+    ],
+    answer: 0,
+    explain: "With absmax the scale is the largest magnitude divided by $2^{b-1}-1$, so one large value enlarges the step for every weight in its group. With $100$ among small weights the others become $-1$, $0$, $0$ and $1$. The bit width does not change, absmax does not clip the largest weight, and a symmetric grid has no zero point.",
+  },
+  {
+    q: "AWQ (Lin et al., 2023) keeps $1\\%$ of the weight channels in 16 bits. Which way of choosing them gave a good perplexity?",
+    options: [
+      "By the size of the activations the channels see, which gave $11.39$ against $23.54$ for RTN",
+      "By the largest weights, because large weights carry the most information, which gave $22.37$",
+      "At random, because any protected channel is as useful as any other, which gave $24.23$",
+      "By the smallest weights, since those are rounded most, which the paper did not test",
+    ],
+    answer: 0,
+    explain: "In Table 1 of the paper (OPT-6.7B, 3 bits, groups of $128$), choosing channels by activation size gave $11.39$, close to the $10.86$ of 16 bits. Choosing by weight size gave $22.37$ and random choice $24.23$, each about as bad as RTN. The paper does not report choosing the smallest weights.",
+  },
+  {
+    q: "Double quantization in QLoRA saves $0.373$ bits per weight. Where does the saving come from?",
+    options: [
+      "The block constants are stored in 8 bits instead of 32, so $0.5$ bits per weight become $0.127$",
+      "The 4-bit weights are stored in 3 bits for the blocks with the smallest values, so the total shrinks",
+      "The scales are shared by blocks of $64$ instead of $32$, which halves the number of constants",
+      "The weights themselves are quantized twice, and the second pass removes the redundant bits",
+    ],
+    answer: 0,
+    explain: "A 32-bit constant for each block of $64$ weights costs $32/64=0.5$ bits per weight. Double quantization stores the constants in 8 bits, in blocks of $256$ with one 32-bit constant each: $8/64+32/(64\\cdot256)=0.127$. The weights stay at 4 bits, and the block size of $64$ does not change.",
+  },
+]} />
+
+## Exercises
+
+1. A model has $13\times10^9$ weights. How many GB do the weights take in 16 bits, and at $4.125$ bits per weight if all were quantized? What is the least time of a decode step on a chip with $1$ TB/s in each case? <Answer>$13\times10^9\cdot2=26$ GB, and $13\times10^9\cdot4.125/8=6.7$ GB. A step takes at least $26$ ms against $6.7$ ms, about $38$ against $149$ tokens per second at best for one user, ignoring the cache and the arithmetic. Real speeds are lower.</Answer>
+2. A group of $128$ weights has the values $0.01$ to $0.05$ except one weight of $2.0$. With 4-bit symmetric absmax, what is the step, and what happens to the small weights? <Answer>$s=2.0/7=0.2857$. A weight of $0.05$ gives $0.05/0.2857=0.175$, which rounds to $0$, and so do all the others. The $127$ small weights are stored as zero, and the error of each equals its own size.</Answer>
+3. How many levels does symmetric absmax quantization use at 3 bits, and at 8 bits? <Answer>$2^3-1=7$ levels and $2^8-1=255$: the code $-2^{b-1}$ is not used.</Answer>
+
+**Next:** P10.F2 covers distillation, which makes a model smaller by training a small one to imitate a large one. P10.F3 covers serving many users from one model, where the bytes read in each step and the KV cache decide throughput, and P10.F4 uses the bytes per weight of this lesson to size hardware for running a model locally.
