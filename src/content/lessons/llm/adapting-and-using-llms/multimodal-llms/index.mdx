@@ -1,0 +1,313 @@
+---
+id: P10.E7
+title: Multimodal LLMs
+description: "How a language model is given pictures, sound and video. The common recipe (a vision encoder, a projector, the LLM) with the token arithmetic of LLaVA-1.5, its two training stages and its data, the other ways to connect the parts (Flamingo's cross-attention, BLIP-2's Q-Former, Chameleon's image tokens), how many tokens audio and video take, and where these models fail. A stepper turns a drawn picture into tokens in a prompt."
+minutes: 40
+difficulty: 2
+prerequisites: [P5.15, P7.15, P10.D1]
+whyItMatters:
+  summary: "A language model reads only a sequence of vectors, so a picture, a sound or a video must first become vectors that sit in the prompt next to the words. How many vectors that takes decides what fits in the context window and what it costs."
+  uses:
+    - text: "A 336 by 336 picture takes 576 positions of the prompt in the LLaVA-1.5 recipe, so the context window decides how many images, or how many seconds of video, fit."
+      lesson: P10.C6
+    - text: "Teaching a model to answer questions about pictures is supervised fine-tuning on image-and-text conversations, with the loss on the answer tokens."
+      lesson: P10.D1
+    - text: "Training the small projector first and the language model afterwards is an example of freezing most of a model and training the rest."
+      lesson: P10.E3
+objectives:
+  - Name the three parts of the common recipe (vision encoder, projector, language model), give the shape of the data at each step and say which parts LLaVA trains in each of its two stages
+  - Compute the number of image tokens from the image size, the patch size and a merge factor, and the share of a context window that they use
+  - Contrast image tokens in the input (LLaVA) with cross-attention into a frozen model (Flamingo) and a Q-Former (BLIP-2), and say how the words early and late fusion are used
+  - Count the tokens of audio and video from their frame rates, and say how object hallucination is measured by POPE and why small print is lost at low resolution
+summary:
+  - "The common recipe is a **vision encoder** (a ViT, in LLaVA a CLIP one), a **projector** that maps each output vector to the width of the language model, and the **language model**. The projected vectors replace the `<image>` placeholder in the prompt."
+  - "For LLaVA-1.5 a $336\\times336$ image with $14$-pixel patches gives $24\\times24=576$ image tokens. With $18$ text tokens the prompt has $594$, and one attention head scores $1{,}089$ times as many pairs as for the words alone."
+  - "LLaVA trains in two stages: first only the projector (595K image-caption pairs), then the projector and the language model (158K instruction samples that GPT-4 wrote from captions and boxes, without seeing the images). LLaVA-1.5 swaps the linear projector for a two-layer MLP and adds more data."
+  - "Flamingo feeds $64$ visual vectors into new gated cross-attention layers of a frozen language model, and BLIP-2 compresses the image to $32$ query vectors with a Q-Former. Chameleon turns images into discrete tokens and trains one model on both from the start."
+  - "Audio and video follow the same rule: tokens $=$ frames $\\times$ tokens per frame. At one frame per second and $576$ tokens a frame, a minute of video is $34{,}560$ tokens; merging $2\\times2$ gives $8{,}640$. Models can name objects that are not there, and POPE measures that with yes-or-no questions."
+reviewed: 2026-12-10
+---
+import MultimodalTokenStepper from '../../../../../widgets/llm/MultimodalTokenStepper.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+Give LLaVA-1.5 a photo and the question “What is in this picture?” and its language model receives a prompt of $594$ tokens. Eighteen are the words. The other $576$ are the picture. The picture takes $32$ times as many positions as the question, and the model reads all $594$ in one sequence. Where do the $576$ come from, what are they made of, and what does the picture cost?
+
+<KeyIdea>
+In this recipe the language model does not see pixels. A pretrained vision encoder turns the image into a grid of vectors, a small **projector** maps each vector to the width of the language model's word vectors, and these vectors are written into the prompt where the placeholder `<image>` stood. From there the model reads one sequence in which some positions are words and some are image patches. Image positions cost context, memory and attention like word positions do.
+</KeyIdea>
+
+## The recipe: encoder, projector, language model
+
+A common plan for reading images is the one of LLaVA (Liu and co-authors, 2023). It has three parts, and two of them already exist:
+
+1. **A vision encoder.** A Vision Transformer (P5.15) cut the image into patches and turned each into a vector. LLaVA uses the image encoder of CLIP, ViT-L/14 (P8.13), which was trained on images and captions, so its vectors already carry what is in the picture. It stays frozen.
+2. **A projector.** The encoder's vectors have their own width (1,024 for ViT-L/14) and their own meaning. The projector is a small trained network that maps each one to a vector of the language model's width (4,096 for a 7-billion-parameter model of the Llama family). LLaVA's authors describe training it as “training a compatible visual tokenizer for the frozen LLM”.
+3. **The language model.** An ordinary chat model, Vicuna in LLaVA (a chat model built on LLaMA). It reads the projected vectors and the word embeddings as one sequence.
+
+The projected vectors are **not** words. They are not in the vocabulary and have no token id. The tokenizer writes one placeholder, `<image>`, the program expands it into as many placeholders as there will be image vectors, and then replaces the embeddings at those positions with the projected vectors. Sometimes they are called soft tokens or visual tokens.
+
+One more detail. LLaVA tried the grid features from before and after the encoder's last layer, and takes those from before. In its ScienceQA ablation the earlier ones scored $90.92$ against $89.96$ for the last (Table 8), and the authors suggest that the last layer is more global and abstract. BLIP-2 also uses the second-last layer (Section 3.4).
+
+## From pixels to tokens
+
+P5.15 gave the arithmetic: an image of $H\times W$ pixels cut into $P\times P$ patches gives $(H/P)(W/P)$ patches, and 196 for $224$ and $P=16$. The same count decides how many image tokens the language model gets.
+
+- **CLIP ViT-L/14 at 224 pixels:** $224/14=16$, so $16^2=256$ patches. BLIP-2 writes the encoder's output as $257\times1{,}024$: 256 patches and the class token.
+- **CLIP ViT-L/14 at 336 pixels** (the encoder of LLaVA-1.5; its configuration says image size 336, patch size 14, width 1,024 and 24 layers): $336/14=24$, so $24^2=576$ patches. The encoder also outputs a class token, $577$ vectors in all, and the implementation in the `transformers` library drops it for LLaVA-1.5, so the language model gets $576$.
+- **A different patch size can give the same count.** At 384 pixels with $P=16$ the grid is $24\times24=576$ too. The count depends on the ratio of side to patch.
+- **Sizes that do not divide.** The SigLIP model `so400m-patch14-384` (SigLIP, mentioned in P8.13, is a CLIP-style model with a sigmoid loss; this is its configuration) has side 384 and patch 14, and $384/14=27.4$. A convolution with stride 14 and no padding gives a $27\times27$ grid, $729$ patches, and ignores the last 6 pixel columns and rows. The widget shades them.
+
+Twice the side is four times the tokens: $448/14=32$ gives $1{,}024$ patches, against $256$ at $224$ pixels.
+
+The widget cuts a drawn picture (made by code for this lesson, not a photograph), shows the shapes of LLaVA-1.5 and places the image among the words of a prompt.
+
+<Figure caption="An image becomes tokens in a prompt. Choose the image side, the patch side, an optional merge of n by n neighbouring features, and the context window, then press Next step. Step 2 shows the shapes (widths 1,024 and 4,096 are LLaVA-1.5 7B). Step 4 places the image slots among the 18 text tokens of the prompt and compares the total with the window. The numbers are computed by the page.">
+<MultimodalTokenStepper client:visible />
+</Figure>
+
+Cell 1 does the same with NumPy on a random $336\times336$ image: it cuts the patches with a reshape, checks one patch against the pixels, maps them with two random matrices and joins the result with $18$ random word vectors. The widths are scaled down to 64 and 128 so that the cell runs fast; the shapes in the first dimension are the real ones.
+
+<Figure caption="Cell 1. Cut a 336 by 336 image into 576 patches of 588 numbers, project them, and place them in a sequence with 5 vectors before and 13 after. Random numbers stand in for trained weights.">
+<CodeRunner client:visible title="Patches to tokens in a sequence" code={`
+import numpy as np
+
+rng = np.random.default_rng(0)
+img = rng.random((336, 336, 3))
+P, g = 14, 24
+x = img.reshape(g, P, g, P, 3)
+x = x.transpose(0, 2, 1, 3, 4)
+patches = x.reshape(576, 588)
+print("patches", patches.shape)
+p1 = img[0:14, 14:28].ravel()
+ok = (patches[1] == p1).all()
+print("patch 1 ok:", ok)
+
+def gelu(h):
+    return h / (1 + np.exp(-1.7*h))
+
+dv, dl = 64, 128
+We = rng.normal(0, 0.04, (588, dv))
+W1 = rng.normal(0, 0.1, (dv, dl))
+W2 = rng.normal(0, 0.1, (dl, dl))
+feat = patches @ We
+tok = gelu(feat @ W1) @ W2
+print("features", feat.shape)
+print("visual tokens", tok.shape)
+
+pre = rng.normal(size=(5, dl))
+post = rng.normal(size=(13, dl))
+seq = np.vstack([pre, tok, post])
+print("sequence", seq.shape)
+share = 576 / 594
+print("image share", round(share,3))
+`} />
+</Figure>
+
+It prints $(576, 588)$ patches, $(576, 128)$ visual tokens, a sequence of $(594, 128)$ and an image share of $0.97$. The real prompt of the lesson has the same shape. With the LLaVA-1.5 processor and tokenizer, the prompt `USER: <image>\nWhat is in this picture? ASSISTANT:` (the format of LLaVA-1.5's chat template) has $5$ text tokens before the image, $13$ after and $576$ image slots: $594$. The $18$ text tokens include the start-of-text token, and the tokenizer splits “USER” and “ASSISTANT” into pieces.
+
+## The projector
+
+The projector has one job: to map a vision vector of width $d_v$ to a vector of the language model's width $d_\ell$, so that the language model can use it. Three designs are in common use.
+
+- **A linear layer.** LLaVA's first version used one trainable matrix $\mathbf{W}$: $\mathbf{H}_v=\mathbf{W}\mathbf{Z}_v$ (its Equation 1). Cheap, and it keeps one output vector for each patch.
+- **A small MLP.** LLaVA-1.5 uses two linear layers with a GELU between them. Its authors report that this “can improve LLaVA's multimodal capabilities” compared with the linear projection (Section 3.3). From 1,024 to 4,096 it has $1024\cdot4096+4096+4096\cdot4096+4096=20{,}979{,}712$ parameters, and from 1,024 to 5,120 (the 13B model) $31{,}467{,}520$. A single linear layer 1,024 to 4,096 has $4{,}198{,}400$. For scale, the language model of the 7B model has about $6.74$ billion parameters, so the projector is $0.31\%$ of it, and the CLIP encoder has about $303.5$ million. Counts come from the library's code run with the models' configuration files.
+- **A resampler with learned queries.** It reads all the encoder's vectors with a fixed number of learned query vectors and outputs that fixed number, whatever the image size. Flamingo and BLIP-2 do this (below).
+
+## What the picture costs
+
+**Context.** The image tokens share the window with everything else. Cell 2 prints the share of a 2k, 4k and 8k window (including the 18 text tokens) for several set-ups.
+
+<Figure caption="Cell 2. Tokens for five image set-ups, and the share of a 2,048, 4,096 and 8,192 token window that the image and 18 text tokens use.">
+<CodeRunner client:visible title="Image tokens against the window" code={`
+text = 18
+print("size patch pool tokens")
+print("        share of window")
+print("               2k   4k   8k")
+for s, p, q in [(224, 14, 1),
+        (336, 14, 1), (336, 14, 2),
+        (448, 14, 1), (672, 14, 1)]:
+    n = (s // p // q) ** 2
+    row = f"{s:4}{p:5}{q:5}{n:6}"
+    for w in (2048, 4096, 8192):
+        pct = 100 * (n + text) / w
+        row += f" {pct:3.0f}%"
+    print(row)
+for n in (576, 2304):
+    ok = n + text <= 2048
+    print(n, "+ 18 fits 2048:", ok)
+`} />
+</Figure>
+
+It prints $29\%$, $15\%$ and $7\%$ for $336$ pixels and no merge, $8\%$, $4\%$ and $2\%$ with a $2\times2$ merge, and $113\%$ of a 2k window for $672$ pixels, which does not fit. LLaVA-1.5's configuration lists a maximum of $4{,}096$ positions, so one $336$-pixel image takes about $15\%$ of it.
+
+**Attention.** One head in one layer scores every pair of positions (P7.12). The words alone have $18^2=324$ pairs. With the image there are $594^2=352{,}836$, which is $1{,}089$ times as many: $33$ times the tokens, squared.
+
+**Memory.** Every position keeps a key and a value in every layer (P10.C2). For the 13B model's configuration (40 layers, width 5,120, no sharing of keys and values, 16-bit numbers) that is $2\cdot40\cdot5120\cdot2=819{,}200$ bytes a position, so the $576$ image positions hold $471{,}859{,}200$ bytes, $450$ MiB, for one picture.
+
+**What to do about it.** Tokens grow with the square of the side, so the options are these:
+
+- **A smaller image or a larger patch.** Cheap, and it loses detail (below).
+- **Merge neighbours.** Average each $2\times2$ block of features: $24\times24=576$ becomes $12\times12=144$ (the widget's merge buttons).
+- **A resampler.** A fixed number of outputs, 64 in Flamingo and 32 in BLIP-2.
+- **Tiles.** The LLaVA-1.5 paper's high-resolution variant (Section 3.4, Appendix A.1) cuts the image into grids of $224\times224$, encodes each by itself with the same encoder, joins the feature maps and adds the features of a downsized copy of the whole image for global context. It supports up to six grids, a largest size of $672\times448$, and adds a special token at the end of each row so that the model can tell the shape of the image. Counting $256$ features for each of the six grids and for the global image gives at most $1{,}792$ before the paper's removal of padding, so tiling buys detail with tokens.
+
+## How LLaVA is trained
+
+LLaVA trains in two stages (Section 4.2), and the encoder stays frozen in both of them.
+
+**Stage 1: align the features.** Only the projector is trained. The data are 595K image-caption pairs filtered from CC3M. Each pair is turned into a one-turn conversation: a randomly chosen request to describe the image briefly, and the caption as the answer. Training ran for one epoch with a learning rate of $2\times10^{-3}$ and a batch of $128$. The language model is frozen, so it is not changed to fit vectors that are still poor.
+
+**Stage 2: visual instruction tuning.** The projector and the language model are trained on 158K language-image instruction samples: 58K conversations, 23K detailed descriptions and 77K complex-reasoning questions. It ran for three epochs with a learning rate of $2\times10^{-5}$. This is supervised fine-tuning (P10.D1) on conversations that contain an image, and the loss counts only the assistant's answer tokens (the paper's Table 2).
+
+**Where the data came from.** The authors had no such conversations, so GPT-4 wrote them (Section 3). GPT-4 was used as a text-only model: it never saw an image. For each COCO image it was given the captions and the bounding boxes of the objects as text, plus a few hand-written examples. The prompts for the conversation type ask about object types, counting, actions, locations and relative positions. In stage 2 the images are the input and GPT-4's text is the target, so the data hold only what the captions and boxes said about each image.
+
+**LLaVA-1.5** (Liu and co-authors, 2023) changed the recipe in a few controlled steps: a two-layer MLP in place of the linear projector, the 336-pixel CLIP encoder, short-answer academic question sets with a sentence in the prompt that fixes the answer format (for example “Answer the question using a single word or phrase.”), 40K text-only ShareGPT conversations, and a 13B language model. The pre-training set in its table is 558K pairs and the instruction mix is 665K samples, the 158K of LLaVA plus the rest. The paper reports about six hours of pre-training and twenty hours of visual instruction tuning on eight A100 GPUs (Section 3.3).
+
+## Other ways to connect the parts
+
+Putting the vectors into the prompt is one design. Two earlier ones keep the picture out of the language model's sequence.
+
+**Flamingo** (Alayrac and co-authors, DeepMind, 2022; Sections 2.1 to 2.3). A frozen image encoder (a NormalizerFree ResNet, F6) makes a grid of features. A **Perceiver Resampler** with learned latent queries turns any number of features into a fixed $64$ visual vectors. The language model is a frozen Chinchilla model (1.4B, 7B or 70B parameters, which give Flamingo-3B, 9B and 80B). New **gated cross-attention** layers are inserted between its blocks, and the text queries attend to the visual vectors there. The gate multiplies a new layer's output by $\tanh(\alpha)$ with $\alpha$ starting at $0$, so at the start the model computes exactly what the language model computed alone. It was trained on interleaved web text and images (the paper's M3W set), and this gives it few-shot behaviour (P10.E2): trained with up to five images in a sequence, it was evaluated with up to $32$ pairs. Video frames are sampled at one frame per second.
+
+**BLIP-2** (Li and co-authors, Salesforce, 2023). Both the image encoder and the language model are frozen. A **Q-Former**, a transformer of 188M parameters that starts from BERT-base, holds $32$ learned query vectors of width $768$. They read the encoder's features by cross-attention, and a fully connected layer maps the $32\times768$ output to the language model's input width. For ViT-L/14 that is $32$ vectors in place of $257\times1{,}024$. A first stage trains the Q-Former with the frozen encoder on image-text objectives and a second trains it with a frozen language model. The abstract reports that it beats Flamingo80B on zero-shot VQAv2 by $8.7\%$ with $54$ times fewer trainable parameters, and the limitations section (Section 5) says that giving the model several VQA examples in the prompt did not improve it, which the authors attribute to pre-training data with a single image per text.
+
+<GoDeeper title="Cross-attention against input tokens">
+
+The two families differ in where the image is read. With **input tokens** (LLaVA) every layer of the language model sees the image vectors as ordinary positions, so they cost context, key-value memory and attention, and the model needs no new layers: only the projector is added. With **cross-attention** (Flamingo) the language model's own sequence holds text only, and the image costs the fixed number of keys and values that the cross-attention layers read ($64$ for each image), at the price of new layers that are trained from scratch. The picture then takes no positions of the text sequence, but the new layers still do work for each of its vectors. Flamingo and BLIP-2 keep the language model frozen, and LLaVA trains it in stage 2.
+
+</GoDeeper>
+
+**Early and late fusion.** These words are used inconsistently, so check which meaning a source intends. Two things get these names. One is **where** the modalities first meet: at the input of one network, or only at the end, as in CLIP, where two encoders make vectors that are compared. The other is **how** the model is trained: glued together from parts that were trained apart, or trained on mixed data from the start. Chameleon's authors (Chameleon Team, 2024) use “early-fusion” for the second: all modalities are “projected into a shared representational space from the start”. This lesson says where the picture enters (input tokens, cross-attention) and whether the parts were trained apart.
+
+**Trained on both from the start.** Chameleon encodes a $512\times512$ image as $1{,}024$ discrete tokens from a codebook of $8{,}192$ entries (so each token stands for $16\times16$ pixels on average, by the arithmetic $512/32$), and uses one vocabulary of $65{,}536$ entries that includes those $8{,}192$ image codes. One transformer is trained from scratch on mixed sequences of text and image tokens, and it can also write image tokens, so it generates pictures as well as reading them (how diffusion models generate images is P8.11). The paper names a weakness: the image tokenizer is poor at rebuilding images with much text, which caps what the model can do in OCR tasks. The architectures of closed models are not public, and this lesson says nothing about them.
+
+## Sound and video
+
+**Audio.** The same recipe applies with an audio encoder in place of the image encoder. P7.15 gave the numbers for Whisper (Radford and co-authors, 2022, Sections 2.1 and 2.2): 30-second windows, an 80-channel log-Mel spectrogram on 25 ms windows with a 10 ms stride, $3{,}000$ frames, and an encoder stem whose second convolution has stride $2$, so $1{,}500$ positions for 30 s. That is $50$ positions a second, $3{,}000$ a minute and $30{,}000$ for ten minutes, more than an 8,192-token window. A projector maps them to the language model's width, and merging neighbours shortens them in the same way as for images. A second route turns sound into **discrete codec tokens**, such as the steps of EnCodec (75 a second at 24 kHz, several codes each, in P8.14), which a language model can also write. Speech models in depth are P11.2, and generating audio and video is P8.14.
+
+**Video.** A video is a list of frames, so tokens $=$ frames $\times$ tokens per frame, and the frames come from sampling the video at some rate. Cell 3 prints the cost.
+
+<Figure caption="Cell 3. Tokens per minute of video at three frame rates and three token counts per frame, how many frames fill an 8,192 token window, and the positions of audio at 50 per second.">
+<CodeRunner client:visible title="Video and audio tokens" code={`
+rows = [("576 tokens", 576),
+    ("144 (2x2 pooled)", 144),
+    ("64 (a resampler)", 64)]
+print("tokens per minute of video")
+for fps in (0.5, 1, 2):
+    print("frames per second:", fps)
+    for name, n in rows:
+        t = int(60 * fps * n)
+        print(f" {name:17s}{t:7,d}")
+print("frames that fill 8192:")
+for name, n in rows:
+    k = 8192 // n
+    print(f"  {name:17s}{k:8d}")
+print("audio, 50 positions per s:")
+print("  30 s", 30 * 50)
+print("  10 min", 600 * 50)
+`} />
+</Figure>
+
+At one frame per second and $576$ tokens a frame, a minute is $34{,}560$ tokens; with $2\times2$ merging $8{,}640$; with $64$ tokens a frame $3{,}840$. An 8,192-token window holds $14$ such frames at full size, $56$ after merging and $128$ at 64 tokens each. The remedies are the ones for images: fewer frames, fewer tokens a frame, or both. Each loses something: an event that falls between two sampled frames is not seen, and a merged frame blurs detail. P10.C6 covers how models cope with long contexts.
+
+## Where these models fail
+
+**Naming objects that are not there.** Li and co-authors (2023) measured **object hallucination**: a model's text mentions objects that are not in the image. Their method, **POPE**, asks yes-or-no questions of the form “Is there a chair in the image?” about COCO images. Half the objects asked about are present. The absent ones are chosen in three ways: at random, the most frequent objects of the whole data set (popular), or those that most often occur together with the objects that are present (adversarial). A yes or no needs no parsing of a long caption. The paper found that most of the instruction-tuned models it tested hallucinated objects, and that objects that appear often or occur together with the objects in the image were more likely to be hallucinated. This lesson gives no scores, because they change as models do (evaluation is P10.G1; wrong facts in general are P10.G2).
+
+**Fine print.** Detail smaller than a patch cannot be told apart. Take a page $1{,}008$ pixels wide with letters $12$ pixels tall, shrunk to $336$. The scale factor is $3$, so the letters are $4$ pixels tall, and one $14$-pixel patch covers $42$ pixels of the original page, several letters. A resampler or a merge loses more. Also, the processor configuration of the LLaVA-1.5 `transformers` model resizes the shorter side to $336$ and **crops** the centre, so the edges of a wide picture are cut off before the encoder sees it. The tiling above and encoders of higher resolution exist for this reason.
+
+**Counting and layout.** These are plausible weak spots from the design, which this lesson did not measure, so test your own images. An object that spans several patches has to be combined from several vectors, and left and right must be read from position information that the encoder put into its features, because the grid is flattened into a list. The row-end tokens of LLaVA-1.5's high-resolution variant exist to tell the model the shape.
+
+**Text in the image.** A model that can read text in a picture can read instructions in it. Treat what is in an image as untrusted data in the way P10.E6 treats tool results, and see P10.G3.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A museum guide who speaks one language and has never seen a painting is given the picture one tile at a time, each tile described by an interpreter in the guide's own words. The interpreter does not give each tile a name from the dictionary: the description is a short fixed-size note. The guide reads the notes and the visitor's question together and answers. The picture breaks in two ways: the notes are lists of numbers, not words, and the guide cannot ask the interpreter to look again at a smaller area.
+
+</Tab>
+<Tab name="Math">
+
+- **Tokens:** $n=\big\lfloor\lfloor H/P\rfloor/q\big\rfloor\cdot\big\lfloor\lfloor W/P\rfloor/q\big\rfloor$ for patch size $P$ and a $q\times q$ merge. With $T=n+t$ for $t$ text tokens, the share of a window $C$ is $T/C$.
+- **Projector (two layers, width $d_v$ to $d_\ell$):** $d_vd_\ell+d_\ell+d_\ell^2+d_\ell$ parameters: $20{,}979{,}712$ for $1024\to4096$.
+- **Attention pairs:** $T^2$ for one head in one layer; $594^2/18^2=1{,}089$.
+- **Keys and values:** $2\,L_{\text{layers}}\,d\,b$ bytes a position, which is $819{,}200$ for $L_{\text{layers}}=40$, $d=5120$, $b=2$.
+- **Video and audio:** tokens $=$ frame rate $\times$ seconds $\times$ tokens per frame.
+
+</Tab>
+<Tab name="Code">
+
+The real processor and tokenizer of LLaVA-1.5 (`transformers` 4.57.6, local run, no model weights):
+
+```python
+P = AutoProcessor.from_pretrained
+p = P("llava-hf/llava-1.5-7b-hf")
+out = p(images=img, text=prompt)
+ids = out["input_ids"][0]
+n = int((ids == 32000).sum())
+print(len(ids), n, len(ids) - n)
+```
+
+It prints `594 576 18`. The token id $32000$ is the `<image>` placeholder, repeated $576$ times. The model then replaces the embeddings at these positions with the projected image features.
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that the language model turns the picture into words, or into one token, before it reads it. It reads $576$ vectors of its own width. They are not vocabulary entries, and only the placeholder `<image>` is. Nothing in them has been written as a caption: what the model can do with them is what the projector and the fine-tuning taught.
+</Misconception>
+
+## Try it
+
+1. In the widget, pick a side of $672$ pixels, patch $14$ and a 2,048-token window. It does not fit. Find two single changes that make it fit, and say what each costs. <Answer>Merge $2\times2$ gives $24\times24=576$ image tokens and $594$ in all, which fits ($29\%$), at the cost of detail inside each block. A $336$-pixel image gives $576$ tokens with the same patches, at the cost of resolution. A $4\times4$ merge ($12\times12=144$) also fits. A larger window does too, but that changes the model, not the picture.</Answer>
+2. Change Cell 3 to find the longest clip, in seconds, that fits in a 4,096-token window at one frame per second with $144$ tokens a frame. <Answer>$4096/144=28.4$, so $28$ frames, $28$ seconds, if nothing else is in the window. Leaving room for text lowers it.</Answer>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: "A 448 by 448 image is cut into 14 by 14 pixel patches and then each 2 by 2 block of neighbouring features is merged into one. How many image tokens go into the prompt?",
+    options: [
+      "256, because the grid is 32 by 32 and merging 2 by 2 leaves 16 by 16",
+      "1,024, because the grid is 32 by 32 and merging does not change the count",
+      "64, because the grid is 32 by 32 and merging divides each side by 4",
+      "576, because every image takes that number of tokens whatever its size",
+    ],
+    answer: 0,
+    explain: "$448/14=32$ patches per side, and merging $2\\times2$ halves each side to $16$, so $16^2=256$. The count of $1{,}024$ is the grid before merging. Dividing each side by $4$ would need a $4\\times4$ merge, and $576$ belongs to $336$-pixel images, because the count grows with the square of the side.",
+  },
+  {
+    q: "In stage 1 of LLaVA, which weights are updated, and why?",
+    options: [
+      "Only the projector, because the vision encoder and the language model stay frozen",
+      "The projector and the language model, because the answers have to change at once",
+      "Only the vision encoder, because the language model needs no change to read images",
+      "All three parts, because training one part alone cannot align the vectors",
+    ],
+    answer: 0,
+    explain: "Stage 1 trains only the projection matrix on image-caption pairs, with the encoder and the language model frozen, so that the new vectors become compatible with the word embeddings without disturbing the language model. Updating the language model comes in stage 2. The encoder stays frozen in each stage.",
+  },
+  {
+    q: "What is the main difference between how Flamingo and LLaVA give the language model the picture?",
+    options: [
+      "Flamingo adds gated cross-attention layers that read visual vectors, while LLaVA writes projected vectors into the prompt",
+      "Flamingo writes projected vectors into the prompt, while LLaVA adds gated cross-attention layers that read the visual vectors",
+      "Flamingo trains its language model from scratch, while LLaVA starts from a frozen one",
+      "Flamingo reads pixels inside its language model, while LLaVA uses a vision encoder first",
+    ],
+    answer: 0,
+    explain: "Flamingo keeps the language model frozen and inserts new gated cross-attention layers that attend to a fixed number of visual vectors from a Perceiver Resampler. LLaVA turns the picture into vectors and writes them into the input sequence. Flamingo's language model is frozen and pretrained, LLaVA updates its own in stage 2, and each system uses a vision encoder.",
+  },
+]} />
+
+## Exercises
+
+1. A clip is $10$ seconds long and is sampled at $2$ frames per second, with $144$ tokens per frame. How many video tokens is that, and how many of a 4,096-token window are left? <Answer>$10\cdot2=20$ frames, $20\cdot144=2{,}880$ tokens, and $4096-2880=1{,}216$ left for the question and the answer.</Answer>
+2. A two-layer MLP projector (hidden width equal to the language model's width, with biases) maps $1{,}152$ numbers, the width of the SigLIP model above, to a model of width $2{,}048$. How many parameters? <Answer>$1152\cdot2048+2048+2048\cdot2048+2048=2{,}359{,}296+2{,}048+4{,}194{,}304+2{,}048=6{,}557{,}696$.</Answer>
+3. A 5-minute recording gives $50$ encoder positions per second. How many is that, and what share of an 8,192-token window remains if each group of $4$ neighbours is averaged into one? <Answer>$300\cdot50=15{,}000$ positions; groups of $4$ give $3{,}750$, which is $45.8\%$ of the window, and $4{,}442$ tokens remain.</Answer>
+
+**Next:** This is the last lesson of Module 10E. P10.G1 covers how all of these models, and agents, are evaluated, P10.G2 covers wrong answers about facts, and P10.G3 covers safety and misuse, including injection through text in images. P11.2 returns to audio in depth.
