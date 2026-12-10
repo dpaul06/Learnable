@@ -64,7 +64,7 @@
       {#if cur.phase === 'check'}
         <li class="ss-x" data-testid="ss-extra">
           <span class="ss-tok">{show(cur.r.x)}</span>
-          <span class="ss-num">{cur.r.kind === 'fix' ? 'correction: drawn by the target at the rejected position' : 'extra token: all were accepted, so the target adds one from its last output'}</span>
+          <span class="ss-num">{cur.r.kind === 'fix' ? (mode === 'greedy' ? 'correction: the target’s likeliest token at the rejected position' : 'correction: drawn from the leftover distribution at the rejected position') : 'extra token: all were accepted, so the target adds one from its last output'}</span>
         </li>
       {/if}
     {:else}
@@ -79,7 +79,7 @@
     <div><dt>Tokens written so far</dt><dd data-testid="ss-tokens">{tot.tokens}</dd></div>
     <div><dt>Tokens per target pass</dt><dd data-testid="ss-ratio">{tot.passes ? f2(tot.ratio) : '–'}</dd></div>
   </dl>
-  <p class="ss-note" data-testid="ss-note">Plain decoding writes 1 token per target pass. This trace, in full: {tr.tokens} tokens in {tr.passes} passes, {f2(tr.tokens / tr.passes)} per pass.</p>
+  <p class="ss-note" data-testid="ss-note">Plain decoding writes 1 token per target pass. This trace, in full: {tr.tokens} tokens in {tr.passes} passes, {f2(tr.tokens / tr.passes)} per pass (the last pass can overshoot the {DATA.n_new} requested).</p>
 
   <div class="ss-nav">
     <button type="button" class="ss-pill" data-testid="ss-back" disabled={s <= 0} onclick={back}>Back</button>

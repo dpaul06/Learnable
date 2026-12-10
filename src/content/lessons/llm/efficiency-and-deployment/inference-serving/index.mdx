@@ -30,7 +30,7 @@ import BatchLab from '../../../../../widgets/llm/BatchLab.svelte';
 import SpecStepper from '../../../../../widgets/llm/SpecStepper.svelte';
 import CodeRunner from '../../../../../components/CodeRunner.svelte';
 
-Take one A100 with 80 GB and a model with the shape of Mistral 7B (P10.C2), in 16 bits: $14.48$ GB of weights. Writing a token reads all of them from memory, at least $7.1$ ms, while the multiplications need $0.046$ ms. One user gets at most $140$ tokens per second. Put $64$ users in the same step, each with $1{,}000$ tokens of history: the weights are still read once, the step takes at least $11.2$ ms, and the chip writes $5{,}705$ tokens per second, $41$ times more, with each user at $89$. (Floors from bytes and FLOPs, not measurements.) A server keeps that batch full without running out of memory, and has a second trick for the speed of one user.
+Take one A100 80 GB SXM and a model with the shape of Mistral 7B (P10.C2), in 16 bits: $14.48$ GB of weights. Writing a token reads all of them from memory, at least $7.1$ ms, while the multiplications need $0.046$ ms. One user gets at most $140$ tokens per second. Put $64$ users in the same step, each with $1{,}000$ tokens of history: the weights are still read once, the step takes at least $11.2$ ms, and the chip writes $5{,}705$ tokens per second, $41$ times more, with each user at $89$. (Floors from bytes and FLOPs, not measurements.) A server keeps that batch full without running out of memory, and has a second trick for the speed of one user.
 
 <KeyIdea>
 Decoding is limited by bytes read, so a server wins by sharing each read among many users. That takes **continuous batching** (a finished request gives its place at once) and **paged memory** (all caches fit without waste). **Speculative decoding** speeds up one user: a small model guesses tokens and the large model checks them in one pass, without changing what it would write.
@@ -38,7 +38,7 @@ Decoding is limited by bytes read, so a server wins by sharing each read among m
 
 ## Two phases, two limits
 
-Every request has two phases (P10.C2). **Prefill** processes the $n$ prompt tokens in one pass and gives the first output token. **Decode** then writes one token per step. P10.B8 defines the arithmetic intensity $I$ (FLOPs per byte moved) and the ridge point: $153$ FLOPs per byte for the A100 in BF16, below which a step is limited by memory. A pass that carries $m$ tokens reads about $2N$ bytes of weights once and does $2N$ FLOPs per token, so $I\approx m$. Decode carries one token per user, $m=B$, far below $153$ at $B=1$. Prefill carries the whole prompt: $1{,}000$ tokens need $14.5$ TFLOP, at least $46.4$ ms at the A100’s peak against $7.1$ ms of weight reads, so it is limited by arithmetic. That is why batching helps decode and hardly helps prefill.
+Every request has two phases (P10.C2). **Prefill** processes the $n$ prompt tokens in one pass and gives the first output token. **Decode** then writes one token per step. P10.B8 defines the arithmetic intensity $I$ (FLOPs per byte moved) and the ridge point: $153$ FLOPs per byte for the A100 in BF16, below which a step is limited by memory. Let $N$ be the number of parameters. A pass that carries $m$ tokens reads about $2N$ bytes of weights once (2 bytes each, 16-bit weights) and does $2N$ FLOPs per token, so $I\approx m$. Decode carries one token per user, $m=B$, far below $153$ at $B=1$. Prefill carries the whole prompt: $1{,}000$ tokens need $14.5$ TFLOP, at least $46.4$ ms at the A100’s peak against $7.1$ ms of weight reads, so it is limited by arithmetic. That is why batching helps decode and hardly helps prefill.
 
 One CPU (SmolLM2-360M-Instruct, float32, six threads, medians of $7$ runs) shows the shape, as an example and not a benchmark. A pass over $1$ prompt token took $64.8$ ms and a pass over $512$ took $930.1$ ms, $1.8$ ms per token. A decode step took $75.1$ ms for one user and $169.9$ ms for $32$ users (a cache of $64$ tokens each): $13.3$ and $188.4$ tokens per second. That fits a fixed cost per pass, such as reading the weights, but the measurement does not isolate memory traffic.
 
@@ -66,11 +66,11 @@ A step reads $14.48$ GB of weights plus $131{,}072$ bytes per cached token (P10.
 
 - **Static** (request-level) batching: take $B$ waiting requests and run them until every one has finished. Orca (Yu et al., 2022) names the cost: requests that finish early cannot be returned, and requests that arrive meanwhile wait for the whole batch.
 - **Dynamic** batching: wait a short time to collect requests that arrive close together and run them as one batch. The batch is fuller, but it still runs to completion.
-- **Continuous** (iteration-level) batching: the scheduler chooses the batch again at every iteration. A finished request leaves at once and a waiting request takes its slot in the next iteration. Orca’s version also had to batch requests of different lengths, so it batches the operations that allow it and handles the attention step of each request separately (selective batching).
+- **Continuous** (iteration-level) batching: the scheduler chooses the batch again at every iteration. A finished request leaves at once and a waiting request takes its slot in the next iteration.
 
 Orca reports $36.9\times$ the throughput of NVIDIA FasterTransformer at the same latency, on GPT-3 175B in its own set-up.
 
-<Figure caption="Ten made-up requests (6, 2, 9, 3, 4, 8, 2, 5, 3 and 7 tokens) on four slots, one column per iteration. Switch views and drag the slider. A picture of the rules, not a benchmark.">
+<Figure caption="Ten made-up requests (6, 2, 9, 3, 4, 8, 2, 5, 3 and 7 tokens) on four slots. Static and Continuous: drag the slider. Memory: room for the longest text against small blocks. Not a benchmark.">
 <BatchLab client:visible />
 </Figure>
 
@@ -91,11 +91,11 @@ In the memory simulation both schemes get $65{,}536$ token slots, at most $256$ 
 ## What decides how many users fit
 
 - **Long contexts** (P10.C6): at $32{,}768$ tokens each, the Mistral-shaped cache is $4.29$ GB per user, so $65.5$ GB holds $15$ users even with perfect paging.
-- **Fixed-state layers** (P10.C7) add nothing to a user’s cache as the text grows.
+- **Fixed-state layers** (P10.C7) keep a fixed amount of state that does not grow with the text.
 - **Reasoning chains** (P10.D5): long outputs keep a request’s cache for many more iterations. Parallel samples of one prompt can share its blocks.
 - **Smaller models** (P10.F2): SmolLM2-360M has $0.72$ GB of weights in 16 bits, $20$ times fewer bytes than Mistral 7B, and $2\cdot32\cdot5\cdot64\cdot2=40{,}960$ bytes of cache per token ($32$ layers, $5$ key-value heads of size $64$), $31\%$ of $131{,}072$. A small model is cheaper to serve, which is why some are trained on more tokens than the compute-optimal amount (P10.B3).
 - **Fewer bits** (P10.F1): at $4.125$ bits per weight the $7.24$ billion weights take about $3.7$ GB, so the weight read falls from $7.1$ ms to $1.8$ ms. The cache stays in 16 bits unless it is quantized too.
-- **Mixture of experts** (P10.C5): Mixtral 8x7B has $93.4$ GB of weights in 16 bits, more than one $80$ GB card. One token reads two of eight experts per layer, $25.8$ GB, $12.6$ ms at $2.039$ TB/s. If tokens pick experts uniformly at random (an idealisation), a batch of $4$ touches $68\%$ of the experts ($64.9$ GB, $31.8$ ms) and a batch of $16$ touches $99\%$ ($92.5$ GB, $45.4$ ms, $353$ tokens per second): the saving in bytes is gone, while the arithmetic stays that of the active parameters.
+- **Mixture of experts** (P10.C5): Mixtral 8x7B has $93.4$ GB of weights in 16 bits, more than one $80$ GB card, so a real server uses several GPUs. One token reads two of eight experts per layer, $25.8$ GB: $12.6$ ms if one card’s $2.039$ TB/s read all of it (a floor per byte). If tokens pick experts uniformly at random (an idealisation), a batch of $4$ touches $68\%$ of the experts ($64.9$ GB, $31.8$ ms) and a batch of $16$ touches $99\%$ ($92.5$ GB, $45.4$ ms, $353$ tokens per second): the saving in bytes is gone, while the arithmetic stays that of the active parameters.
 
 A model too big for one GPU is split across several, by tensor or pipeline parallelism (P10.B6), and the links between GPUs add costs (P10.B8). Each GPU then follows the same rules.
 
@@ -103,7 +103,7 @@ A model too big for one GPU is split across several, by tensor or pipeline paral
 
 A long prefill in some iteration makes every running request wait: Agrawal et al. (2024) call these **generation stalls** and show stalls of several seconds in a vLLM trace. Their Sarathi-Serve splits a prefill into **chunks**, so each iteration has bounded work, and adds new requests without pausing running decodes. They report $2.6\times$ the serving capacity of vLLM for Mistral-7B on one A100 under tail-latency limits. DistServe runs prefill and decode on different GPUs. Both report gains in their own set-ups.
 
-Open-source servers that implement such ideas include vLLM, SGLang, Hugging Face’s Text Generation Inference, NVIDIA’s TensorRT-LLM and the llama.cpp server (P10.F4). What they support differs and changes between versions, so check the documentation of the version in use.
+Open-source servers such as vLLM, SGLang, Text Generation Inference, TensorRT-LLM and the llama.cpp server (P10.F4) implement such ideas. What they support changes between versions, so check the documentation.
 
 ## Speculative decoding
 
@@ -111,7 +111,7 @@ Decode writes one token per step because each token is the input of the next ste
 
 1. A small **draft** model writes $k$ tokens, one after another.
 2. The large **target** model processes the prompt plus those $k$ tokens in one pass. A causal model gives a next-token distribution at every position of its input, as in prefill, so this pass yields the target’s distribution $p$ for each guessed position and for the one after.
-3. From left to right, guesses the target agrees with are kept. At the first guess it refuses, the target supplies the token itself and the remaining guesses are dropped.
+3. From left to right, guesses the target agrees with are kept. At the first guess it refuses, the target supplies a token itself (its likeliest one when greedy, a draw from the leftover distribution when sampling) and the remaining guesses are dropped.
 
 A pass writes at least one token and at most $k+1$. It changes how the loop is run and not what it samples (P10.A5): temperature, top-$k$ and top-$p$ are applied to both distributions first, and the rule below is used on the results.
 
@@ -186,7 +186,7 @@ for k in range(1, 9):
     print(k, round(n, 2), round(s, 2))
 `} />
 
-The columns are $k$, tokens per pass and $S$. With a cheap draft, $c=0.05$ (Leviathan et al. report $c<0.05$), the speed-up reaches $3.09$ at $k=8$. Set `c` to $0.5$ and the best $k$ is $2$, with $S=1.22$. If $\alpha>c$, some $k$ gives a gain (their Corollary 3.9). The analysis also assumes spare arithmetic: a server running a large batch is nearer the ridge point of P10.B8, so has less to spend on discarded guesses.
+The columns are $k$, tokens per pass and $S$. With a cheap draft, $c=0.05$ (Leviathan et al. report $c<0.05$ in their experiments, for drafts orders of magnitude smaller than the target), the speed-up reaches $3.09$ at $k=8$. Set `c` to $0.5$ and the best $k$ is $2$, with $S=1.22$. If $\alpha>c$, some $k$ gives a gain (their Corollary 3.9). The analysis also assumes spare arithmetic: a server running a large batch is nearer the ridge point of P10.B8, so has less to spend on discarded guesses.
 
 <Depth>
 <Tab name="Intuition">
@@ -243,7 +243,7 @@ The draft is SmolLM2-135M-Instruct ($30$ layers, width $576$) and the target Smo
 | $5$ | $3.26$ ($3.42$) | $2.88$ ($2.87$) |
 | $6$ | $3.42$ ($3.63$) | $3.07$ ($2.98$) |
 
-The independence assumption is close but not exact: the greedy formula is a little above the measurement at every $k$. In target passes the gain is real, but the clock tells another story. Plain greedy decoding of the target took $77.8$ ms per token. One draft step took $40.5$ ms against $77.8$ ms for one target step, so $c=0.52$: the $135$M model is only $1.9$ times faster than the $360$M one on this CPU, and a target pass over $7$ tokens took $142.6$ ms. Measured speed-ups over plain decoding, with the formula’s $S$ for $c=0.52$ (greedy $\alpha$):
+The independence assumption is close but not exact: the greedy formula is a little above the measurement at every $k$. In target passes the gain is real, but the clock tells another story. Plain greedy decoding of the target took $77.8$ ms per token. One draft step took $40.5$ ms against $77.8$ ms for one target step, so $c=0.52$: the $135$M model is only $1.9$ times faster than the $360$M one on this CPU, and a target pass over $7$ tokens took $142.6$ ms. Measured speed-ups over plain decoding (a single run per $k$, so a few percent of noise is likely), with the formula’s $S$ for $c=0.52$ (greedy $\alpha$):
 
 | $k$ | Greedy | Sampled | Formula $S$ |
 |---|---|---|---|
@@ -254,9 +254,9 @@ The independence assumption is close but not exact: the greedy formula is a litt
 | $5$ | $0.81$ | $0.69$ | $0.95$ |
 | $6$ | $0.74$ | $0.62$ | $0.88$ |
 
-On this pair, speculation gains $12\%$ with greedy checks and $10\%$ with sampling at $k=1$, and loses time at $k=3$ and above in both. The formula is a little optimistic because it treats a pass over $k+1$ tokens as free. CPU timings do not transfer to a GPU. What carries over is that the speed-up depends on $c$, and that a draft nearly as deep as its target is expensive. Why the step time falls so little with the parameter count here was not investigated.
+On this pair, speculation gains $12\%$ with greedy checks and $10\%$ with sampling at $k=1$, and loses time at $k=3$ and above in both ($k=2$ with greedy checks, $1.01$, is about break-even). The formula is a little optimistic because it treats a pass over $k+1$ tokens as free. CPU timings do not transfer to a GPU. What carries over is that the speed-up depends on $c$, and that a draft nearly as deep as its target is expensive. Why the step time falls so little with the parameter count here was not investigated.
 
-**Does the output follow $p$?** At the first token of three real contexts the rule ran $10^6$ times on the real distributions, and the counts were compared with $p$ by a chi-square test (a large p-value means no detectable difference). At the first context the draft and target are far apart: total variation $0.860$, with “ must” at $0.527$ for the target and $0.004$ for the draft. The output differed from $p$ by $0.0039$, as drawing directly from $p$ did ($0.0032$); the draft alone differed by $0.860$. The p-values were $0.51$, $0.54$ and $0.009$. The last looked suspicious, so the test was repeated with $10$ new seeds per context: $1$ of $30$ p-values was below $0.05$ (about $1.5$ are expected if the rule is exact), against $3$ of $30$ for drawing directly from $p$. A weaker test ran the cached implementation $600$ times at $k=3$ (first token, p-value $0.72$, four bins). The strong end-to-end check is the greedy one above.
+**Does the output follow $p$?** At the first token of three real contexts the rule ran $10^6$ times on the real distributions, and the counts were compared with $p$ by a chi-square test (a large p-value means no detectable difference). At the first context the draft and target are far apart: the total variation (half the summed absolute differences, $1-\beta$) is $0.860$, so $\beta=0.140$, with “ must” at $0.527$ for the target and $0.004$ for the draft. The output differed from $p$ by $0.0039$, as drawing directly from $p$ did ($0.0032$); the draft alone differed by $0.860$. The p-values were $0.51$, $0.54$ and $0.009$. The last looked suspicious, so the test was repeated with $10$ new seeds per context: $1$ of $30$ p-values was below $0.05$ (about $1.5$ are expected if the rule is exact), against $3$ of $30$ for drawing directly from $p$. A weaker test ran the cached implementation $600$ times at $k=3$ (first token, p-value $0.72$, four bins). The strong end-to-end check is the greedy one above.
 
 The stepper replays traces of the same pair. Pick the greedy check or the sampling rule, choose $k$, and step: the draft proposes, then the target checks.
 
@@ -310,12 +310,12 @@ It is tempting to think that continuous batching and paged memory make a single 
     q: "In speculative decoding, why is a rejected draft token replaced by a draw from the normalised $\\max(0,\\,p-q)$ and not from $p$?",
     options: [
       "Acceptance already gives each token $\\min(p,q)$ of its probability, so the draw adds only what is missing",
-      "A draw from $p$ after a rejection would give tokens the target dislikes too much probability",
+      "A new draw from $q$ after a rejection would give the same output distribution and cost less",
       "The leftover is the draft's own distribution renormalised, which keeps its wording in the text",
       "Tokens with $p<q$ must be removed, because the target never writes a token that the draft likes more than it does",
     ],
     answer: 0,
-    explain: "A token $y$ reaches the output by being drawn and accepted, with probability $\\min(p(y),q(y))$, or by the replacement draw. For the total to be $p(y)$ the replacement draw must supply $p(y)-\\min(p(y),q(y))=\\max(0,p(y)-q(y))$, and that is the leftover distribution. Drawing from $p$ instead would count the accepted part twice. The leftover is not the draft's distribution. A token with $p<q$ can still be written, through acceptance.",
+    explain: "A token $y$ reaches the output by being drawn and accepted, with probability $\\min(p(y),q(y))$, or by the replacement draw. For the total to be $p(y)$ the replacement draw must supply $p(y)-\\min(p(y),q(y))=\\max(0,p(y)-q(y))$, and that is the leftover distribution. Drawing from $p$ instead would count the accepted part twice, and drawing again from $q$ would favour the tokens the draft likes, so the output would not follow $p$. The leftover is not the draft's distribution. A token with $p<q$ can still be written, through acceptance.",
   },
   {
     q: "What does the block table of PagedAttention allow a server to do?",
