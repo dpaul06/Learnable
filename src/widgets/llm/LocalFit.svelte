@@ -133,7 +133,7 @@
   {:else if p.verdict === 'no'}
     <p class="lf-cap" data-testid="lf-no">{machine.kind === 'gpu' ? 'Even with the rest in system RAM there is not enough room.' : 'Over the budget. Try fewer bits, a shorter context, a smaller model, or an 8-bit cache.'}</p>
   {/if}
-  {#if beyond}<p class="lf-cap" data-testid="lf-beyond">This model was trained for contexts up to {model.maxCtx.toLocaleString('en-US')} tokens; the sum is shown anyway.</p>{/if}
+  {#if beyond}<p class="lf-cap" data-testid="lf-beyond">This model's config supports contexts up to {model.maxCtx.toLocaleString('en-US')} tokens; the sum is shown anyway.</p>{/if}
 </div>
 
 <style>
