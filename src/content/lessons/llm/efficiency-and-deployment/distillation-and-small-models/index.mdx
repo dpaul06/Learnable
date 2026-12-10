@@ -1,0 +1,328 @@
+---
+id: P10.F2
+title: Distillation and small models
+description: "How a small model learns from a large one. Soft targets and temperature, the distillation loss and the factor of T squared, logit matching, word-level against sequence-level distillation, on-policy methods, synthetic data written by a teacher and its risks, how DistilBERT, Gemma 2 and Llama 3.2 were made small, and when to distil, quantize or prune. Measured on a digits task and on a real pair of language models."
+minutes: 40
+difficulty: 3
+prerequisites: [P1.E3, P1.E4, P10.D1]
+whyItMatters:
+  summary: "A small model is cheaper to store and to run, and a large model's probabilities give it much more to learn from than one right answer per example. Distillation is how a large model is turned into a small one, and how its outputs become training data."
+  uses:
+    - text: "Serving cost is mostly bytes read per token, so a model with fewer parameters serves more users on the same hardware."
+      lesson: P10.F3
+    - text: "A model that runs on a laptop or a phone is usually a small model, and its size decides which machine can hold it."
+      lesson: P10.F4
+    - text: "Chat models are often tuned on instructions and answers that a stronger model wrote, which is distillation by text."
+      lesson: P10.D1
+objectives:
+  - Compute a softmax at temperature $T$ and say what raising $T$ does to the probabilities and the entropy
+  - Write the distillation loss, explain the factor $T^2$, and say why logit matching is its high-temperature limit
+  - Tell word-level distillation, sequence-level distillation and tuning on a teacher's text apart, and say what each needs from the teacher
+  - Choose between distillation, quantization and pruning for a goal, and name the risks of synthetic data
+summary:
+  - "A hard label says which class is right. A teacher's probabilities also say which wrong classes are near misses, so each example carries more information. The student minimizes the soft-target cross-entropy, which is the teacher's entropy plus $\\mathrm{KL}(p\\,\\|\\,q)$, so the gradients are those of the KL."
+  - "A temperature $T$ divides the logits before the softmax. The same $T$ is used for teacher and student in training, the student uses $T=1$ afterwards, and the soft loss is multiplied by $T^2$ because its gradient shrinks about as $1/T^2$. The combined loss is $\\alpha\\,T^2\\,\\mathrm{KL}(p_T\\|q_T)+(1-\\alpha)\\,(-\\ln q_y)$."
+  - "On 10 classes a temperature of $4$ to $8$ helped in the digits run. On a $49{,}152$-token vocabulary a temperature of $2$ already flattens the teacher's distribution a lot, and Kim and Rush’s translation models and the Gemma 2 formula use $T=1$ or no temperature."
+  - "In the digits run (30 seeds, a student with $12$ hidden units) soft targets at $T=4$ gained $1.24$ points over hard labels, about half the gap to the teacher, and at $T=1$ they gained nothing. Label smoothing lost $2.05$ points. That is one small task."
+  - "Sequence-level distillation and tuning on a stronger model's text show the student only sequences, not probabilities. Errors, licence terms and loss of rare cases come with them. Distilling, quantizing and pruning change different things and can be combined."
+reviewed: 2026-12-10
+---
+import DistillFlow from '../../../../../widgets/llm/DistillFlow.svelte';
+import DistillDigits from '../../../../../widgets/llm/DistillDigits.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+A sentence in *Pride and Prejudice* reaches “Mrs. Gardiner about this time reminded”, and the next word is “Elizabeth”. A hard label says: “Elizabeth” has probability $1$ and every other token has $0$. A language model with $360$ million parameters says: “her” $0.617$, “Elizabeth” $0.224$, “Jane” $0.059$. The book’s word is the teacher’s second choice, and “her” would read fine too. If a smaller model is to learn from this position, which is the better lesson, the label or the spread? Distillation chooses the spread. This lesson shows what that buys, what it costs, and how it differs from copying a teacher’s text.
+
+<KeyIdea>
+Distillation trains a small **student** to match the probabilities of a large **teacher**, often together with the right answer. The probabilities of the wrong answers say which mistakes are near misses, so every example carries more information than a label. A **temperature** makes small probabilities large enough to count.
+</KeyIdea>
+
+## What a label leaves out
+
+With a one-hot label the cross-entropy of P1.E3 is $-\ln q_y$: only the probability of the right class counts. A **soft target** is a full probability vector $p$, and the cross-entropy $H(p,q)=-\sum_k p_k\ln q_k$ has a term for every class. The vector $p$ comes from a trained teacher. Hinton, Vinyals and Dean (2015) named this **distillation**: “transfer the knowledge from the cumbersome model to a small model that is more suitable for deployment”. Three reasons are given for why it teaches more.
+
+- **Near misses.** An image of a BMW “may only have a very small chance of being mistaken for a garbage truck, but that mistake is still many times more probable than mistaking it for a carrot”. A label says nothing about this. DistilBERT’s paper gives a language case: BERT’s guesses for the masked word in “I think this is the beginning of a beautiful [MASK]” are “day” and “life” and a long tail of other valid words.
+- **More information per example.** High-entropy soft targets give “much more information per training case than hard targets and much less variance in the gradient between training cases”.
+- **Knowledge from all the data.** Hinton et al. trained a teacher on all of a speech data set and a student of the same size on $3\%$ of it (Table 5). With hard targets the student peaked at a test frame accuracy of $44.5\%$ and then got worse. With the teacher’s soft targets it reached $57.0\%$, against $58.9\%$ for a model trained on all the data with hard labels.
+
+## Temperature
+
+A teacher is confident on the examples it was trained on, and a confident teacher gives a target that is nearly a hard label. In the digits run below, its mean probability for the right class on its own training images was $0.9998$. The information sits in ratios of tiny probabilities, such as $10^{-6}$ for a 3 against $10^{-9}$ for a 7, which have “very little influence on the cross-entropy cost function”. The fix is to divide the logits $z_i$ by a **temperature** $T$ before the softmax:
+
+$$q_i=\frac{\exp(z_i/T)}{\sum_j\exp(z_j/T)}.$$
+
+$T=1$ is the ordinary softmax, $T>1$ shrinks the gaps between logits and flattens the distribution, and $T<1$ sharpens it. P10.A5 uses the same formula for sampling; here it acts on the training targets.
+
+Take an image of a 7 and four classes, “7”, “1”, “9” and “3”, with teacher logits $8$, $5$, $4$ and $0$. The cell prints the probabilities and the entropy (P1.E2) at five temperatures.
+
+<CodeRunner client:visible title="Temperature on four logits" code={`
+import numpy as np
+
+v = np.array([8., 5., 4., 0.])
+for T in [0.5, 1, 2, 4, 20]:
+    e = np.exp(v / T - v.max() / T)
+    p = e / e.sum()
+    h = -(p * np.log(p)).sum()
+    print(T, p.round(3), h.round(3))
+`} />
+
+At $T=1$ the “7” gets $0.936$, the “1” $0.047$, the “9” $0.017$ and the “3” $0.0003$: the 7 looks a little like a 1 or a 9 and not like a 3, but the numbers hardly show it. At $T=4$ they are $0.506$, $0.239$, $0.186$ and $0.069$, and the order of the wrong classes is easy to read. At $T=20$ the distribution is nearly uniform (entropy $1.376$, against the largest possible $\ln 4=1.386$) and the differences are lost again. Training uses the same $T$ for teacher and student, and **after training the student runs at $T=1$**.
+
+## The loss
+
+Write $p_T$ and $q_T$ for the softmax at temperature $T$ of the teacher and the student. The **soft loss** is their cross-entropy, which by P1.E4 splits into two parts:
+
+$$H(p_T,q_T)=H(p_T)+\mathrm{KL}(p_T\,\|\,q_T).$$
+
+The entropy $H(p_T)$ belongs to the teacher and does not depend on the student’s weights, so minimizing the cross-entropy and the KL give the same gradients. Hinton et al. add the usual **hard loss** $-\ln q_y$ at $T=1$ on the true class $y$, and mix the two with a weight $\alpha$:
+
+$$L=\alpha\,T^2\,\mathrm{KL}(p_T\,\|\,q_T)+(1-\alpha)\,\big(-\ln q_{1,y}\big).$$
+
+The hard term is there because the student cannot copy the teacher exactly, and “erring in the direction of the correct answer turns out to be helpful”. They found the best results with a considerably lower weight on it, and used $0.5$ for the speech model. Without labels, $\alpha=1$ and the teacher can label any text.
+
+**Why $T^2$?** The gradient of the cross-entropy with respect to a student logit is $(q_i-p_i)/T$ (their Equation 2), and at a high $T$ it falls about as $1/T^2$. Without the factor, raising $T$ would quietly switch the soft term off. The cell uses the four teacher logits and a student with logits $6$, $6$, $1$ and $0$.
+
+<CodeRunner client:visible title="Gradient of the soft loss" code={`
+import numpy as np
+
+def sm(z, T):
+    e = np.exp((z - z.max()) / T)
+    return e / e.sum()
+
+v = np.array([8., 5., 4., 0.])
+z = np.array([6., 6., 1., 0.])
+for T in [1, 4, 20, 100]:
+    p, q = sm(v, T), sm(z, T)
+    g = (q - p) / T
+    print("T", T)
+    print(" grad", g.round(4))
+    s = g * T * T
+    print(" x T^2", s.round(3))
+d = (z - z.mean()) - (v - v.mean())
+print("(z-v)/N", (d / 4).round(3))
+p, q = sm(v, 4), sm(z, 4)
+ce = -(p * np.log(q)).sum()
+h = -(p * np.log(p)).sum()
+kl = (p * np.log(p / q)).sum()
+print("CE - H", (ce - h).round(4))
+print("KL", kl.round(4))
+`} />
+
+The gradient on the first logit goes from $-0.4382$ at $T=1$ to $-0.0269$ at $T=4$ and nearly $0$ at $T=100$, while the gradient times $T^2$ settles at $-0.258$, near the last line, $(z_i-v_i)/N$ for logits with their means removed. That limit is **logit matching**: at a high temperature distillation is the same as minimizing the squared difference of the logits, the earlier method of Caruana and colleagues. The last two lines show the split of the loss: at $T=4$ the cross-entropy minus the teacher’s entropy equals the KL, $0.0722$.
+
+<GoDeeper title="Why the factor and the limit work">
+
+Let $v_i$ be the teacher’s logits, $N$ the number of classes, and $T$ large compared with the logits. Then $e^{z_i/T}\approx1+z_i/T$, and
+
+$$\frac{\partial C}{\partial z_i}=\frac{q_i-p_i}{T}\approx\frac{1}{T}\Big(\frac{1+z_i/T}{N+\sum_jz_j/T}-\frac{1+v_i/T}{N+\sum_jv_j/T}\Big).$$
+
+If the logits of each example are shifted to have mean $0$, the sums vanish and
+
+$$\frac{\partial C}{\partial z_i}\approx\frac{1}{NT^2}(z_i-v_i).$$
+
+That is $1/T^2$ times the gradient of $\tfrac{1}{2N}\sum_i(z_i-v_i)^2$. At a lower $T$ the loss pays less attention to logits far below average, which Hinton et al. say may help (they are almost unconstrained when the teacher is trained) or hurt, “an empirical question”.
+
+The approximation needs $T$ large compared with the logits. On the $49{,}152$ logits of the language-model pair below, the cosine between the exact gradient and this one, averaged over $2{,}040$ positions, was $0.920$ at $T=8$, $0.981$ at $T=16$ and $0.999$ at $T=64$.
+
+</GoDeeper>
+
+<Depth>
+<Tab name="Intuition">
+
+A grade of “wrong” says nothing about how wrong. A teacher who writes “nearly right: you swapped these two” teaches more per answer. The soft target is that note, the temperature makes it large enough to read, and $T^2$ turns the volume back up so it still counts when written quietly.
+
+The analogy breaks when the teacher is wrong: the student is trained to copy the teacher’s mistakes. That is one reason the hard loss stays when labels exist.
+
+</Tab>
+<Tab name="Math">
+
+With teacher logits $\mathbf v$ and student logits $\mathbf z$:
+
+$$
+\begin{aligned}
+p_T&=\mathrm{softmax}(\mathbf v/T),\\
+q_T&=\mathrm{softmax}(\mathbf z/T),\\
+L&=\alpha T^2\,\mathrm{KL}(p_T\|q_T)\\
+&\quad+(1-\alpha)\,(-\ln q_{1,y}).
+\end{aligned}
+$$
+
+The gradient of $T^2\,\mathrm{KL}(p_T\|q_T)$ with respect to $z_i$ is $T\,(q_{T,i}-p_{T,i})$. The difference $q_{T,i}-p_{T,i}$ falls about as $1/T$ for large $T$, so the product stays about the same.
+
+</Tab>
+<Tab name="Code">
+
+```python
+import torch.nn.functional as F
+
+def kd_loss(zs, zt, y, T, a):
+    ls = F.log_softmax(zs/T, -1)
+    pt = F.softmax(zt/T, -1)
+    soft = F.kl_div(
+        ls, pt,
+        reduction="batchmean")
+    hard = F.cross_entropy(zs, y)
+    return (a * T * T * soft
+            + (1 - a) * hard)
+```
+
+`F.kl_div` takes the student’s log-probabilities first and the teacher’s probabilities second. The run below used this function (for the soft-only rows the hard term is left out).
+
+</Tab>
+</Depth>
+
+## The method on a real language model
+
+The diagram below is the method with real numbers in it. The teacher is SmolLM2-360M-Instruct and the student SmolLM2-135M-Instruct. They are two separately trained models: their paper (Allal et al., 2025) describes training the $360$M model on $4$ trillion tokens and the $135$M model on $2$ trillion, and describes no distillation between them. The pair only supplies two real distributions, one next-token position at a time, from the middle of *Pride and Prejudice* (public domain). The entropy and the KL use the whole $49{,}152$-token vocabulary; the page lists the teacher’s ten likeliest tokens and one bar for all the others.
+
+<Figure caption="The distillation loss on three real next-token positions. The teacher (blue) and student (pink) probabilities of the teacher's ten likeliest tokens at temperature T, the teacher's entropy, and the soft loss (T squared times the KL over the whole vocabulary), the hard loss (at T = 1, on the token the book has) and their mix with weight alpha. Precomputed on a CPU; the two models were trained separately, not by distillation.">
+<DistillFlow client:visible />
+</Figure>
+
+Things to notice, starting from the position “Some doubt”:
+
+- **T = 1.** The student’s top token is “Elizabeth” ($0.449$), the book’s token, and the teacher’s is “her” ($0.617$). The hard loss for the book’s token is $0.800$. The soft loss is $0.337$ and also asks the student to give “her” more probability.
+- **Confident.** The teacher gives “·sake” $0.992$ with an entropy of $0.08$ nats: its soft target is almost the label. At $T=2$ it puts $0.756$ outside the ten tokens shown.
+- **The vocabulary is big.** At $T=4$ the teacher’s entropy is $10.35$, $10.50$ and $10.46$ nats at the three positions, against $\ln 49{,}152=10.80$ for a uniform distribution. A temperature of $4$ is mild for ten classes and extreme for a vocabulary this size.
+
+Over all $2{,}040$ next-token positions (8 windows of 256 tokens) the teacher is already soft at $T=1$: a mean entropy of $2.96$ nats ($e^{2.96}\approx19$ tokens’ worth of doubt) and a mean top probability of $0.410$. The book’s token was its top choice at $38.4\%$ of the positions and within its top five at $62.1\%$. The student’s cross-entropy against the soft targets is $3.436$ nats: the teacher’s entropy ($2.960$) plus a mean KL of $0.476$. Against the book’s tokens it is $3.467$. The two models agree on the top token at $64.5\%$ of the positions. The book is public text that may have been in their training data, so they may be more confident on it than on new text.
+
+## A classic experiment: digits
+
+Does it work, and how much? The data are the $1{,}797$ images of $8\times8$ handwritten digits that come with scikit-learn. For each of $30$ seeds, a random split gives $150$ training images and $600$ test images that are never trained on (setting A; setting B uses $300$ training images). A **teacher** with two hidden layers of $256$ units and dropout ($85{,}002$ parameters) is trained with hard labels. A **student** with $12$ hidden units ($910$ parameters; $16$ units in setting B) is trained on the same images in different ways, from the same starting weights each time.
+
+<Figure caption="Test accuracy of the small student for each way of training it, from the real run: mean of 30 seeds, bar of one standard deviation across seeds. Pick the training set size above the chart. The list gives the numbers, and the better, equal and worse counts against hard labels.">
+<DistillDigits client:visible />
+</Figure>
+
+What the run shows, for setting A and this one small task:
+
+- **The teacher is better.** It scores $92.11\%$, and the student trained with hard labels $89.60\%$ ($\pm\,2.30$ across seeds).
+- **At $T=1$ soft targets do nothing**: $89.62\%$. The teacher is nearly certain on its training images (mean probability of the right class $0.9998$), so its soft target is almost the label.
+- **A temperature helps.** At $T=4$ the student scores $90.84\%$: $1.24$ points more than hard labels on average (standard error $0.30$), better in $23$ of $30$ seeds, equal in $1$, worse in $6$, and agreeing with the teacher on $96.09\%$ of test images against $93.12\%$. That is about half of the $2.51$-point gap to the teacher. $T=8$ gives $+1.09$ and $T=20$ gives $+0.77$; the differences between $T=4$, $8$ and $20$ are small next to the seed-to-seed spread of $1.7$ to $2.9$ points. Adding the hard term ($\alpha=0.5$ at $T=4$) gives $90.67\%$, about the same.
+- **Label smoothing lost.** With $\varepsilon=0.1$ (P4.17) the student scored $87.55\%$, $2.05$ points below hard labels, worse in $26$ of $30$ seeds. Both methods train on soft targets with the same loss (P1.E3), but a smoothed target gives every wrong class the same probability and a teacher’s does not. Müller, Kornblith and Hinton (2019) also report that a teacher trained with label smoothing teaches a student less well.
+- **Logit matching was not clearly better than hard labels**: $88.89\%$, a mean change of $-0.71$ points (standard error $0.59$).
+
+With $300$ training images (setting B) the pattern is the same with smaller gaps: hard labels $93.49\%$, teacher $95.19\%$, soft targets at $T=8$ $94.28\%$ ($+0.78$), at $T=1$ $93.52\%$, label smoothing $92.92\%$ ($-0.57$). This is one data set, one architecture and settings not tuned per row: a gain of about one point in ninety.
+
+<GoDeeper title="Hinton’s missing digit">
+
+Hinton et al. (Section 3) trained a large net on MNIST (two layers of $1{,}200$ units, with dropout and jittered images) that made $67$ test errors, and a smaller net ($800$ units per layer, no regularization) that made $146$. The small net, given the additional task of matching the large net’s soft targets at $T=20$, made $74$.
+
+Then they left every 3 out of the transfer set, so the student never saw a 3. It made $206$ test errors, $133$ of them on the $1{,}010$ test threes, mostly because its bias for “3” was far too low. With that bias raised by $3.5$, it made $109$ errors, $14$ on threes: $98.6\%$ of the threes were right. Whatever it learned about “3” came through the teacher’s probabilities on the other digits.
+
+</GoDeeper>
+
+## Distilling language models
+
+**Word-level distillation** is the digits recipe at every position of a text: the student’s distribution over the vocabulary is pulled toward the teacher’s, and the loss is averaged over positions. Kim and Rush (2016) used the name; the Gemma 2 report writes the loss as $-\sum_x P_T(x\mid x_c)\log P_S(x\mid x_c)$ for each token $x$ and context $x_c$. The teacher must be run on every training text, and both models must share one vocabulary, because the distributions are compared token by token. Two practical points follow.
+
+- **Temperature.** Kim and Rush tried $\tau\in\{1,1.5,2\}$ for word-level distillation of translation models and found $\tau=1$ best (their footnote 4). The Gemma 2 formula has no temperature. The diagram above shows how fast a higher $T$ flattens a $49{,}152$-token distribution.
+- **Storage.** One position holds $49{,}152$ probabilities: for a billion tokens at $2$ bytes each, $98.3$ TB. So the teacher is run during training, or only part of each distribution is kept; in the run above its ten likeliest tokens held $73.6\%$ of the probability on average.
+
+**Sequence-level distillation** (Kim and Rush, 2016) starts from a problem: a translation model produces a whole sentence, and the word-level loss matches the teacher one step at a time. Their recipe: run the teacher with beam search ($5$ hypotheses) on the source sentences of the training set, and train the student with the ordinary cross-entropy on those outputs. The student sees one sequence per source and no probabilities. They report a student $10$ times faster than its state-of-the-art teacher with little loss in quality, $4.2$ and $1.7$ BLEU better than the same student without distillation (greedy decoding and beam search), and, after weight pruning, $13$ times fewer parameters than the teacher for a loss of $0.4$ BLEU.
+
+<GoDeeper title="On-policy distillation">
+
+At inference the student writes its own prefix, and an early error leads to inputs that the teacher’s text never contained. Agarwal et al. (2024, “GKD”) call this a mismatch between the sequences seen in training and those the student generates. They train on sequences **sampled from the student**, with the teacher giving its token-level distribution on each one. They also allow the reverse KL and a generalized JSD in place of the forward KL; these can use the student’s limited capacity to stay on tokens that are likely under the teacher.
+
+MiniLLM (Gu et al., 2024) replaces the forward KL by the reverse KL “to prevent the student model from overestimating the low-probability regions of the teacher distribution” and derives an on-policy policy-gradient method (P9.6) for students of $120$M to $13$B parameters. The Gemma 2 report says its post-training also runs distillation “on the student’s distribution”, citing both. Forward and reverse KL are in P1.E4.
+
+</GoDeeper>
+
+<GoDeeper title="Other things to match">
+
+Probabilities are not the only target. DistilBERT (Sanh et al., 2019) adds a cosine loss that aligns the directions of the student’s and teacher’s hidden states. MiniLM (Wang et al., 2020) distils the self-attention module of the teacher’s last layer, and shows that a teacher assistant, a model of in-between size, also helps. Both need compatible shapes, or a projection between them.
+
+</GoDeeper>
+
+## Synthetic data from a teacher
+
+The word *distillation* also names a cheaper recipe: a stronger model writes training examples, and a smaller model is tuned on them with plain supervised fine-tuning (P10.D1). The student sees the teacher’s **text** and no probabilities, so only its outputs are needed, and an API is enough. It is sequence-level distillation without the beam search, and it appears in several places.
+
+- **Instructions and answers.** Self-Instruct (Wang et al., 2022) bootstraps $52{,}445$ instructions from $175$ seed tasks (P10.D1), and Alpaca (Stanford, 2023) used the idea with text-davinci-003. Gemma 2’s post-training uses “responses predominantly synthetically generated by the teacher”. SmolLM2’s instruct models, the pair above, were tuned on a filtered SmolTalk (Allal et al., 2025) that includes one million three-turn Magpie-Ultra conversations written with Llama-3.1-405B-Instruct. Distilling reasoning is in P10.D5, and AI-written preferences in P10.D4.
+- **Textbooks.** phi-1.5 (Li et al., 2023), a $1.3$B model, was trained on $150$B tokens, $80\%$ of them from about $20$B tokens of new synthetic “textbook-like” text that existing LLMs generated from about $20{,}000$ seed topics.
+
+Four risks come with it, each with a source.
+
+- **The student inherits the teacher’s mistakes.** In Self-Instruct’s check of $200$ sampled examples, one expert annotator, an author of the paper, judged the output correct and acceptable in $58\%$ and all fields valid in $54\%$ (Table 2).
+- **Style is easier to copy than facts.** Gudibande et al. (2023) tuned models of $1.5$B to $13$B parameters on ChatGPT outputs. Crowd workers rated them as competitive, but on tasks that the imitation data barely covered they “close little to none of the gap” between the base model and ChatGPT, being “adept at mimicking ChatGPT’s style but not its factuality”.
+- **Terms of use and licences.** The Alpaca release is “intended and licensed for research use only”, with a CC BY-NC 4.0 data set, and P10.D1 notes the terms of the writing model as one reason. Read the terms of the model and the licence of the data set; this lesson gives no legal advice.
+- **Rare cases fade.** Shumailov et al. (2023) report that training on model-generated content in successive generations makes “tails of the original content distribution” disappear. That is repeated generations, not one teacher-to-student step, but written data should keep the unusual cases.
+
+## Small models and how they are made
+
+- **DistilBERT** (Sanh et al., 2019). BERT with half the layers, started from the teacher by taking one layer out of two, trained on BERT’s original data with a triple loss: masked-language-model, soft-target and cosine. It has $66$M parameters against $110$M and scored $77.0$ against $79.5$ on GLUE (the authors’ “97%”). Random starting weights instead lost $3.69$ points (their Table 4). The authors report it $40\%$ smaller and $60\%$ faster.
+- **Gemma 2** (Gemma Team, 2024). The $2$B and $9$B models were trained by distillation from a larger model instead of next-token prediction, on more than $50$ times the compute-optimal number of tokens (P10.B3). In the report’s ablation, a $2$B model on $500$B tokens with a $7$B teacher averaged $67.7$ over three benchmarks, against $60.3$ from scratch. The $27$B model was trained from scratch.
+- **Llama 3.2 1B and 3B** (Meta, 25 September 2024). Structured pruning of Llama 3.1 8B in one shot, with the logits of Llama 3.1 8B and 70B used “as token-level targets” in pretraining and distillation “after pruning to recover performance”.
+- **SmolLM2 135M and 360M** (Allal et al., 2025). Trained on $2$ and $4$ trillion tokens of curated text: about $15{,}000$ and $11{,}000$ tokens per parameter, against the roughly $20$ of the compute-optimal rule (P10.B3). The paper describes no distillation for the base models.
+- **Embedding models** (P10.E4). `all-MiniLM-L6-v2` is a small encoder with $6$ layers and a width of $384$. Its card says it started from a pre-trained MiniLM, the name of the method of Wang et al. (2020); the card does not say how that model was made.
+
+## Distilling, quantizing or pruning?
+
+- **Distillation** trains a new, smaller model. It needs a teacher, training text and a training run, and it can change the architecture and the vocabulary.
+- **Quantization** (P10.F1) stores the same weights in fewer bits. Round-to-nearest needs no training, a few methods need a calibration pass, and quality fell fast below $4$ bits in P10.F1’s run.
+- **Pruning** removes parts of a trained model. *Unstructured* pruning zeroes single weights, and a runtime needs sparse-matrix support to gain speed. *Structured* pruning removes whole heads, neurons or layers, so the matrices shrink. Llama 3.2 used structured pruning, and Kim and Rush pruned after distilling. The course does not cover pruning further.
+
+They combine: pruned then distilled (Llama 3.2), distilled then pruned (Kim and Rush), and DistilBERT’s authors say their $207$ MB phone model “could be further reduced with quantization”. As a rule of thumb, not a result: quantize when a model must fit soon and there is no training budget; distil when a cheaper model is wanted for good and there are data, a teacher and compute. A small model also serves as the draft model in speculative decoding (P10.F3). Measure the result on your task either way (P10.G1).
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that a higher temperature always helps, because softer targets carry more information. In the digits run $T=20$ gained a little less than $T=4$ to $8$ (the differences are small), and in the diagram above a temperature of $4$ turns the teacher’s distribution over $49{,}152$ tokens into one close to uniform. The best $T$ depends on the number of classes and the size of the logits, and Kim and Rush found $\tau=1$ best of three values for translation.
+</Misconception>
+
+<Misconception>
+It is tempting to think that a distilled student becomes as good as its teacher. In the digits run it closed about half of the gap, and Gudibande et al. found that models tuned on ChatGPT’s text copied its style much better than its facts. A student gets a better start than hard labels give it, within the limits of its size.
+</Misconception>
+
+## Try it
+
+1. In the diagram above choose “Some doubt”, $T=1$, and set $\alpha$ to $0.5$. What are the soft loss, the hard loss and the combined loss? <Answer>The soft loss is $0.337$ (at $T=1$ it equals the KL), the hard loss is $0.800$, and the mix is $0.5\cdot0.337+0.5\cdot0.800=0.569$.</Answer>
+2. Choose “Confident” and raise $T$ from $1$ to $4$. What happens to the teacher’s top probability and entropy, and to the soft loss? <Answer>The top probability falls from $0.992$ to $0.004$ and the entropy rises from $0.08$ to $10.35$ nats, close to the uniform value of $10.80$. The KL changes from $0.052$ to $0.184$, and the soft loss, the KL times $T^2$, from $0.052$ to $2.942$.</Answer>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: "In the digits run, a student trained on soft targets at $T=1$ scored the same as one trained on hard labels ($89.62\\%$ and $89.60\\%$). What explains this?",
+    options: [
+      "The teacher was almost certain on its training images, so its targets at $T=1$ were nearly one-hot",
+      "Soft targets need a temperature below $1$, so $T=1$ gives the student too little information to use",
+      "Soft targets only help when the student has more hidden units than the teacher has",
+      "The factor $T^2$ equals $1$ at $T=1$, which cancels the soft term entirely",
+    ],
+    answer: 0,
+    explain: "The teacher gave its right class a mean probability of $0.9998$ on the training images, so at $T=1$ its soft target is close to the label and carries little more. A temperature above $1$ spreads the probability. Size was not the issue, since the student was smaller than the teacher. The factor $T^2$ equal to $1$ leaves the soft term unchanged.",
+  },
+  {
+    q: "Why is the soft loss multiplied by $T^2$ when it is combined with the hard loss?",
+    options: [
+      "Its gradient shrinks roughly as $1/T^2$, so the factor keeps its weight against the hard loss",
+      "The soft term has a lower scale of probabilities, so the factor makes them add up to $1$ again at any $T$",
+      "The student runs at temperature $T$ after training, so the loss must be scaled to match it",
+      "The factor turns the KL into the full cross-entropy, which has the teacher's entropy added to it",
+    ],
+    answer: 0,
+    explain: "With the gradient $(q_i-p_i)/T$, which falls about as $1/T^2$ for large $T$, a larger temperature would shrink the soft term's influence. The factor undoes that. Probabilities at any $T$ already add up to $1$. The student runs at $T=1$ after training, and the entropy of the teacher is a constant that does not depend on the factor.",
+  },
+  {
+    q: "What does the student see in sequence-level distillation of Kim and Rush (2016)?",
+    options: [
+      "The teacher's beam-search outputs for the training inputs, used with ordinary cross-entropy",
+      "The teacher's probability for every word at every position of the training sentences, with a temperature",
+      "Sequences that the student itself writes, which the teacher then scores token by token",
+      "The hidden states of the teacher's last layer, which the student is trained to reproduce",
+    ],
+    answer: 0,
+    explain: "The student is trained on the teacher's beam-search outputs as if they were labels, so no probabilities are needed. Probabilities at every position are word-level distillation. Student-written sequences scored by the teacher are the on-policy methods of GKD and MiniLLM. Matching hidden states is a different loss used by DistilBERT and MiniLM.",
+  },
+]} />
+
+## Exercises
+
+1. A teacher has logits $4$, $2$ and $0$ for three classes. What are its probabilities at $T=1$ and at $T=2$? <Answer>At $T=1$: $e^4=54.60$, $e^2=7.39$, $e^0=1$, sum $62.99$, so $0.867$, $0.117$ and $0.016$. At $T=2$ the logits become $2$, $1$, $0$: $7.39$, $2.72$, $1$, sum $11.11$, so $0.665$, $0.245$ and $0.090$. The wrong classes now hold $0.335$ instead of $0.133$.</Answer>
+2. With $\alpha=0.5$ and $T=4$, a student has $\mathrm{KL}(p_T\|q_T)=0.05$ and a hard loss of $0.8$. What is the combined loss, and what would it be without the factor $T^2$? <Answer>$0.5\cdot16\cdot0.05+0.5\cdot0.8=0.4+0.4=0.8$. Without $T^2$ the soft part would be $0.5\cdot0.05=0.025$ and the total $0.425$: the soft term would count for $6\%$ of the loss instead of $50\%$.</Answer>
+3. A team wants to store the teacher’s probabilities for $10^9$ training tokens over a vocabulary of $49{,}152$ in $16$ bits. How much is that? What if it keeps only the ten likeliest tokens, each as a $16$-bit index and a $16$-bit probability? What does the second choice lose in the run above? <Answer>$10^9\cdot49{,}152\cdot2$ bytes $=98.3$ TB. The top ten take $10\cdot4=40$ bytes per token, $40$ GB. In the run the ten tokens held $73.6\%$ of the probability on average, so about a quarter of the teacher’s distribution is missing, and the missing part is the tail that a higher temperature makes large.</Answer>
+
+**Next:** P10.F3 covers serving a model to many users, where a smaller model, the bytes read in each step and the KV cache decide throughput, and speculative decoding uses a small draft model. P10.F4 uses the sizes of this lesson and of P10.F1 to pick a model for a machine, and P10.G1 covers how to evaluate a small model against its teacher.
