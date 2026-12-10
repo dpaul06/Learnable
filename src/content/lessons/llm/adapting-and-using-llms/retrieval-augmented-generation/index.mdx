@@ -1,0 +1,459 @@
+---
+id: P10.E5
+title: Retrieval-augmented generation
+description: "How to give a frozen language model facts it was never trained on: cut documents into chunks, store their vectors, retrieve and rerank the best chunks for a question, put them in the prompt and let the model answer. Chunk size and overlap, vector stores, reranking, prompt assembly, the ways a pipeline fails, and how to measure retrieval and answers separately. A widget steps 23 questions through a real run of a small model."
+minutes: 40
+difficulty: 2
+prerequisites: [P10.E4, P10.E1]
+whyItMatters:
+  summary: "A language model knows only what was in its training text and what is in its prompt. Retrieval-augmented generation looks up the right passages at question time and puts them in the prompt, so a frozen model can answer from private, new or changing documents."
+  uses:
+    - text: "An agent that can search is a model with a retrieval tool: it decides when to look something up and what to ask for."
+      lesson: P10.E6
+    - text: "A long context window holds a lot of text, but something has to choose which text goes into it, and where a fact sits in the window changes whether it is used."
+      lesson: P10.C6
+    - text: "Wrong but confident answers about facts are the hallucination problem, and retrieval is one remedy that has to be tested for how much it helps."
+      lesson: P10.G2
+objectives:
+  - Trace a question through retrieve, rerank, assemble and generate, and say what each stage stores or costs
+  - Choose a chunk size and an overlap, and say what a chunk boundary does to a sentence
+  - "Say from the prompt and the answer where a wrong answer failed: in the search, in the ranking or in the generation"
+  - Measure retrieval and answers separately, and name the limits of a language model used as a judge
+summary:
+  - "**Retrieval-augmented generation** (RAG) puts passages found by a search into the prompt of a frozen model, so the facts live in an index that can be edited. Lewis et al. swapped the index and the answers followed: $70\\%$ and $68\\%$ right with the matching year, $12\\%$ and $4\\%$ with the other."
+  - "The **chunker** sets a ceiling. On this lesson's $23$ questions, $30$-word windows with no overlap left the evidence sentence in no chunk for $10$; sentence or paragraph chunks left it whole for all $23$. An overlap of at least the sentence length minus one word keeps a sentence whole."
+  - "A **vector store** keeps an id, a vector, the text, metadata and an index such as HNSW. A changed document is embedded again; a new embedding model means embedding everything again."
+  - "A **reranker** is one more model that can be wrong: a small language model used as a yes-or-no judge put a relevant chunk first for $14$ questions, the plain search for $19$."
+  - "A wrong answer has a **place**. With three chunks $18$ of $23$ answers were right and the other $5$ had the evidence in the prompt; with the right chunk removed none was right. Measure retrieval (recall@$k$) and answers (correct, faithful) separately."
+reviewed: 2026-12-10
+---
+import RagPipeline from '../../../../../widgets/llm/RagPipeline.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+Ask a small language model, SmolLM2-360M-Instruct, “How many parking spaces does the car park in Lorrimar have?” Lorrimar is invented for this lesson, so the model cannot know, and it says: “There are 10 parking spaces available in the car park in Lorrimar.” Now search a small store of invented documents for the question, paste the best three passages into the prompt, and ask again. The answer is “The car park in Lorrimar has 62 spaces.” Nothing in the model changed. What is a good way to build that search, and what still goes wrong?
+
+<KeyIdea>
+A language model answers from two places: its weights, which are fixed after training, and its prompt. Retrieval-augmented generation fills the prompt with passages found by a search, so the facts live in a store you can edit. An answer can go wrong at any of four stages: the chunks, the search, the ranking and the generation.
+</KeyIdea>
+
+## Why look things up
+
+Lewis et al. (2020) named the idea. A model keeps knowledge in its **parametric memory**, the weights; a document index is a **non-parametric memory**, outside them. Models with only the first, they write in Section 1, cannot easily “expand or revise their memory”, give “insight into their predictions” or avoid “hallucinations”, and hybrid models that add the second can address some of these issues because “knowledge can be directly revised and expanded, and accessed knowledge can be inspected and interpreted”. They tested the first claim in Section 4.5, with $82$ world leaders who changed between 2016 and 2018. With a December 2016 index the model was right for $70\%$ of the 2016 leaders, and with a December 2018 index for $68\%$ of the 2018 leaders; with the wrong year's index it fell to $12\%$ and $4\%$. Swapping the index updated the answers.
+
+Three tools can give a model information, and they do different jobs:
+
+- **Fine-tuning** (P10.E3) changes the weights, and is the tool for a style, a format or a skill. A fact kept in the weights is hard to revise and carries no source.
+- **A long prompt** (P10.C6) can hold the documents directly. This lesson's ten documents are $1{,}582$ tokens (with the answer model's tokenizer), so they need no search. Millions of passages do not fit, each token in the window costs memory and time (P10.C2), and where a fact sits in a long window changes whether it is used.
+- **Retrieval** picks a few passages per question from a store of any size, and each passage can carry its source.
+
+## The pipeline
+
+Two jobs run at different times. **Indexing**, once and again when documents change: load the documents, clean them, cut them into **chunks**, embed each chunk (P10.E4), and store the vectors with the text. **Answering**, per question: embed the question, find the $k$ nearest chunks, optionally **rerank** them, **assemble** a prompt and **generate** the answer.
+
+The widget below runs this on a real set-up. The store holds $109$ chunks: $25$ from ten invented documents (a company handbook and a town guide, $1{,}155$ words, written for this lesson) and $84$ short passages from the previous lesson as filler. Each of the $23$ questions has its answer sentence in one of the ten documents. Embeddings come from all-MiniLM-L6-v2 and answers from SmolLM2-360M-Instruct, decoded greedily. Both ran once on a CPU, and the page shows the stored results.
+
+<Figure caption="23 invented questions. Choose what the model gets (no context, the top k chunks, the reranked top 3, only wrong chunks, or the right chunk placed first, third or last among five), then press the stages. Scores and answers were stored from one real run; the page computes nothing.">
+<RagPipeline client:visible />
+</Figure>
+
+Things to try:
+
+- “How many parking spaces does the car park in Lorrimar have?” with “Closed book (no context)”: the answer at stage 5 invents “10”. Choose “Retrieved top-k” with $k=3$: it answers $62$.
+- “How much does the Lumen S2 Pro cost?” with “Retrieved top-k” and $k=1$: the verdict is a retrieval miss, because the first chunk is about the cheaper S2. With “Distractors only” the model still answers $349$ euros.
+- “What is the daily meal allowance on a business trip abroad?” with “Reranked top-3”: the reranker moved the right chunk out of the first three, and the answer is wrong.
+
+## Chunking
+
+A document cannot be one vector: the embedding model reads a limited number of word pieces ($256$ for MiniLM, P10.E4), one vector blurs a text with several topics, and a prompt has a budget. So documents are cut into **chunks**, by three choices:
+
+- **Size.** How many words (or tokens) go in a chunk.
+- **Overlap.** How many words two neighbouring chunks share.
+- **Boundaries.** Cut after a fixed number of words, or only at sentence or paragraph ends.
+
+Cell 1 runs the three ways on five sentences. Six-word windows with no overlap cut the key sentence, “A ticket costs 7.50 pounds.”, across two chunks; an overlap of two keeps it, and so does cutting at sentence ends.
+
+<Figure caption="Cell 1. Fixed windows of 6 words, without and with overlap, and chunks made of whole sentences (up to 8 words). 'whole' counts the chunks that hold the key sentence unbroken.">
+<CodeRunner client:visible title="Chunkers on five sentences" code={`
+import re
+text = ("The ferry leaves at nine. "
+    "It takes forty minutes. "
+    "A ticket costs 7.50 pounds. "
+    "The last boat is at 17:15. "
+    "It stops in strong wind.")
+key = "A ticket costs 7.50 pounds."
+
+def fixed(w, size, ov):
+    out, i = [], 0
+    while True:
+        c = " ".join(w[i:i+size])
+        out.append(c)
+        if i + size >= len(w):
+            return out
+        i += size - ov
+
+def by_sentence(text, limit):
+    P = r"(?<=\\.) "
+    out, cur = [], []
+    for s in re.split(P, text):
+        t = " ".join(cur + [s])
+        n = len(t.split())
+        if cur and n > limit:
+            out.append(" ".join(cur))
+            cur = []
+        cur.append(s)
+    return out + [" ".join(cur)]
+
+w = text.split()
+print(len(w), "words")
+for c in fixed(w, 6, 0):
+    print("|", c)
+runs = {
+    "fixed 6, ov 0": fixed(w, 6, 0),
+    "fixed 6, ov 2": fixed(w, 6, 2),
+    "sent, 8": by_sentence(text, 8)}
+print("run: chunks, whole")
+for name, ch in runs.items():
+    n = sum(key in c for c in ch)
+    print(name + ":", len(ch), n)
+`} />
+</Figure>
+
+How much does it matter? Each of the $23$ questions has an **evidence sentence**, the sentence that holds the answer. Call a chunk relevant when it contains that whole sentence. In the table, “Lost” counts the questions whose evidence sentence is in no chunk, “R@1 / R@3” counts the questions with a relevant chunk first or among the three best (out of $23$), and “Words” is the average number of words in the three best chunks, which is what goes into the prompt. The first column is the window size in words and the overlap; the last two rows cut at sentence ends (up to $60$ words) and at paragraph ends. The $84$ filler passages are the same in every row.
+
+| Chunks | Lost | R@1 / R@3 | Words |
+|---|---|---|---|
+| 30 / 0 | 10 | 11 / 13 | 87 |
+| 30 / 10 | 6 | 12 / 17 | 87 |
+| 60 / 0 | 4 | 15 / 19 | 152 |
+| 60 / 15 | 1 | 18 / 22 | 161 |
+| 120 / 0 | 1 | 19 / 22 | 247 |
+| 120 / 30 | 0 | 20 / 23 | 254 |
+| Sentences | 0 | 19 / 23 | 144 |
+| Paragraphs | 0 | 20 / 23 | 118 |
+
+<div style={{marginTop:'0.8rem'}}>
+
+Three readings:
+
+- **The chunker sets a ceiling.** R@3 equals recall at ten in every row, so the search found a relevant chunk whenever one existed. The lost questions are lost for good: nothing downstream can fix them.
+- **Bigger chunks raise recall here, and they cost words.** From $30$ to $120$ words the prompt grows from about $87$ to about $254$ words, and each chunk holds more unrelated text. In this small store no row got worse with size, so the table shows a cost, not a loss in recall; a store of longer, mixed documents may differ.
+- **Overlap helps when the window can hold the sentence.** The evidence sentences have $8$ to $26$ words. Cell 2 simulates sentences of $10$ to $26$ words: a window keeps a sentence whole in some position when the overlap is at least the sentence length minus one word and the window is at least as long as the sentence. With the longest sentence at $26$ words, overlap $25$ keeps all $200$ whole.
+
+</div>
+
+<Figure caption="Cell 2. 200 random sentences of 10 to 26 words in one long text. For each window size and overlap, the share of sentences that lie whole inside at least one window.">
+<CodeRunner client:visible title="When a window keeps a sentence" code={`
+import random
+random.seed(0)
+L = [random.randint(10, 26)
+    for _ in range(200)]
+starts, total = [], 0
+for n in L:
+    starts.append(total)
+    total += n
+
+def windows(size, ov):
+    w, a = [], 0
+    while True:
+        w.append((a, a + size))
+        if a + size >= total:
+            return w
+        a += size - ov
+
+def whole(size, ov):
+    w = windows(size, ov)
+    k = 0
+    for s, n in zip(starts, L):
+        ok = [a <= s and s + n <= b
+            for a, b in w]
+        k += any(ok)
+    return len(w), k / len(L)
+
+print("size ov chunks whole")
+for size, ov in [(20, 0), (20, 10),
+    (40, 0), (40, 10), (40, 25),
+    (80, 0), (80, 25)]:
+    c, f = whole(size, ov)
+    print(size, ov, c, round(f, 3))
+print("longest sentence", max(L))
+`} />
+</Figure>
+
+Practical points that the run does not measure:
+
+- **A chunk should make sense alone.** “It takes forty minutes.” says nothing about a ferry. A common practice is to put the document title in front of every chunk before embedding, and a common variant searches small chunks but sends the larger passage around the best one.
+- **Structure and duplicates.** Headings, tables and code lose meaning in a blind cut, and text pulled from a PDF may arrive in the wrong order, so check some chunks by eye. Copies of one passage take several of the top $k$ slots.
+
+## Storing the vectors
+
+A **vector store** (or vector database) is a program for the pairs a pipeline needs. A record holds:
+
+- an **id**;
+- the **vector** (P10.E4: $384$ numbers for MiniLM);
+- the **text** of the chunk, or a pointer to it;
+- **metadata**: the source document, section, date, language, who may read it.
+
+On top of the records sits an **index** that finds near vectors fast. P10.E4 measured the options: exact search costs $N\cdot d$ multiply-adds per query ($384$ million for $10^6$ vectors of $384$ numbers, and $1.536$ GB in 32 bits), HNSW trades a little recall for a large speed-up, and IVF searches only the clusters nearest to the query. Lewis et al. indexed $21$ million passages of $100$ words with HNSW (Section 3). A store adds what a bare index lacks:
+
+- **Filters.** “Only documents from 2025”, “only what this user may read”. A filter applied after the search can leave fewer than $k$ results; one applied during the search keeps the count but may be harder for the index.
+- **Updates and deletes.** A changed document is chunked and embedded again and its old chunks removed. Some index types cannot delete a vector in place and need a rebuild, so ask what yours does.
+- **A new embedding model.** Vectors from two models are not comparable and may differ in length, so everything is embedded again.
+- **Persistence.** Vectors and index must survive a restart; a graph index is often held in memory for speed.
+- **Hybrid search.** Keyword and vector results fused by reciprocal rank fusion (P10.E4) help for rare codes and names.
+
+Libraries and server products exist for all of this; the lesson names none, because these are the properties to look for.
+
+## Retrieve, then rerank
+
+The bi-encoder of P10.E4 embeds each text alone, so a query costs one embedding and one dot product per stored vector; a **cross-encoder** reads the question and a chunk together and scores them more exactly, with a network run per pair. The usual design uses both: retrieve the best $n$ chunks (say $50$) cheaply, **rerank** those $n$ with the slow model, and send the best $k$ (say $5$) to the language model.
+
+A trained cross-encoder was not run for this lesson. Instead the same small language model acted as the reranker: for each of the top $10$ chunks it was asked “Does the passage contain the answer to the question? Reply with yes or no”, and the score was the log-probability of “yes” minus that of “no”. The result is a warning. The search alone put a relevant chunk first for $19$ of the $23$ questions and in the top three for all $23$. After reranking, a relevant chunk was first for $14$ and in the top three for $16$, and the answers from the reranked top three were right for $11$ questions, against $18$ from the original top three. A reranker is one more model that can be wrong, and it must beat the search on your own questions before it earns its place. The $230$ scores took $77.5$ seconds on a busy CPU, about $0.34$ s each.
+
+## Building the prompt
+
+The prompt in this lesson's run has a fixed shape:
+
+```text
+System: You answer questions using
+only the context given. Reply with
+a short answer. If the context does
+not contain the answer, reply
+exactly: I don't know.
+
+User: Context:
+[1] <chunk>
+[2] <chunk>
+
+Question: <question>
+```
+
+Each part has a reason, and some have a cost.
+
+- **The instruction.** “Only the context” and a fixed refusal give the model a way out other than inventing. It is a request, not a guarantee.
+- **Order.** Best first is the default. P10.C6 describes the U-shaped curve of 2023 models, where the start and end of a long context were used best, so some systems put the best chunks at the two ends. The last three contexts of the widget try the right chunk first, third and last of five.
+- **Numbers.** With “[1]”, “[2]” the model can cite a chunk, and a program can check that each cited number exists and that the chunk supports the sentence.
+- **Budget.** The prompt must fit the window with room for the reply: $k$ times the chunk length, plus the instruction and question. Here the average prompt was $36.5$ tokens closed-book, $270.2$ with three chunks and $380.8$ with five.
+- **Untrusted text.** A chunk comes from outside the system, and instructions written inside a document can steer the model. Treat retrieved text as data (P10.G3).
+
+Cell 3 assembles such a prompt in two orders and scores an answer with a crude **support check**: the share of the answer's content words that appear in the context. It catches an answer built from invented words, and it misses a single wrong number, which the next section returns to.
+
+<Figure caption="Cell 3. A prompt with numbered chunks, in score order and with the second-best chunk moved to the end, and the word-overlap support of three answers. Made-up chunks and scores.">
+<CodeRunner client:visible title="Assemble a prompt, check support" code={`
+import re
+texts = [
+    "A ticket costs 7.50 pounds.",
+    "The ferry takes 40 minutes.",
+    "Dogs may use the beach."]
+score = [0.61, 0.52, 0.31]
+q = "How much is a ferry ticket?"
+
+def assemble(q, texts, score, ends):
+    c = sorted(zip(score, texts))
+    c = [t for s, t in c[::-1]]
+    if ends:
+        c = [c[0]] + c[2:] + [c[1]]
+    out = ["Use only the context.",
+        "Cite the number, like [1].",
+        ""]
+    for i, t in enumerate(c):
+        out.append(f"[{i + 1}] {t}")
+    out += ["", "Question: " + q]
+    return "\\n".join(out)
+
+print(assemble(q, texts, score, 0))
+print("--- best first and last")
+print(assemble(q, texts, score, 1))
+
+stop = set("the a an is are of to "
+    "in it its and or".split())
+def words(s):
+    s = re.sub(r"\\[\\d\\]", "", s)
+    t = re.findall(r"\\d+\\.\\d+|\\w+",
+        s.lower())
+    return set(t) - stop
+
+def support(answer, texts):
+    ctx = set()
+    for t in texts:
+        ctx |= words(t)
+    a = words(answer)
+    return len(a & ctx) / len(a)
+
+print("--- support")
+for a in [
+    "A ticket costs 7.50 pounds [1].",
+    "A ticket costs 9 pounds.",
+    "Children travel free."]:
+    r = support(a, texts)
+    print(round(r, 2), a)
+`} />
+</Figure>
+
+Cell 3's last answer scores $0.0$ because every content word is invented. “A ticket costs 9 pounds” scores $0.75$, though its one number is wrong.
+
+## How a pipeline fails
+
+The run varied what the model was given, for all $23$ questions, and counted the answers that contain the right string (a reply that also names a wrong weekday counts as wrong; all $253$ replies were read by hand).
+
+| What the model got | Right answers (of 23) |
+|---|---|
+| No context | 0 |
+| The right chunk alone | 17 |
+| Retrieved top 1 | 14 |
+| Retrieved top 3 | 18 |
+| Retrieved top 5 | 18 |
+| Three wrong chunks (right chunk removed) | 0 |
+| Reranked top 3 | 11 |
+| Right chunk first, third, last of five | 17, 19, 20 |
+
+Each failure mode has a signature:
+
+- **Retrieval miss.** The evidence is not in the prompt. With $k=1$ this happened for four questions (the right chunk had rank $2$), with $k=3$ for none. The model never saw the answer.
+- **The model refuses or ignores.** At $k=3$ the evidence was in the prompt for all $23$ questions, and $5$ answers were wrong: four were “I don't know” although the sentence was there. With only the right chunk, $6$ answers were wrong, all six “I don't know”.
+- **Distractors.** A look-alike chunk can win over the right one. For the water rating of the Lumen S2 the prompt held “The frame is rated IPX4” and, from the Pro's chunk, “Its frame is rated IPX7”; the model answered IPX7. Shi et al. (2023) found that irrelevant sentences added to arithmetic word problems made models “dramatically” worse: the same weakness in another task.
+- **Nothing to find.** With the right chunk removed, $9$ answers were “I don't know” and $14$ were wrong and confident, such as $349$ euros for the Pro's price, which is the S2's. The refusal instruction helped in under half the cases.
+- **Position.** Liu et al. (2023) measured how accuracy depends on where the answer sits in a long context (P10.C6). Here, with five chunks of about $380$ tokens, the right chunk first, third and last gave $17$, $19$ and $20$ right answers: no U shape, but $23$ questions and one small model cannot show or rule out an effect found with $10$ to $30$ documents and larger models.
+- **Old or conflicting documents.** Two versions of a policy can both be retrieved; dates in the metadata and a filter are the usual remedy. This run has no such case.
+
+## Measuring a RAG system
+
+A single score hides where a pipeline fails, so measure two layers on questions whose right chunk is known.
+
+- **Retrieval.** Recall@$k$ and MRR (P10.E4): is a chunk holding the evidence among the first $k$, and how high? These need only the search.
+- **Answers.** **Correctness**: does the answer match the reference (an exact string, as here, or a judge)? **Faithfulness**, also called groundedness: can every claim in the answer be found in the retrieved text? **Answer relevance**: does the answer address the question?
+
+Correctness and faithfulness differ. An answer can be faithful and wrong when the retrieved chunk is wrong: “349 euros” was supported by the prompt. It can be correct and unfaithful when the model knew the fact without the text. With whether the prompt held the evidence, each answer falls into a case (“had it” and “missed it” say whether the evidence sentence was in the prompt; right without the evidence did not occur in these rows):
+
+| Setting | Right | Wrong, had it | Wrong, missed it |
+|---|---|---|---|
+| Top 1 | 14 | 5 | 4 |
+| Top 3 | 18 | 5 | 0 |
+| No right chunk | 0 | 0 | 23 |
+
+At $k=1$, four of the nine wrong answers are retrieval misses and five are generation errors. Going to $k=3$ turned the four misses into hits and also fixed two refusals, but two questions that were right at $k=1$ (the water rating and the probation period) went wrong. More chunks are not a pure gain. In symbols, end to end is the share retrieved times the share right given retrieval: $\tfrac{19}{23}\cdot\tfrac{14}{19}=\tfrac{14}{23}=0.609$ at $k=1$, and $\tfrac{23}{23}\cdot\tfrac{18}{23}=0.783$ at $k=3$.
+
+<GoDeeper title="Three measures from RAGAS">
+
+Es et al. (2023) define three scores that need no reference answer. **Faithfulness**: an LLM splits the answer into statements and checks each against the context, and the score is supported statements divided by all statements. **Answer relevance**: an LLM writes questions that the answer would address, and the score is the average cosine between their embeddings and the real question's. **Context relevance**: an LLM extracts the sentences of the context that are needed for the question, and the score penalises everything else.
+
+On their WikiEval set they report how often each measure picked the same answer or context as human annotators in pairwise comparisons (Table 1): $0.95$ for faithfulness, $0.78$ for answer relevance and $0.70$ for context relevance. They used gpt-3.5-turbo-16k as the judge, so these are the agreement of one set-up with one dataset, not a general rate.
+
+</GoDeeper>
+
+A language model used as a judge shares the biases of P10.D4 (a preference for a position, for length and for its own answers; Zheng et al., 2023, found GPT-4's agreement with human experts above $80\%$ on their benchmark). Before trusting a judge for faithfulness, run it on $30$ to $50$ answers that a person labelled and look at where they disagree. The limits of this lesson's numbers: $23$ questions from one author, one embedding model, one small answer model with one prompt, and a rule that reads for a string. They show how the stages interact, not how often any of this happens elsewhere.
+
+<GoDeeper title="Retrieval inside the model: RAG-Sequence, REALM and RETRO">
+
+The original RAG model (Lewis et al., 2020) had a retriever, DPR with two BERT-base encoders (Section 2.2), and a generator, BART with $400$ million parameters (Section 2.3). It treats the retrieved passage $z$ as a hidden variable and sums over the top $k$. **RAG-Sequence** uses one passage for the whole answer; **RAG-Token** may use a different passage for each token (Section 2.1). On Natural Questions the test exact match was $44.5$ for RAG-Sequence and $44.1$ for RAG-Token, against $34.5$ for the closed-book T5-11B (Table 1; different models and sizes, so not a controlled comparison).
+
+REALM (Guu et al., 2020) trains the retriever during pre-training with masked-language modelling, and reports $4$ to $16$ points of absolute accuracy over earlier methods on three open-domain QA benchmarks (abstract). RETRO (Borgeaud et al., 2021) retrieves chunks while the model reads and uses a frozen BERT retriever with chunked cross-attention; with a $2$ trillion token database it reached a performance comparable to GPT-3 and Jurassic-1 on the Pile with $25$ times fewer parameters (abstract). Most systems in use today do something simpler, as in this lesson: the retrieved text is pasted into the prompt of an unchanged model.
+
+</GoDeeper>
+
+Two practical points close the topic. A follow-up such as “what about the Pro?” means nothing to a search, so systems often rewrite it into a full question first. And when one search is not enough, the model can be given a search tool and decide when to call it (P10.E6).
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+An open-book exam. A closed-book student answers from memory and, when memory fails, writes something plausible. An open-book student looks the answer up, and the result depends on whether the pages were cut sensibly, whether the right page was found, whether it reached the student and whether the student read it. The picture breaks here: the student chooses what to look up after reading the question, while a plain RAG pipeline searches first and the model sees only what came back.
+
+</Tab>
+<Tab name="Math">
+
+- **Marginalising over passages** (Lewis et al., 2020, Section 2.1): $p(y\mid x)\approx\sum_{z\in\text{top-}k}p(z\mid x)\,p(y\mid x,z)$ for RAG-Sequence. RAG-Token puts the sum inside the product over tokens $y_i$.
+- **Windows:** a text of $n$ words, window $s$, overlap $o$ gives $\lceil (n-s)/(s-o)\rceil+1$ windows. A sentence of $m\le s$ words lies whole in some window if $o\ge m-1$.
+- **End to end:** $P(\text{right})\approx P(\text{evidence in prompt})\cdot P(\text{right}\mid\text{evidence})$, plus a small term for right answers without the evidence.
+- **Prompt budget:** $k\cdot c+t_{\text{fixed}}+t_{\text{answer}}\le T_{\text{window}}$.
+- **Faithfulness (RAGAS):** $F=|V|/|S|$, supported statements over all statements.
+- **Reranker score of this lesson:** $\log p(\text{yes})-\log p(\text{no})$ at the first answer token.
+
+</Tab>
+<Tab name="Code">
+
+Indexing and answering with libraries (static code, not run in the page):
+
+```python
+import faiss
+import sentence_transformers as S
+emb = S.SentenceTransformer(
+  "all-MiniLM-L6-v2")
+X = emb.encode(chunks,
+  normalize_embeddings=True)
+ip = faiss.METRIC_INNER_PRODUCT
+idx = faiss.IndexHNSWFlat(
+  384, 32, ip)
+idx.add(X)
+
+q = emb.encode([question],
+  normalize_embeddings=True)
+D, I = idx.search(q, 3)
+ctx = "\n".join(
+  f"[{n+1}] {chunks[i]}"
+  for n, i in enumerate(I[0]))
+prompt = f"Context:\n{ctx}\n\n" \
+  f"Question: {question}"
+# then: chat template + generate
+```
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that retrieval removes wrong answers: if the right passage is in the prompt, the model uses it. At $k=3$ the evidence was in the prompt for every question, and $5$ of $23$ answers were still wrong: four refusals and one answer taken from a neighbouring chunk. Retrieval raises the share of right answers; generation still needs its own test.
+</Misconception>
+
+## Try it
+
+1. In the widget choose “Retrieved top-k” with $k=1$ and the question “How long is parental leave at Pellarin Optics?”. What does the verdict say, and what fixes it? <Answer>A retrieval miss: the first chunk is not the one with the sentence (the right chunk has rank $2$), so the model never saw the answer and replied “I don't know”. Raising $k$ to $3$ puts the right chunk in the prompt, and the model answers $16$ weeks.</Answer>
+2. Choose “Distractors only” and read the prompts and answers for “What is the hotel cap per night in Venta?”, “How long does the Lumen S2 run on one charge?” and “How much does the Lumen S2 Pro cost?”. Where do the numbers in the answers come from? <Answer>The hotel answer, $100$ euros, is in no chunk of the prompt: the model made it up. The battery answer, $9$ hours, is in the prompt, but it is the Pro's figure, and the price answer, $349$ euros, is the S2's. A wrong chunk can be copied from as well as ignored.</Answer>
+3. Choose “Reranked top-3” and the question “What is the daily meal allowance on a business trip abroad?”, and read stage 3. Where did the reranker put the right chunk? <Answer>At rank $5$, below four chunks that do not hold the sentence, so it fell out of the first three. The reranker is a small language model with no training for the task, which is why it can be worse than the search it follows.</Answer>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: "In a RAG run the prompt held the sentence with the right answer, and the model's reply is wrong. Which stage failed, and what should change first?",
+    options: [
+      "The generation, because the evidence was in the prompt and the model did not use it",
+      "The retrieval, because a wrong answer means that the right chunk was not found by the search",
+      "The chunker, because a sentence in the prompt must be split across chunks to be read",
+      "The index, because an approximate search returns mostly wrong passages",
+    ],
+    answer: 0,
+    explain: "The evidence was in the prompt, so retrieval and chunking did their jobs: the model ignored, refused or misread it. The fix is in the prompt, the model or the number of look-alike chunks. A missing chunk would be a retrieval failure, but then the evidence would not have been in the prompt. A split sentence is what a chunker should avoid. Approximate search returns near-best passages with a high recall, not mostly wrong ones.",
+  },
+  {
+    q: "Windows of $30$ words with no overlap left the evidence sentence in no chunk for $10$ of $23$ questions, and windows of $120$ words with an overlap of $30$ left none. What explains the difference?",
+    options: [
+      "A window edge can cut a sentence so that no chunk holds it, and long windows with overlap keep it whole",
+      "Longer windows give vectors closer to the question, so the sentence is always found at rank one for every query",
+      "Overlapping windows are embedded twice, so the model remembers the repeated sentence much better afterwards",
+      "Thirty-word windows are too short to be embedded, so their vectors are not stored in the index at all",
+    ],
+    answer: 0,
+    explain: "With a window of $30$ words and sentences of up to $26$, an edge often cuts the sentence, and with no overlap nothing covers the cut. A window of $120$ words with overlap $30$ is longer than the longest sentence and its overlap is at least that length minus one, so every sentence lies whole in some window. Recall@1 was $20$ of $23$, not all, so the sentence is not always first. Overlap changes the text of the chunks, not what a model remembers. Short chunks are embedded without trouble.",
+  },
+  {
+    q: "A RAG answer is faithful to its retrieved context and still wrong. How can that happen?",
+    options: [
+      "The chunk was wrong, because the answer repeated a neighbouring product's price from the prompt",
+      "The question was unfaithful, because faithfulness is a property of how the question itself is worded",
+      "The metadata was lost, because a faithful answer needs the metadata to be a correct answer",
+      "The training text was old, because faithfulness compares answers with training text",
+    ],
+    answer: 0,
+    explain: "Faithfulness asks whether the answer's claims can be found in the retrieved text. If the retrieved text is wrong, old or about a different thing, a faithful answer is wrong too: the model that said $349$ euros for the Pro repeated the price of the S2 from its prompt. It compares the answer with the context, not with the question and not with training text. Missing metadata does not make a copied right chunk wrong.",
+  },
+]} />
+
+## Exercises
+
+1. A document has $1{,}000$ words. How many windows of $200$ words does a chunker make with no overlap, and with an overlap of $50$? <Answer>With no overlap, $5$ windows. With overlap $50$ the step is $150$, so the windows start at $0, 150, \dots, 900$: $7$ windows, from $\lceil (1000-200)/150\rceil+1=7$. The overlap costs $2$ more chunks to embed and store.</Answer>
+2. A model has a window of $2{,}048$ tokens. The instruction and question take $150$, the answer may take $300$, and each chunk is about $400$ tokens. How many chunks fit? <Answer>$(2048-150-300)/400=3.995$, so $3$ chunks. A fourth would need $1{,}600$ tokens for chunks and the total would be $2{,}050$, over the window.</Answer>
+3. At $k=1$, $19$ of $23$ questions had the evidence in the prompt and $14$ were answered right. At $k=3$, $23$ had it and $18$ were right. Give the end-to-end share at each $k$ as retrieval share times right-given-retrieval share. What changed most? <Answer>$k=1$: $\tfrac{19}{23}\cdot\tfrac{14}{19}=0.609$. $k=3$: $\tfrac{23}{23}\cdot\tfrac{18}{23}=0.783$. The retrieval share went from $0.826$ to $1.000$, while the right-given-retrieval share went from $0.737$ to $0.783$: most of the gain came from retrieval.</Answer>
+
+**Next:** P10.E6 lets a model call tools, with search as one of them and a loop that decides when to look again, and P10.E7 gives a model pictures as input. P10.G1 covers how models are evaluated, and P10.G2 covers wrong answers about facts.
