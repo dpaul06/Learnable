@@ -42,11 +42,12 @@ export function buildPrompt(question: string, ids: number[] | null): { system: s
   return { system: DATA.sys.rag, user: `Context:\n${ctx}\n\nQuestion: ${question}` };
 }
 
-export type Verdict = 'right-grounded' | 'right-lucky' | 'generation-error' | 'retrieval-miss' | 'closed-right' | 'closed-wrong';
+export type Verdict = 'right-grounded' | 'right-lucky' | 'generation-error' | 'retrieval-miss' | 'rerank-miss' | 'closed-right' | 'closed-wrong';
 
 /** Where did this answer go right or wrong? ok: the answer holds an accepted string; gold: the prompt held the evidence sentence. */
-export function verdict(ctx: CtxKey, c: Cond): Verdict {
+export function verdict(ctx: CtxKey, c: Cond, searchHadIt = false): Verdict {
   if (ctx === 'closed') return c.ok ? 'closed-right' : 'closed-wrong';
+  if (ctx === 'reranked' && !c.gold && searchHadIt) return c.ok ? 'right-lucky' : 'rerank-miss';
   if (c.gold) return c.ok ? 'right-grounded' : 'generation-error';
   return c.ok ? 'right-lucky' : 'retrieval-miss';
 }
@@ -55,6 +56,7 @@ export const VERDICT_TEXT: Record<Verdict, string> = {
   'right-grounded': 'Right. The prompt held the evidence sentence and the answer is correct.',
   'right-lucky': 'Right, but the prompt did not hold the evidence sentence. Check the answer against the text: it may be luck or a guess that happened to match.',
   'generation-error': 'Wrong, and the prompt did hold the evidence sentence. The failure is in generation, not in retrieval.',
+  'rerank-miss': 'Wrong. The search found the evidence, but the reranker pushed it out of the first three: the failure is in the ranking.',
   'retrieval-miss': 'Wrong, and the prompt did not hold the evidence sentence. The failure is in retrieval (or chunking): the model never saw the answer.',
   'closed-right': 'Right with no context at all. The model knew it or guessed it.',
   'closed-wrong': 'Wrong with no context. The facts are invented, so the model could not know them.',
@@ -75,4 +77,9 @@ export function candidates(r: Row): Cand[] {
 /** The same ten, ordered by the reranker's score (stable: ties keep the search order). */
 export function reranked(r: Row): Cand[] {
   return candidates(r).sort((a, b) => b.judge - a.judge || a.rank - b.rank);
+}
+
+/** Did the plain search's top three (the first three of the ten) hold the evidence sentence? */
+export function searchTop3HadIt(r: Row): boolean {
+  return r.top.slice(0, 3).some((id) => r.cand[String(id)][1] === 1);
 }

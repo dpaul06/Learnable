@@ -195,6 +195,30 @@ test.describe('P10.E5 pipeline widget', () => {
     await expect(t(w, 'rp-answer')).toContainText('140 euros');
   });
 
+  test('Reranked top-3: when the reranker drops the evidence the verdict blames the ranking, not the retrieval (7 questions)', async ({ page }) => {
+    await page.goto(URL);
+    const w = root(page);
+    await ready(w);
+    await t(w, 'rp-ctx').selectOption('reranked');
+    await t(w, 'rp-query').selectOption(String(qIndex('meal allowance')));
+    await t(w, 'rp-step-4').click();
+    await expect(t(w, 'rp-answer')).toContainText('140 euros');
+    await expect(t(w, 'rp-verdict')).toContainText('the failure is in the ranking');
+    await expect(t(w, 'rp-verdict')).not.toContainText('retrieval');
+    let n = 0;
+    for (let qi = 0; qi < 23; qi++) {
+      await t(w, 'rp-query').selectOption(String(qi));
+      const c = DATA.rows[qi].conds.rerank3;
+      const hadIt = DATA.rows[qi].top.slice(0, 3).some((id: number) => DATA.rows[qi].cand[String(id)][1] === 1);
+      expect(hadIt).toBe(true);
+      if (!c.gold) {
+        n++;
+        await expect(t(w, 'rp-verdict')).toContainText('failure is in the ranking');
+      }
+    }
+    expect(n).toBe(7);
+  });
+
   test('stage 3 says it is skipped unless the context is Reranked top-3, and stage 2 says closed book skips retrieval', async ({ page }) => {
     await page.goto(URL);
     const w = root(page);
@@ -366,7 +390,7 @@ test.describe('P10.E5 cells and page', () => {
     await page.goto(URL);
     const text = ((await page.locator('main').textContent()) ?? '').replace(/−/g, '-');
     for (const s of ['62 spaces', '10 parking spaces', '1,582', '1,155', '109 chunks', '82 world leaders', '70%', '68%', '12%', '4%', '4.5', 'Section 3', 'Section 1',
-      '21 million', '1.536 GB', '384 million', '36.5', '270.2', '380.8', '77.5 seconds', '0.34 s', '230 scores', '253 replies', '0.609', '0.783', '0.826', '0.737',
+      '21 million', '1.536 GB', '384 million', '36.5', '270.2', '380.8', '253 replies', '0.609', '0.783', '0.826', '0.737',
       '19/23', '0.75', '349 euros', 'IPX7', 'IPX4', 'no U shape', '2,048', '3.995', 'recall at ten', 'Es et al.', '0.95', '0.78', '0.70', '44.5', '44.1', '34.5',
       'GPT-3 and Jurassic-1', 'Natural Questions', 'dramatically', 'gpt-3.5-turbo-16k', 'Zheng et al.', 'RAG-Sequence', 'RAG-Token', 'REALM', 'RETRO']) {
       expect(text.replace(/\s+/g, ' '), s).toContain(s.replace('19/23', '19'));

@@ -1,7 +1,7 @@
 <script lang="ts">
   // P10.E5: step through query, retrieve, rerank, prompt and answer for 23 prepared questions. Every score, prompt choice
   // and answer is stored from one real run (scripts/p10-e5/run_rag.py); the page only looks them up.
-  import { DATA, CTX_LABEL, VERDICT_TEXT, buildPrompt, candidates, condKey, countCorrect, f3, reranked, verdict, type CtxKey } from './ragPipelineFns';
+  import { DATA, CTX_LABEL, VERDICT_TEXT, buildPrompt, candidates, condKey, countCorrect, f3, reranked, searchTop3HadIt, verdict, type CtxKey } from './ragPipelineFns';
 
   const STEPS = ['Question', 'Retrieve', 'Rerank', 'Prompt', 'Answer'];
   const CTXS = Object.keys(CTX_LABEL) as CtxKey[];
@@ -16,7 +16,7 @@
   const row = $derived(DATA.rows[qi]);
   const cond = $derived(row.conds[key]);
   const prompt = $derived(buildPrompt(DATA.questions[qi].q, ctx === 'closed' ? null : cond.ids));
-  const v = $derived(verdict(ctx, cond));
+  const v = $derived(verdict(ctx, cond, searchTop3HadIt(row)));
   const right = $derived(v === 'right-grounded' || v === 'right-lucky' || v === 'closed-right');
   const nOk = $derived(countCorrect(key));
   const kLocked = $derived(ctx !== 'retrieved');
@@ -166,12 +166,12 @@
   .rp-note, .rp-sm { color: var(--text-muted); font-size: 0.8rem; }
   .rp-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.3rem; }
   .rp-list li { display: grid; grid-template-columns: 1.2rem auto 1fr; gap: 0 0.5rem; padding: 0.25rem 0.45rem; border: 1px solid var(--border); border-left: 4px dashed var(--c-neutral); border-radius: var(--radius-sm); background: var(--bg-elev); }
-  .rp-list li.ev { border-left: 4px solid var(--c-good); background: color-mix(in srgb, var(--c-good) 12%, var(--bg-elev)); }
+  .rp-list li.ev { border-left: 4px solid var(--c-value); background: color-mix(in srgb, var(--c-value) 10%, var(--bg-elev)); }
   .rp-list li.cut { opacity: 0.88; }
   .rk { font-weight: 700; color: var(--text-muted); }
   .sc { font-family: var(--font-mono); color: var(--c-value); }
   .t { color: var(--text-muted); font-size: 0.76rem; align-self: center; }
-  .tag { color: var(--c-good); font-size: 0.76rem; grid-column: 1 / -1; }
+  .tag { color: var(--c-value); font-size: 0.76rem; grid-column: 1 / -1; }
   .tx { grid-column: 1 / -1; line-height: 1.3; overflow-wrap: anywhere; }
   .rp-pre { margin: 0; padding: 0.4rem; white-space: pre-wrap; overflow-wrap: anywhere; font: 0.76rem/1.35 var(--font-mono); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); }
   .rp-ans { margin: 0; padding: 0.4rem; font-size: 0.9rem; background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
