@@ -1,0 +1,339 @@
+---
+id: P10.F3
+title: Inference serving
+description: "How a server answers many users at once. Prefill and decode, the metrics (time to first token, time per output token, throughput, goodput, tail latency), static and continuous batching, the memory problem of the KV cache and PagedAttention, prefix sharing, chunked prefill, and speculative decoding with the rule that keeps the target model's distribution exactly. A real draft and target on a CPU, and two small simulations."
+minutes: 45
+difficulty: 3
+prerequisites: [P10.C2, P10.A5, P10.B8]
+whyItMatters:
+  summary: "Most of a language model's cost is paid while it answers. A server shares each read of the weights among many users, keeps their caches in memory without waste, and can let a small model guess so that the large one writes several tokens per pass."
+  uses:
+    - text: "Choosing hardware starts from the weights and the cache per user that this lesson counts."
+      lesson: P10.F4
+    - text: "Reasoning models write long chains, so each request fills more cache for longer."
+      lesson: P10.D5
+    - text: "A mixture of experts reads more of its weights as the batch grows, which sets how a server is sized."
+      lesson: P10.C5
+objectives:
+  - Explain why prefill is limited by arithmetic and decode by memory, and bound a decode step from bytes and FLOPs
+  - Define time to first token, time per output token, throughput, goodput and tail latency, and the trade-off with batch size
+  - Compare static and continuous batching, and say how paging, copy-on-write and prefix caching cut cache waste
+  - Derive the speculative-decoding rule, show that it keeps the target's distribution, and compute tokens per pass and speed-up
+summary:
+  - "Prefill is limited by arithmetic, decode by memory traffic, so more users per step cost little extra time until their caches dominate. For a 7B model on an A100 the floor is $7.2$ ms per step: $140$ tokens per second for one user, $5{,}705$ for $64$, each at $89$."
+  - "Continuous batching refills a slot at every iteration. PagedAttention keeps each cache in blocks found through a block table, with copy-on-write sharing. In the simulation both gave about $4\\times$ the tokens per iteration (invented lengths)."
+  - "Speculative decoding accepts a draft token with probability $\\min(1,p/q)$ and redraws from $\\max(0,p-q)$ after a rejection, so the output has exactly the target's distribution. A pass writes $(1-\\alpha^{k+1})/(1-\\alpha)$ tokens on average."
+  - "The speed-up needs a cheap draft: at $0.52$ of a target step on a CPU, $k=1$ gained $12\\%$ and $k\\ge3$ lost time. Greedy outputs matched plain decoding in $36$ of $36$ runs."
+reviewed: 2026-12-10
+---
+import BatchLab from '../../../../../widgets/llm/BatchLab.svelte';
+import SpecStepper from '../../../../../widgets/llm/SpecStepper.svelte';
+import CodeRunner from '../../../../../components/CodeRunner.svelte';
+
+Take one A100 with 80 GB and a model with the shape of Mistral 7B (P10.C2), in 16 bits: $14.48$ GB of weights. Writing a token reads all of them from memory, at least $7.1$ ms, while the multiplications need $0.046$ ms. One user gets at most $140$ tokens per second. Put $64$ users in the same step, each with $1{,}000$ tokens of history: the weights are still read once, the step takes at least $11.2$ ms, and the chip writes $5{,}705$ tokens per second, $41$ times more, with each user at $89$. (Floors from bytes and FLOPs, not measurements.) A server keeps that batch full without running out of memory, and has a second trick for the speed of one user.
+
+<KeyIdea>
+Decoding is limited by bytes read, so a server wins by sharing each read among many users. That takes **continuous batching** (a finished request gives its place at once) and **paged memory** (all caches fit without waste). **Speculative decoding** speeds up one user: a small model guesses tokens and the large model checks them in one pass, without changing what it would write.
+</KeyIdea>
+
+## Two phases, two limits
+
+Every request has two phases (P10.C2). **Prefill** processes the $n$ prompt tokens in one pass and gives the first output token. **Decode** then writes one token per step. P10.B8 defines the arithmetic intensity $I$ (FLOPs per byte moved) and the ridge point: $153$ FLOPs per byte for the A100 in BF16, below which a step is limited by memory. A pass that carries $m$ tokens reads about $2N$ bytes of weights once and does $2N$ FLOPs per token, so $I\approx m$. Decode carries one token per user, $m=B$, far below $153$ at $B=1$. Prefill carries the whole prompt: $1{,}000$ tokens need $14.5$ TFLOP, at least $46.4$ ms at the A100’s peak against $7.1$ ms of weight reads, so it is limited by arithmetic. That is why batching helps decode and hardly helps prefill.
+
+One CPU (SmolLM2-360M-Instruct, float32, six threads, medians of $7$ runs) shows the shape, as an example and not a benchmark. A pass over $1$ prompt token took $64.8$ ms and a pass over $512$ took $930.1$ ms, $1.8$ ms per token. A decode step took $75.1$ ms for one user and $169.9$ ms for $32$ users (a cache of $64$ tokens each): $13.3$ and $188.4$ tokens per second. That fits a fixed cost per pass, such as reading the weights, but the measurement does not isolate memory traffic.
+
+## How a server is judged
+
+- **Time to first token** (TTFT): from the arrival of a request to its first token, the queue plus the prefill.
+- **Time per output token** (TPOT), also called time between tokens or inter-token latency: the gap between later tokens. A user’s speed is $1/\text{TPOT}$, and $n$ tokens take about $\text{TTFT}+(n-1)\,\text{TPOT}$.
+- **Throughput**: tokens per second over all users together.
+- **Tail latency**: the P99 of a time is the value that $99\%$ of requests (or gaps) stay under. An average can hide users who wait seconds.
+- **Goodput**: the highest request rate that keeps a chosen share of requests, for example $90\%$, within both a TTFT limit and a TPOT limit, per GPU (DistServe, Zhong et al., 2024). It counts only work that was fast enough.
+
+Batch size trades throughput against each user’s speed. With $1{,}000$ tokens of history per user, the floors are:
+
+| Users $B$ | Step (ms) | All users (tok/s) | Each user (tok/s) |
+|---|---|---|---|
+| $1$ | $7.2$ | $140$ | $140$ |
+| $8$ | $7.6$ | $1{,}050$ | $131$ |
+| $32$ | $9.2$ | $3{,}493$ | $109$ |
+| $64$ | $11.2$ | $5{,}705$ | $89$ |
+| $256$ | $23.6$ | $10{,}866$ | $42$ |
+
+A step reads $14.48$ GB of weights plus $131{,}072$ bytes per cached token (P10.C2) and takes at least the larger of bytes ÷ bandwidth and FLOPs ÷ peak, with $2.039$ TB/s and $312$ TFLOP/s. At $B=256$ the caches hold $33.6$ GB, more than the weights: each user gets $30\%$ of the speed at $B=1$ and the total is $78$ times larger. Real steps are slower than these floors.
+
+## Batching requests
+
+- **Static** (request-level) batching: take $B$ waiting requests and run them until every one has finished. Orca (Yu et al., 2022) names the cost: requests that finish early cannot be returned, and requests that arrive meanwhile wait for the whole batch.
+- **Dynamic** batching: wait a short time to collect requests that arrive close together and run them as one batch. The batch is fuller, but it still runs to completion.
+- **Continuous** (iteration-level) batching: the scheduler chooses the batch again at every iteration. A finished request leaves at once and a waiting request takes its slot in the next iteration. Orca’s version also had to batch requests of different lengths, so it batches the operations that allow it and handles the attention step of each request separately (selective batching).
+
+Orca reports $36.9\times$ the throughput of NVIDIA FasterTransformer at the same latency, on GPT-3 175B in its own set-up.
+
+<Figure caption="Ten made-up requests (6, 2, 9, 3, 4, 8, 2, 5, 3 and 7 tokens) on four slots, one column per iteration. Switch views and drag the slider. A picture of the rules, not a benchmark.">
+<BatchLab client:visible />
+</Figure>
+
+Static batching needs $24$ iterations for these $49$ tokens and continuous batching $16$: $51.0\%$ and $76.6\%$ of the slot-iterations do useful work. A larger simulation (pure Python, in the lesson’s scripts) draws $4{,}000$ requests with invented lengths (outputs lognormal, median $122$, mean $176.2$, at most $1{,}000$). With $32$ slots static batching needs $92{,}181$ iterations and continuous batching $22{,}503$: $4.10$ times the tokens per iteration, with $23.9\%$ against $97.9\%$ of slots in use. The mean longest request of a batch is $737$ tokens, the mean request $176$. The simulation charges every iteration the same and ignores prefill, so it shows the effect of the schedule and nothing more.
+
+## The cache is the memory problem
+
+A batch only helps if every user’s cache fits. Weights and cache per token come from a model’s config (P10.C8). On the A100 the weights leave $65.5$ GB. At $131{,}072$ bytes per token (already $4$ times fewer than with $32$ key-value heads, thanks to the $8$ of grouped-query attention, P10.C3) that is $499{,}852$ tokens: $122$ users of $4{,}096$ tokens. The old scheme gave each request one contiguous chunk, sized for the longest text the model allows: $4.29$ GB for $32{,}768$ positions, so only $15$ requests fit, however short their texts. Kwon et al. (2023) name three kinds of waste: slots **reserved** for tokens not yet written, **internal fragmentation** from over-provisioning, and **external fragmentation** between chunks. In their experiment (Figure 2), $20.4\%$ to $38.2\%$ of the cache memory held token states in three Orca-style baselines, and $96.3\%$ in vLLM.
+
+**PagedAttention** borrows paging from operating systems. The cache of a sequence is cut into **blocks** of a fixed number of tokens ($16$ by default in vLLM). A **block table** maps its logical blocks to physical blocks anywhere in GPU memory, and a new block is taken only when the last is full. Waste is at most one partly filled block per sequence, and there is no external fragmentation. The indirection costs: the paper reports a $20$–$26\%$ higher attention-kernel latency than FasterTransformer’s, small next to the end-to-end gain of $2$ to $4\times$ the throughput of FasterTransformer and Orca at the same latency, in its own set-up. If memory runs out, a sequence is **preempted**: all its blocks are swapped to CPU memory or recomputed later.
+
+**Sharing.** Blocks have reference counts, so sequences can point at the same block. Take $4$ samples of a $300$-token prompt, each writing $100$ tokens, in blocks of $16$. Without sharing: $4\times25=100$ blocks. With sharing, the $18$ full prompt blocks are stored once and each sample owns the $7$ blocks from the partly filled one on: $18+28=46$ blocks, $54\%$ fewer. The partly filled block is **copied** only when a sample first writes into it (copy-on-write). Beam search shares in the same way. The saving depends on prompt length against output length: the paper reports $6.1\%$ to $9.8\%$ for parallel sampling and $37.6\%$ to $55.2\%$ for beam search on its Alpaca traces (Figure 15).
+
+**Prefix caching** shares between requests. A system prompt of $1{,}000$ tokens that opens many requests has the same keys and values every time. The cache is valid only for the same tokens at the same positions (P10.C2), so the match must be a prefix. Keeping its $131$ MB (Mistral shape) once saves a prefill of at least $46.4$ ms per request. The vLLM paper stores chosen prefixes in advance; SGLang (Zheng et al., 2023) keeps earlier prompts and outputs in a radix tree and evicts the least recently used.
+
+In the memory simulation both schemes get $65{,}536$ token slots, at most $256$ requests in flight and the same $1{,}500$ invented requests ($396$ tokens of prompt and output on average). Reserving $2{,}048$ per request kept $31.8$ in flight, with $19.1\%$ of the allocated memory holding tokens. Blocks of $16$ kept $161.3$, $98.0\%$ useful, with no preemption: $3.73$ times the tokens per iteration. Real steps slow as caches grow (the table above), so the paper’s $2$ to $4\times$ is the better guide.
+
+## What decides how many users fit
+
+- **Long contexts** (P10.C6): at $32{,}768$ tokens each, the Mistral-shaped cache is $4.29$ GB per user, so $65.5$ GB holds $15$ users even with perfect paging.
+- **Fixed-state layers** (P10.C7) add nothing to a user’s cache as the text grows.
+- **Reasoning chains** (P10.D5): long outputs keep a request’s cache for many more iterations. Parallel samples of one prompt can share its blocks.
+- **Smaller models** (P10.F2): SmolLM2-360M has $0.72$ GB of weights in 16 bits, $20$ times fewer bytes than Mistral 7B, and $2\cdot32\cdot5\cdot64\cdot2=40{,}960$ bytes of cache per token ($32$ layers, $5$ key-value heads of size $64$), $31\%$ of $131{,}072$. A small model is cheaper to serve, which is why some are trained on more tokens than the compute-optimal amount (P10.B3).
+- **Fewer bits** (P10.F1): at $4.125$ bits per weight the $7.24$ billion weights take about $3.7$ GB, so the weight read falls from $7.1$ ms to $1.8$ ms. The cache stays in 16 bits unless it is quantized too.
+- **Mixture of experts** (P10.C5): Mixtral 8x7B has $93.4$ GB of weights in 16 bits, more than one $80$ GB card. One token reads two of eight experts per layer, $25.8$ GB, $12.6$ ms at $2.039$ TB/s. If tokens pick experts uniformly at random (an idealisation), a batch of $4$ touches $68\%$ of the experts ($64.9$ GB, $31.8$ ms) and a batch of $16$ touches $99\%$ ($92.5$ GB, $45.4$ ms, $353$ tokens per second): the saving in bytes is gone, while the arithmetic stays that of the active parameters.
+
+A model too big for one GPU is split across several, by tensor or pipeline parallelism (P10.B6), and the links between GPUs add costs (P10.B8). Each GPU then follows the same rules.
+
+## Prefill gets in the way
+
+A long prefill in some iteration makes every running request wait: Agrawal et al. (2024) call these **generation stalls** and show stalls of several seconds in a vLLM trace. Their Sarathi-Serve splits a prefill into **chunks**, so each iteration has bounded work, and adds new requests without pausing running decodes. They report $2.6\times$ the serving capacity of vLLM for Mistral-7B on one A100 under tail-latency limits. DistServe runs prefill and decode on different GPUs. Both report gains in their own set-ups.
+
+Open-source servers that implement such ideas include vLLM, SGLang, Hugging Face’s Text Generation Inference, NVIDIA’s TensorRT-LLM and the llama.cpp server (P10.F4). What they support differs and changes between versions, so check the documentation of the version in use.
+
+## Speculative decoding
+
+Decode writes one token per step because each token is the input of the next step (P10.C2). But while a step is limited by memory, a pass that carries several tokens costs little more than one that carries one. **Speculative decoding** (Leviathan et al., 2023; Chen et al., 2023) uses that:
+
+1. A small **draft** model writes $k$ tokens, one after another.
+2. The large **target** model processes the prompt plus those $k$ tokens in one pass. A causal model gives a next-token distribution at every position of its input, as in prefill, so this pass yields the target’s distribution $p$ for each guessed position and for the one after.
+3. From left to right, guesses the target agrees with are kept. At the first guess it refuses, the target supplies the token itself and the remaining guesses are dropped.
+
+A pass writes at least one token and at most $k+1$. It changes how the loop is run and not what it samples (P10.A5): temperature, top-$k$ and top-$p$ are applied to both distributions first, and the rule below is used on the results.
+
+### The rule
+
+At one position let $p$ be the target’s distribution and $q$ the draft’s. The draft draws $x\sim q$.
+
+- **Accept** it with probability $\min\{1,\,p(x)/q(x)\}$: draw $u$ uniformly between $0$ and $1$ and accept if $u<p(x)/q(x)$.
+- If it is **rejected**, draw the token from the leftover distribution $r(y)=\max\{0,\,p(y)-q(y)\}/(1-\beta)$, with $\beta=\sum_y\min\{p(y),q(y)\}$, the chance that a draft token is accepted.
+- If all $k$ guesses are accepted, draw one more token from $p$ at the last position.
+
+Why does the output follow $p$? A token $y$ comes out if it is drawn and accepted, or if the draft is rejected and $y$ is drawn from the leftover:
+
+$$
+\begin{aligned}
+P(y)&=q(y)\min\{1,\tfrac{p(y)}{q(y)}\}\\
+&\quad+(1-\beta)\,r(y)\\
+&=\min\{p,q\}+\max\{0,\,p-q\}\\
+&=p(y).
+\end{aligned}
+$$
+
+The first term is $\min(p,q)$. Since $\sum_y\max\{0,p-q\}=1-\beta$, the second term is $\max\{0,p-q\}$. The sum is $p$ whether $p\ge q$ or $p<q$. Each position is handled given the tokens before it, so by the chain rule the whole text has the target’s distribution. Chen et al. state this as preserving the target’s distribution “within hardware numerics”: rounding can differ between a pass over one token and a pass over several.
+
+Take three tokens with $p=(0.5,0.3,0.2)$ and $q=(0.2,0.5,0.3)$. Then $\beta=0.7$ and the leftover is $(0.3,0,0)$, so a rejected draft is always replaced by the first token. The first token comes out with probability $0.2\cdot1+0.3=0.5$, the second with $0.5\cdot0.6=0.3$, the third with $0.3\cdot\tfrac23=0.2$. The cell draws $100{,}000$ times.
+
+<CodeRunner client:visible title="The rule on three tokens" code={`
+import numpy as np
+
+p = np.array([0.5, 0.3, 0.2])
+q = np.array([0.2, 0.5, 0.3])
+rng = np.random.default_rng(0)
+n = 100000
+d = rng.choice(3, size=n, p=q)
+u = rng.random(n)
+ok = u < np.minimum(1, p[d] / q[d])
+r = np.maximum(p - q, 0)
+r = r / r.sum()
+fix = rng.choice(3, size=n, p=r)
+out = np.where(ok, d, fix)
+f = lambda x: np.bincount(x) / n
+print("accept", ok.mean().round(3))
+print("draft ", f(d).round(3))
+print("output", f(out).round(3))
+print("target", p)
+`} />
+
+The accepted share is $0.702$ (the exact value is $\beta=0.7$). The draft alone gives $0.201$, $0.500$ and $0.299$; after the rule the output is $0.499$, $0.301$ and $0.199$, the target’s distribution up to sampling noise.
+
+**The greedy case.** If the target decodes greedily, $p$ puts all its probability on one token $a$. Then $\min\{1,p(x)/q(x)\}$ is $1$ for $x=a$ and $0$ otherwise, and the leftover is also all on $a$. The rule becomes: accept a guess if it is the target’s likeliest token, otherwise write that token. No random numbers are needed, and the text is what greedy decoding of the target would write.
+
+### Tokens per pass, and the speed-up
+
+Let $\beta$ be the acceptance probability at one position and $\alpha=E[\beta]$ its average (Leviathan et al., Corollary 3.6). Assume, as an idealisation, that each guess is accepted independently with probability $\alpha$. A pass writes one token plus the guesses accepted before the first refusal, and at least $i$ guesses survive with probability $\alpha^i$, so the expected number of tokens per pass is
+
+$$
+\sum_{i=0}^{k}\alpha^i=\frac{1-\alpha^{k+1}}{1-\alpha}.
+$$
+
+For $\alpha=0.5$ and $k=3$ that is $1+0.5+0.25+0.125=1.875$; as $k$ grows it approaches $1/(1-\alpha)$, which is $5$ for $\alpha=0.8$. Let $c$ be the cost of one draft step divided by the cost of one target pass. A round costs $kc+1$ target passes, if checking $k+1$ tokens costs the same as writing one, so the speed-up over plain decoding is (Leviathan et al., Theorem 3.8)
+
+$$
+S=\frac{1-\alpha^{k+1}}{(1-\alpha)(1+ck)}.
+$$
+
+<CodeRunner client:visible title="Tokens per pass and speed-up" code={`
+alpha, c = 0.8, 0.05
+for k in range(1, 9):
+    a = alpha ** (k + 1)
+    n = (1 - a) / (1 - alpha)
+    s = n / (1 + c * k)
+    print(k, round(n, 2), round(s, 2))
+`} />
+
+The columns are $k$, tokens per pass and $S$. With a cheap draft, $c=0.05$ (Leviathan et al. report $c<0.05$), the speed-up reaches $3.09$ at $k=8$. Set `c` to $0.5$ and the best $k$ is $2$, with $S=1.22$. If $\alpha>c$, some $k$ gives a gain (their Corollary 3.9). The analysis also assumes spare arithmetic: a server running a large batch is nearer the ridge point of P10.B8, so has less to spend on discarded guesses.
+
+<Depth>
+<Tab name="Intuition">
+
+A junior writer drafts the next few words and a senior editor reads them all at once, keeps the draft up to the first word they would not have written, and writes that word. If the junior is usually right, the reply grows by several words per reading. The analogy breaks in one place: the editor does not judge words. Each is kept with the probability that makes the text follow the editor’s own distribution, so a word the editor mildly dislikes is sometimes kept.
+
+</Tab>
+<Tab name="Math">
+
+$$
+\begin{aligned}
+\beta&=\sum_y\min\{p,q\},\\
+P(y)&=\min\{p,q\}\\
+&\quad+(1-\beta)\,r(y)\\
+&=p(y),\\
+E[\text{tokens}]&=\tfrac{1-\alpha^{k+1}}{1-\alpha},\\
+S&=\tfrac{1-\alpha^{k+1}}{(1-\alpha)(1+ck)}.
+\end{aligned}
+$$
+
+Here $\alpha=E[\beta]$ and $c$ is the draft’s step time divided by the target’s pass time.
+
+</Tab>
+<Tab name="Code">
+
+```python
+def verify(p, q, x, u, rng):
+    # p, q: probability arrays
+    if u < min(1, p[x] / q[x]):
+        return x, True
+    r = np.maximum(p - q, 0)
+    r = r / r.sum()
+    y = rng.choice(len(p), p=r)
+    return y, False
+```
+
+Call it for each guessed position from left to right and stop at the first `False`. `np` is NumPy.
+
+</Tab>
+</Depth>
+
+### A real draft and a real target
+
+The draft is SmolLM2-135M-Instruct ($30$ layers, width $576$) and the target SmolLM2-360M-Instruct ($32$ layers, width $960$). They share one vocabulary of $49{,}152$ tokens and were trained separately (P10.F2). The code is written from scratch with caches and runs on one CPU: $6$ prompts (four public-domain openings, from *Pride and Prejudice*, *Moby-Dick*, *Alice’s Adventures in Wonderland* and the Gettysburg Address, and two chat questions), each generating $48$ tokens, for $k=1$ to $6$.
+
+**Greedy check.** In all $36$ runs the output equalled the target’s plain greedy output. On the target’s own greedy text the draft’s likeliest token matched the target’s at $76.7\%$ of $288$ positions, so $\alpha=0.767$. **Sampling at temperature 1.** On text sampled from the target, the mean of $\beta$ over $576$ positions was $\alpha=0.689$. Mean tokens written per target pass, measured and (in brackets) from the formula with those $\alpha$:
+
+| $k$ | Greedy | Sampled |
+|---|---|---|
+| $1$ | $1.75$ ($1.77$) | $1.70$ ($1.69$) |
+| $2$ | $2.29$ ($2.36$) | $2.10$ ($2.16$) |
+| $3$ | $2.71$ ($2.81$) | $2.30$ ($2.49$) |
+| $4$ | $3.05$ ($3.15$) | $2.71$ ($2.72$) |
+| $5$ | $3.26$ ($3.42$) | $2.88$ ($2.87$) |
+| $6$ | $3.42$ ($3.63$) | $3.07$ ($2.98$) |
+
+The independence assumption is close but not exact: the greedy formula is a little above the measurement at every $k$. In target passes the gain is real, but the clock tells another story. Plain greedy decoding of the target took $77.8$ ms per token. One draft step took $40.5$ ms against $77.8$ ms for one target step, so $c=0.52$: the $135$M model is only $1.9$ times faster than the $360$M one on this CPU, and a target pass over $7$ tokens took $142.6$ ms. Measured speed-ups over plain decoding, with the formula’s $S$ for $c=0.52$ (greedy $\alpha$):
+
+| $k$ | Greedy | Sampled | Formula $S$ |
+|---|---|---|---|
+| $1$ | $1.12$ | $1.10$ | $1.16$ |
+| $2$ | $1.01$ | $0.90$ | $1.15$ |
+| $3$ | $0.96$ | $0.76$ | $1.10$ |
+| $4$ | $0.86$ | $0.72$ | $1.02$ |
+| $5$ | $0.81$ | $0.69$ | $0.95$ |
+| $6$ | $0.74$ | $0.62$ | $0.88$ |
+
+On this pair, speculation gains $12\%$ with greedy checks and $10\%$ with sampling at $k=1$, and loses time at $k=3$ and above in both. The formula is a little optimistic because it treats a pass over $k+1$ tokens as free. CPU timings do not transfer to a GPU. What carries over is that the speed-up depends on $c$, and that a draft nearly as deep as its target is expensive. Why the step time falls so little with the parameter count here was not investigated.
+
+**Does the output follow $p$?** At the first token of three real contexts the rule ran $10^6$ times on the real distributions, and the counts were compared with $p$ by a chi-square test (a large p-value means no detectable difference). At the first context the draft and target are far apart: total variation $0.860$, with “ must” at $0.527$ for the target and $0.004$ for the draft. The output differed from $p$ by $0.0039$, as drawing directly from $p$ did ($0.0032$); the draft alone differed by $0.860$. The p-values were $0.51$, $0.54$ and $0.009$. The last looked suspicious, so the test was repeated with $10$ new seeds per context: $1$ of $30$ p-values was below $0.05$ (about $1.5$ are expected if the rule is exact), against $3$ of $30$ for drawing directly from $p$. A weaker test ran the cached implementation $600$ times at $k=3$ (first token, p-value $0.72$, four bins). The strong end-to-end check is the greedy one above.
+
+The stepper replays traces of the same pair. Pick the greedy check or the sampling rule, choose $k$, and step: the draft proposes, then the target checks.
+
+<Figure caption="Recorded traces of SmolLM2-135M-Instruct (draft) and SmolLM2-360M-Instruct (target) answering “What is the capital of France, and why is it famous?” A pass is two steps. Green with a tick: accepted. Red with a cross: rejected. Blue: the token the target writes itself.">
+<SpecStepper client:visible />
+</Figure>
+
+<GoDeeper title="Guessing without a draft model">
+
+Variants change where the guesses come from, and not the check. All three are described as their papers describe them.
+
+**Medusa** (Cai et al., 2024) adds extra decoding heads to the large model, each predicting a token further ahead, and checks many candidate continuations in one step with a tree-shaped attention mask. The backbone can stay frozen (Medusa-1) or be trained together with the heads (Medusa-2). The paper offers “typical acceptance” as an alternative to rejection sampling, and reports over $2.2\times$ speed-up for Medusa-1 and $2.3$ to $2.8\times$ for Medusa-2.
+
+**EAGLE** (Li et al., 2024) drafts at the level of the model’s second-to-top-layer features and not of tokens, adding the token one step ahead to resolve uncertainty. For LLaMA2-Chat 70B it reports a latency speed-up of $2.7$ to $3.5\times$ while maintaining the distribution of the generated text.
+
+**Lookahead decoding** (Fu et al., 2024) needs no draft model or data store. It runs Jacobi iterations to produce several tokens at once, collects $n$-grams from them and verifies them in the same step. It reports up to $1.8\times$ on MT-bench.
+
+</GoDeeper>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that speculative decoding lowers quality, or that it must be faster. The output has the target’s distribution, and the greedy runs matched plain greedy decoding in $36$ of $36$ cases. Speed is what can fail: with a draft costing $0.52$ of a target step, $k\ge3$ was slower than plain decoding.
+</Misconception>
+
+<Misconception>
+It is tempting to think that continuous batching and paged memory make a single request faster. They raise the tokens per second of the whole server. A user’s own tokens come no sooner, and later as the batch grows (the table above). Only a shorter step, such as fewer bytes or speculative decoding, helps one user.
+</Misconception>
+
+## Try it
+
+1. In the stepper choose the greedy check and $k=4$ and press Show all. How many tokens, in how many target passes? <Answer>$35$ tokens in $8$ passes, $4.38$ per pass (plain decoding needs $35$). The six-prompt average at $k=4$ was $3.05$.</Answer>
+2. Choose the sampling rule and $k=4$ and go to the check step of pass $2$. Why was the token “ with” (target probability about $0.003$, draft about $0.007$) rejected? <Answer>The test is $u<\min(1,p/q)$. Here $\min(1,p/q)=0.476$ and $u=0.484$, just above, so it was rejected. A token with $p<q$ is still accepted a good part of the time, which keeps the target’s distribution; with $p\ge q$, like “ famous” in pass $3$, it is always accepted.</Answer>
+3. In the batching widget, at which iteration is request $1$ (six tokens) returned in the static view and in the continuous view? <Answer>At iteration $9$ in the static view, when request $3$ (nine tokens) ends the batch, and at iteration $6$ in the continuous view.</Answer>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: "A decode step for one user takes about $7$ ms, and for $64$ users about $11$ ms (floors from bytes, $1{,}000$ tokens of history each). What explains such a small increase?",
+    options: [
+      "The weights are read once per step whatever the batch, and the step is limited by memory traffic",
+      "All users share one KV cache, so the cache read is the size it was for a single user",
+      "Decode is limited by arithmetic, and a GPU runs many more multiplications at once without taking longer",
+      "Each user's token needs only a few layers, so most of the weights are not read in the step",
+    ],
+    answer: 0,
+    explain: "The weights, $14.48$ GB, are read once whatever the batch, and the step is limited by bytes, so only the caches add. Each user has a cache of their own, so the cache read does grow with the batch. At $B=1$ the arithmetic takes $0.046$ ms against $7.1$ ms of reading. Every token passes through every layer of a dense model.",
+  },
+  {
+    q: "In speculative decoding, why is a rejected draft token replaced by a draw from the normalised $\\max(0,\\,p-q)$ and not from $p$?",
+    options: [
+      "Acceptance already gives each token $\\min(p,q)$ of its probability, so the draw adds only what is missing",
+      "A draw from $p$ after a rejection would give tokens the target dislikes too much probability",
+      "The leftover is the draft's own distribution renormalised, which keeps its wording in the text",
+      "Tokens with $p<q$ must be removed, because the target never writes a token that the draft likes more than it does",
+    ],
+    answer: 0,
+    explain: "A token $y$ reaches the output by being drawn and accepted, with probability $\\min(p(y),q(y))$, or by the replacement draw. For the total to be $p(y)$ the replacement draw must supply $p(y)-\\min(p(y),q(y))=\\max(0,p(y)-q(y))$, and that is the leftover distribution. Drawing from $p$ instead would count the accepted part twice. The leftover is not the draft's distribution. A token with $p<q$ can still be written, through acceptance.",
+  },
+  {
+    q: "What does the block table of PagedAttention allow a server to do?",
+    options: [
+      "Keep a sequence's cache in fixed-size blocks anywhere in memory, so waste is at most the last block",
+      "Compress each key and value to fewer bits, so that many more tokens fit into the same amount of memory",
+      "Share the model weights between requests, so that they are read from memory once per step",
+      "Delete the oldest blocks of a long sequence, so that its cache never grows beyond a limit",
+    ],
+    answer: 0,
+    explain: "The table maps a sequence's logical blocks to physical blocks, so the cache needs no contiguous chunk reserved for the longest possible text. Fewer bits per number is quantization of the cache (P10.F1), a different change. Weights are shared by batching, which works without paging. Dropping old tokens is a sliding window (P10.C6), which changes what the model can see.",
+  },
+]} />
+
+## Exercises
+
+1. On the A100 above, $16$ users each have $2{,}000$ tokens of history. What is the floor for one decode step and the total tokens per second, and is the step limited by memory or arithmetic? <Answer>Bytes: $14.48+16\cdot2000\cdot131{,}072/10^9=18.68$ GB, which takes $9.16$ ms at $2.039$ TB/s. Arithmetic: $16\cdot14.48\times10^9/312\times10^{12}=0.74$ ms. The step is limited by memory. The total is $16/0.00916=1{,}747$ tokens per second, $109$ per user.</Answer>
+2. A draft has acceptance rate $\alpha=0.6$ and costs $c=0.1$ of a target pass. For $k=4$, what are the expected tokens per pass and the speed-up? <Answer>$(1-0.6^5)/(1-0.6)=2.31$ tokens per pass. A round costs $1+0.1\cdot4=1.4$ target passes, so $S=2.31/1.4=1.65$.</Answer>
+3. Three requests hold $37$, $50$ and $16$ tokens. With $16$-token blocks, how many slots are empty and what share of the allocation holds tokens? Compare with reserving $2{,}048$ slots each. <Answer>$\lceil37/16\rceil=3$, $\lceil50/16\rceil=4$ and $1$ block: $8$ blocks, $128$ slots, holding $103$ tokens, so $25$ slots ($19.5\%$) are empty and $80.5\%$ hold tokens. Reserving $2{,}048$ each allocates $6{,}144$ slots, of which $103/6144=1.7\%$ hold tokens.</Answer>
+
+**Next:** P10.F4 uses the bytes per weight of P10.F1, the cache of P10.C2 and the budgets of this lesson to choose a model for a machine you can reach, and runs one locally. P10.G1 covers how to evaluate quality, which the techniques here are meant not to change: speculative decoding keeps the target’s distribution, while quantization and smaller models can change it.
