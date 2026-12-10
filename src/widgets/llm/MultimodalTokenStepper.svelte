@@ -143,7 +143,7 @@
         <li><span class="mt-k">Flatten</span> each patch: <code>({fmtInt(nPatch)}, {fmtInt(D)})</code></li>
         <li><span class="mt-k">Vision encoder</span> (a ViT, many layers): <code>({fmtInt(nPatch)}, {fmtInt(D_VISION)})</code></li>
         {#if pool > 1}
-          <li><span class="mt-k">Merge</span> {pool} by {pool} neighbours: <code>({fmtInt(n)}, {fmtInt(D_VISION)})</code>{#if g % pool !== 0} (the last {g % pool} row and column of the {g} by {g} grid are dropped){/if}</li>
+          <li><span class="mt-k">Merge</span> {pool} by {pool} neighbours: <code>({fmtInt(n)}, {fmtInt(D_VISION)})</code>{#if g % pool !== 0}{' '}(the last {g % pool} {g % pool === 1 ? 'row and column' : 'rows and columns'} of the {g} by {g} grid {g % pool === 1 ? 'is' : 'are'} dropped){/if}</li>
         {/if}
         <li><span class="mt-k">Projector</span> (MLP) to the LLM's width: <code data-testid="mt-shape">({fmtInt(n)}, {fmtInt(D_LLM)})</code></li>
       </ol>
@@ -153,7 +153,7 @@
 
   {#if showStep(3)}
     <section class="mt-pan" data-testid="mt-p3">
-      <p class="mt-sm">Prompt: <code>USER: &lt;image&gt;\nWhat is in this picture? ASSISTANT:</code> with the <code>&lt;image&gt;</code> slot expanded into <b data-testid="mt-tokens">{fmtInt(n)}</b> image slots.</p>
+      <p class="mt-sm">Prompt: <code>USER: &lt;image&gt;\nWhat is in this picture? ASSISTANT:</code> with the <code>&lt;image&gt;</code> slot expanded into <b data-testid="mt-tokens">{fmtInt(n)}</b> image {n === 1 ? 'slot' : 'slots'}.</p>
       <div class="mt-seq" role="img" aria-label={`The sequence: ${TEXT_BEFORE} text tokens, ${n} image tokens, ${TEXT_AFTER} text tokens`} data-testid="mt-seq">
         <div class="mt-chip mt-text" style={`flex: ${TEXT_BEFORE} 1 3.2rem`}><b>{TEXT_BEFORE}</b> text</div>
         <div class="mt-chip mt-image" style={`flex: ${Math.max(n, 40)} 1 5rem`}><b>{fmtInt(n)}</b> image{#if n > 60} <span class="mt-dots" aria-hidden="true">{'▪'.repeat(dots)} …</span>{/if}</div>
@@ -175,7 +175,7 @@
   {#if showStep(4)}
     <section class="mt-pan" data-testid="mt-p4">
       <p>The language model reads <b data-testid="mt-T">{fmtInt(T)}</b> vectors of width {fmtInt(D_LLM)}: {fmtInt(n)} from the image and {TEXT_TOKENS} from the words. It cannot tell, from the sequence alone, which is which except by the vectors and the positions.</p>
-      <p>One attention head in one layer scores every pair: <b data-testid="mt-scores">{fmtInt(scoreEntries(T))}</b> entries, which is <b data-testid="mt-ratio">{fmtInt(Math.round(scoreRatio(n)))}</b> times the {fmtInt(scoreEntries(TEXT_TOKENS))} of the words alone ({fmtInt(T)}/{TEXT_TOKENS} = {(T / TEXT_TOKENS).toFixed(1)} times as many tokens, squared).</p>
+      <p>One attention head in one layer scores every pair: <b data-testid="mt-scores">{fmtInt(scoreEntries(T))}</b> entries, which is <b data-testid="mt-ratio">{fmtInt(Math.round(scoreRatio(n)))}</b>× the {fmtInt(scoreEntries(TEXT_TOKENS))} of the words alone ({fmtInt(T)}/{TEXT_TOKENS} = {(T / TEXT_TOKENS).toFixed(1)}× as many tokens, squared).</p>
     </section>
   {/if}
 </div>

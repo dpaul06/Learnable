@@ -234,7 +234,7 @@ test.describe('P10.E7 cells and page', () => {
     const text = ((await page.locator('main').textContent()) ?? '').replace(/−/g, '-').replace(/\s+/g, ' ');
     for (const s of ['594 tokens', '576', '1,089', '352,836', '20,979,712', '31,467,520', '4,198,400', '6.74 billion', '303.5 million', '0.31%',
       '90.92', '89.96', '595K', '158K', '58K', '23K', '77K', '558K', '665K', '40K', '2×10-3', '819,200', '471,859,200', '450 MiB', '1,792',
-      '64', '188', '257', '54', '8.7%', '65,536', '8,192', '1,024 discrete tokens', '729', '34,560', '8,640', '3,840', '30,000', '1,500',
+      '64', '188', '257', '54', '8.7 percentage points', '65.0', '56.3', '54.2%', 'late-fusion', '65,536', '8,192', '1,024 discrete tokens', '729', '34,560', '8,640', '3,840', '30,000', '1,500',
       'compatible visual tokenizer for the frozen LLM', 'can improve LLaVA', 'shared representational space from the start', 'Is there a chair in the image?',
       '594 576 18', 'Liu', 'Alayrac', 'Radford', 'Chameleon', 'Flamingo', 'BLIP-2', 'POPE', 'P10.E6', 'P10.G3', 'P10.C6', 'P10.D1', 'P10.E3', '4,442', '6,557,696', '2,880', '1,216', '45.8%']) {
       expect(text, s).toContain(s);
