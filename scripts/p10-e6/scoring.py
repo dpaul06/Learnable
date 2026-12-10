@@ -58,12 +58,18 @@ def score(task, r):
     r["n_steps"] = len(steps)
     r["n_calls"] = sum(1 for s in steps if "call" in s and s.get("ok") is not None)
     labels = []
+    seen_useful = False
     for s in steps:
         lab = []
         if "error" in s:
             lab.append(s["error"])
         if "call" in s and "error" not in s:
-            lab.append(gold_match(task, s["call"]))
+            g = gold_match(task, s["call"])
+            if g == "wrong_tool" and seen_useful:
+                g = "unneeded_call"  # a tool the task does not need, after a right call
+            if g == "useful":
+                seen_useful = True
+            lab.append(g)
             if s.get("repeat"):
                 lab.append("repeat")
             if s.get("ok") is False:

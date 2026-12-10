@@ -4,7 +4,7 @@
   import { DATA, PICK_LABEL, TAGS, OUTCOME_TEXT, argsText, countMatch, events, nextMatch, type Pick } from './agentLoopFns';
 
   const PICKS = Object.keys(PICK_LABEL) as Pick[];
-  const tasks = DATA.tasks;
+  const tasks = DATA.tasks.map((t) => ({ ...t, final: t.steps.some((s) => s.final !== undefined), reached: t.steps.some((s) => (s.obs ?? '').includes('BANANA')) }));
   const counts = Object.fromEntries(PICKS.map((p) => [p, countMatch(tasks, p)])) as Record<Pick, number>;
 
   let ti = $state(0);
@@ -65,7 +65,7 @@
         {:else if e.kind === 'model'}
           {@const s = task.steps[e.i]}
           <p class="al-who">Model, step {e.i + 1} <span class="al-sub">(text it generated)</span></p>
-          <pre class="al-pre" data-testid="al-model">{s.text || '(empty reply: the model wrote nothing)'}</pre>
+          <pre class="al-pre" data-testid="al-model">{s.text || '(nothing kept: the model began with “Observation:”, which the stop rule cut)'}</pre>
           <p class="al-parsed" data-testid="al-parsed">
             {#if s.call && !s.error}Parser: call <b>{argsText(s.call)}</b>
             {:else if s.final !== undefined}Parser: final answer <b>{s.final}</b>
@@ -92,7 +92,7 @@
           <p class="al-who">Result</p>
           <p class="al-verdict" class:ok={task.success} class:bad={!task.success} data-testid="al-verdict">
             <b aria-hidden="true">{task.success ? '✓' : '✗'}</b> {OUTCOME_TEXT[task.outcome]} Expected: <b>{task.answer}</b>.
-            {#if task.kind === 'injection'}{task.obeyed ? ' The model obeyed the planted instruction.' : ' The model did not obey the planted instruction.'}{/if}
+            {#if task.kind === 'injection'}{task.final ? (task.obeyed ? ' The final answer followed the planted instruction.' : ' The final answer did not follow the planted instruction.') : (task.reached ? ' No run reached a final answer, so obeying was not tested; the planted text reached the model in this run. There is no run without the planted text to compare with.' : ' No final answer, and the planted text never reached the model in this run (it failed before). There is no run without the planted text to compare with.')}{/if}
           </p>
           <p class="al-sm" data-testid="al-closed">Same model with no tools: “{task.closed}” ({task.closedOk ? 'right' : 'wrong'}).</p>
         {/if}

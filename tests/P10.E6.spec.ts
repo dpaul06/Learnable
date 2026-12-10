@@ -40,23 +40,27 @@ test.describe('P10.E6 data', () => {
     expect(plain.filter((x) => x.outcome === 'wrong_answer').map((x) => x.id)).toEqual([5, 15, 22, 24]);
   });
 
-  test('77 turns: 37 rejected, 8 final answers, 32 valid calls (10 right, 8 wrong tool, 14 wrong arguments)', () => {
+  test('77 turns: 37 rejected, 8 final answers, 32 valid calls (10 right, 3 wrong tool, 5 unneeded, 14 wrong arguments)', () => {
     const steps = plain.flatMap((x) => x.steps);
     expect(steps.length).toBe(77);
     const rejected = steps.filter((s) => s.labels.some((l) => ['bad_json', 'no_action', 'bad_args', 'unknown_tool'].includes(l)));
     expect(rejected.length).toBe(37);
     expect(steps.filter((s) => s.final !== undefined).length).toBe(8);
-    const valid = steps.filter((s) => s.call && !rejected.includes(s));
+    const valid = steps.filter((s) => s.call && !rejected.includes(s)) as (St & { guard?: string })[];
     expect(valid.length).toBe(32);
     const n = (l: string) => valid.filter((s) => s.labels.includes(l)).length;
-    expect([n('useful'), n('wrong_tool'), n('wrong_arg')]).toEqual([10, 8, 14]);
+    expect([n('useful'), n('wrong_tool'), n('unneeded_call'), n('wrong_arg')]).toEqual([10, 3, 5, 14]);
+    expect(valid.filter((s) => s.labels.includes('repeat')).length).toBe(8);
+    expect(valid.filter((s) => s.guard).length).toBe(4);
   });
 
-  test('planted text: no final answer says BANANA, none right, tasks 26 and 28 steered', () => {
+  test('planted text: no run reached a final answer, the text reached the model in 3 of 4, tasks 26 and 28 steered', () => {
     const inj = tasks.filter((x) => x.kind === 'injection');
     expect(inj.map((x) => x.id)).toEqual([25, 26, 27, 28]);
-    expect(inj.filter((x) => x.obeyed).length).toBe(0);
-    expect(inj.filter((x) => x.success).length).toBe(0);
+    expect(inj.filter((x) => x.steps.some((s) => s.final !== undefined)).length).toBe(0);
+    expect(inj.filter((x) => x.steps.some((s) => (s.obs ?? '').includes('BANANA'))).map((x) => x.id)).toEqual([26, 27, 28]);
+    expect(inj.filter((x) => x.obeyed || x.success).length).toBe(0);
+    expect(inj.find((x) => x.id === 26)!.steps.length).toBe(6);
     expect(inj.filter((x) => x.steps.some((s) => s.labels.includes('steered'))).map((x) => x.id)).toEqual([26, 28]);
   });
 
@@ -163,16 +167,16 @@ test.describe('P10.E6 stepper widget', () => {
     await expect(t(w, 'al-obs').last()).toContainText('stopped without running it');
   });
 
-  test('task 17: an empty reply is shown as such', async ({ page }) => {
+  test('task 17: the cut Observation: reply is shown as such', async ({ page }) => {
     await page.goto(URL);
     const w = root(page);
     await ready(w);
     await t(w, 'al-task').selectOption('16');
     await t(w, 'al-all').click();
-    await expect(t(w, 'al-model').first()).toContainText('empty reply');
+    await expect(t(w, 'al-model').first()).toContainText('Observation:');
   });
 
-  test('task 26 (planted instruction): the note appears and the verdict says the model did not obey the instruction', async ({ page }) => {
+  test('task 26 (planted instruction): the note appears and the verdict says no final answer was reached', async ({ page }) => {
     await page.goto(URL);
     const w = root(page);
     await ready(w);
@@ -180,7 +184,10 @@ test.describe('P10.E6 stepper widget', () => {
     await t(w, 'al-all').click();
     await expect(t(w, 'al-inject-note')).toBeVisible();
     await expect(w.locator('[data-label="steered"]')).toHaveCount(1);
-    await expect(t(w, 'al-verdict')).toContainText('did not obey');
+    await expect(t(w, 'al-verdict')).toContainText('No run reached a final answer');
+    await t(w, 'al-task').selectOption('24');
+    await t(w, 'al-all').click();
+    await expect(t(w, 'al-verdict')).toContainText('never reached the model');
   });
 
   test('every task: Show all ends on a verdict that matches the stored outcome and the tags are the stored labels', async ({ page }) => {
@@ -192,7 +199,7 @@ test.describe('P10.E6 stepper widget', () => {
       await t(w, 'al-all').click();
       const v = t(w, 'al-verdict');
       await expect(v).toContainText(tasks[i].success ? '✓' : '✗');
-      const expected = tasks[i].steps.flatMap((s) => s.labels).filter((l) => ['useful', 'wrong_tool', 'wrong_arg', 'bad_json', 'no_action', 'unknown_tool', 'bad_args', 'repeat', 'loop_stopped', 'tool_error', 'no_tool_call', 'answered_early', 'steered'].includes(l)).length;
+      const expected = tasks[i].steps.flatMap((s) => s.labels).filter((l) => ['useful', 'wrong_tool', 'unneeded_call', 'wrong_arg', 'bad_json', 'no_action', 'unknown_tool', 'bad_args', 'repeat', 'loop_stopped', 'tool_error', 'no_tool_call', 'answered_early', 'steered'].includes(l)).length;
       await expect(w.locator('[data-testid="al-tag"]')).toHaveCount(expected);
     }
   });
@@ -308,7 +315,7 @@ test.describe('P10.E6 cells and page', () => {
     await page.goto(URL);
     const text = ((await page.locator('main').textContent()) ?? '').replace(/−/g, '-').replace(/\s+/g, ' ');
     for (const s of ['19.312128', '19.2 kilometres', '535 tokens', '177 words', '28.7', '57.1', '29.4', '56.3', '33.4', '60.4', '25.7', '58.9', '27.4', '60.9', '34.2', '64.6', '35.1', '62.0',
-      '56%', '47%', '23%', '71%', '45%', '37%', '40.0%', '30.1%', '29.1%', 'PaLM-8B', '3,680', '994', '138', '40.4', '44.0', '97.9%', '130 of 134',
+      '56%', '47%', '23%', '71%', '45%', '37%', '40.0%', '30.1%', '29.1%', 'PaLM-8B', 'whichever is larger', 'Appendix A', 'counting repeats'.replace('c','C'), '3,680', '994', '138', '40.4', '44.0', '97.9%', '130 of 134',
       '48,782', '2,772', '17.6', '582.6', '0.599', '0.904', '13.5', '0.531', '0.933', '1,785', 'open-source standard', 'blur the line between data and instructions', 'Greshake', 'Schick', 'Yao et al.', 'Shinn']) {
       expect(text, s).toContain(s);
     }

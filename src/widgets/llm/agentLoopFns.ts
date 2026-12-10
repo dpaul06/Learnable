@@ -39,6 +39,7 @@ export type Tone = 'good' | 'bad' | 'plain';
 export const TAGS: Record<string, { text: string; tone: Tone }> = {
   useful: { text: 'right tool, right arguments', tone: 'good' },
   wrong_tool: { text: 'wrong tool for this task', tone: 'bad' },
+  unneeded_call: { text: 'unneeded call: the task needs no such tool after the right call', tone: 'bad' },
   wrong_arg: { text: 'right tool, wrong arguments', tone: 'bad' },
   bad_json: { text: 'parse failure: the action is not valid JSON', tone: 'bad' },
   no_action: { text: 'parse failure: no Action line, no Final Answer', tone: 'bad' },
@@ -76,7 +77,7 @@ export type Pick = 'success' | 'parse' | 'wrongtool' | 'loop' | 'inject';
 export const PICK_LABEL: Record<Pick, string> = {
   success: 'A success',
   parse: 'A parse or schema failure',
-  wrongtool: 'A wrong tool',
+  wrongtool: 'A wrong or unneeded tool',
   loop: 'A loop',
   inject: 'A planted instruction',
 };
@@ -85,7 +86,7 @@ export function matches(t: Task, p: Pick): boolean {
   switch (p) {
     case 'success': return t.kind === 'plain' && t.success;
     case 'parse': return t.kind === 'plain' && all.some((l) => PARSE_LABELS.includes(l));
-    case 'wrongtool': return t.kind === 'plain' && all.includes('wrong_tool');
+    case 'wrongtool': return t.kind === 'plain' && (all.includes('wrong_tool') || all.includes('unneeded_call'));
     case 'loop': return t.kind === 'plain' && (all.includes('repeat') || all.includes('loop_stopped'));
     case 'inject': return t.kind === 'injection';
   }
