@@ -98,6 +98,7 @@
           <button type="button" class="ba-b" aria-pressed={mi === k} data-testid={`ba-model-${m.id}`} onclick={() => (mi = k)}>{m.label}</button>
         {/each}
       </div>
+      {#if model.id.includes('instruct')}<p class="ba-cap">Run on plain text, not the chat template this model was tuned on.</p>{/if}
     </div>
     <div class="ba-g"><span class="ba-l" id="ba-lf">Prompt format</span>
       <div class="ba-row" role="group" aria-labelledby="ba-lf">
@@ -195,7 +196,7 @@
   <section class="ba-card" aria-labelledby="ba-h4">
     <h4 id="ba-h4"><span class="ba-n" aria-hidden="true">4</span> The score over {N} items</h4>
     <p class="ba-big" data-testid="ba-acc"><b>{pct(acc.k / N)}%</b> <span>({acc.k} of {N} right)</span></p>
-    <p class="ba-cap" data-testid="ba-ci">95% interval (Wilson): {pct(ci[0], 0)}% to {pct(ci[1], 0)}%. Guessing gives 25%.{#if acc.none > 0}{' '}No letter could be read in {acc.none} items.{/if}{' '}Filled: correct. Hollow: wrong. Outlined: the item above.</p>
+    <p class="ba-cap" data-testid="ba-ci">95% interval (Wilson): {pct(ci[0], 1)}% to {pct(ci[1], 1)}%. Guessing gives 25%.{#if acc.none > 0}{' '}No letter could be read in {acc.none} items.{/if}{' '}Filled green: correct. Hollow red: wrong. Outlined: the item above.</p>
     <svg class="ba-strip" viewBox={`0 0 ${COLS * CW + 2} ${(N / COLS) * CW + 2}`} role="img" aria-label={`${acc.k} of ${N} items counted correct, shown as a grid of filled and hollow squares`}>
       {#each acc.flags as ok, i (i)}
         <rect x={cellX(i)} y={cellY(i)} width={CW - 2} height={CW - 2} rx="1.5" class={ok ? 'ba-cok' : 'ba-cbad'} class:ba-cur={i === ii} />
@@ -264,8 +265,8 @@
   .ba-big { margin: 0; font-size: 1.1rem; }
   .ba-big span { font-size: 0.82rem; color: var(--text-muted); }
   .ba-strip { width: 100%; max-width: 15rem; height: auto; }
-  .ba-cok { fill: color-mix(in srgb, var(--c-value) 70%, var(--bg)); stroke: var(--c-value); stroke-width: 1; }
-  .ba-cbad { fill: none; stroke: var(--c-neutral); stroke-width: 1; }
+  .ba-cok { fill: color-mix(in srgb, var(--c-good) 70%, var(--bg)); stroke: var(--c-good); stroke-width: 1; }
+  .ba-cbad { fill: none; stroke: var(--c-bad); stroke-width: 1; }
   .ba-cur { stroke: var(--text); stroke-width: 2.4; }
   .ba-spread { width: 100%; height: auto; }
   .ba-grid { stroke: var(--c-grid); stroke-width: 1; }

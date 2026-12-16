@@ -125,6 +125,9 @@ test.describe('P10.G1 numbers of the lesson', () => {
     // the two reading rules of the 135M model: 3 points apart, not distinguishable
     const x = correctCount(model('smollm2-135m'), cfg('cloze', 0, 'token')).flags, y = correctCount(model('smollm2-135m'), cfg('cloze', 0, 'char')).flags;
     expect([x.filter((v, i) => v && !y[i]).length, y.filter((v, i) => v && !x[i]).length]).toEqual([32, 25]);
+    let t2 = 0;
+    for (let i = 0; i <= 25; i++) t2 += binom(57, i);
+    expect(((2 * t2) / 2 ** 57).toFixed(2)).toBe('0.43');
   });
 
   test('item 81: the three rules, and the strict and lenient readers', () => {
@@ -181,7 +184,7 @@ test.describe('P10.G1 widget', () => {
     await expect(t(w, 'ba-question')).toHaveText('Great distances in space are measured in');
     await expect(t(w, 'ba-acc')).toContainText('25.5%');
     await expect(t(w, 'ba-acc')).toContainText('51 of 200');
-    await expect(t(w, 'ba-ci')).toContainText('20% to 32%');
+    await expect(t(w, 'ba-ci')).toContainText('20.0% to 32.0%');
     await expect(t(w, 'ba-prompt')).toContainText('A. kilometers.⏎');
     await expect(t(w, 'ba-readout')).toContainText('Read as C; the key is B. Counted wrong.');
     await expect(t(w, 'ba-range')).toContainText('23.5% to 68.5% over 14 settings');
@@ -210,7 +213,7 @@ test.describe('P10.G1 widget', () => {
       await expect(t(w, 'ba-acc')).toContainText(`${cc.k} of 200`);
       await expect(w).toHaveAttribute('data-key', cfgKey(c));
       const [lo, hi] = wilson(cc.k, N);
-      await expect(t(w, 'ba-ci')).toContainText(`${(lo * 100).toFixed(0)}% to ${(hi * 100).toFixed(0)}%`);
+      await expect(t(w, 'ba-ci')).toContainText(`${(lo * 100).toFixed(1)}% to ${(hi * 100).toFixed(1)}%`);
     }
   });
 

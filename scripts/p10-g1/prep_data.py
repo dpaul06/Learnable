@@ -29,7 +29,7 @@ for hf,mid,label in names:
         if key in ('0_orig','0_rev','5_orig','5_rev'):
             m['mc'][key.replace('_orig','o').replace('_rev','r').replace('_','')]=[r2(r['lp']) for r in rows]
     models.append(m)
-json.dump({'n':N,'start':80,'items':items,'shots':shots,'models':models},open(OUT,'w'),ensure_ascii=False,separators=(',',':'))
+json.dump({'source':'allenai/ai2_arc ARC-Easy (Clark et al. 2018, arXiv 1803.05457)','license':"CC BY-SA 4.0 (the ARC items only; they are not covered by this site's licences)",'n':N,'start':80,'items':items,'shots':shots,'models':models},open(OUT,'w'),ensure_ascii=False,separators=(',',':'))
 # extra stats for the text (computed from FULL precision outputs)
 stats={}
 for hf,mid,label in names:
