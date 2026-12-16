@@ -33,14 +33,14 @@ async function overflow(page: Page, sel: string) {
 }
 
 test.describe('P10.G3 safety stack map', () => {
-  test('starts on toxic replies with six layers shown and a banner that says it is a map', async ({ page }) => {
+  test('starts on toxic replies with five layers shown and a banner that says it is a map', async ({ page }) => {
     const errors = watchErrors(page);
     await page.goto(URL);
     const w = map(page);
     await ready(w);
     await expect(t(w, 'ssm-note')).toContainText('A map, not a measurement');
     await expect(w).toHaveAttribute('data-risk', 'toxic');
-    await expect(w).toHaveAttribute('data-shown', '6');
+    await expect(w).toHaveAttribute('data-shown', '5');
     await expect(t(w, 'ssm-layer-system')).toHaveCount(0);
     await expect(t(w, 'ssm-layer-train')).toHaveAttribute('data-state', 'main');
     await expect(t(w, 'ssm-layer-test')).toHaveAttribute('data-state', 'finds');
@@ -60,7 +60,8 @@ test.describe('P10.G3 safety stack map', () => {
     await expect(t(w, 'ssm-enters')).toContainText('Greshake');
     await t(w, 'ssm-risk-refusal').click();
     await expect(t(w, 'ssm-layer-train')).toHaveAttribute('data-state', 'cost');
-    await expect(t(w, 'ssm-layer-train')).toContainText('59.6%');
+    await expect(t(w, 'ssm-layer-train')).toContainText('29.6%');
+    await expect(t(w, 'ssm-layer-prompt')).toContainText('59.6%');
     await expect(t(w, 'ssm-layer-prompt')).toContainText('1.6% to 18.8%');
     await expect(t(w, 'ssm-summary')).toContainText('3 layers: can cause it');
   });

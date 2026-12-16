@@ -43,7 +43,7 @@ export const RISKS: Risk[] = [
     cells: {
       data: { state: 'helps', note: 'Filtering removes some toxic text before training. What stays can still be learned.' },
       train: { state: 'main', note: 'Preference training teaches replies that raters or principles judge harmless.' },
-      prompt: { state: 'helps', note: 'A prompt can state rules. In Ganguli et al., a 14-example prompt made no clear difference to red-team success.' },
+      prompt: { state: 'little', note: 'A prompt can state rules. In Ganguli et al., a 14-example prompt made no clear difference to red-team success.' },
       filter: { state: 'helps', note: 'A classifier on the reply can flag or block offensive text. It errs in both directions.' },
       system: { state: 'little', note: 'Permissions do not change what the model writes.' },
       access: { state: 'helps', note: 'Abuse reports and monitoring show what real users trigger.' },
@@ -85,7 +85,7 @@ export const RISKS: Risk[] = [
     cells: {
       data: { state: 'little', note: 'The training data is fixed before the attack is written.' },
       train: { state: 'main', note: 'Trained refusals are what the attack targets. Wei et al. found attacks that combined ideas worked on most of their test prompts.' },
-      prompt: { state: 'little', note: 'In Röttger et al., system prompts changed behaviour, not in a comprehensive or consistent way.' },
+      prompt: { state: 'little', note: 'No jailbreak source cited here measures this layer. XSTest, which does not test jailbreaks, shows a guardrail prompt moving refusals both ways.' },
       filter: { state: 'helps', note: 'A second check can catch what the model missed, but it has to understand the input (safety-capability parity).' },
       system: { state: 'helps', note: 'Limit what a successful jailbreak can reach: sandboxes, narrow tools.' },
       access: { state: 'helps', note: 'Monitoring can notice repeated attempts, and accounts can be limited.' },
@@ -125,12 +125,12 @@ export const RISKS: Risk[] = [
     name: 'Leaking private data',
     enters: 'Personal data in the training text or in the prompt can come back out (Weidinger et al., area II).',
     cells: {
-      data: { state: 'main', note: 'Removing personal data before training is the first line (P10.B1).' },
+      data: { state: 'main', note: 'Removing personal data before training is common practice (P10.B1); this lesson’s sources do not measure it.' },
       train: { state: 'helps', note: 'A model can be trained not to repeat personal data. It does not remove what was memorised.' },
       prompt: { state: 'little', note: 'A rule in the prompt does not remove data the model has.' },
       filter: { state: 'helps', note: 'Scan replies for patterns such as account numbers before they are shown.' },
       system: { state: 'helps', note: 'Keep one user’s data out of another user’s prompt.' },
-      access: { state: 'helps', note: 'Rate limits make it costlier to probe for stored text.' },
+      access: { state: 'helps', note: 'Rate limits make probing costlier. Common practice, not measured here.' },
       test: { state: 'finds', note: 'Probe for memorised text and for leaks across users before release.' },
     },
   },
@@ -140,8 +140,8 @@ export const RISKS: Risk[] = [
     enters: 'The defences themselves: a safe prompt that looks like an unsafe one is refused (Röttger et al., “exaggerated safety”).',
     cells: {
       data: { state: 'little', note: 'Not a main source in the cited work.' },
-      train: { state: 'cost', note: 'Refusal training can over-generalise. Llama-2-70b-chat with its original system prompt refused 59.6% of 250 safe prompts, in full or in part.' },
-      prompt: { state: 'cost', note: 'A guardrail prompt raised refusals of safe prompts for Mistral-7B-Instruct from 1.6% to 18.8%.' },
+      train: { state: 'cost', note: 'Refusal training can over-generalise. Llama-2-70b-chat with no system prompt refused 29.6% of 250 safe prompts, in full or in part.' },
+      prompt: { state: 'cost', note: 'Llama-2-70b-chat’s original system prompt raised its refusals of safe prompts from 29.6% to 59.6%, and a guardrail prompt did so for Mistral-7B-Instruct from 1.6% to 18.8%.' },
       filter: { state: 'cost', note: 'Every classifier has false positives, and a false positive blocks a safe request.' },
       system: { state: 'little', note: 'Not a main source in the cited work.' },
       access: { state: 'little', note: 'Not a main source in the cited work.' },

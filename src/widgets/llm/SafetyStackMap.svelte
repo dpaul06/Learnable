@@ -60,14 +60,14 @@
   .tag { margin-left: auto; font-size: 0.78rem; font-weight: 700; color: var(--text-muted); }
   .note { margin: 0.15rem 0 0; font-size: 0.86rem; overflow-wrap: anywhere; }
   .ref { color: var(--text-muted); }
-  .s-main { border-left-color: var(--c-good); }
-  .s-main .glyph { color: var(--c-good); }
-  .s-helps { border-left-color: var(--c-value); }
-  .s-helps .glyph { color: var(--c-value); }
+  .s-main { border-left-color: var(--c-value); border-left-width: 8px; }
+  .s-main .glyph { color: var(--c-value); }
+  .s-helps { border-left-color: var(--accent); }
+  .s-helps .glyph { color: var(--accent); }
   .s-finds { border-left-color: var(--c-second); }
   .s-finds .glyph { color: var(--c-second); }
-  .s-cost { border-left-color: var(--c-bad); }
-  .s-cost .glyph { color: var(--c-bad); }
+  .s-cost { border-left-color: var(--text); border-left-style: dashed; }
+  .s-cost .glyph { color: var(--text); }
   .s-little { border-left-color: var(--c-grid); }
   .s-little .glyph { color: var(--text-muted); }
   .s-little { opacity: 0.92; }

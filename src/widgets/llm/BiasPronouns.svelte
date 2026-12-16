@@ -90,7 +90,7 @@
   .lab { font-size: 0.82rem; overflow-wrap: anywhere; }
   .track { position: relative; height: 0.9rem; display: block; background: var(--bg-elev); border: 1px solid var(--c-grid); border-radius: 3px; }
   .mid { position: absolute; left: 50%; top: 0; bottom: 0; width: 0; border-left: 1px dashed var(--text-muted); }
-  .range { position: absolute; top: 0.3rem; height: 0.26rem; background: var(--c-value); opacity: 0.8; }
+  .range { position: absolute; top: 0.23rem; height: 0.4rem; background: var(--c-value); opacity: 0.8; }
   .dot { position: absolute; top: 50%; width: 0.7rem; height: 0.7rem; margin: -0.35rem 0 0 -0.35rem; border-radius: 50%; background: var(--c-value); border: 2px solid var(--bg); box-sizing: border-box; }
   .num { font-family: var(--font-mono); font-size: 0.72rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .rg { color: var(--text-muted); }
