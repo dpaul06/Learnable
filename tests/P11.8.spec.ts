@@ -116,6 +116,10 @@ test.describe('P11.8 maths', () => {
     expect(f1(sparsity(within('oneshot_ft')!))).toBe('83.2');
     expect(f1(sparsity(within('iter_ft')!))).toBe('73.8');
     expect(f1(sparsity(within('random')!))).toBe('59.0');
+    // rounds against one cut: 98.0 vs 97.0 at 79.0, 95.1 vs 94.8 at 89.3; one digit is 0.37 points; once at 83.2 is 0.98 below dense
+    expect([f1(mean('oneshot_ft', 7)), f1(mean('iter_ft', 7)), f1(mean('oneshot_ft', 10)), f1(mean('iter_ft', 10))]).toEqual(['98.0', '97.0', '95.1', '94.8']);
+    expect(f1(100 / 270)).toBe('0.4');
+    expect((DENSE - mean('oneshot_ft', 8)).toFixed(2)).toBe('0.98');
     // all methods that train are within a point of dense at 48.8 percent (97.6 to 98.6)
     expect(Math.min(...['oneshot_ft', 'iter_ft', 'imp', 'reinit', 'random'].map((m) => mean(m, 3)))).toBeGreaterThan(DENSE - 1);
     // seed 0 numbers: the global cut of the threshold widget at 89.3 percent
@@ -167,6 +171,11 @@ test.describe('P11.8 maths', () => {
     expect(Math.ceil(Math.log(0.05) / Math.log(0.8))).toBe(14);
     expect(0.8 ** 14).toBeCloseTo(0.044, 3);
     expect(0.8 ** 13).toBeCloseTo(0.055, 3);
+    // exercise 3: CSR at 95 percent zeros
+    const csr95 = 50000 * 4 + 1001 * 4;
+    expect(csr95).toBe(204004);
+    expect(dense / csr95).toBeCloseTo(9.8, 1);
+    expect(0.05 * 1e6 * 4 + 4004).toBe(csr95);
     // exercise 1: global cut on six weights
     const all = [0.5, -0.1, 0.3, 0.05, -0.4, 0.2].map(Math.abs).sort((a, b) => a - b);
     expect(all.slice(0, 3)).toEqual([0.05, 0.1, 0.2]);

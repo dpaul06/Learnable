@@ -9,8 +9,8 @@ export type Marker = 'circle' | 'square' | 'triangle' | 'diamond' | 'cross' | 'p
 export const METHODS: { id: MethodId; label: string; short: string; marker: Marker; dash: string; color: string }[] = [
   { id: 'oneshot', label: 'No retraining', short: 'no retrain', marker: 'circle', dash: '2 3', color: 'var(--c-neutral)' },
   { id: 'oneshot_ft', label: 'Retrain once', short: 'retrain once', marker: 'square', dash: '', color: 'var(--c-value)' },
-  { id: 'iter_ft', label: 'Retrain in rounds', short: 'in rounds', marker: 'plus', dash: '6 3', color: 'var(--c-value)' },
-  { id: 'imp', label: 'Lottery ticket', short: 'ticket', marker: 'triangle', dash: '', color: 'var(--c-good)' },
+  { id: 'iter_ft', label: 'Retrain in rounds', short: 'in rounds', marker: 'plus', dash: '6 3', color: 'color-mix(in srgb, var(--c-value) 55%, var(--text))' },
+  { id: 'imp', label: 'Lottery ticket', short: 'ticket', marker: 'triangle', dash: '', color: 'color-mix(in srgb, var(--c-value) 45%, var(--c-second) 55%)' },
   { id: 'reinit', label: 'New random start', short: 'new start', marker: 'diamond', dash: '6 3', color: 'var(--c-second)' },
   { id: 'random', label: 'Random mask', short: 'random mask', marker: 'cross', dash: '2 3', color: 'var(--text)' },
 ];
