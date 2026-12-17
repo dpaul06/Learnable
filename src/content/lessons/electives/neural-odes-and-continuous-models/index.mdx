@@ -1,0 +1,405 @@
+---
+id: P11.9
+title: Neural ODEs and Continuous Models
+description: A residual block adds to its input, and many small blocks look like a point sliding along a curve. Learn ordinary differential equations in plain words, Euler's method and its error, the reading of a residual network as Euler steps, neural ODEs (Chen et al., 2018), solvers and the number of function evaluations, the adjoint method, what a flow cannot do (Augmented Neural ODEs), continuous normalising flows with the trace and Hutchinson's estimator, and latent ODEs for irregularly sampled series. Watch residual networks converge to an ODE flow, and run Euler and the adjoint in the browser.
+minutes: 50
+difficulty: 3
+prerequisites: [P4.20, P4.8, P1.C7]
+whyItMatters:
+  summary: "A residual network changes a vector a little at a time, and a differential equation changes it continuously. Seeing one as the other explains models that choose their own depth, train in constant memory and handle irregular time stamps, and why generative flows follow a velocity field."
+  uses:
+    - text: "Flow matching and the probability-flow ODE of diffusion models generate by following a velocity field with an ODE solver, and the number of steps is the sampling cost."
+      lesson: P8.12
+    - text: "A normalising flow needs a Jacobian determinant per layer; a continuous flow needs only a trace."
+      lesson: P8.6
+    - text: "Latent ODE models predict at any time stamp, which suits irregularly sampled records that fixed-grid forecasting models handle badly."
+      lesson: P11.4
+objectives:
+  - Say what an ODE, an initial value problem and a trajectory are, when the solution is unique, and why trajectories cannot cross
+  - Run Euler's method by hand, say how its error shrinks with the step, and read a residual block as one Euler step, with the caveats
+  - Describe a neural ODE, its solver, the number of function evaluations, and the adjoint method with its costs
+  - Explain why an ODE flow cannot map x to −x in one dimension, and how a big step or an extra dimension changes that
+summary:
+  - "An ODE $\\frac{d\\mathbf{h}}{dt}=f(\\mathbf{h},t)$ gives every point a velocity. If $f$ is continuous in $t$ and Lipschitz in $\\mathbf{h}$, each start has exactly one trajectory, so trajectories cannot meet."
+  - "Euler’s method steps $\\mathbf{h}\\leftarrow\\mathbf{h}+\\Delta t\\,f$. A residual block is one such step. With $n$ steps of size $1/n$ and a shared $f$ the result approaches the ODE solution, with an error of about $1/n$. Ordinary ResNets need not be near that limit."
+  - "A neural ODE makes $f$ a network and returns $\\mathbf{h}(T)$ from an ODE solver; the number of function evaluations (NFE) is the cost and can grow during training. The adjoint method gets gradients in memory that does not grow with the steps, at the price of extra solves and error in the rebuilt states."
+  - "An ODE flow keeps the order of points on a line, so it cannot map $x$ to $-x$. A coarse residual net or an extra dimension can. Continuous normalising flows use a trace instead of a log-determinant, and latent ODEs handle irregular time stamps."
+reviewed: 2026-12-17
+---
+import OdeFlowField from '../../../../widgets/electives/OdeFlowField.svelte';
+import OdeNoCrossing from '../../../../widgets/electives/OdeNoCrossing.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+A residual network (P4.20) changes its hidden vector block after block: $\mathbf{h}\leftarrow\mathbf{h}+F(\mathbf{h})$. Now let each block add only a small share of a rule $f$, and use more and more blocks. The hidden vector no longer hops. It slides along a curve, and the curve is the solution of a **differential equation**. A **neural ODE** drops the blocks and asks an ODE solver for the end of the curve.
+
+Below, sixteen points sit on a grid. A field of arrows $f(\mathbf{h},t)$ tells each point where to move. The field is hand-set, with no training; a trained network would give some field of this kind. The grey curves are the exact paths (a very fine solve). The blue dots are a network of $n$ residual steps. Choose $n$, press **Step**, drag the **time** slider, and compare.
+
+<Figure caption="Sixteen points carried by a vector field from time 0 to time 1. Grey: the ODE solution (512 RK4 steps). Blue: a network of n steps, Euler (a residual net with branch f/n) or RK4 (four calls of f per step). Arrows: the field now. Tap a start square or use the arrow keys to pick a point. In Lite Mode Play is off; use Step and the time slider.">
+<OdeFlowField client:visible />
+</Figure>
+
+Things to notice, with **Euler** selected:
+
+- At $t=1$ the mean distance between the network and the ODE is $0.908$ for $n=1$, $0.470$ for $n=2$, $0.184$ for $n=4$, $0.090$ for $n=8$ and $0.022$ for $n=32$. More, smaller steps get closer, and about twice the steps give about half the error.
+- Point 6 starts at $(-0.40,-0.40)$. The ODE carries it to $(0.58,-0.67)$; one residual step sends it to $(-0.27,-1.07)$, nearly $1$ away, and at $n=32$ it is within $0.04$.
+- Switch to **RK4**. With 8 calls of $f$, Euler ($n=8$) has an error of $0.090$ and RK4 ($n=2$) has $0.019$. RK4 at $n=4$ is below $0.001$. A better rule for the step beats more steps.
+
+## ODEs in plain words
+
+A **state** $\mathbf{h}(t)$ is a vector that changes with time $t$. A rule $f$ says how fast it changes, which is its derivative (P1.C1):
+
+$$
+\frac{d\mathbf{h}}{dt}=f(\mathbf{h},t).
+$$
+
+This is an **ordinary differential equation** (ODE). “Ordinary” means one variable, time, and no partial derivatives. In a **neural ODE** the rule is a small network with parameters $\boldsymbol\theta$, written $f(\mathbf{h},t;\boldsymbol\theta)$. Picture the plane filled with arrows, one per position and time. The state is a leaf on a stream: it follows the arrow where it is.
+
+An **initial value problem** gives the start, $\mathbf{h}(0)=\mathbf{x}$. Its **solution** is a **trajectory**, the curve $\mathbf{h}(t)$ that starts at $\mathbf{x}$ and has the velocity $f$ at every point. The map from a start to the position at time $T$ is the **flow** $\Phi_T$: $\mathbf{x}\mapsto\mathbf{h}(T)$. One example can be solved by hand. The rule $\frac{dh}{dt}=h$ says “grow at a rate equal to your size”, and $h(t)=h(0)\,e^{t}$ solves it.
+
+**When is there exactly one trajectory?** The standard answer is Picard’s theorem. A function is **Lipschitz** in $\mathbf{h}$ if its output cannot change faster than a fixed multiple of the change in input (P8.5 meets the idea for a WGAN critic). If $f$ is continuous in $t$ and Lipschitz in $\mathbf{h}$, the initial value problem has exactly one solution (Chen et al., Section 6, quoting Picard’s theorem). With one Lipschitz constant for all $\mathbf{h}$ the solution also exists on any time interval, a standard fact. A network with finite weights and Lipschitz activations such as tanh or ReLU meets the condition; Chen et al. say so in the same section.
+
+Uniqueness has a picture. Two trajectories cannot be at the same place at the same time: running time backwards from that place would give one state two pasts, and the theorem also covers going backwards. So **trajectories cannot cross**, a fact the section on what flows cannot do depends on.
+
+<GoDeeper title="Why the conditions matter: two failures">
+
+Without the Lipschitz condition, uniqueness can fail. The rule $\frac{dh}{dt}=3h^{2/3}$ with $h(0)=0$ has two solutions: $h(t)=0$ and $h(t)=t^3$. Check the second at $t=0.7$: the left side is $3t^2=1.47$ and the right side is $3(t^3)^{2/3}=1.47$. The rule is not Lipschitz at $h=0$, because $h^{2/3}$ has an infinite slope there.
+
+A rule that is Lipschitz only on small regions can have a solution that does not last. The rule $\frac{dh}{dt}=h^2$ with $h(0)=1$ has the solution $h(t)=1/(1-t)$, which is $10$ at $t=0.9$ and $100$ at $t=0.99$ and has no value at $t=1$. A solver asked for $h(1)$ meets overflow. With a network of finite weights and ReLU or tanh, one Lipschitz constant holds everywhere, so neither failure arises, but the constant can be large, and then the solver needs many small steps.
+
+</GoDeeper>
+
+## Euler’s method
+
+Most ODEs have no formula for the solution, so a **solver** builds the curve in small steps. The simplest is **Euler’s method**: at time $t_k$ the state is $\mathbf{h}_k$ and the velocity is $f(\mathbf{h}_k,t_k)$; move along it for a time $\Delta t$:
+
+$$
+\mathbf{h}_{k+1}=\mathbf{h}_k+\Delta t\,f(\mathbf{h}_k,t_k).
+$$
+
+Take $\frac{dh}{dt}=h$, $h(0)=1$, and find $h(1)$ (the exact answer is $e=2.7183$). With $n$ steps, $\Delta t=1/n$ and each step multiplies $h$ by $1+1/n$:
+
+- $n=1$: $h=1+1=2$.
+- $n=2$: $1\to1.5\to2.25$.
+- $n=4$: $(1.25)^4=2.4414$.
+- $n=8$: $(1.125)^8=2.5658$.
+
+The errors are $0.7183$, $0.4683$, $0.2769$ and $0.1525$. Each time $n$ doubles, the error falls by a factor of $1.53$, $1.69$ and $1.82$, which tends to $2$. This is **first-order** accuracy: the error is $O(\Delta t)$. The reason is that one step is off by about $\Delta t^2$ (the curve bends away from the tangent) and there are $1/\Delta t$ steps, so the errors add up to about $\Delta t$.
+
+Better rules spend more evaluations of $f$ per step for a smaller error. The classic **Runge–Kutta (RK4)** rule evaluates $f$ four times per step and has error $O(\Delta t^4)$: halving the step shrinks its error about $16$ times. It gets $2.7083$ on the example with a single step. The cell prints both.
+
+<CodeRunner client:visible title="Euler and RK4 on dh/dt = h" code={`
+import numpy as np
+
+def euler(n):
+    h = 1.0
+    for _ in range(n):
+        h = h + (1 / n) * h
+    return h
+
+def rk4(n):
+    h, d = 1.0, 1 / n
+    for _ in range(n):
+        k1 = h
+        k2 = h + d / 2 * k1
+        k3 = h + d / 2 * k2
+        k4 = h + d * k3
+        h += d / 6 * (
+            k1 + 2 * k2 + 2 * k3 + k4)
+    return h
+
+print("n  Euler err  RK4 err")
+for n in [1, 2, 4, 8]:
+    a = np.e - euler(n)
+    b = np.e - rk4(n)
+    print(n, f"{a:.4f}    {b:.2e}")
+e = np.e - euler(1000)
+print("Euler err x 1000:",
+      f"{1000*e:.4f}")
+`} expected={`n  Euler err  RK4 err
+1 0.7183    9.95e-03
+2 0.4683    9.36e-04
+4 0.2769    7.19e-05
+8 0.1525    4.98e-06
+Euler err x 1000: 1.3579`} />
+
+The last line shows the Euler error times $1000$ steps is close to $e/2=1.3591$, so for this problem the error is about $\frac{e}{2n}$.
+
+## A residual block is one Euler step
+
+Compare the two formulas. A residual block (P4.20) computes $\mathbf{h}_{k+1}=\mathbf{h}_k+F_k(\mathbf{h}_k)$ and an Euler step computes $\mathbf{h}_{k+1}=\mathbf{h}_k+\Delta t\,f(\mathbf{h}_k,t_k)$: the block is an Euler step with $\Delta t=1$ and $F_k=\Delta t\,f(\cdot,t_k)$. Chen et al. (2018, Section 1) state this as their starting point: “These iterative updates can be seen as an Euler discretization of a continuous transformation.”
+
+If the blocks are all the same and each adds $\frac1n f$, then $n$ blocks are $n$ Euler steps of size $1/n$ on $[0,1]$. That is what the widget’s blue network does. As $n$ grows, the output approaches the ODE solution, as the widget showed. Three cautions keep the reading honest.
+
+1. **A trained ResNet is not obliged to be near the limit.** A standard ResNet has separate weights in every block, no factor $1/n$, and nothing that makes consecutive blocks alike. Haber and Ruthotto (2017, Section 3) say the ODE view is stable when the weights change sufficiently slowly with depth and the Euler step is small enough (their Lemma 1: $\lvert1+h\lambda\rvert\le1$ for the Jacobian’s eigenvalues $\lambda$). Ordinary training enforces neither.
+2. **Blocks of $\mathbf{h}+F(\mathbf{h})$ are a different model from blocks of $\mathbf{h}+\frac1nF(\mathbf{h})$.** With the same $F$ and no factor, adding blocks converges to nothing.
+3. **Euler is the roughest solver.** Dupont et al. (2019, Section 3) describe ResNets as “ODE solutions with large errors”, and the large steps let them do what a true flow cannot (see below).
+
+## Neural ODEs
+
+Chen et al. (2018) take the limit as the model. Write the **derivative** of the hidden state as a network (their Equation 2):
+
+$$
+\frac{d\mathbf{h}(t)}{dt}=f(\mathbf{h}(t),t;\boldsymbol\theta),\qquad \mathbf{h}(0)=\mathbf{x},
+$$
+
+and let the **output be $\mathbf{h}(T)$**, computed by a black-box ODE solver that calls $f$ wherever it needs to. One set of weights $\boldsymbol\theta$ describes the whole depth, which becomes the time $T$. A classifier puts a linear layer after $\mathbf{h}(T)$.
+
+The paper claims three advantages: **constant memory** in depth (next section), **adaptive computation** (the solver chooses how many evaluations an input needs) and **a speed-accuracy dial** (a looser tolerance gives a cheaper, rougher answer).
+
+**Solvers and the cost.** Fixed-step Euler and RK4 are above. An **adaptive** solver changes the step as it goes. The usual choice is the **Dormand–Prince** pair (order 5 with an embedded order-4 estimate, SciPy’s `RK45`): it compares two estimates of one step, shrinks the step when they differ by more than a **tolerance**, and grows it when they agree. The cost of a forward pass is the **number of function evaluations** (NFE), which Chen et al. read as an implicit number of layers: in their Table 1 a ResNet’s time is $O(L)$ for $L$ layers and an ODE-Net’s is $O(\tilde L)$ for $\tilde L$ evaluations.
+
+<GoDeeper title="How Dormand–Prince chooses its steps">
+
+Dormand and Prince (1980) found a Runge–Kutta pair that reuses the same function evaluations to build two answers for one step, one of fifth order and one of fourth order. Their difference estimates the **local error** of that step. The solver accepts the step if the estimate is below $\text{atol}+\text{rtol}\cdot\lvert\mathbf{h}\rvert$ (SciPy’s documentation uses these names for the absolute and relative tolerances), and then sets the next step from the size of the estimate. If the estimate is too large, it rejects the step and tries a smaller one. SciPy’s documentation says the error is controlled assuming the accuracy of the fourth-order method, while the step is taken with the fifth-order formula.
+
+Two cautions. The tolerance bounds the error of each step, not the final error, and it is a request, not a guarantee. If the field has very fast and very slow parts at once (a “stiff” problem), an explicit method must take steps small enough for the fast part; the Math tab shows the Euler case.
+
+</GoDeeper>
+
+**Measured.** Chen et al. (Table 1, Section 3) replaced the six residual blocks of a small MNIST network by one ODE solve. Test error: ResNet $0.41\%$ ($0.60$ M parameters), RK-Net $0.47\%$ ($0.22$ M; backpropagating directly through a Runge–Kutta solver), ODE-Net $0.42\%$ ($0.22$ M). The table gives no spread over repeated runs, so these gaps are too small to rank. The number of evaluations grew during training (their Figure 3d, “presumably adapting to increasing complexity of the model”), and Dupont et al. (Section 4.2) call this a known limitation and show it nearly doubling in one toy run (Section 5.1). The cost of a neural ODE is not fixed: it follows how complicated the learned field becomes.
+
+## Training: backpropagation and the adjoint method
+
+There are two ways to get gradients.
+
+- **Backpropagate through the solver** (P4.8): treat every solver step as a layer and store every state. The gradient is exact for the computation that was done. The memory grows with the number of steps.
+- **The adjoint method** (Pontryagin et al., 1962; Chen et al. Section 2): keep only the final state and run a second ODE backwards in time. Memory does not grow with the number of steps.
+
+To see where the adjoint equation comes from, look at one Euler step. The backward step of a residual block is $\mathbf{g}_k=\mathbf{g}_{k+1}+\Delta t\,\mathbf{J}_k^\top\mathbf{g}_{k+1}$ (P4.20), where $\mathbf{g}=\partial L/\partial\mathbf{h}$ and $\mathbf{J}=\partial f/\partial\mathbf{h}$ is the Jacobian (P1.C7). Rearranged, $\frac{\mathbf{g}_{k+1}-\mathbf{g}_k}{\Delta t}=-\mathbf{J}_k^\top\mathbf{g}_{k+1}$. As $\Delta t\to0$ this is an ODE for the **adjoint** $\mathbf{a}(t)=\partial L/\partial\mathbf{h}(t)$. Chen et al. give it (their Equations 4 and 5, writing $\mathbf{z}$ for the state):
+
+$$
+\frac{d\mathbf{a}(t)}{dt}=-\mathbf{a}(t)^\top\frac{\partial f}{\partial\mathbf{h}},
+$$
+
+$$
+\frac{dL}{d\boldsymbol\theta}=-\int_{T}^{0}\mathbf{a}(t)^\top\frac{\partial f}{\partial\boldsymbol\theta}\,dt,
+$$
+
+with $f=f(\mathbf{h}(t),t;\boldsymbol\theta)$ in both.
+
+Start from $\mathbf{a}(T)=\partial L/\partial\mathbf{h}(T)$ and integrate **backwards** to $t=0$. The solver needs $\mathbf{h}(t)$ along the way, and it **rebuilds it by solving the state ODE backwards** from $\mathbf{h}(T)$, together with $\mathbf{a}$ and the gradient, in one augmented ODE (their Algorithm 1). The products $\mathbf{a}^\top\frac{\partial f}{\partial\mathbf{h}}$ are vector–Jacobian products, which automatic differentiation computes at about the cost of one evaluation of $f$ (P1.C10).
+
+A one-number check. Take $f(h)=\theta h$, so $h(T)=h_0e^{\theta T}$, and the loss $L=h(T)$. Then $dL/d\theta=Th_0e^{\theta T}$. The adjoint is $a(t)=e^{\theta(T-t)}$ and $\int_0^Ta(t)h(t)\,dt=Th_0e^{\theta T}$, the same. With $\theta=T=h_0=1$ the true gradient is $e=2.7183$.
+
+**The caveats.** The adjoint equations are exact for the continuous problem. A computer solves them with finite steps, and then three things differ from plain backpropagation.
+
+- **The rebuilt states have error.** Reversing the solver does not return exactly to the start. Gholami et al. (2019, Section III, Figure 1) show a residual block with a ReLU where solving backwards does not recover the input, since a ReLU cannot be reversed. Chen et al. (Section 6) propose **checkpointing** (storing some states and re-solving from them) and say they did not find the error a practical problem.
+- **The gradient is not the gradient of the computation.** Solving the adjoint ODE with a fixed scheme gives the gradient of the continuous problem, which differs from the gradient of the loss actually computed by an amount that scales as $O(\Delta t)$ (Gholami et al., Section IV). In their CIFAR-100 test (Euler ODE blocks in a ResNet-18, Figure 5) it trained worse than their “discretise, then optimise” method, which stores the states. (Their method is also called ANODE, unlike the Augmented Neural ODEs below.) The cell below measures the gap.
+- **It costs extra solves.** The backward pass is another solve of a larger system. Figure 3c of the current arXiv version of Chen et al. reports a median of about $0.8$ times the forward evaluations (earlier versions said about half, which the paper now attributes to a logging bug).
+
+<GoDeeper title="Run it: Euler backprop against the adjoint">
+
+<CodeRunner client:visible title="Euler backprop against the adjoint" code={`
+import numpy as np
+
+def grads(n, th=1.0, T=1.0):
+    d = T / n
+    h = [1.0]
+    for _ in range(n):
+        h.append(h[-1] * (1 + th * d))
+    a, g = 1.0, 0.0       # backprop
+    for k in reversed(range(n)):
+        g += a * d * h[k]
+        a *= 1 + d * th
+    z, b, s = h[n], 1.0, 0.0
+    for _ in range(n):    # adjoint
+        s += d * b * z
+        z -= d * th * z
+        b += d * th * b
+    return g, s, z
+
+print("n   exact  backprop",
+      "adjoint h(0)")
+for n in [4, 100]:
+    g, s, z = grads(n)
+    print(f"{n:<3d} {np.e:.4f}",
+          f"{g:.4f}   {s:.4f}",
+          f" {z:.4f}")
+`} expected={`n   exact  backprop adjoint h(0)
+4   2.7183 1.9531   2.2219  0.7725
+100 2.7183 2.6780   2.6915  0.9900`} />
+
+</GoDeeper>
+
+Both gradients move towards $2.7183$ as the steps shrink, but at $n=4$ they differ: backpropagation gives the exact slope of the four-step Euler loss ($1.9531$), the adjoint with the same steps gives $2.2219$, and the rebuilt start is $0.7725$ instead of $1$. The constant memory is real, and it needs steps small enough for the solve to be accurate.
+
+## What a flow cannot do
+
+Uniqueness has a price. Because trajectories cannot cross, the flow $\Phi_T$ is a **homeomorphism**: a continuous, one-to-one map with a continuous inverse (Dupont et al., 2019, Proposition 3). It can stretch, squeeze and bend space. It cannot tear a region apart or turn a ring inside out.
+
+Their simplest example is one-dimensional. Let $g(-1)=1$ and $g(1)=-1$: the map must send $x=1$ to $-1$ and $x=-1$ to $1$. On a line, the curve from $1$ to $-1$ and the curve from $-1$ to $1$ must meet, because both live on the same line and swap places (Proposition 1). Two trajectories that meet break uniqueness. So **no ODE flow** can represent the map, whatever $f$. In one dimension the flow keeps the order of the points, so it can never reverse it.
+
+Try three models. All start with $f(h)=-a\,h$, a field that pulls points towards $0$.
+
+<Figure caption="Where the values −1 to 1 are carried between time 0 and 1. Goal: the blue circle (start 1) ends at −1, the pink square (start −1) at 1. ODE flow: x·e^(−a·t). Residual net: n Euler steps of the same field. Augmented flow: a second coordinate z turns (h, z) by half a turn. Play is off in Lite Mode; use Step and the time slider.">
+<OdeNoCrossing client:visible />
+</Figure>
+
+Things to notice:
+
+- **ODE flow.** The value that starts at $1$ ends at $e^{-a}$: $0.368$ for $a=1$, $0.135$ for $a=2$, $0.018$ for $a=4$. It stays positive, and a stronger field pushes it to $0$, not to $-1$. Dupont et al. report that a trained neural ODE on this task maps all inputs to about $0$.
+- **Residual net.** Set $a=2$ and $n=1$. One layer multiplies by $1-2=-1$: the output is exactly $-x$. The two straight paths cross between layers, where the net has no state. With $n=2$ the factor is $0$ and everything lands on $0$; $n=4$ ends at $0.0625$, $n=8$ at $0.100$, and large $n$ tends to $0.135$, the ODE value. A big step makes a jump the flow cannot.
+- **Augmented flow.** Add a coordinate $z$ that starts at $0$ and turn $(h,z)$ by half a turn. The value $1$ travels on the upper half circle to $-1$, and $-1$ on the lower one to $1$. In the plot of $h$ against time the curves cross at $t=0.5$, but there one has $z=1$ and the other $z=-1$, so the points never coincide. Output: exactly $-x$.
+
+The third model is the idea of **Augmented Neural ODEs** (Dupont et al., 2019, Section 5): append $p$ zero coordinates, solve the ODE in the larger space, and read the answer from the first coordinates. In their experiments the augmented model fits functions the plain one cannot, with simpler flows and fewer evaluations: in the 1-D task the plain model’s NFE nearly doubles during training while the augmented one’s hardly increases (Section 5.1), and a loss of $0.8$ on CIFAR-10 needs about $100$ evaluations plain against about $50$ augmented (Section 5.2). The paper adds that a plain model can approximate such maps by squeezing the flow between training points, which makes the ODE hard to solve.
+
+A **residual net is a more flexible model than the flow it approximates, because it is allowed to be a bad solver.**
+
+## Continuous normalising flows
+
+A normalising flow (P8.6) maps simple noise to data through an invertible map, and computes the density of a sample with the change-of-variables formula, which needs $\log\lvert\det\mathbf{J}\rvert$ of each layer. For a general $D\times D$ Jacobian that costs about $D^3$ operations, so flow layers are restricted: P8.6’s coupling layers make the Jacobian block triangular.
+
+A neural ODE is an invertible map for free, because the flow of an ODE is invertible: run it backwards. Chen et al. (Section 4, Theorem 1) show that the log-density of the moving point then obeys a simple equation, the **instantaneous change of variables**:
+
+$$
+\frac{\partial\log p(\mathbf{h}(t))}{\partial t}=-\operatorname{tr}\!\Bigl(\frac{\partial f}{\partial\mathbf{h}}\Bigr).
+$$
+
+The determinant became a **trace**, the sum of the diagonal of the Jacobian. The conditions are that $f$ is Lipschitz in $\mathbf{h}$ and continuous in $t$. Check with $f=\mathbf{B}\mathbf{h}$, $\mathbf{B}=\begin{pmatrix}0.5&1\\-1&0.5\end{pmatrix}$: the flow after time $1$ is $e^{\mathbf{B}}$, and $\det e^{\mathbf{B}}=2.7183=e^{\operatorname{tr}\mathbf{B}}$, so the log-density changes by $-\operatorname{tr}\mathbf{B}=-1$.
+
+Computing the trace exactly needs the diagonal of the Jacobian: one backward pass per dimension, about $D$ in all. For a $32\times32$ colour image that is $3{,}072$ passes. **FFJORD** (Grathwohl et al., 2019) replaces it by **Hutchinson’s estimator**. For any matrix $\mathbf{A}$ and a random vector $\boldsymbol\epsilon$ with mean $\mathbf{0}$ and covariance $\mathbf{I}$ (their Equation 7),
+
+$$
+\operatorname{tr}(\mathbf{A})=\mathbb{E}\bigl[\boldsymbol\epsilon^\top\mathbf{A}\boldsymbol\epsilon\bigr]
+$$
+
+One vector–Jacobian product gives $\boldsymbol\epsilon^\top\mathbf{A}$ at the cost of one evaluation of $f$. Example: $\mathbf{A}=\begin{pmatrix}1&2\\3&4\end{pmatrix}$ has trace $5$, and for the four vectors $\boldsymbol\epsilon=(\pm1,\pm1)$ the value $\boldsymbol\epsilon^\top\mathbf{A}\boldsymbol\epsilon$ is $10$, $0$, $0$, $10$, with mean $5$. One draw is noisy but unbiased. FFJORD keeps the same $\boldsymbol\epsilon$ for a whole solve, so the dynamics stay deterministic (their Equation 8), and the dynamics network can be an unrestricted architecture. The costs are the ODE solves and the noise.
+
+## Time series that do not sit on a grid
+
+A recurrent network (P6.x) updates its state at each time step and ignores the gaps between steps. Records such as hospital measurements arrive at irregular times. The usual fix is to bin the timeline, which discards timing information (Rubanova et al., 2019, Section 1).
+
+An **ODE-RNN** (Rubanova et al., 2019, Algorithm 1) lets the hidden state evolve by an ODE between observations and updates it with a normal recurrent cell at each observation: $\mathbf{h}'_i=\text{ODESolve}(f,\mathbf{h}_{i-1},(t_{i-1},t_i))$, then $\mathbf{h}_i=\text{RNNCell}(\mathbf{h}'_i,\mathbf{x}_i)$. A **latent ODE** (Chen et al., Section 5) encodes a series into a starting state $\mathbf{z}_{t_0}$, follows an ODE, and decodes the state at any time stamps you ask for; it is trained as a variational autoencoder (P8.3). Because $f$ is the same at all times, the whole trajectory follows from its starting state, and it can be queried between and beyond the observations.
+
+A measured case: on 1,000 noisy two-dimensional spirals with 30 of 100 time points kept, the error on 100 later points (Chen et al., Table 2, Section 5.1) was $0.3937$ for a recurrent net and $0.1642$ for the latent ODE; with all 100 points, $0.1813$ and $0.1346$. The data are toy data from the paper’s own generator. Rubanova et al. found the ODE-RNN about $60\%$ slower than a GRU (Section 3.4). Fixed-grid forecasting models and their baselines are in P11.4.
+
+## Flow matching and diffusion
+
+Generative models that follow a velocity field are neural ODEs in disguise. P8.9 shows that every diffusion process has a deterministic partner, the **probability-flow ODE** (Song et al., 2021, Section 4.3), and that DDIM’s step is an Euler step of it. P8.12 covers **flow matching** (Lipman et al., 2023): a velocity network trained with a regression loss, **simulation-free** (no ODE solve in training), then sampled with an off-the-shelf solver.
+
+## When to use them
+
+Neural ODEs fit continuous-time problems with irregular time stamps (latent ODEs), exact likelihoods from a flow in moderate dimension (continuous normalising flows), and training where the memory for activations is the limit (the adjoint). They fit poorly when a fixed number of layers is enough. The costs, from the papers read for this lesson:
+
+- **Cost follows the dynamics.** NFE can rise during training and differs between inputs; weight decay is one remedy that Dupont et al. cite from Grathwohl et al.
+- **Tolerances and batches.** The solver needs tolerances for the forward and backward solves, and a minibatch is one big ODE whose error control may need more evaluations (Chen et al., Section 6; no substantial increase reported).
+- **Expressiveness and evidence.** A flow keeps the topology of the space, so the 1-D reversal needs augmentation, a big step or another model. The experiments quoted here are small (MNIST, toy sets): they show the idea works, not that a neural ODE beats a ResNet at the scale of modern image or language models.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A leaf on a stream follows the current, the field $f$, along a trajectory. Two leaves on a one-lane stream cannot swap places. A residual network is a frog hopping across: with big hops it can land beyond another frog, with small hops it follows the current. An extra dimension is a flyover, where two roads cross without a collision. The analogy breaks at the solver: a leaf needs none, but a computer cuts time into steps, and their size sets accuracy and cost.
+
+</Tab>
+<Tab name="Math">
+
+**Euler’s error.** For $\frac{dh}{dt}=\lambda h$, Euler gives $(1+\lambda T/n)^n h_0$. With $x=\lambda T$, $(1+x/n)^n=e^{x}\bigl(1-\frac{x^2}{2n}+O(n^{-2})\bigr)$, so the error is about $\frac{x^2e^{x}}{2n}$: first-order. For $x=1$ it is $\frac{e}{2n}$, the $1.3591/n$ of the cell. **Stability.** For $\frac{dh}{dt}=-\lambda h$ one step multiplies by $1-\lambda\Delta t$, so Euler needs $\Delta t\le 2/\lambda$ to keep $\lvert1-\lambda\Delta t\rvert\le1$ (Haber and Ruthotto, Lemma 1).
+
+**Trace.** $\log\lvert\det(\mathbf{I}+\Delta t\,\mathbf{J})\rvert=\Delta t\operatorname{tr}\mathbf{J}+O(\Delta t^2)$, so a small step of the flow changes the log-density by $-\Delta t\operatorname{tr}\mathbf{J}$, which gives the instantaneous formula. **Monotone flow in 1-D.** Two solutions that start with $x_1<x_2$ cannot meet, so $\Phi_T(x_1)<\Phi_T(x_2)$ by continuity: $\Phi_T$ is increasing and cannot map $1\mapsto-1$ and $-1\mapsto1$.
+
+</Tab>
+<Tab name="Code">
+
+The number of function evaluations of SciPy’s adaptive `RK45` (Dormand–Prince) on the field of the first widget, for sixteen points solved together. The error is the largest distance at $t=1$ from a very accurate reference (static code, not run here; the output was produced on the machine used for this lesson):
+
+```python
+import numpy as np
+from scipy.integrate import (
+    solve_ivp)
+
+def f(t, s):
+    x, y = s.reshape(16, 2).T
+    r2 = x * x + y * y
+    w = 1 + t
+    return np.stack(
+        [-w * y + (1 - r2) * x,
+         w * x + (1 - r2) * y],
+        1).ravel()
+
+g = [-1.2, -0.4, 0.4, 1.2]
+s0 = np.array([[x, y]
+    for y in g for x in g])
+a = (f, (0, 1), s0.ravel())
+tight = dict(rtol=1e-13,
+             atol=1e-13)
+ref = solve_ivp(
+    *a, method="DOP853", **tight)
+ref = ref.y[:, -1]
+tols = [1e-2, 1e-4, 1e-6, 1e-8]
+for tol in tols:
+    s = solve_ivp(
+        *a, rtol=tol, atol=tol)
+    d = s.y[:, -1] - ref
+    e = abs(d).max()
+    print(f"{tol:.0e}",
+          f"{s.nfev:4d} {e:.1e}")
+```
+
+```text
+1e-02   20 1.9e-02
+1e-04   38 3.6e-04
+1e-06   68 4.5e-06
+1e-08  128 3.0e-08
+```
+
+Columns: tolerance, evaluations of the field, largest error. For comparison, 32 Euler steps (32 evaluations) have a largest error of $0.0385$. A tighter tolerance costs more evaluations, which is the speed–accuracy dial.
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that a ResNet is a neural ODE. A ResNet with separate weights per block and a step of $1$ is one long Euler solve with a large step, and nothing makes it close to a flow. It can do things a flow cannot, like the reversal above. A neural ODE has one field $f$ and lets a solver choose the steps.
+</Misconception>
+
+## Try it
+
+1. In the first widget, choose Euler and $n=4$ and step through. How far is Point 6 from the ODE after the last layer, and how far with RK4 at $n=4$? In the second, find $n$ and $a$ for which the net maps $1$ to exactly $-1$. <Answer>Euler: $0.318$ with $4$ calls; RK4: about $0.0003$ with $16$ calls. The net flips at $n=1$, $a=2$, where each layer multiplies by $1-a/n=-1$.</Answer>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A residual network has $n$ blocks, each computing $\\mathbf{h}+\\frac{1}{n}f(\\mathbf{h})$ with the same $f$. What happens to its output as $n$ grows?',
+    options: [
+      'It approaches the ODE solution, because the Euler error falls like $1/n$',
+      'It stays the same for every $n$, because the total change does not depend on $n$',
+      'It approaches the identity map, because each block adds less and less',
+      'It diverges, because adding blocks makes the gradients explode in a deeper stack',
+    ],
+    answer: 0,
+    explain: 'There are more blocks, but each adds a smaller share, so the total change over $[0,1]$ stays finite and the path tends to the ODE trajectory. The output is not the identity, because $n$ blocks of size $1/n$ add up to a change of fixed size. It changes with $n$ (the widget error falls from $0.908$ to $0.022$). The factor $1/n$ is what keeps the step small, so there is no reason to diverge.',
+  },
+  {
+    q: 'Why can no neural ODE flow in one dimension send $1$ to $-1$ and $-1$ to $1$?',
+    options: [
+      'Trajectories cannot cross, because a solution is unique and the swap forces a meeting',
+      'The network $f$ cannot output negative numbers, because its last activation is non-negative',
+      'The solver’s error is too large near $\\pm1$, because the field is steep and steps are coarse',
+      'The flow needs infinite time to reach $-1$, because a flow can only approach a value',
+    ],
+    answer: 0,
+    explain: 'On a line, swapping the two points forces their curves to meet, and uniqueness forbids two trajectories at one place and time. The sign of the output of $f$ is not restricted (a tanh output can be negative), and the argument does not depend on any solver error or on the time allowed. A residual net with a large step avoids the problem because it jumps and its path has no state where the two would meet.',
+  },
+  {
+    q: 'What does the adjoint method save when training a neural ODE, and at what price?',
+    options: [
+      'Memory for stored states, because it rebuilds them by going backwards, which adds error',
+      'Time per step, because the backward pass needs no evaluations of $f$, and it adds error',
+      'Parameters, because it replaces the network by a smaller one, at the price of added error',
+      'Numerical error, because solving backwards cancels the error of the forward solve',
+    ],
+    answer: 0,
+    explain: 'The adjoint method keeps only the final state and integrates the state and the adjoint backwards, so memory does not grow with the number of steps; the cost is another solve and the error of the rebuilt states, as the cell above showed. The backward pass does need many evaluations of $f$ and of its Jacobian products. It does not change the number of parameters. Backward errors do not cancel the forward ones.',
+  },
+]} />
+
+## Exercises
+
+1. Euler’s method on $\frac{dh}{dt}=-h$, $h(0)=1$, to $T=1$ with $n=4$ steps. What is $h(1)$, and how far is it from $e^{-1}$? <Answer>Each step multiplies by $1-0.25=0.75$, so $h(1)=0.75^4=0.3164$. The exact value is $e^{-1}=0.3679$, so the error is $0.0515$. With $n=2$ the result is $0.25$ and with $n=1$ it is $0$.</Answer>
+2. A continuous flow has $f(\mathbf{h})=-0.5\,\mathbf{h}$ in two dimensions. How does $\log p$ change along a trajectory in time $1$, and does it match the area change? <Answer>$\operatorname{tr}(\partial f/\partial\mathbf{h})=-0.5-0.5=-1$, so $\partial\log p/\partial t=+1$ and $\log p$ rises by $1$. The flow shrinks every length by $e^{-0.5}$, so areas shrink by $e^{-1}$ and the density rises by the factor $e$, which is $+1$ in the log.</Answer>
+
+**Next:** P11.10 covers AI for science, where some of the systems modelled, such as weather, are described by differential equations. This lesson gave the vocabulary: state, vector field, flow and solver.
