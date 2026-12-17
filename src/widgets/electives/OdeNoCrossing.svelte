@@ -29,9 +29,9 @@
   const line = (ys: number[], ts: number[]) => ts.map((tt, i) => `${hx(tt).toFixed(1)},${hy(ys[i]).toFixed(1)}`).join(' ');
   const T49 = Array.from({ length: 49 }, (_, i) => i / 48);
   // plot 2: the (h, z) plane for the augmented flow
-  const PW = 300, PH = 190;
-  const px = (h: number) => PW / 2 + h * 100;
-  const py = (z: number) => PH / 2 - z * 74;
+  const PW = 300, PH = 200;
+  const px = (h: number) => PW / 2 + h * 85;
+  const py = (z: number) => PH / 2 - z * 85;
 
   const curves = $derived(XS.map((x) => {
     if (mode === 'ode') return { x, pts: line(T49.map((tt) => odeH(x, a, tt)), T49), upto: '' };
@@ -55,6 +55,7 @@
   const verdict = $derived.by(() => {
     if (mode === 'ode') return `The curves of x = 1 and x = \u22121 never meet: they stay on opposite sides of 0 and end ${f3(odeH(1, a, 1))} and ${f3(odeH(-1, a, 1))}, never at \u22121 and 1.`;
     if (mode === 'euler') {
+      if (Math.abs(eulerFactor(a, n)) < 1e-9) return `Each layer multiplies by 0, so everything lands on 0 (the map is not one-to-one). The end value is ${f3(end)}.`;
       if (crossed) return `Each layer multiplies by ${f2(eulerFactor(a, n))}, a negative number, so the curves swap sides between two layers: they cross where the net has no state. The end value is ${f3(end)}.`;
       return `Each layer multiplies by ${f2(eulerFactor(a, n))}, which is not negative, so the curves keep their order and x = 1 ends at ${f3(end)}, not \u22121.`;
     }
@@ -137,10 +138,10 @@
   {#if mode === 'aug'}
     <svg class="plot plane" viewBox={`0 0 ${PW} ${PH}`} role="img"
       aria-label="The plane of h and z. The point that starts at (1, 0) moves along the upper half circle to (−1, 0); the point that starts at (−1, 0) moves along the lower half circle to (1, 0).">
-      <line class="ax" x1={px(-1.35)} y1={py(0)} x2={px(1.35)} y2={py(0)} />
-      <line class="ax" x1={px(0)} y1={py(-1.2)} x2={px(0)} y2={py(1.2)} />
-      <text class="tk" x={px(1.35)} y={py(0) - 5} text-anchor="end">h</text>
-      <text class="tk" x={px(0) + 5} y={py(1.2) + 8}>z</text>
+      <line class="ax" x1={px(-1.7)} y1={py(0)} x2={px(1.7)} y2={py(0)} />
+      <line class="ax" x1={px(0)} y1={py(-1.1)} x2={px(0)} y2={py(1.1)} />
+      <text class="tk" x={px(1.7)} y={py(0) - 5} text-anchor="end">h</text>
+      <text class="tk" x={px(0) + 5} y={py(1.1) + 8}>z</text>
       {#each XS as x, i (x)}
         <polyline class={x === 1 ? 'c1' : x === -1 ? 'c2' : 'thin'} points={arcs[i]} />
       {/each}
@@ -173,6 +174,7 @@
 </div>
 
 <style>
+  .widget-row .btn { min-height: 44px; }
   .widget-row .active { border-color: var(--accent); background: var(--accent-soft); }
   .sl { margin-top: 0.4rem; max-width: 30rem; }
   .plot { display: block; width: 100%; max-width: 26rem; height: auto; margin: 0.4rem auto 0; background: var(--bg-elev); border: 1px solid var(--border); border-radius: 8px; }

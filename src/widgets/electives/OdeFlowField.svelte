@@ -174,6 +174,7 @@
 </div>
 
 <style>
+  .widget-row .btn { min-height: 44px; }
   .widget-row .active { border-color: var(--accent); background: var(--accent-soft); }
   .sl { margin-top: 0.4rem; max-width: 30rem; }
   .plane { display: block; width: 100%; max-width: 26rem; height: auto; margin: 0.4rem auto 0; touch-action: manipulation; background: var(--bg-elev); border: 1px solid var(--border); border-radius: 8px; }

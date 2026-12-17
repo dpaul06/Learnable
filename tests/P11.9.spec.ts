@@ -278,6 +278,14 @@ test.describe('P11.9 widgets', () => {
     await sl.nth(1).fill('5');
     expect(await num(w, 'data-n')).toBe(8);
     expect(await num(w, 'data-end')).toBeCloseTo(0.100113, 5);
+    // zero factor: everything lands on 0 and the verdict says so
+    await sl.nth(1).fill('1');
+    await expect(t(w, 'oc-verdict')).toContainText('not one-to-one');
+    await sl.nth(1).fill('0');
+    await sl.nth(0).fill('0');
+    await sl.nth(0).fill('1');
+    expect(await num(w, 'data-a')).toBe(1);
+    await expect(t(w, 'oc-verdict')).toContainText('not one-to-one');
     // a = 3 and n = 1
     await sl.nth(1).fill('0');
     await sl.nth(0).fill('5');
