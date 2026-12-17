@@ -46,7 +46,27 @@ sp=[bfs(s) for s in range(N)]
 out['hops']=sp
 out['seenCounts']={str(s):[sum(1 for j in range(N) if sp[s][j]<=k) for k in range(8)] for s in range(N)}
 
-# receptive-field locality (used by the spec as a property)
+# GCN limit: h_i / sqrt(d~_i) is the same for every node after 400 rounds
+Hg = run('gcn', 400)[400]
+ratio = Hg[:,0]/np.sqrt(dt)
+out['gcnLimit'] = {'ratio': ratio.tolist(), 'max_dev': float(np.abs(ratio-ratio[0]).max())}
+# receptive-field locality: changing one node changes no node farther than k hops, for all four rules, k = 1..3
+def _run_from(mode, Xp, k):
+    H = Xp.copy()
+    for _ in range(k): H = mat(mode, H)@H
+    return H
+checked = 0
+for m in ['sum','mean','gcn','att']:
+    for k in (1,2,3):
+        base = _run_from(m, X, k)
+        for src in range(N):
+            Xp = X.copy(); Xp[src] = [0.5,0.5]
+            d = np.abs(_run_from(m, Xp, k)-base).max(1)
+            for tgt in range(N):
+                if sp[src][tgt] > k:
+                    assert d[tgt] < 1e-12, (m,k,src,tgt)
+                    checked += 1
+out['locality'] = {'pairs_checked': checked, 'ok': True}
 # worked example: triangle 0-1-2 with a tail 2-3
 Aw = np.array([[0,1,1,0],[1,0,1,0],[1,1,0,1],[0,0,1,0.]]); Xw = np.array([[1,0],[0,1],[1,1],[2,0.]])
 Wt = np.array([[1,-0.5],[0.5,1.]])
@@ -109,6 +129,7 @@ if '-q' not in sys.argv:
     print('mean AX',((Atw/dw[:,None])@Xw).round(4).tolist(),'sum AX',(Atw@Xw).tolist())
     print('wl',out['wl']); print('tree',out['tree']); print('cora',out['cora']); print('karate',json.dumps(out['karate']))
     print('transformer',out['transformer'])
+    print('gcn limit ratio',round(float(ratio[0]),5),'max deviation',out['gcnLimit']['max_dev'],'| locality pairs checked',checked)
     for m in ['sum','mean','gcn','att']:
         print(m,'spread',[round(out[m]['spread'][k],3) for k in (0,1,2,5,10,20,30)],'max',[round(out[m]['maxEntry'][k],1) for k in (0,1,2,3,5,10)])
     print('r1 node5',{m:np.round(run(m)[1][5],4).tolist() for m in ['sum','mean','gcn','att']})
