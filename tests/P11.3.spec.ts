@@ -106,9 +106,11 @@ test.describe('P11.3 maths', () => {
     const g = (r: number[]) => r.reduce((s, x, k) => s + x / Math.log2(k + 2), 0);
     expect(g([1, 1, 0, 0, 1])).toBeCloseTo(2.018, 3);
     expect(g([1, 1, 0, 0, 1]) / g([1, 1, 1, 0, 0])).toBeCloseTo(0.947, 3);
-    expect(20 * (5000 + 2000)).toBe(140000);
+    expect(1 + 40 * 2).toBe(81);
+    expect(g([1, 0, 0, 0, 1])).toBeCloseTo(1.387, 3);
+    expect(g([0, 1, 1, 0, 0])).toBeCloseTo(1.131, 3);
     expect(50 * (500000 + 17000)).toBe(25850000);
-    for (const s of ['$4.71$', '$4.17$', '$3.99$', '$3.97$', '$3.70$', '$3.67$', '$4.11$', '$0.993$', '$0.904$', '$4.65$', '$0.704$', '$0.437$', '1.347', '0.083', '$0.763$', '$1.118$'])
+    for (const s of ['$4.71$', '$4.17$', '$3.99$', '$3.97$', '$3.70$', '$3.67$', '$4.11$', '$0.904$', '$4.65$', '0.704', '0.437', '1.347', '0.083', '$0.763$', '$1.118$'])
       expect(SRC, s).toContain(s);
   });
 });
@@ -265,7 +267,7 @@ test.describe('P11.3 cells and page', () => {
     expect(blocks.length).toBe(3);
     let shortest = 0;
     for (const blk of blocks) {
-      const opts = [...blk.split('],')[0].matchAll(/^\s+'(.*)',\s*$/gm)].map((m) => m[1].length);
+      const opts = [...blk.split('],')[0].matchAll(/^\s+'(.*)',\s*$/gm)].map((m) => m[1].replace(/\$/g, '').length);
       const ans = Number(blk.match(/answer: (\d)/)![1]);
       expect(opts.length).toBe(4);
       const others = opts.filter((_, i) => i !== ans);

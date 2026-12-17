@@ -8,7 +8,7 @@
   } from './recsys';
 
   const SHAPES = ['circle', 'square', 'triangle', 'diamond'];
-  const GCOL = ['var(--c-value)', 'var(--c-second)', 'var(--c-good)', 'var(--c-neutral)'];
+  const GCOL = ['var(--c-value)', 'var(--c-second)', 'var(--rec-g2)', 'var(--c-neutral)'];
   const PRESET_LABEL = { space: 'Fan of space adventures', comedy: 'Fan of cosy comedies' } as const;
   const PRESET_DATA: Record<keyof typeof PRESET_LABEL, [number, number][]> = {
     space: [[0, 5], [1, 5], [2, 4], [20, 1], [30, 1], [40, 2]],
@@ -85,8 +85,8 @@
   <svg class="map" viewBox={`0 0 ${W} ${W}`} role="group" aria-label="Map of the 48 movies in the 2-D factor space. Arrow keys move the selected movie.">
     <line class="ax" x1="6" y1={C0} x2={W - 6} y2={C0} />
     <line class="ax" x1={C0} y1="6" x2={C0} y2={W - 6} />
-    <text class="tk" x={W - 8} y={C0 - 5} text-anchor="end">factor 1</text>
-    <text class="tk" x={C0 + 5} y="16">factor 2</text>
+    <text class="tk" x={W - 8} y={W - 6} text-anchor="end">→ factor 1</text>
+    <text class="tk" x={C0 + 5} y="16">↑ factor 2</text>
     {#if fit.p[0] !== 0 || fit.p[1] !== 0}
       <line class="uvec" x1={C0} y1={C0} x2={px(fit.p[0])} y2={py(fit.p[1])} />
     {/if}
@@ -106,7 +106,7 @@
           <polygon points={marker(mv.g, x, y, rr)} fill={GCOL[mv.g]} class:rated />
         {/if}
         {#if i === sel}<circle class="selring" cx={x} cy={y} r={rr + 5} />{/if}
-        {#if rankOf(i)}<text class="rank" x={x + 9} y={y - 7}>{rankOf(i)}</text>{/if}
+        {#if rankOf(i)}<text class="rank" x={x + 14} y={y - 11}>{rankOf(i)}</text>{/if}
       </g>
     {/each}
     <g class="you" aria-hidden="true">
@@ -173,6 +173,9 @@
 </div>
 
 <style>
+  .re { --rec-g2: #7b4bd1; }
+  :global([data-theme='dark']) .re { --rec-g2: #b79bff; }
+  .re :global(.btn-small) { min-height: 44px; }
   .widget-row .active { border-color: var(--accent); background: var(--accent-soft); }
   .sl { margin-top: 0.4rem; max-width: 30rem; }
   .status { margin: 0.4rem 0.1rem 0.2rem; font-size: 0.9rem; font-weight: 600; }
@@ -204,5 +207,5 @@
   .nn, .tops { margin: 0; padding-left: 1.3rem; font-size: 0.85rem; }
   .nn li, .tops li { margin: 0.1rem 0; }
   .mut { color: var(--text-muted); font-size: 0.78rem; }
-  .link { background: none; border: 0; padding: 0.35rem 0; margin: -0.35rem 0; min-height: 0; font: inherit; color: var(--accent); text-decoration: underline; cursor: pointer; text-align: left; }
+  .link { background: none; border: 0; padding: 0; min-height: 44px; display: inline-flex; align-items: center; font: inherit; color: var(--accent); text-decoration: underline; cursor: pointer; text-align: left; }
 </style>
