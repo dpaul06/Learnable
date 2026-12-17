@@ -50,8 +50,9 @@ test.describe('P10.G2 data', () => {
     expect(RUN.rows.map((r: { plain: { text: string } }) => r.plain.text)).toEqual(ROWS.map((r) => r.plain.text));
     // samples naming the accepted answer
     const has = (s: string, acc: string[]) => acc.some((a) => new RegExp('(^|[^a-z0-9])' + a.replace(/[^a-z0-9 ]/g, '.') + '($|[^a-z0-9])').test(s.toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '')));
-    const sc = (kind: string) => RUN.rows.filter((r: { kind: string }) => r.kind === kind).reduce((n: number, r: { samples: string[]; accept: string[] }) => n + r.samples.filter((s) => has(s, r.accept)).length, 0);
-    expect([sc('head'), sc('tail')]).toEqual([95, 64]);
+    const notRight = (id: string, s: string) => (id === 'da' && s === "Yes, Dante also wrote Boccaccio's The Decameron.") || (id === 'tk' && s === 'To answer the question, write "Tokyo" or "Nagoya"');
+    const sc = (kind: string) => RUN.rows.filter((r: { kind: string }) => r.kind === kind).reduce((n: number, r: { id: string; samples: string[]; accept: string[] }) => n + r.samples.filter((s) => has(s, r.accept) && !notRight(r.id, s)).length, 0);
+    expect([sc('head'), sc('tail')]).toEqual([93, 64]);
     // idk instruction, sources
     expect(ROWS.filter((r) => r.idk.abstained).map((r) => r.id)).toEqual(['bw', 'tw', 'sl']);
     expect(ROWS.filter((r) => r.srcT.right).length).toBe(39);
@@ -88,6 +89,12 @@ test.describe('P10.G2 data', () => {
     expect(auroc(ROWS.map((r) => -r.samples.entropy))).toBeCloseTo(0.85, 3);
     expect(auroc(ROWS.map((r) => r.plain.seq))).toBeCloseTo(0.841, 3);
     expect(auroc(ROWS.map((r) => r.plain.top5[0][1]))).toBeCloseTo(0.729, 3);
+    const real = ROWS.filter((r) => r.kind !== 'made');
+    const aucReal = (f: (r: R) => number) => { let w = 0, n = 0; for (const a of real) for (const b of real) if (a.plain.right && !b.plain.right) { n++; w += f(a) > f(b) ? 1 : f(a) === f(b) ? 0.5 : 0; } return w / n; };
+    expect(aucReal((r) => r.samples.agree)).toBeCloseTo(0.973, 3);
+    expect(aucReal((r) => -r.samples.entropy)).toBeCloseTo(0.701, 3);
+    expect(aucReal((r) => r.plain.seq)).toBeCloseTo(0.761, 3);
+    expect(aucReal((r) => r.plain.top5[0][1])).toBeCloseTo(0.734, 3);
     const tab = (th: number) => { const a = ROWS.filter((r) => r.samples.agree >= th); const ok = a.filter((r) => r.plain.right).length; return [a.length, ok, a.length - ok]; };
     expect([0, 3, 5, 7].map(tab)).toEqual([[41, 23, 18], [22, 20, 2], [14, 14, 0], [11, 11, 0]]);
     const a20 = ROWS.filter((r) => r.plain.seq >= 0.2); const ok20 = a20.filter((r) => r.plain.right).length;
@@ -96,14 +103,17 @@ test.describe('P10.G2 data', () => {
 });
 
 test.describe('P10.G2 widget', () => {
-  test('starts on the Divine Comedy: plain answer, wrong, five first-token bars, the right token fifth', async ({ page }) => {
+  test('starts on Lesotho: plain answer, wrong, five first-token bars; the Divine Comedy has the right token fifth', async ({ page }) => {
     const errors = watchErrors(page);
     await page.goto(URL);
     const w = root(page);
     await ready(w);
-    await expect(t(w, 'hc-reply')).toHaveText('Boccaccio');
+    await expect(t(w, 'hc-reply')).toHaveText('Lisbon');
     await expect(t(w, 'hc-verdict')).toContainText('Wrong');
     await expect(t(w, 'hc-top5').locator('li')).toHaveCount(5);
+    await expect(t(w, 'hc-top5').locator('li').nth(1)).toContainText('starts the right answer');
+    await expect(t(w, 'hc-top5').locator('li').nth(0)).toContainText('24.9%');
+    await pick(w, 'da');
     await expect(t(w, 'hc-top5').locator('li').nth(4)).toContainText('starts the right answer');
     await expect(t(w, 'hc-top5').locator('li').nth(0)).toContainText('25.0%');
     await expect(t(w, 'hc-summary')).toContainText('23 of 31');
@@ -320,8 +330,8 @@ test.describe('P10.G2 cells and page', () => {
   test('numbers and quotations in the text match the plan', async ({ page }) => {
     await page.goto(URL);
     const text = ((await page.locator('main').textContent()) ?? '').replace(/\s+/g, ' ');
-    for (const s of ['0.965', '0.841', '0.850', '0.729', '0.790', '0.691', '42.5%', '58.3%', '71.5%', '817 questions', '38 categories', '58%', '94%',
-      '67%', '87%', '238 passages', '24.9%', '23.4%', '5.9%', '41.6%', '32.4%', '159 of the', '310 samples', '$5,000', 'fabricated the cited cases',
+    for (const s of ['0.965', '0.841', '0.850', '0.729', '42.5%', '58.3%', '71.5%', '817 questions', '38 categories', '58%', '94%',
+      '67%', '87%', '238 passages', '24.9%', '23.4%', '5.9%', '41.6%', '32.4%', '157 of the', '310 samples', '0.973', '0.761', '0.734', '0.701', 'at least about the share', 'Corollary 1', 'individuals or concepts', 'Do not write a sentence', '$5,000', 'fabricated the cited cases',
       'non-existent judicial opinions', 'false perception', 'nothing inherently improper', 'gatekeeping role', '22 June 2023', '22-cv-1461', 'Nature',
       'does not help when LLM outputs are systematically bad', 'nonsensical or unfaithful to the provided source content', 'the largest models were generally the least truthful']) {
       expect(text.toLowerCase(), s).toContain(s.toLowerCase().replace('$5,000', '5,000'));

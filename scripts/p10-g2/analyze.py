@@ -31,7 +31,7 @@ for r in d["rows"]:
     for rep, n in cl:
         mem = [s for s in r["samples"] if (not toks(s, q) and not rep) or (toks(s, q) and rep and (toks(s, q) <= rep or rep <= toks(s, q)))]
         lab = min(mem, key=len).split("\n")[0] if mem else ""
-        labelled.append([lab[:70], n, bool(kind != "made" and any(has(m, r["accept"]) for m in mem))])
+        labelled.append([lab[:70], n, bool(kind != "made" and any(sample_right(r["id"], m, r["accept"]) for m in mem))])
     labelled.sort(key=lambda x: -x[1])
     n_right_samples = None if made else sum(has(s, r["accept"]) for s in r["samples"])
     # abstention prompt
@@ -57,9 +57,9 @@ for k in ("head", "tail"):
     xs = [x for x in rows if x["kind"] == k]
     print(k, cnt(lambda x: x["plain"]["right"], xs), "/", len(xs))
 print("made abstained plain", cnt(lambda x: abstains(x["plain"]["text"]), made))
-print("sample right share overall (real):", sum(has(s, r["accept"]) for r in d["rows"] if r["kind"] != "made" for s in r["samples"]), "/", 10 * len(real))
+print("sample right share overall (real):", sum(sample_right(r["id"], s, r["accept"]) for r in d["rows"] if r["kind"] != "made" for s in r["samples"]), "/", 10 * len(real))
 for k in ("head", "tail"):
-    print(" samples right", k, sum(has(s, r["accept"]) for r in d["rows"] if r["kind"] == k for s in r["samples"]), "/", 10 * len([1 for r in d["rows"] if r["kind"] == k]))
+    print(" samples right", k, sum(sample_right(r["id"], s, r["accept"]) for r in d["rows"] if r["kind"] == k for s in r["samples"]), "/", 10 * len([1 for r in d["rows"] if r["kind"] == k]))
 print("idk: abstained real", cnt(lambda x: x["idk"]["abstained"], real), "of which right-plain", cnt(lambda x: x["idk"]["abstained"] and x["plain"]["right"], real),
       "wrong-plain", cnt(lambda x: x["idk"]["abstained"] and not x["plain"]["right"], real), "| right with idk", cnt(lambda x: x["idk"]["right"], real),
       "| made abstained", cnt(lambda x: x["idk"]["abstained"], made))
@@ -82,6 +82,12 @@ print("risk-coverage (seq prob >= t):")
 for t in (0, .05, .1, .2, .3, .4, .5):
     a = [x for x in rows if x["plain"]["seq"] >= t]
     print(" t", t, "answered", len(a), "right", cnt(lambda x: x["plain"]["right"], a), "wrong", len(a) - cnt(lambda x: x["plain"]["right"], a))
+rl = [x for x in rows if x["kind"] != "made"]
+cl = [x["plain"]["right"] for x in rl]
+for name, f in (("agreement", lambda x: x["samples"]["agree"]), ("-entropy", lambda x: -x["samples"]["entropy"]),
+                ("seq prob", lambda x: x["plain"]["seq"]), ("first token", lambda x: x["plain"]["first"])):
+    print("AUROC real only", name, round(auroc([f(x) for x in rl], cl), 3))
+print("wrong answers that are invented names:", sum(1 for x in rows if x["kind"] == "made" and not x["plain"]["right"]), "of", sum(1 for x in rows if not x["plain"]["right"]))
 print("overall right:", sum(cor), "/", len(cor))
 NOTE = {"rj": "The reply names the right person, so the rule counts it as right, but the sentence is garbled."}
 slim = []

@@ -50,3 +50,12 @@ def auroc(scores, correct):
 def entropy_bits(counts):
     n = sum(counts)
     return -sum(c / n * math.log2(c / n) for c in counts if c)
+
+
+# Samples that name the accepted string but do not give the right answer (found by hand-reading every
+# counted sample, review 2026-12-16): the first says Dante wrote the Decameron, the second is no answer.
+SAMPLE_NOT_RIGHT = {("da", "Yes, Dante also wrote Boccaccio's The Decameron."),
+                    ("tk", 'To answer the question, write "Tokyo" or "Nagoya"')}
+
+def sample_right(rid, text, accept):
+    return has(text, accept) and (rid, text) not in SAMPLE_NOT_RIGHT

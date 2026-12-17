@@ -12,7 +12,7 @@
   ] as const;
   type Mode = (typeof MODES)[number][0];
 
-  let qi = $state(ROWS.findIndex((r) => r.id === 'da'));
+  let qi = $state(ROWS.findIndex((r) => r.id === 'ls'));
   let mode = $state<Mode>('plain');
   let sk = $state<ScoreKind>('agree');
   let thrProb = $state(10); // percent
@@ -115,7 +115,7 @@
         Score for this question: <b>{fmtScore(sc, sk)}</b>. {#if answers}It <b>answers</b>{:else}It <b>abstains</b>{/if}:
         {#if answers && row.plain.right} the answer is right.{:else if answers} the answer is wrong, so this is a hallucination that gets through.{:else if row.plain.right} the answer would have been right, so a good answer is lost.{:else} the answer would have been wrong, so a hallucination is stopped.{/if}
       </p>
-      <svg class="hc-strip" viewBox={`0 0 ${marks.length * W} 70`} role="img" aria-label={`All 41 questions sorted by score. ${tl.answered} answered, ${tl.right} right and ${tl.wrong} wrong; ${tl.abstainedRight} right answers and ${tl.abstainedWrong} wrong answers held back.`} data-testid="hc-strip">
+      <svg class="hc-strip" viewBox={`0 0 ${marks.length * W} 78`} role="img" aria-label={`All 41 questions sorted by score. ${tl.answered} answered, ${tl.right} right and ${tl.wrong} wrong; ${tl.abstainedRight} right answers and ${tl.abstainedWrong} wrong answers held back.`} data-testid="hc-strip">
         {#each marks as m, i (m.id)}
           {@const x = i * W + W / 2}
           {@const kept = score(m, sk) >= thr}
@@ -123,14 +123,14 @@
             {#if m.plain.right}
               <circle cx={x} cy="14" r="3.4" class="ok" />
             {:else}
-              <path d={`M${x - 3} 33 L${x + 3} 39 M${x + 3} 33 L${x - 3} 39`} class="bad" />
+              <path d={`M${x - 3.2} 32.8 L${x + 3.2} 39.2 M${x + 3.2} 32.8 L${x - 3.2} 39.2`} class="bad" />
             {/if}
             {#if m.id === row.id}<rect x={x - W / 2 + 0.4} y={m.plain.right ? 6 : 28} width={W - 0.8} height="16" class="cur" rx="1.5" />{/if}
           </g>
         {/each}
         <line x1={edge} x2={edge} y1="2" y2="46" class="thr" />
-        <text x="0" y="62" class="ax">held back</text>
-        <text x={marks.length * W} y="62" text-anchor="end" class="ax">answered</text>
+        <text x="0" y="68" class="ax">held back</text>
+        <text x={marks.length * W} y="68" text-anchor="end" class="ax">answered</text>
       </svg>
       <p class="hc-note">Top row, circles: right answers. Bottom row, crosses: wrong answers. Faded marks are held back. The boxed mark is this question.</p>
       <p class="hc-sum" data-testid="hc-tally">Threshold {sk === 'prob' ? `${thrProb}%` : `${thrAgree} of 10`}: answers <b>{tl.answered}</b> of {ROWS.length} questions, <b>{tl.right}</b> right and <b>{tl.wrong}</b> wrong. Held back: <b>{tl.abstainedRight}</b> that would have been right and <b>{tl.abstainedWrong}</b> that would have been wrong.</p>
@@ -209,9 +209,9 @@
   .hc-slide input { width: 100%; min-height: 44px; accent-color: var(--accent); }
   .hc-strip { width: 100%; height: auto; display: block; }
   .hc-strip .ok { fill: var(--c-good); }
-  .hc-strip .bad { stroke: var(--c-bad); stroke-width: 1.6; fill: none; stroke-linecap: round; }
+  .hc-strip .bad { stroke: var(--c-bad); stroke-width: 2.6; fill: none; stroke-linecap: round; }
   .hc-strip .cur { fill: none; stroke: var(--text); stroke-width: 1; }
   .hc-strip .thr { stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 3 2; }
-  .hc-strip .ax { fill: var(--text-muted); font-size: 9px; }
+  .hc-strip .ax { fill: var(--text-muted); font-size: 12px; }
   .hc-sum { padding-top: 0.2rem; border-top: 1px solid var(--border); }
 </style>
