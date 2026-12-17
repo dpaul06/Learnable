@@ -103,6 +103,7 @@ test.describe('P11.4 maths', () => {
     expect(168 ** 2 / 21 ** 2).toBe(64);
     expect(2 * 336 * 96).toBe(64512); expect(2 * 336 * 96 + 2 * 96).toBe(64704); expect(2 * 168 * 48 + 2 * 48).toBe(16224); expect(168 * 48 + 48).toBe(8112);
     const pin = (tau: number, y: number, q: number) => Math.max(tau * (y - q), (tau - 1) * (y - q));
+    expect(pin(0.8, 20, 17)).toBeCloseTo(2.4, 12); expect(pin(0.8, 20, 23)).toBeCloseTo(0.6, 12);
     expect(pin(0.9, 10, 8)).toBeCloseTo(1.8, 12); expect(pin(0.9, 10, 12)).toBeCloseTo(0.2, 12);
   });
 });

@@ -119,8 +119,8 @@
   .fut { fill: var(--bg-elev); opacity: 0.8; }
   .org { stroke: var(--text-muted); stroke-width: 1; stroke-dasharray: 3 3; }
   .hz { stroke: var(--text-muted); stroke-width: 1; opacity: 0.6; }
-  .jump { stroke: var(--c-bad); stroke-width: 1.2; stroke-dasharray: 2 3; }
-  .jt { font-size: 10px; fill: var(--c-bad); }
+  .jump { stroke: var(--text-muted); stroke-width: 1.2; stroke-dasharray: 2 3; }
+  .jt { font-size: 10px; fill: var(--text-muted); }
   .hist { fill: none; stroke: var(--text-muted); stroke-width: 1.6; stroke-linejoin: round; }
   .truth { fill: none; stroke: var(--text); stroke-width: 2.2; stroke-linejoin: round; }
   .truth.faint { stroke-width: 1.4; opacity: 0.3; }
