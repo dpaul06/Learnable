@@ -26,7 +26,7 @@ reviewed: 2026-12-17
 import DeploymentChooser from '../../../../widgets/engineering/DeploymentChooser.svelte';
 import CodeRunner from '../../../../components/CodeRunner.svelte';
 
-A model scores one request in 20 ms, so one server can score at most 50 requests per second. At 25 requests per second the server is busy half the time. A request spends 40 ms in it on average, and 1 request in 100 takes more than 184 ms. At 45 requests per second nothing about the model has changed, yet the average is 200 ms and 1 request in 100 takes more than 921 ms (random arrivals and scoring times assumed). The server only got busier. This lesson is about what happens after training: where the model runs, how long users wait, how many copies you need, and how to change the model safely.
+A model scores one request in 20 ms. At 25 requests per second one server is busy half the time, and 1 request in 100 takes more than 184 ms. At 45 per second the model is unchanged, yet 1 in 100 takes more than 921 ms (random arrivals and scoring times assumed). The server only got busier. This lesson is about what happens after training: where the model runs, how long users wait, how many copies you need, and how to change the model safely.
 
 <Figure caption="Deployment chooser. Set what the product needs and five ways to deploy show Fits, Maybe or Hard, with reasons. The panel below splits a latency budget and sizes an always-on API. The rules are rules of thumb, and every number is made up.">
 <DeploymentChooser client:visible />
@@ -36,14 +36,7 @@ Things to notice: at the default, the replicas (2) and the p99 (229 ms). Set 2,0
 
 ## What deploying means
 
-**Deploying** a model means making its predictions available where a decision is made, at the speed and volume that decision needs, and keeping them available. Four questions decide most of it:
-
-1. **When** are predictions needed: ahead of time, when a request arrives, or as events stream in?
-2. **Where** does the model run: on a server, in a serverless function, on the user’s device, or in their browser?
-3. **How fast, and how many?** The latency each answer may take, and the requests per second at the busiest time.
-4. **How safely?** How a new version is introduced, how an old one is restored, and which files and inputs you trust.
-
-P12.1 introduced batch against online, training/serving skew, shadow mode, A/B tests and a way back. Here each gets numbers and a method. Docker and environments are P2.8, the model registry P12.3, and watching a live model P12.5.
+**Deploying** a model means making its predictions available where a decision is made, at the speed and volume that decision needs, and keeping them available. Four questions decide most of it: **when** (ahead of time, on request, or as a stream), **where** (server, serverless function, the user’s device or browser), **how fast and how many** (latency and peak requests per second), and **how safely** (rollout, restore, which files and inputs you trust). P12.1 introduced batch against online, skew, shadow mode, A/B tests and a way back; here each gets numbers and a method. Docker and environments are P2.8, run records and artefacts P12.3, and watching a live model P12.5.
 
 ## Batch, online and streaming
 
@@ -65,6 +58,7 @@ The function below runs the five steps for a tiny model, a logistic score from t
 <CodeRunner client:visible title="Step 1: one request, five steps" code={`
 import json
 from math import exp, log1p
+from math import isfinite
 
 def prepare(age, visits):
     return [age / 100, log1p(visits)]
@@ -79,6 +73,8 @@ def handle(body):
     except (ValueError, KeyError,
             TypeError):
       return 400, "bad input"
+    if not isfinite(age + visits):
+      return 400, "bad input"
     if not 0 <= age <= 120:
       return 422, "age out of range"
     if visits < 0:
@@ -90,6 +86,7 @@ def handle(body):
     return 200, round(p, 3)
 
 tests = ['{"age":40,"visits":5}',
+           '{"age":40,"visits":NaN}',
            '{"age":40,"visits":-1}',
            '{"age":200,"visits":1}',
            '{"age":"forty"}',
@@ -105,7 +102,7 @@ The first body gives status 200 and the score 0.734. A negative visit count and 
 
 **Latency** is how long one request takes from sending to answer. **Throughput** is how many requests are completed per second. A worker that takes 20 ms per request completes at most 50 per second.
 
-A latency number needs a statistic, and the mean is a poor one. Take 100 requests: 97 take 20 ms and 3 take 1,000 ms. The mean is $49.4$ ms ($97\times20$ plus $3\times1000$, divided by 100), the median (**p50**) is 20 ms, the 95th percentile (**p95**) is 20 ms and the 99th percentile (**p99**) is 1,000 ms. A percentile is the value that a given share of requests stay under (P1.D12). Only p99 shows the slow 3%, so targets are written as percentiles: "p99 under 300 ms".
+A latency number needs a statistic, and the mean is a poor one. Take 100 requests: 97 take 20 ms and 3 take 1,000 ms. The mean is $49.4$ ms ($97\times20$ plus $3\times1000$, divided by 100), the median (**p50**) is 20 ms, the 95th percentile (**p95**) is 20 ms and the 99th percentile (**p99**) is 1,000 ms (every common percentile convention gives these values here; P1.D12 uses linear interpolation). A percentile is the value that a given share of requests stay under (P1.D12). Only p99 shows the slow 3%, so targets are written as percentiles: "p99 under 300 ms".
 
 The tail matters more than its size suggests, because a product often waits on several services at once. Dean and Barroso (“The Tail at Scale”, Communications of the ACM, February 2013) imagine servers that usually answer in 10 ms but have a p99 of one second. With one server, 1 request in 100 is slow. If a request must collect answers from 100 such servers in parallel, 63% take more than a second, since $1-0.99^{100}=0.634$.
 
@@ -133,7 +130,7 @@ With $s=20$ ms:
 | 95% | 400 | 1,842 |
 | 99% | 2,000 | 9,210 |
 
-Time does not grow in proportion to load. From 50% to 90% busy the load rises 1.8 times, but $1/(1-\rho)$ goes from 2 to 10, so every time is five times longer. At or above 100% the queue grows without limit. So services keep headroom, often 50% to 70% busy, set by the latency target. The widget’s plot is this curve.
+Time does not grow in proportion to load. From 50% to 90% busy the load rises 1.8 times, but $1/(1-\rho)$ goes from 2 to 10, so every time is five times longer. At or above 100% the queue grows without limit. So services keep headroom, for example 50% to 70%, chosen from the latency target. The widget’s plot is this curve. The widget’s slider is a mean model time, and the exponential assumption puts p99 near 4.6 times the mean even on an idle server, which is pessimistic for a model with near-constant time (see the Go-deeper box).
 
 The cell simulates it with 200,000 requests and a fixed seed, computing each wait from the one before.
 
@@ -168,7 +165,7 @@ At 50% busy the simulation agrees with the formula (p99 181 against 184 ms). At 
 
 <GoDeeper title="What the queue formulas assume, and Little’s law">
 
-The formula assumes random arrivals at a steady rate, exponential service times, one server and first-come first-served order. If the service time is nearly constant, a standard result says the mean wait is half as long. Simulating 400,000 requests at 90% busy and $s=20$ ms gave a mean time in the system of 108.7 ms with constant service times and 194.3 ms with random ones (the formulas give 110 and 200 ms). The steep rise near 100% stays, only lower.
+The formula assumes random arrivals at a steady rate, exponential service times, one server and first-come first-served order. If the service time is nearly constant, a standard result says the mean wait is half as long. Simulating 400,000 requests at 90% busy and $s=20$ ms gave a mean time in the system of 108.7 ms with constant service times and 194.8 ms with random ones (the first 1,000 requests dropped) (the formulas give 110 and 200 ms). The steep rise near 100% stays, only lower.
 
 **Little’s law** says that in a steady state the average number of requests inside equals the arrival rate times the average time inside, $L=\lambda W$. At 90% busy, $\lambda=45$ per second and $W=0.2$ s give $L=9$. It assumes nothing about the shape of arrivals or service times, so it is a check on measurements.
 
@@ -196,15 +193,15 @@ At 2,000 requests per second and $s=20$ ms the work is $2000\times0.020=40$. A 7
 
 ## Serverless
 
-In a **serverless** (function-as-a-service) setup you give the platform your code and model, and it runs an instance when requests arrive and may remove it when they stop. That fits a small model with quiet gaps or bursts. Its main cost is the **cold start**: when no instance is running, the first request waits while the platform starts one and the code loads the model. A larger model takes longer, so the first user after a quiet spell can wait far longer than the typical latency, and a 100 ms budget can break. Platforms also limit memory, package size, time per request and the number of instances at once; the limits differ and change, so read the documentation of the one you use. Steady heavy traffic suits always-on replicas: they stay warm.
+In a **serverless** (function-as-a-service) setup you give the platform your code and model, and it runs an instance when requests arrive and may remove it when they stop. That fits a small model with quiet gaps or bursts. Its main cost is the **cold start**: when no instance is running, the first request waits while the platform starts one and the code loads the model. A larger model takes longer, so the first user after a quiet spell can wait far longer than the typical latency, and a 100 ms budget can break. Platforms limit memory, package size and instances at once; the limits differ and change, so read the documentation of the one you use. Steady heavy traffic suits always-on replicas.
 
 ## Model formats and runtimes
 
 A server or phone may lack the training framework, so tools turn a trained model into a file that another runtime can run.
 
-- **ONNX** (Open Neural Network Exchange) is, in the words of the ONNX site, an open format for machine learning models, with a common set of operators and a common file format. A model becomes a **graph** of operator nodes, with the weights stored as **initializers**. The ONNX documentation (version 1.25.0) says each graph carries an **opset** version that fixes the definition of every operator in it, so a runtime knows what `Add` means.
-- **ONNX Runtime** is one runtime for ONNX models. Its documentation says it applies graph optimizations and splits the graph by the hardware available, and that **execution providers** plug in hardware-specific libraries (the list includes NVIDIA CUDA, Apple CoreML, Android NNAPI and WebGPU). The documented use is `torch.onnx.export` to write the file, then `onnxruntime.InferenceSession` to load it and its `run` method to score inputs. These calls were not run for this lesson, because the `onnx` package is not installed on the machine used.
-- **torch.export** captures a PyTorch model ahead of time as a full graph. The PyTorch documentation (2.15) says the graph can be saved and run in other environments, and that it errors on code it cannot trace, where `torch.compile` falls back to Python. Compared with `torch.jit.trace`, it is “sound”: it records the conditions under which a trace is valid for other inputs. The `torch.onnx.export` documentation calls the `torch.export`-based exporter (`dynamo=True`) the recommended and default way to make ONNX. This area changes between releases, so read the page for your version.
+- **ONNX** (Open Neural Network Exchange) is, in the words of the ONNX site, an open format for machine learning models, with a common set of operators and a common file format. A model becomes a **graph** of operator nodes, with the weights stored as **initializers**. The current ONNX documentation (read 2026-12-17) says each graph carries an **opset** version that fixes the definition of every operator in it, so a runtime knows what `Add` means.
+- **ONNX Runtime** is one runtime for ONNX models. Its documentation says it applies graph optimizations and splits the graph by the hardware available, and that **execution providers** plug in hardware-specific libraries. In the PyTorch 2.15 documentation, `torch.onnx.export` returns an `ONNXProgram` that the page recommends using to save the file (the `f` argument is kept for backward compatibility), and ONNX Runtime opens a saved file with `onnxruntime.InferenceSession`. These calls were not run for this lesson, because the `onnx` package is not installed on the machine used.
+- **torch.export** captures a PyTorch model as a full graph. The PyTorch documentation (2.15) says the graph can be saved and run in other environments, and that it errors on code it cannot trace, where `torch.compile` falls back to Python. Compared with `torch.jit.trace`, it is “sound”: it records the conditions under which a trace is valid for other inputs. The `torch.onnx.export` documentation calls the `torch.export`-based exporter (`dynamo=True`) the recommended and default way to make ONNX. This area changes between releases, so read the page for your version.
 - **LiteRT** is Google’s on-device runtime. Its documentation presents it as built on TensorFlow Lite, using the `.tflite` format, with conversion from PyTorch, JAX and TensorFlow and a post-training quantizer (page read 2026-12-17; no version shown).
 
 A converted model is a new program and can fail in new ways: an operator the target lacks, a shape fixed at export (the `dynamic_shapes` option exists for this), or small numerical differences. The ONNX Runtime documentation says you are responsible for testing and validating any model you use with it, so compare the converted model with the original before shipping.
@@ -228,7 +225,7 @@ Size is arithmetic. A model with 25 million parameters stored as 32-bit floats t
 
 ## Rolling out safely
 
-A new version can be worse in ways the offline test did not show (P12.1). Four methods limit the damage, and they combine:
+A new version can be worse in ways the offline test did not show (P12.1). Four methods, as the terms are commonly used, limit the damage, and they combine:
 
 - **Shadow.** The new model scores live requests, but its answers are only logged and compared with the current model’s. It tests the pipeline and the scores on real inputs with no user risk, at the price of running two models. It cannot measure what users do in response.
 - **Canary.** A small share of real traffic, say 5%, gets the new model; watch errors, latency and the business metric, and raise the share in steps. Split by user so that a user sees one version: hash the user id, for example `crc32(id) % 100 < 5`. At 200 requests per second a 5% canary sees 36,000 requests per hour, and telling two versions apart needs the sample-size calculation of P1.D13. A canary catches a disaster early; it does not replace the A/B test.
@@ -241,7 +238,7 @@ A deployable model is the weights, the preprocessing code, the library versions 
 
 A model file and a request are both input from outside.
 
-- **Model files can be code.** The Python documentation (3.15.3) warns: “The pickle module is not secure. Only unpickle data you trust. It is possible to construct malicious pickle data which will execute arbitrary code during unpickling.” The PyTorch documentation says `torch.load` uses an unpickler under the hood and repeats “Never load data from an untrusted source”; its `weights_only` option (the default in the 2.15 signature) restricts the unpickler to tensors, basic types and types you register. **safetensors**, a Hugging Face format, is described in its documentation as a simple format for storing tensors safely (as opposed to pickle) that is still fast. It stores tensors, not Python objects to run on load.
+- **Model files can be code.** The Python documentation (3.15.3) warns: “The pickle module is not secure. Only unpickle data you trust. It is possible to construct malicious pickle data which will execute arbitrary code during unpickling.” The PyTorch documentation says `torch.load` uses an unpickler under the hood and repeats “Never load data from an untrusted source”; its `weights_only` option (the default in the 2.15 signature) restricts the unpickler to tensors, basic types and types you register. That narrows the risk and does not remove it. **safetensors**, a Hugging Face format, is described in its documentation as a simple format for storing tensors safely (as opposed to pickle) that is still fast. Safe weight files do not make code shipped with a model safe: that code needs its own review.
 - **A model graph can be hostile too.** The ONNX Runtime documentation says a malicious model could, for example, use large amounts of memory or compute, and recommends inspecting a model from an untrusted source and testing it in a safe environment first.
 - **Requests are input.** Check sizes and types, limit the rate per caller, authenticate callers when needed, and keep secrets out of logs.
 
@@ -258,14 +255,14 @@ pickle.loads(blob)
 print("...done")
 `} />
 
-The cell prints `ran on load` between the other two lines: loading the bytes called the function that the bytes named. Here it is `print`; it could be anything the process may do.
+Loading the bytes called the function they named, here `print`; it could be anything the process may do.
 
 ## Depth: three ways to see it
 
 <Depth>
 <Tab name="Intuition">
 
-A deployed model is a shop with a checkout. Batch scoring is preparing parcels overnight, an online API is a till where a customer waits, and replicas are more tills. A till busy 90% of the time has a long queue because customers do not arrive in step. The analogy breaks in one place: a real customer who sees a long queue goes away, but a client of an API usually retries, which adds load exactly when the service is slow.
+A deployed model is a shop with a checkout: batch is parcels prepared overnight, an online API a till where a customer waits, replicas more tills. The analogy breaks in one place: a real customer who sees a long queue goes away, but an API client usually retries, which adds load when the service is slow.
 
 </Tab>
 <Tab name="Math">
@@ -279,7 +276,7 @@ t_q&=-\ln(1-q)\,\frac{s}{1-\rho}.
 \end{aligned}
 $$
 
-For $q=0.99$, $-\ln(0.01)=4.605$. Replicas for a busy-share limit $u$: $n=\lceil\lambda s/u\rceil$. A batch of $b$ with call cost $a+cb$ has throughput $b/(a+cb)\to1/c$. If each of $n$ servers is slow with chance $p$, a request that needs all of them is slow with chance $1-(1-p)^n$.
+For $q=0.99$, $-\ln(0.01)=4.605$.
 
 </Tab>
 <Tab name="Code">
@@ -306,11 +303,7 @@ Edit the three cells above. In Step 1 send your own bodies. In Step 2 change `s`
 ## Common mistakes
 
 <Misconception>
-It is tempting to report the average latency and call the service fast. The average is dominated by the typical request and hides the slow ones, and a user who meets a slow request does not care about the average. Report p95 and p99 next to the median, and set the target on a percentile.
-</Misconception>
-
-<Misconception>
-It is tempting to run each server as close to full as possible, since an idle server looks like waste. In a queue the time grows like $1/(1-\rho)$, so the mean time at 95% busy is twice that at 90% and four times that at 80%. Keep headroom and add replicas before the busy share nears the limit.
+It is tempting to report the average latency and call the service fast. The average hides the slow requests, and a user who meets one does not care about the average. Report p95 and p99 next to the median, and set the target on a percentile.
 </Misconception>
 
 ## Quiz
@@ -330,10 +323,10 @@ It is tempting to run each server as close to full as possible, since an idle se
   {
     q: 'One server scores a request in 20 ms. Traffic grows from 25 to 45 requests per second (random arrivals and service times). What happens to the p99 time in the server?',
     options: [
-      'It rises about five times, because time scales as $1/(1-\\rho)$ and $\\rho$ goes from 0.5 to 0.9',
-      'It rises about 1.8 times, because time follows the request count, which grew from 25 to 45',
-      'It stays near 184 ms, because the model still takes 20 ms for each request it scores',
-      'It doubles to about 368 ms, because the busy share has about doubled, and time follows it',
+      'It rises about five times, because it scales with 1 over the idle share, which falls from 0.5 to 0.1',
+      'It rises about 1.8 times, because it follows the number of requests, which grew from 25 to 45 a second',
+      'It stays near 184 ms, because the model still takes 20 ms for each request it scores, as before',
+      'It doubles to about 368 ms, because the busy share has about doubled and the time follows that share',
     ],
     answer: 0,
     explain: 'The busy share $\\rho=\\lambda s$ goes from 0.5 to 0.9, so the p99 $4.605\\,s/(1-\\rho)$ goes from 184 ms to 921 ms. An unchanged model time does not mean an unchanged latency: the queue adds time.',
@@ -341,13 +334,13 @@ It is tempting to run each server as close to full as possible, since an idle se
   {
     q: 'A team wants to load a model that a stranger posted online as a Python pickle file. What is the safest plan?',
     options: [
-      'Do not unpickle it, because loading runs the code it names; ask for safetensors',
-      'Load it on the production server, because a model must be tested where it runs',
+      'Do not unpickle it, because loading runs the code it carries; ask for a safer format',
+      'Load it with the weights-only option, because that option makes any pickle fully safe',
       'Load it after checking the file size, because a file of the right size is harmless',
       'Load it in a script that never calls the model, because unpickling alone is harmless',
     ],
     answer: 0,
-    explain: 'Unpickling runs any code the bytes name, at load time, whether or not the model is ever called (the cell showed this with `print`). A tensors-only format such as safetensors is designed to avoid that risk, and a sandbox limits the damage if a pickle must be opened.',
+    explain: 'Unpickling runs any code the bytes name, at load time, whether or not the model is ever called (the cell showed this with `print`). A tensors-only format such as safetensors is designed to avoid that risk, and a sandbox limits the damage if a pickle must be opened. The weights-only option narrows the risk but does not remove it.',
   },
   {
     q: 'A new model scores live requests, and its answers are logged beside the current model’s but never shown to users. What does this step not tell the team?',
@@ -366,6 +359,5 @@ It is tempting to run each server as close to full as possible, since an idle se
 
 1. A service has 400 requests per second at its peak and a model time of 25 ms. You allow at most 60% busy. How many replicas, how busy is each, and what is the p99 time in the model stage (random arrivals, one queue per replica)? <Answer>The work is $400\times0.025=10$ replicas’ worth. At 60% busy: $\lceil10/0.6\rceil=\lceil16.67\rceil=17$ replicas. Each is $10/17=58.8\%$ busy. The p99 is $4.605\times25/(1-0.588)=280$ ms.</Answer>
 2. A batch call costs 15 ms plus 1 ms per item. Find the throughput and the time per call for a batch of 1 and a batch of 50. By what factors do throughput and the time each item waits change? <Answer>Batch 1: $16$ ms, $1000/16=62.5$ items per second. Batch 50: $15+50=65$ ms, $1000\times50/65=769.2$ items per second. Throughput rises $769.2/62.5=12.3$ times and each item waits $65/16=4.1$ times longer. The limit for large batches is 1,000 items per second.</Answer>
-3. A model has 150 million parameters stored as 32-bit floats. How large is the weights file in MB, and what is it after 8-bit and 4-bit quantization (weights only, ignoring metadata)? Which of the three fits a 100 MB download limit? <Answer>$150\times10^6\times4$ bytes is $600$ MB. At 8 bits it is $150$ MB and at 4 bits $75$ MB. Only the 4-bit version fits under 100 MB, and whether its accuracy is acceptable has to be tested (P10.F1).</Answer>
 
 **Next:** P12.5 covers monitoring and drift: what to watch on a deployed model and when to retrain.

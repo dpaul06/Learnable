@@ -55,10 +55,12 @@
     <span class="lbl">Predictions are needed</span>
     {#each WHEN as [v, t] (v)}<button type="button" class="btn" class:active={when === v} aria-pressed={when === v} data-testid={`dc-when-${v}`} onclick={() => (when = v)}>{t}</button>{/each}
   </div>
+  {#if when === 'live'}
   <div class="grp" role="group" aria-label="Latency budget for one answer">
-    <span class="lbl">Latency budget (live only)</span>
+    <span class="lbl">Latency budget</span>
     {#each BUDGET as [v, t] (v)}<button type="button" class="btn" class:active={budgetMs === v} aria-pressed={budgetMs === v} data-testid={`dc-budget-${v}`} onclick={() => (budgetMs = v)}>{t}</button>{/each}
   </div>
+  {/if}
   <div class="grp" role="group" aria-label="Peak requests per second">
     <span class="lbl">Peak requests per second</span>
     {#each RPS as [v, t] (v)}<button type="button" class="btn" class:active={rps === v} aria-pressed={rps === v} data-testid={`dc-rps-${v}`} onclick={() => (rps = v)}>{t}</button>{/each}
@@ -135,6 +137,7 @@
 </div>
 
 <style>
+  .btn { min-width: 44px; }
   .btn.active { background: var(--accent); border-color: var(--accent); color: var(--bg); }
   .grp { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; margin-top: 0.5rem; }
   .lbl { flex-basis: 100%; font-size: 0.85rem; font-weight: 600; color: var(--text-muted); }
@@ -142,13 +145,12 @@
   .opts { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.35rem; }
   .opts li { margin: 0; }
   .opt { display: grid; grid-template-columns: 1.4rem 1fr auto; gap: 0.4rem; align-items: center; width: 100%; min-height: 44px; padding: 0.35rem 0.6rem; text-align: left; font: inherit; font-size: 0.92rem; color: var(--text); background: var(--bg-elev); border: 2px solid var(--border-strong); border-radius: var(--radius-sm); cursor: pointer; }
-  .opt.fit { border-style: solid; border-color: var(--c-good); }
+  .opt.fit { border-style: solid; border-color: var(--accent); }
   .opt.maybe { border-style: dashed; border-color: var(--c-neutral); }
-  .opt.hard { border-style: dotted; border-color: var(--c-bad); color: var(--text-muted); }
+  .opt.hard { border-style: dotted; border-color: var(--text-muted); color: var(--text-muted); }
   .opt.sel { background: var(--bg-sunken); box-shadow: 0 0 0 2px var(--accent); }
   .mark { font-weight: 800; text-align: center; }
-  .opt.fit .mark { color: var(--c-good); }
-  .opt.hard .mark { color: var(--c-bad); }
+  .opt.fit .mark { color: var(--accent); }
   .lv { font-size: 0.8rem; font-weight: 700; }
   .why { margin-top: 0.5rem; padding: 0.5rem 0.7rem; background: var(--bg-sunken); border-radius: var(--radius-sm); font-size: 0.9rem; }
   .why ul { margin: 0.3rem 0 0; padding-left: 1.1rem; }
@@ -156,8 +158,8 @@
   .read { display: grid; grid-template-columns: max-content 1fr; gap: 0.2rem 0.7rem; margin: 0.4rem 0 0; font-size: 0.9rem; }
   .read dt { font-weight: 700; color: var(--text-muted); }
   .read dd { margin: 0; font-variant-numeric: tabular-nums; min-width: 0; overflow-wrap: anywhere; }
-  .read dd.good { color: var(--c-good); font-weight: 700; }
-  .read dd.bad { color: var(--c-bad); font-weight: 700; }
+  .read dd.good, .read dd.bad { font-weight: 700; }
+  .read dd.good { color: var(--accent); }
   .note { margin: 0.5rem 0 0; font-size: 0.9rem; }
   svg { display: block; width: 100%; max-width: 360px; height: auto; margin: 0.4rem auto 0; background: var(--bg-sunken); border-radius: var(--radius-sm); }
   .frame { fill: none; stroke: var(--border-strong); }

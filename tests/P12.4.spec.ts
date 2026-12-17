@@ -102,6 +102,8 @@ test.describe('P12.4 maths', () => {
     expect(lv({ ...base, stay: true, sizeMb: 5 })).toEqual({ batch: 'hard', api: 'hard', serverless: 'hard', device: 'fit', browser: 'fit' });
     expect(lv({ ...base, stay: true, sizeMb: 4000 })).toMatchObject({ device: 'hard', browser: 'hard' });
     expect(lv({ ...base, budgetMs: 100 }).api).toBe('maybe');
+    expect(evaluate({ ...base, budgetMs: 100 }).find((v) => v.id === 'api')!.reasons.join(' ')).toContain('only a faster model');
+    expect(evaluate({ ...base, budgetMs: 100, modelMs: 5, busy: 0.5, rps: 2000 }).find((v) => v.id === 'api')!.reasons.join(' ')).not.toContain('only a faster model');
     expect(lv({ ...base, budgetMs: 100, modelMs: 5, busy: 0.5 }).api).toBe('fit');
     expect(lv({ ...base, traffic: 'spiky' }).api).toBe('maybe');
     expect(lv({ ...base, traffic: 'spiky', rps: 1, sizeMb: 5 }).serverless).toBe('fit');
@@ -113,7 +115,7 @@ test.describe('P12.4 maths', () => {
     const cells = [...SRC.matchAll(/<CodeRunner[^>]*?code=\{`(.*?)`\}/gs)].map((m) => m[1].split('\n').map((l) => (l.startsWith('  ') ? l.slice(2) : l)).join('\n'));
     expect(cells.length).toBe(3);
     const run = (c: string) => { const r = spawnSync('python3', ['-I', '-c', c], { encoding: 'utf8' }); expect(r.status, r.stderr).toBe(0); return r.stdout.trim().split('\n'); };
-    expect(run(cells[0])).toEqual(['200 0.734', '422 visits below 0', '422 age out of range', '400 bad input', '400 bad input']);
+    expect(run(cells[0])).toEqual(['200 0.734', '400 bad input', '422 visits below 0', '422 age out of range', '400 bad input', '400 bad input']);
     expect(run(cells[1])).toEqual(['busy 0.5 mean 39.8', ' sim p50/95/99 [ 28. 119. 181.]', ' formula [ 28. 120. 184.]', 'busy 0.9 mean 191.7', ' sim p50/95/99 [136. 565. 836.]', ' formula [139. 599. 921.]']);
     expect(run(cells[2])).toEqual(['loading a pickle...', 'ran on load', '...done']);
     for (const c of cells) for (const l of c.split('\n')) expect(l.length, l).toBeLessThanOrEqual(36);

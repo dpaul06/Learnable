@@ -51,6 +51,7 @@ const mb = (x: number) => (x >= 1000 ? `${x / 1000} GB` : `${x} MB`);
 
 export function evaluate(r: Req): Verdict[] {
   const s = size(r);
+  const idleP99 = p99Total(r.modelMs, 0);
   const out: Verdict[] = [];
   const push = (id: OptionId, name: string, level: Level, reasons: string[]) => out.push({ id, name, level, reasons });
   const live = r.when === 'live';
@@ -75,7 +76,7 @@ export function evaluate(r: Req): Verdict[] {
     if (!live) { lv = worst(lv, 'maybe'); rs.push('Works, but servers sit idle between jobs. A batch job is simpler when no one is waiting.'); }
     if (live && !r.stay) {
       rs.push(`At ${f0(r.rps)} requests per second and ${r.modelMs} ms per request you need ${s.replicas} replica${s.replicas === 1 ? '' : 's'} to stay at ${Math.round(100 * r.busy)}% busy or less.`);
-      if (s.overBudget) { lv = worst(lv, 'maybe'); rs.push(`The estimated p99 is about ${f0(s.totalP99)} ms, over the ${f0(r.budgetMs)} ms budget. Try a faster model, fewer busy replicas, or no network trip (on-device).`); }
+      if (s.overBudget) { lv = worst(lv, 'maybe'); rs.push(`The estimated p99 is about ${f0(s.totalP99)} ms, over the ${f0(r.budgetMs)} ms budget. ${idleP99 > r.budgetMs ? `Even idle replicas would give about ${f0(idleP99)} ms (the exponential assumption puts p99 near 4.6 times the mean, pessimistic for a near-constant model time), so only a faster model or no network trip (on-device) can help.` : 'Try less busy replicas (more of them), a faster model, or no network trip (on-device).'}`); }
       else rs.push(`The estimated p99 is about ${f0(s.totalP99)} ms, inside the ${f0(r.budgetMs)} ms budget.`);
       if (r.traffic === 'spiky') { lv = worst(lv, 'maybe'); rs.push('Replicas must be ready for the peak, so most of them sit idle between bursts, and autoscaling takes time to react.'); }
       if (r.sizeMb >= 1000) rs.push(`Each replica holds its own copy: ${s.replicas} replicas need ${mb(s.replicas * r.sizeMb)} of memory for weights alone.`);
@@ -102,7 +103,7 @@ export function evaluate(r: Req): Verdict[] {
   {
     let lv: Level = 'fit';
     const rs: string[] = [];
-    if (r.sizeMb >= 1000) { lv = 'hard'; rs.push(`A ${mb(r.sizeMb)} model is still ${mb(r.sizeMb / 4)} after 8-bit quantization (a 4x cut from 32-bit, P10.F1), more than many phones can spare.`); }
+    if (r.sizeMb >= 1000) { lv = 'hard'; rs.push(`A ${mb(r.sizeMb)} model is still ${mb(r.sizeMb / 4)} after 8-bit quantization if it was stored as 32-bit floats (a 4x cut, P10.F1), more than many phones can spare.`); }
     else if (r.sizeMb >= 100) { lv = 'maybe'; rs.push(`A ${mb(r.sizeMb)} file must fit in the app download and in memory beside the app. Compress first: quantization (P10.F1), pruning (P11.8), distillation (P10.F2).`); }
     else rs.push(`${mb(r.sizeMb)} is small enough for most devices.`);
     if (r.stay) rs.push('The data never leaves the device, and the model works without a connection.');
