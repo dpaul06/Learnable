@@ -94,6 +94,8 @@
     <button type="button" class="btn" class:active={data === 'B'} aria-pressed={data === 'B'} data-testid="wm-data-b" onclick={() => pick(() => (data = 'B'))}>B: whole arena</button>
   </div>
 
+  <p class="cap" data-testid="wm-data-note">Data B is random play from everywhere in the world chosen above (the rock included, if present). Both models are linear, with one average drag.</p>
+
   {#if tab === 'imagine'}
     <div class="widget-row" role="group" aria-label="Push program">
       <span class="lbl">Pushes</span>
@@ -220,8 +222,8 @@
   .arena-box { fill: var(--bg); stroke: var(--c-axis); stroke-width: 1.5; }
   .rock { fill: var(--bg-elev); stroke: var(--text-muted); stroke-width: 1.5; }
   .hatch { stroke: var(--text-muted); stroke-width: 1.2; }
-  .goal { fill: none; stroke: var(--c-good); stroke-width: 2; }
-  .goal-x { stroke: var(--c-good); stroke-width: 2; }
+  .goal { fill: none; stroke: var(--text); stroke-width: 2; }
+  .goal-x { stroke: var(--text); stroke-width: 2; }
   .start { fill: var(--c-neutral); }
   .tru { fill: none; stroke: var(--c-value); stroke-width: 2.6; stroke-linejoin: round; stroke-linecap: round; }
   .tru-dot { fill: var(--c-value); }
@@ -229,24 +231,24 @@
   .imag { fill: none; stroke: var(--c-second); stroke-width: 2.2; stroke-dasharray: 6 4; stroke-linejoin: round; }
   .imag-dot { fill: var(--c-second); }
   .imag-end { fill: var(--c-second); stroke: var(--bg-elev); stroke-width: 2; }
-  .gapline { stroke: var(--c-bad); stroke-width: 1.8; stroke-dasharray: 2 3; }
+  .gapline { stroke: var(--text-muted); stroke-width: 1.8; stroke-dasharray: 2 3; }
   .legend { list-style: none; margin: 0.3rem 0.1rem; padding: 0; display: grid; grid-template-columns: 1fr; gap: 0.1rem; font-size: 0.78rem; }
   .sw { display: inline-block; width: 1.2rem; height: 0; border-top: 3px solid; margin-right: 0.3rem; vertical-align: middle; }
   .sw.tru { border-color: var(--c-value); }
   .sw.imag { border-color: var(--c-second); border-top-style: dashed; }
   .sw-dot { display: inline-block; width: 0.5rem; height: 0.5rem; border-radius: 50%; background: var(--c-value); margin-right: 0.35rem; vertical-align: middle; }
   .sw-dia { display: inline-block; width: 0.45rem; height: 0.45rem; background: var(--c-second); transform: rotate(45deg); margin: 0 0.4rem 0 0.1rem; vertical-align: middle; }
-  .sw-goal { display: inline-block; width: 0.7rem; height: 0.7rem; border-radius: 50%; border: 2px solid var(--c-good); margin-right: 0.3rem; vertical-align: middle; box-sizing: border-box; }
+  .sw-goal { display: inline-block; width: 0.7rem; height: 0.7rem; border-radius: 50%; border: 2px solid var(--text); margin-right: 0.3rem; vertical-align: middle; box-sizing: border-box; }
   .sw-start { display: inline-block; width: 0.5rem; height: 0.5rem; background: var(--c-neutral); margin: 0 0.3rem; vertical-align: middle; }
   .status { margin: 0.5rem 0.1rem 0.2rem; font-size: 0.88rem; font-weight: 600; }
   .ax { stroke: var(--border); stroke-width: 1.2; }
   .grid { stroke: var(--border); stroke-width: 1; stroke-dasharray: 2 3; }
   .tk { font-size: 10.5px; fill: var(--text-muted); }
   .gap-faint { fill: none; stroke: var(--text-muted); stroke-width: 1.4; stroke-dasharray: 3 3; opacity: 0.7; }
-  .gap { fill: none; stroke: var(--c-bad); stroke-width: 2.6; stroke-linejoin: round; }
-  .gap-dot { fill: var(--c-bad); stroke: var(--bg-elev); stroke-width: 2; }
+  .gap { fill: none; stroke: var(--text); stroke-width: 2.6; stroke-linejoin: round; }
+  .gap-dot { fill: var(--text); stroke: var(--bg-elev); stroke-width: 2; }
   .tru-line { fill: none; stroke: var(--c-value); stroke-width: 2.6; stroke-linejoin: round; }
   .imag-line { fill: none; stroke: var(--c-second); stroke-width: 2.2; stroke-dasharray: 6 4; stroke-linejoin: round; }
-  .goalband { stroke: var(--c-good); stroke-width: 1.2; }
+  .goalband { stroke: var(--text); stroke-width: 1.2; }
   :global(html[data-lite='true']) .wm * { transition: none; animation: none; }
 </style>

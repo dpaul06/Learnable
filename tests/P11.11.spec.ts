@@ -121,14 +121,20 @@ test.describe('P11.11 maths', () => {
     expect([E['free-true-mpc'].reached, E['free-A-mpc'].reached, E['free-B-mpc'].reached, E['rock-true-mpc'].reached, E['rock-A-mpc'].reached, E['rock-B-mpc'].reached]).toEqual([100, 100, 100, 84, 0, 0]);
     expect([f2(E['rock-A-open'].predFinal), f2(E['rock-true-open'].final), f2(E['rock-A-open'].final), f2(E['free-A-open'].final), E['free-A-open'].reached]).toEqual(['2.64', '2.74', '4.17', '2.03', 68]);
     for (const s of [
-      'True simulator: final distance $0.22$ (100 of 100 reached). Model A (fitted near the start): $1.25$ (100 of 100). Model B (fitted on random play over the whole arena): $0.25$ (100 of 100).',
-      'True simulator: $0.30$ (84 of 100). Model A: $3.52$ (0 of 100). Model B: $3.52$ (0 of 100).',
-      'promised $2.64$ from the goal', 'only manages $2.74$', 'was $4.17$', '$68$ of $100$ runs and ended $2.03$',
+      'True simulator: final distance $0.22$ (100 of 100 reached). Model A (fitted near the start): $1.25$ (100 of 100). Model B (fitted on random play over the whole arena, in the world chosen): $0.25$ (100 of 100).',
+      'True simulator: $0.30$ (84 of 100;', 'Model A: $3.52$ (0 of 100). Model B: $3.52$ (0 of 100).',
+      'promised a final distance of $2.64$', 'the true result was $4.17$', '$1.25$ from the goal on average, against $0.22$', '(gap $5.67$ against $1.97$)', 'in all 100 draws', '$68$ of $100$ runs and ended $2.03$',
     ]) expect(SRC).toContain(s);
     // seed 0 ("draw 1") numbers in Things to notice
+    for (const k of ['A', 'B'] as Kind[]) {
+      let n = 0;
+      for (let sd = 0; sd < 100; sd++) { const e = episode(k, true, 'mpc', sd).path[T_EP]; if (Math.abs(e[0] - 4.4825) < 0.02 && Math.abs(e[1] - 5) < 0.5) n++; }
+      expect(n).toBe(100);
+    }
+    expect(f2(gapOf(false, 'right', 30, 'A').gap)).toBe('1.97'); expect(f2(gapOf(false, 'right', 30, 'B').gap)).toBe('5.67');
     expect(f2(dist(episode('A', true, 'mpc', 0).path[T_EP]))).toBe('3.52');
     expect(f2(dist(episode('true', true, 'mpc', 0).path[T_EP]))).toBe('0.18');
-    expect(SRC).toContain('ends $3.52$ from the goal'); expect(SRC).toContain('ends $0.18$ from the goal');
+    expect(SRC).toContain('ends $3.52$ from the goal'); expect(SRC).toContain('ends $0.18$ away');
   });
 
   test('the model passes the rock at step 11 while the true point is still behind it', () => {
