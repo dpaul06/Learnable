@@ -416,6 +416,7 @@ test.describe('P10.F3 speculative-decoding stepper', () => {
   });
 
   test('nothing is wider than the widget at 360 px (all k, both modes, last step) and updates take under the phone budget at 4x slowdown, in dark mode', async ({ page }) => {
+    test.slow(); // about 200 clicks: 47 to 60 s on the CI runner
     await page.setViewportSize({ width: 360, height: 800 });
     await page.emulateMedia({ colorScheme: 'dark' });
     await page.goto(URL);

@@ -259,7 +259,8 @@ test.describe('P11.10 cells and page', () => {
     const quoted = tab.split('```text')[1].split('```')[0].trim();
     const full = cells()[1].code + '\nimport numpy as np\n' + code;
     const out = execFileSync('python3', ['-c', full], { encoding: 'utf8' }).trim().split('\n').pop();
-    expect(out).toBe(quoted);
+    // the last digit of a 17-digit float can differ between NumPy builds
+    expect(Math.abs(Number(out) - Number(quoted)), out).toBeLessThan(1e-12);
     expect(Number(quoted)).toBeGreaterThan(1.4);
     expect(Number(quoted)).toBeLessThan(1.43);
   });
