@@ -9,8 +9,9 @@
   const row = $derived(rowAt(mode, si));
   const feats = $derived(features(mode, si));
   const kept = $derived(keptCount(feats));
+  const tie = $derived(mode === 'equal' && S <= 0.4);
   const better = $derived(row.loss < row.top2 - 1e-9);
-  const COL = ['#1f6fd1', '#c2307a', '#18864b', '#8a5cd6', '#a07a00'];
+  const COL = ['#1f6fd1', '#c2307a', '#8c564b', '#8a5cd6', '#a07a00'];
   const SC = 100; // pixels per unit
   const lab = (x: number, y: number) => {
     const L = Math.hypot(x, y) || 1;
@@ -53,6 +54,7 @@
   </svg>
   <p class="widget-hint">Each arrow is the direction in the plane that stores one feature. Length 1 is the dashed circle. A feature with no arrow was dropped.</p>
 
+  {#if tie}<p class="widget-hint" data-testid="st-tie">Equal importance with dense inputs: every feature ties, so training settles on an arbitrary blend. Do not read a pattern into this setting.</p>{/if}
   <p class="sum" data-testid="st-summary" aria-live="polite"><b>{kept} of 5 features kept.</b> {describe(feats)}</p>
 
   <p class="widget-hint" data-testid="st-lengths">Arrow lengths: {feats.map((f) => `${f.i + 1}: ${f2(f.len)}${f.status === 'dropped' ? ' (dropped)' : f.status === 'partial' ? ' (weak)' : ''}`).join(', ')}.</p>

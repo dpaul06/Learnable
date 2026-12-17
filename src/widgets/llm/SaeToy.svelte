@@ -12,7 +12,7 @@
 
 <div class="widget sa" data-testid="sa-root" data-d={d} data-lam={lam} data-rec={c.rec}>
   <p class="widget-title">Can a sparse autoencoder find the five features?</p>
-  <p class="sim" data-testid="sa-note"><b>Trained in advance on this machine.</b> Hidden vectors of the toy model (sparsity 0.9, five equal features). One stored run per setting.</p>
+  <p class="sim" data-testid="sa-note"><b>Trained in advance on this machine.</b> Hidden vectors of the toy model (sparsity 0.9, five equal features). One stored run per setting, trained on all inputs; the 300 dots shown are inputs with a feature on.</p>
 
   <div class="widget-row" role="group" aria-label="Number of latents">
     {#each SIZES as s (s)}

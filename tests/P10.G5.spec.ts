@@ -83,7 +83,10 @@ test.describe('P10.G5 superposition toy', () => {
     await t(w, 'st-mode-equal').click();
     await expect(t(w, 'st-mode-equal')).toHaveAttribute('aria-pressed', 'true');
     await expect(t(w, 'st-mode-decay')).toHaveAttribute('aria-pressed', 'false');
+    await setSlider(page, w, 'st-slider', 2);
+    await expect(t(w, 'st-tie')).toBeVisible();
     await setSlider(page, w, 'st-slider', 7);
+    await expect(t(w, 'st-tie')).toHaveCount(0);
     await expect(w).toHaveAttribute('data-kept', '5');
     for (const i of [1, 2, 3, 4, 5]) await expect(t(w, `st-tip-${i}`)).toHaveAttribute('data-len', '1.10');
     await expect(t(w, 'st-loss')).toHaveText('0.026');
@@ -206,7 +209,7 @@ test.describe('P10.G5 cells and page', () => {
     await page.goto(URL);
     const runners = page.locator('.runner');
     for (const [k, exp] of [
-      [0, ['0.0 0.000 2.00 2', '0.1 0.010 0.72 3', '0.3 0.096 0.53 5']],
+      [0, ['lam unexpl active found', '0.1 0.010 0.72 3', '0.3 0.096 0.53 5']],
     ] as [number, string[]][]) {
       const r = runners.nth(k);
       await ready(r);
@@ -229,7 +232,7 @@ test.describe('P10.G5 cells and page', () => {
   test('numbers and quotations in the text match the plan', async ({ page }) => {
     await page.goto(URL);
     const text = ((await page.locator('main').textContent()) ?? '').replace(/−/g, '-');
-    for (const s of ['0.0815', '8.1%', '0.637', '0.029', '99.4%', '0.65', '3/7', '0.43', '34,403', '24,082', '10,321', '0.581', '0.741', '0.959', '0.839', '0.120',
+    for (const s of ['0.0815', '8.1%', '0.830', '0.869', '51', '223', '30,720', '9.6%', '0.637', '0.029', '99.4%', '0.65', '3/7', '0.43', '34,403', '24,082', '10,321', '0.581', '0.741', '0.959', '0.839', '0.120',
       '97.3', '92.8', '26.0', '3.365', '3.404', '0.846', '0.770', '348', '4,096', '168', '79%', '94.5%', '412', '162', '0.13%', '81%', '60%', '42.9%', '9.4%',
       'Elhage', 'Bricken', 'Templeton', 'Cunningham', 'Hewitt', 'Alain', 'Turner']) {
       expect(text).toContain(s);

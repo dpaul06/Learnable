@@ -5,8 +5,9 @@ unit = lambda M: M / nm(M, axis=0)
 a = 2 * np.pi * np.arange(5) / 5
 W = 1.1 * np.array([np.cos(a),
                     np.sin(a)])
+fmt = "%.1f  %6.3f  %6.2f  %5d"
 print("lam  unexpl  active  found")
-for lam in [0.0, 0.1, 0.3]:
+for lam in [0.1, 0.3]:
     rng = np.random.default_rng(0)
     on = rng.random((3000, 5)) < 0.1
     x = rng.random((3000, 5)) * on
@@ -27,5 +28,5 @@ for lam in [0.0, 0.1, 0.3]:
     found = sum(cos.max(1) > 0.97)
     on = (f > 0).sum(1).mean()
     un = err / (h ** 2).sum()
-    print("%.1f %7.3f %7.2f %5d" % (
-        lam, un, on, found))
+    row = (lam, un, on, found)
+    print(fmt % row)
