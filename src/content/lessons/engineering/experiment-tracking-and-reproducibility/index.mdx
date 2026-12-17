@@ -1,0 +1,413 @@
+---
+id: P12.3
+title: Experiment tracking and reproducibility
+description: A training run is only evidence if you can say how it was made and whether it would come out again. Learn what to put in a config and a run record, how code, data and environment are versioned, why one seed cannot pick a winner, and what trackers such as MLflow and TensorBoard do.
+minutes: 40
+difficulty: 2
+prerequisites: [P1.G3, P2.8, P1.D13]
+whyItMatters:
+  summary: "A training result is only worth something if you can say how it was made and whether it would come out again. Tracking turns a pile of runs into evidence that can be compared, repeated and trusted."
+  uses:
+    - text: "Hyperparameter search makes dozens of runs, and a record of each is what lets you pick a finalist and run it again."
+      lesson: P4.23
+    - text: "A deployed model must be rebuilt later for a fix or an audit, starting from its code, data and settings."
+      lesson: P12.4
+    - text: "When quality drops in production, the record of the training run shows how the live model differs."
+      lesson: P12.5
+objectives:
+  - Say what reproducible means, tell it from replicable, and tell a bit-for-bit repeat from a statistically equal one
+  - List what makes two runs of one script differ, and what must be recorded because it cannot be fixed
+  - Put settings in a config file and keep a run record as JSON lines
+  - Compare settings over several seeds, and say why the best of many runs is too good
+  - Say what trackers such as MLflow and TensorBoard do, and what they do not
+summary:
+  - "Reproducible means that the same code, data, settings and environment give the same result. Say whether you need bit-for-bit equality (to debug) or the same conclusion within the noise (to make a claim)."
+  - "Runs differ through seeds (one per library), data order, Python string hashing, GPU kernels, the order of floating-point sums, and versions and hardware. Fix what you can and record the rest."
+  - "Keep settings in a config file. A run record holds the run ID, config and seed, code version (a git commit, and whether the tree was clean), data version (a hash), environment, metrics over time and artefacts."
+  - "In the lab, one seed per setting names B, C, D or E as the winner, and the validation set alone has a standard error of about 0.031. Gaps smaller than the spread are ties."
+  - "The best of 50 runs scored 0.847 on validation and 0.812 to 0.825 on the test set: a maximum keeps luck. Report the number of seeds, the mean and a spread, and open the test set once."
+  - "MLflow, TensorBoard and Weights and Biases are trackers, and DVC versions data. A tracker records runs and does not make them reproducible. A file of JSON lines is a tracker too."
+reviewed: 2026-12-17
+---
+import TrackingLab from '../../../../widgets/engineering/TrackingLab.svelte';
+import RunRecord from '../../../../widgets/engineering/RunRecord.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+On Tuesday a run reaches $0.847$ validation accuracy. On Friday you want to build on it, and nobody can say which learning rate it used, which seed, or which version of the data. A result that cannot be repeated cannot be debugged, extended or trusted: it is a story, not evidence.
+
+Two habits fix this. **Record everything that made the run**, so it can be repeated. And **run often enough to tell a real difference from luck**. The lab below has 50 real runs of a tiny NumPy network on made-up data (150 training and 150 validation examples, five learning rates, ten seeds each; the script is `scripts/p12-3-tracking-lab.py`). Pick a winner from one seed, then see what the other nine say.
+
+<Figure caption="Which run was best? Five settings (A to E) differ only in the learning rate. Choose the seed of your run, pick a winner, then reveal all ten seeds. Circles are validation accuracies, the diamond is the mean over ten seeds and the bar is its 95% interval. The last button shows the test scores, which a real project would not look at until the end.">
+<TrackingLab client:visible />
+</Figure>
+
+With one seed per setting you can always name a winner, and it changes with the seed. With ten seeds several settings overlap, which is the honest picture. The rest of the lesson covers what to record and how to read the spread.
+
+## What “reproducible” means
+
+A result is **reproducible** when someone with the same code, data, settings and environment gets the same result. The **environment** is everything the code runs on: Python and package versions, the operating system and the hardware.
+
+The words around it are used loosely. Pineau et al. (the report on the NeurIPS 2019 reproducibility programme, Sec. 2.1 and Fig. 1) use four:
+
+- **Reproducible:** the same data and the same analytical tools, the experiment done again.
+- **Replicable:** different data, presumably from a similar distribution or method.
+- **Robust:** the same data and a different analysis, such as a re-implementation of the code on other hardware.
+- **Generalisable:** the same conclusions with different data and different tools.
+
+The authors note that these terms are often used interchangeably, and their Sec. 2.4 reports that some database conferences say “repeatability” for what they call reproducibility. Check which meaning a source uses. This lesson uses the first one.
+
+There are also two strengths of “the same result”:
+
+- **Bit-for-bit.** Every weight is equal. You need it to debug (“the loss jumped at step 812, so run again and stop there”) and for regression tests.
+- **Statistically the same.** The score lies inside the spread you get by changing the seed, so the conclusion holds. You need it to make a claim, and it is often the only kind that survives a change of machine.
+
+State which one you promise. P1.G3 explains the random numbers behind both.
+
+## Where the differences come from
+
+What can change between two runs of the same script (P1.G3 has the details on seeds and GPUs):
+
+1. **Seeds, one per library.** PyTorch’s Reproducibility notes say `torch.manual_seed()` seeds the generator on all devices, and that NumPy generator objects and other libraries need their own seeding.
+2. **Data order and loader workers.** For a PyTorch `DataLoader` with workers, the notes say to pass `worker_init_fn` and a seeded `generator`.
+3. **Python’s string hashing.** By default Python salts the hash values of strings per process (its command-line documentation), so the order of a `set` of strings can differ between runs. Printing a list made from a set of four letters, in three runs on the machine used for this lesson, gave three different orders. Sort before you loop, or set `PYTHONHASHSEED`.
+4. **GPU kernels and library choices.** The notes say cuDNN may benchmark several algorithms and pick a different one on another run (<code style="overflow-wrap:anywhere">torch.backends.<wbr />cudnn.benchmark = False</code> makes the choice deterministic). <code style="overflow-wrap:anywhere">torch.use_<wbr />deterministic_<wbr />algorithms(True)</code> asks for deterministic algorithms where they exist and raises an error for a known nondeterministic operation that has none. The notes warn that this is often slower.
+5. **The order of floating-point sums.** Adding $0.1$, $0.2$ and $0.3$ in two orders gives 0.6000000000000001 in one and 0.6 in the other when run in Python. A parallel sum that adds in a different order changes the last digits (P1.G3).
+6. **Versions and hardware.** The notes (PyTorch 2.15 documentation, last updated May 14, 2026) say: “Completely reproducible results are not guaranteed across PyTorch releases, individual commits, or different platforms. Furthermore, results may not be reproducible between CPU and GPU executions, even when using identical seeds.”
+
+Fix what you can, once, at the top of the script. What you cannot fix, **record**.
+
+## Put the settings in a file
+
+A **configuration** (config) is the set of values that choose how a run behaves: learning rate, number of epochs, hidden size, which data, which seed. Kept in a file apart from the code, it lets you read what a run was, compare two runs by comparing two small files, and run the same code with many configs without editing it.
+
+```json
+{
+  "lr": 0.3,
+  "hidden": 8,
+  "epochs": 30,
+  "seed": 0,
+  "data": "moons_v1.npz"
+}
+```
+
+```python
+import json
+with open("config.json") as f:
+    cfg = json.load(f)
+lr = cfg["lr"]
+```
+
+JSON needs no extra library. YAML and TOML are other common formats. Four rules matter more than the format:
+
+- **One place for every value.** A learning rate typed into the training function is a setting nobody recorded.
+- **Log the resolved config.** If a command-line flag or a default changes a value, the record must hold the value that was used.
+- **Put more than hyperparameters in it:** the seed, the data file or version, the model size, the number of epochs.
+- **Never edit a config after it has been used.** Copy it, change the copy, and give the new run its own record.
+
+## What a run record holds
+
+A **run** is one execution of training. Its **record** is everything needed to understand it and repeat it:
+
+| Field | Holds, and the cost of losing it |
+|---|---|
+| Run ID | A unique name. Without it, results and files cannot be linked. |
+| Config and seed | All settings. Without them nobody knows what was run. |
+| Code version | A git commit and whether the tree was clean. |
+| Data version | A file hash or snapshot name. Without it a quiet edit goes unseen. |
+| Environment | Python and package versions, hardware. |
+| Metrics | The loss and score **over time**, and the final values. |
+| Artefacts | The model, plots and predictions the run made. |
+
+The widget repeats a recorded run with some fields lost. Each lost field is replaced by a plausible guess, such as another seed or another learning rate. The repeats were computed beforehand, and you compare each with the recorded score.
+
+<Figure caption="One recorded run (learning rate 0.3, seed 0, validation accuracy 0.827) repeated after losing fields. Tick the fields that were not written down. Each guess is one plausible mistake, and all 32 combinations were run in advance by scripts/p12-3-tracking-lab.py.">
+<RunRecord client:visible />
+</Figure>
+
+With nothing lost, the repeat is identical: every weight is equal. Lose only the seed and the score moves by $0.013$, about two standard deviations of this setting across seeds. Lose only the environment (32-bit instead of 64-bit numbers) and the score is the same, but the weights differ in the seventh decimal. That did not matter here, but small differences can grow in a longer run. Lose the metrics and the repeat is fine, but nobody can tell whether it matches.
+
+Log metrics **over time**, as P4.22 showed: a training and a validation curve reveal a failure that a final number hides.
+
+## Version the code, the data and the environment
+
+**Code.** A git commit identifies the exact files (P2.8). Record the commit and whether the working tree was clean, because a result from edited, uncommitted code is not described by the commit.
+
+```bash
+git rev-parse --short HEAD
+git status --porcelain
+```
+
+In a throwaway repository on the machine used for this lesson, the first command printed `bb7483e` (the full hash has 40 hexadecimal characters) and the second printed nothing. After one line was added to `train.py`, the second printed ` M train.py`. The Git documentation says the `--porcelain` output is meant for scripts and stays stable across Git versions, so empty output means a clean tree. If it is not empty, save `git diff` with the run or refuse to start it.
+
+**Data.** Data changes quietly: a label is fixed, a file is re-exported under the same name. Three ways to know which version a run used:
+
+- **A hash of the file**, for example SHA-256 from Python’s `hashlib`. One changed byte gives a completely different hash.
+- **A snapshot or version name**, where the store keeps versions. For a model or data set on the Hugging Face Hub, P2.8 showed pinning a `revision`.
+- **A data-versioning tool.** DVC is open source; its `dvc add data/data.xml` creates a small `data/data.xml.dvc` file for Git to track and puts the data file in `.gitignore` (its documentation; version 3.67.1 on the Python Package Index on 2026-12-17). lakeFS provides version control over a data lake with Git-like branching and committing (its documentation).
+
+**Environment.** P2.8 showed how to record packages: `pip freeze` into `requirements.txt` with exact `==` versions, or a lockfile such as `uv.lock`, plus the Python version. Add the hardware when it matters, such as the GPU model (see the PyTorch notes above). A **container** image packages the whole software environment, not only the Python packages. Containers are named here and used in P12.4.
+
+## Compare runs honestly
+
+**One run per setting cannot rank them.** With seed 0 the top score is C ($0.847$, against $0.840$ for A and B, $0.827$ for D and $0.833$ for E). With seed 3 the top is E ($0.847$). Over the ten seeds the top spot goes to B, C, D or E, and counting ties C is on top in 7 seeds, B in 3, D in 2, E in 2 and A in none.
+
+**Ten seeds give a mean and a spread.** The mean validation accuracies, each with the 95% half-width of the $t$ interval from P1.D13, are A $0.804\pm0.031$, B $0.830\pm0.013$, C $0.840\pm0.004$, D $0.833\pm0.005$ and E $0.828\pm0.008$. The spread differs between settings (A, the smallest learning rate, ranges from $0.72$ to $0.84$ and C from $0.83$ to $0.85$), so report it for each one.
+
+**There are two kinds of noise, and seeds fix only one.** Seed noise is the training randomness, and more seeds shrink it. But every run is scored on the same 150 validation examples, and an accuracy measured on 150 examples has a standard error of about $\sqrt{0.83\cdot0.17/150}=0.031$ (the formula of P1.D13). More seeds do not shrink that. C’s lead over D and E is $0.007$ to $0.012$, far inside $0.031$, so the validation set cannot rank C, D and E.
+
+**Behind the curtain.** The last button of the lab shows each setting’s mean accuracy on a test set of 4,000 examples, which the lab computed to show what validation could not: A $0.774$, B $0.798$, C $0.811$, D $0.819$ and E $0.819$. The setting with the best validation mean (C) is not the best on the test set. The gap of $0.008$ is within about two standard errors of a test accuracy (about $0.006$ each at this size), so the honest conclusion is that C, D and E are about equally good and A and B are behind. A real project does not get this look: it opens the test set once, for the final choice (P3.A4, P3.A11).
+
+**The best of many runs is too good.** The best validation score among all 50 runs is $0.847$, reached by four runs. Their test scores are 3,247, 3,258, 3,260 and 3,300 correct out of 4,000, which is $0.812$ to $0.825$. The average test accuracy over all 50 runs is $0.8045$. Reporting the best run reports its luck, the winner’s curse of P1.D13 and P4.23.
+
+What to do:
+
+1. **Use several seeds per setting, the same seeds for every setting.** In the lab each seed gives every setting the same starting weights and batch order.
+2. **Report the number of seeds, the mean and a spread**, and say which spread (standard deviation or interval).
+3. **Decide how many things you will try before you start**, and count them (P4.23).
+4. **Treat gaps smaller than the spread as ties**, and choose between tied settings on cost, speed or stability.
+5. **Never pick the seed.**
+
+How many seeds? There is no fixed rule. The interval half-width is $t_{n-1}\,s/\sqrt{n}$, so it shrinks slowly with $n$ (the Math tab has numbers). Henderson et al. (arXiv 1709.06560, Sec. “Random Seeds and Trials”) ran one TRPO configuration on HalfCheetah-v1 ten times, split the runs into two sets of five seeds, and averaged each set. A two-sample $t$-test over the whole training curve gave $t=-9.0916$ and $p=0.0016$ (their Fig. 5). They conclude that the variance between runs is enough to create statistically different distributions just from varying random seeds.
+
+In the lab only the starting weights and the batch order change with the seed, so its spread is smaller than a real benchmark’s. Bouthillier et al. (arXiv 2103.03098, Sec. 1) recommend randomizing as many sources of variation as possible: weight initialization, data sampling, random data augmentation and the whole hyperparameter search.
+
+<GoDeeper title="Run IDs: random or computed?">
+
+A run ID can be a random string, so that every run is distinct, even a repeat of the same config. Or it can be a hash of the inputs (config, seed and code version), so that two runs with the same inputs get the same ID. The cell below uses the second kind: a repeat is easy to spot and should reproduce the score. A random ID keeps a repeat as a separate record. Either works if the record holds the inputs. A computed ID must hash every input that matters: leave out the data version and two runs on different data share an ID.
+
+</GoDeeper>
+
+## Experiment trackers
+
+A **tracker** stores runs and lets you look at them side by side. These three exist. The details below come from their current documentation, read on 2026-12-17.
+
+- **MLflow** is open source (Apache 2.0 licence; version 3.18.2 on the Python Package Index). Its tracking page shows `mlflow.start_run()`, `mlflow.log_param()` and `mlflow.log_metric()`, and says that without any server or database set up, MLflow logs to a local `mlruns` directory. Running `mlflow server --port 5000` in the folder above it gives a page at `http://127.0.0.1:5000`.
+- **TensorBoard** is open source (Apache 2.0 licence). Its README says it is designed to run entirely offline. It reads event files from a log directory (`tensorboard --logdir path/to/logs`, then `http://localhost:6006`). PyTorch writes the files with `torch.utils.tensorboard`.
+- **Weights and Biases** has an open-source Python client, `wandb` (MIT licence). Its quickstart has you sign up for an account and create an API key, and its tracking page logs with `run.config` and `run.log`. An account is optional: this lesson does not need one.
+
+The TensorBoard code below was run on the machine used for this lesson (torch 2.9.1, tensorboard 2.20.0) and created an event file in `runs/exp1`. The MLflow call is adapted from its documentation’s example and was not run for this lesson.
+
+```python
+from torch.utils import tensorboard
+w = tensorboard.SummaryWriter(
+    "runs/exp1")
+for step in range(3):
+    acc = 0.8 + step / 100
+    w.add_scalar("val/acc", acc, step)
+w.close()
+```
+
+```python
+import mlflow
+acc = 0.827
+with mlflow.start_run():
+    mlflow.log_param("lr", 0.3)
+    mlflow.log_metric("acc", acc)
+```
+
+A tracker records and displays. It does **not** make a run reproducible: if the code version, data version and seed are not logged, they are not in the tracker either. What it adds is the tedious part: curves, a table to sort and compare runs, and sharing with a team. The cost is another system to learn and sometimes to run. Pick the simplest thing that holds the whole record. For one person a folder of JSON lines is often enough, as the next cell shows.
+
+## A small tracker you can run
+
+The cell below is a complete tracker. It trains a tiny logistic regression on made-up data, with the seed choosing the starting weights and the order of the examples. Every run appends one line of JSON: a run ID (a hash of the config, the seed and the code version), the config, the seed, a code version and the validation accuracy. Then it reads the file back, groups it by learning rate, and repeats one run.
+
+<CodeRunner client:visible title="A tracker made of JSON lines" code={`
+import json, hashlib
+import numpy as np
+
+g = np.random.default_rng(0)
+X = g.normal(size=(300, 2))
+y = X.sum(1) + g.normal(size=300)
+Xt, yt = X[:200], y[:200] > 0
+Xv, yv = X[200:], y[200:] > 0
+
+def train(lr, seed):
+    r = np.random.default_rng(seed)
+    w = r.normal(size=2) * 0.5
+    for i in r.integers(0, 200, 300):
+        x = Xt[i]
+        p = 1 / (1 + np.exp(-x @ w))
+        w = w - lr * (p - yt[i]) * x
+    ok = (Xv @ w > 0) == yv
+    return float(ok.mean())
+
+def log_run(cfg, seed, path):
+    acc = train(cfg["lr"], seed)
+    k = json.dumps(cfg) + str(seed)
+    k += "v1"
+    h = hashlib.sha256(k.encode())
+    d = {"run_id": h.hexdigest()[:8],
+           "config": cfg,
+           "seed": seed,
+           "code": "v1",
+           "val_acc": round(acc, 3)}
+    with open(path, "a") as f:
+        f.write(json.dumps(d))
+        f.write("\\n")
+    return d
+
+path = "runs.jsonl"
+open(path, "w").close()
+for lr in (0.05, 0.5):
+    for seed in range(5):
+        c = {"lr": lr}
+        log_run(c, seed, path)
+
+runs = [json.loads(l) for l in
+        open(path)]
+print(len(runs), "records, fields:")
+print(" ".join(runs[0]))
+for lr in (0.05, 0.5):
+    a = [r["val_acc"] for r in runs
+         if r["config"]["lr"] == lr]
+    a = np.array(a)
+    print(lr, a.mean().round(3),
+          a.std(ddof=1).round(3))
+n = log_run({"lr": 0.5}, 3, path)
+old = [r["val_acc"] for r in runs
+       if r["run_id"] == n["run_id"]]
+print(n["run_id"],
+      old[0] == n["val_acc"])
+`} expected={`10 records, fields:
+run_id config seed code val_acc
+0.05 0.832 0.008
+0.5 0.82 0.016
+19349d18 True`} />
+
+Read the output. The two learning rates differ by $0.012$ in mean accuracy, and the sample standard deviations over five seeds are $0.008$ and $0.016$: with that spread this gap is no clear difference. The last line repeats the run with learning rate $0.5$ and seed $3$. It gets the same run ID as the stored one and the same accuracy, so the repeat is exact. The code version here is the fixed text `v1`, because a browser cell has no git repository. In a project, the commit hash from the section above takes its place.
+
+## Checklists
+
+Pineau et al. (Fig. 9) reproduce the Machine Learning Reproducibility Checklist, version 1.2, used in the NeurIPS 2019 review process. For figures and tables that present empirical results it asks authors to check whether they include, among other items:
+
+- a link to a downloadable version of the data set or simulation environment;
+- the range of hyper-parameters considered, the method to select the best configuration, and all hyper-parameters used to generate results;
+- the exact number of evaluation runs;
+- a clear definition of the measure or statistics used to report results, and clearly defined error bars;
+- a description of results with central tendency (for example the mean) and variation (for example the standard deviation);
+- a description of the computing infrastructure used.
+
+For models and algorithms it also asks for a link to downloadable source code with all dependencies specified. Compare this list with the run record above: nearly every item is a field that a good record fills in, so the checklist is answered by the record and not written from memory.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A run record is a lab notebook. A chemist writes the recipe, the batch number of every chemical and the measurements, and a result without the batch number of one reagent cannot be repeated, even by its author a year later. The analogy breaks in two places. A person writes the notebook afterwards and forgets things, while a tracker writes every run automatically. And a chemical experiment repeats only roughly, while a program with seed, code and data fixed repeats exactly on one CPU (a GPU may not).
+
+</Tab>
+<Tab name="Math">
+
+For $n$ seeds with scores $x_1,\dots,x_n$, the mean is $\bar x$, the sample standard deviation is $s$, and the 95% interval for the mean is
+
+$$\bar x\pm t_{n-1}\,\frac{s}{\sqrt n}.$$
+
+It narrows like $1/\sqrt n$, and the $t$ value also falls with $n$ ($4.303$ for $n=3$, $2.776$ for $n=5$, $2.262$ for $n=10$). Take the standard deviation $s=0.0112$ of setting E in the lab. If $s$ stayed this size, the half-width would be $0.0278$ for three seeds, $0.0139$ for five and $0.0080$ for ten. Going from five to ten seeds, twice the cost, does not halve the interval. It covers only the seed noise: the noise of the finite validation set, $\sqrt{p(1-p)/N}$ for $N$ examples, does not depend on the number of seeds.
+
+</Tab>
+<Tab name="Code">
+
+A hash tells whether data changed. One changed label gives a different hash:
+
+```python
+import hashlib
+a = b"label,1\nlabel,0\n"
+b = b"label,1\nlabel,1\n"
+for d in (a, b):
+    h = hashlib.sha256(d)
+    print(h.hexdigest()[:12])
+```
+
+```text
+678bfd847c05
+3eec4ea80269
+```
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+“The seed is set, so the result is reproducible.” A seed fixes one source of randomness in one library. It says nothing about the code version, the data version, the environment or the GPU kernels. PyTorch’s own notes say that complete reproducibility is not guaranteed across releases, commits or platforms, even with identical seeds. A seed is one field of a run record, not the record.
+</Misconception>
+
+<Misconception>
+“A tracker makes results reproducible.” A tracker keeps what it is given. Without the commit, the data hash and the seed, its curves cannot be recreated.
+</Misconception>
+
+## Try it
+
+1. In the lab, step through the seeds $0$ to $9$, writing down the winner each time with the buttons. How many different settings appear as a winner, and which is the most common?
+2. In the run-record widget, tick only **Seed**, then only **Environment**, then both. Is the effect of the two together the sum of the two effects?
+3. In the cell, change `range(5)` to `range(20)` and predict first: will the standard deviations change much, and will the gap between the learning rates become clear?
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'Two runs share the commit, the data hash, the packages and the config file, but the script draws a new seed each time and the config has none. Scores differ by 0.013. Why?',
+    options: [
+      'The unrecorded seed gave different starting weights and batch order',
+      'The data file was edited between the two runs on one machine',
+      'A package was updated between the two runs by the installer, silently',
+      'The second run ran later in the day, when the machine was busier',
+    ],
+    answer: 0,
+    explain: 'With everything else fixed, an unrecorded seed leaves different random starting weights and batch orders, and the lab shows that such a change moves a score by about two standard deviations. The stem says the commit, the data hash and the packages are the same, which rules out an edited data file or an updated package, and the time of day does not change a seeded run.',
+  },
+  {
+    q: 'In the lab, seed 0 puts setting C on top and seed 3 puts setting E on top. What does this show?',
+    options: [
+      'One seed cannot rank settings whose means are closer than the spread',
+      'Seed 3 is a better seed than seed 0 and found the best setting',
+      'The code has a bug, since a setting must score the same on every seed',
+      'Setting E is better than C, since the later seed is more complete',
+    ],
+    answer: 0,
+    explain: 'The winner moves with the seed because the settings differ by less than the seed-to-seed spread. Seeds are not better or worse, a setting scores differently on different seeds without any bug, and one seed cannot show that E beats C: on the test set the means are $0.811$ for C and $0.819$ for E, within about two standard errors.',
+  },
+  {
+    q: 'The best of 50 runs scored 0.847 on validation, but 0.812 to 0.825 on the test set. Why?',
+    options: [
+      'A maximum of many noisy scores keeps luck, so it is optimistic',
+      'The test set was used in training, which lowers its own score',
+      'GPU nondeterminism changed the weights between the two scores',
+      'Test sets are built to be harder than validation sets, so they score lower',
+    ],
+    answer: 0,
+    explain: 'Choosing the best of many noisy scores selects luck, so the best score is optimistic for a new run: the winner’s curse. A test set used in training would raise its score, the lab’s models are scored with fixed weights so nothing drifts, and nothing makes a test set harder in general.',
+  },
+  {
+    q: 'Before a run, `git status --porcelain` prints ` M train.py`. What should the run record do?',
+    options: [
+      'Note that the tree was not clean, and save the diff or stop it',
+      'Store the commit hash alone, since it names the code that ran',
+      'Ignore the line, since a modified file is committed at run start',
+      'Record a deleted train.py, since a leading space marks deletion',
+    ],
+    answer: 0,
+    explain: 'The output marks train.py as modified and not committed, so the commit hash names older code than the code that ran. Git does not commit by itself, and a deleted file is marked differently, with a D.',
+  },
+  {
+    q: 'A teammate versions a 2 GB data file with DVC. What does DVC put under Git’s control?',
+    options: [
+      'A small .dvc file pointing to the data that Git never stores',
+      'The whole 2 GB file, compressed and kept in the next Git commit',
+      'A lockfile listing the Python environment that read the file',
+      'The file name only, so that later edits go unnoticed by Git',
+    ],
+    answer: 0,
+    explain: 'In the DVC documentation, `dvc add` creates a small .dvc metadata file that Git tracks and adds the data file to .gitignore. The file itself is not a Git object, DVC does not store an environment, and the metadata file is what lets a changed file be noticed.',
+  },
+]} />
+
+## Exercises
+
+1. A run record holds the config, the seed, the metrics and the code commit. Last week someone replaced the data file with a corrected one of the same name. Which field is missing, and what would it have shown? <Answer>The data version. A hash (or snapshot name) of the file in the record would differ between runs made before and after the replacement. Without it, two runs with the same name for the data look comparable although they are not.</Answer>
+2. Five seeds give validation accuracies $0.81$, $0.79$, $0.83$, $0.80$ and $0.82$ (the made-up values of the P1.D13 box), so $\bar x=0.810$ and $s=0.0158$. Give the 95% interval, and then the half-width if $s$ stayed $0.0158$ with ten seeds. <Answer>With $t_4=2.776$ the half-width is $2.776\cdot0.0158/\sqrt5=0.0196$, so $0.810\pm0.0196$. With ten seeds, $t_9=2.262$ and the half-width is $2.262\cdot0.0158/\sqrt{10}=0.0113$. Doubling the seeds shrank the interval by less than half.</Answer>
+3. A teammate reports “lr = 0.3, accuracy = 0.84” in a message. List five things you would ask for before treating it as a result. <Answer>Any five of: the seed and how many seeds were run; the spread over seeds; the code commit and whether the tree was clean; the data version; the full config (epochs, hidden size); the environment; how many settings were tried before this one; which data set the accuracy is on (validation or test).</Answer>
+4. In the lab, setting C is on top in 7 of the 10 seeds, counting ties. Why is this not proof that C is better than D? <Answer>C and D are on top in 7 and 2 seeds, but their means differ by only $0.007$ ($0.840$ against $0.833$). That is smaller than the standard error of $0.031$ of a validation set of 150 examples, so the validation set cannot separate them. On the test set D scores slightly higher ($0.819$ against $0.811$).</Answer>
+
+**Next:** P12.4 turns a trained model into something other programs can call: deployment, and the record of this lesson is what lets it be rebuilt. P12.5 then watches it after launch.
