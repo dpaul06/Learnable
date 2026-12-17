@@ -354,6 +354,21 @@ function tinyWav(freq: number, seconds: number, rate = 48000) {
 }
 const wavPath = join(tmpdir(), 'p11-2-fake-mic-1000hz.wav');
 writeFileSync(wavPath, tinyWav(1000, 3));
+// Web Audio needs a working audio output: on a machine whose sound server has only a dummy sink, Chrome's
+// AudioContext reports 'running' but its clock never moves, so no microphone samples arrive. Such a machine
+// cannot test the sound path, so those tests are skipped there (with this message) instead of failing.
+async function audioClockRuns(page: Page) {
+  return page.evaluate(async () => {
+    const ac = new AudioContext();
+    await ac.resume();
+    const t0 = ac.currentTime;
+    await new Promise((r) => setTimeout(r, 600));
+    const moved = ac.currentTime > t0;
+    await ac.close();
+    return moved;
+  });
+}
+const NO_AUDIO = 'this machine has no working audio output, so Web Audio does not run and the sound path cannot be tested here';
 
 test.describe('P11.2 microphone path with Chrome\'s fake microphone', () => {
   test('after the button, the microphone is drawn (a 1,000 Hz test file), and Stop releases it', async () => {
@@ -367,6 +382,7 @@ test.describe('P11.2 microphone path with Chrome\'s fake microphone', () => {
       const page = await context.newPage();
       const errors = watchErrors(page);
       await page.goto(URL);
+      test.skip(!(await audioClockRuns(page)), NO_AUDIO);
       const w = root(page);
       await ready(w);
       await t(w, 'ls-mic').click();
@@ -455,6 +471,7 @@ test.describe('P11.2 the microphone is released whenever the page says it is', (
   test('hiding the tab releases the microphone, and Stop clears what was heard', async () => {
     const { browser, page, w } = await open();
     try {
+      test.skip(!(await audioClockRuns(page)), NO_AUDIO);
       await micOn(page, w);
       await expect.poll(async () => Number(await attr(w, 'data-frames')) > 20).toBe(true);
       await page.evaluate(() => { Object.defineProperty(document, 'hidden', { value: true, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); });
