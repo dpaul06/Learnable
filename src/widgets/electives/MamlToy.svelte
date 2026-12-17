@@ -45,7 +45,7 @@
     <button type="button" class="btn btn-small" data-testid="mt-fo" onclick={() => setT(fo)}>First-order value</button>
   </div>
 
-  <Plot x={XR} y={YR} aspect={0.72} minHeight={220} maxHeight={380} pad={{ top: 10, right: 10, bottom: 34, left: 34 }} xLabel="θ"
+  <Plot x={XR} y={YR} aspect={0.72} minHeight={220} maxHeight={380} pad={{ top: 10, right: 10, bottom: 34, left: 34 }}
     label={`Average loss over four tasks (vertical axis) against the shared starting value theta. The grey curve is the loss before any step, the blue curve is the loss after one inner step of size ${fmt(alpha)}. Theta is now ${fmt(theta)}.`}>
     {#snippet children(s)}
       <path d={path(s, (t) => metaLossBefore(t))} fill="none" stroke="var(--c-neutral)" stroke-width="2.2" stroke-dasharray="5 4" data-testid="mt-curve-before" />
@@ -70,7 +70,7 @@
     <li><span class="sw solid"></span> after one step of size α</li>
     <li><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="5" fill="var(--c-second)" /></svg> T1, T2 (easy, h = 1)</li>
     <li><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><rect x="3" y="3" width="8" height="8" transform="rotate(45 7 7)" fill="var(--c-second)" /></svg> T3, T4 (hard, h = 0.1)</li>
-    <li class="note">Vertical axis: average loss. Axis marks: each task’s best θ. Black line: current θ. Dotted: pretrained (grey) and MAML (blue) values.</li>
+    <li class="note">Vertical axis: average loss; horizontal axis: θ. Axis marks: each task’s best θ. Black line: current θ. Dotted: pretrained (grey) and MAML (blue) values.</li>
   </ul>
 
   <table class="tbl" aria-label="What one step does on each task">
@@ -87,6 +87,8 @@
 </div>
 
 <style>
+  .mt .btn-small { min-height: 44px; }
+  .mt :global(input[type='range']) { height: 44px !important; }
   .sliders { display: grid; gap: 0.4rem; grid-template-columns: 1fr; }
   .slider { display: grid; gap: 0.15rem; min-width: 0; }
   .slider label { display: flex; justify-content: space-between; gap: 0.75rem; font-size: 0.9rem; font-weight: 600; }

@@ -9,7 +9,7 @@
     EPISODES, WAY, SHOTS, NQ, BOX, CLASS_NAMES, prototypes, distances, classify, classProbs, regions, deepCopy, type Pt,
   } from './protoEpisode';
 
-  const COLORS = ['var(--c-value)', 'var(--c-second)', 'var(--c-good)'];
+  const COLORS = ['var(--c-value)', 'var(--c-second)', 'var(--pe-c3)']; // class C: a gold category hue (green and red are kept for right and wrong)
   const SHAPES = ['circle', 'square', 'triangle'];
   const PAD = { top: 8, right: 8, bottom: 24, left: 28 };
 
@@ -87,7 +87,7 @@
           {@const wrong = preds[c][i] !== c}
           {@const sel = selQ === c * NQ + i}
           <g class="q" class:sel data-testid={`pe-query-${c * NQ + i}`} data-wrong={wrong} onclick={() => (selQ = c * NQ + i)} role="presentation">
-            <circle cx={x} cy={y} r="15" fill="transparent" />
+            <circle cx={x} cy={y} r="22" fill="transparent" />
             {#if sel}<circle cx={x} cy={y} r="12" fill="none" stroke="var(--text)" stroke-width="1.5" />{/if}
             {#if wrong}<circle cx={x} cy={y} r="9.5" fill="none" stroke="var(--text)" stroke-width="1.5" stroke-dasharray="3 2" />{/if}
             {#if SHAPES[c] === 'circle'}<circle cx={x} cy={y} r="5" fill="var(--bg-elev)" stroke={COLORS[c]} stroke-width="2.2" />
@@ -114,7 +114,7 @@
               aria-label={`Class ${CLASS_NAMES[c]} support point ${i + 1} at (${fmt(p[0], 2)}, ${fmt(p[1], 2)}). Drag it, or use the arrow keys (Shift for bigger steps).`}
               onkeydown={(ev) => key(ev, c, i)} onfocus={() => (selS = `${c}-${i}`)}
               {@attach draggable(() => s, (px, py) => move(c, i, px, py))}>
-              <circle cx={x} cy={y} r="18" fill="transparent" />
+              <circle cx={x} cy={y} r="22" fill="transparent" />
               {#if SHAPES[c] === 'circle'}<circle class="mk" cx={x} cy={y} r="6.5" fill={COLORS[c]} />
               {:else if SHAPES[c] === 'square'}<rect class="mk" x={x - 6} y={y - 6} width="12" height="12" fill={COLORS[c]} />
               {:else}<polygon class="mk" points={tri(x, y, 7.2)} fill={COLORS[c]} />{/if}
@@ -162,6 +162,9 @@
 </div>
 
 <style>
+  .pe { --pe-c3: #8a6d00; }
+  :global([data-theme='dark']) .pe { --pe-c3: #e0c15a; }
+  .pe .btn-small { min-height: 44px; min-width: 44px; }
   .widget-row .active { border-color: var(--accent); background: var(--accent-soft); }
   .status { margin: 0.5rem 0.1rem 0.3rem; font-size: 0.92rem; }
   .sup { cursor: grab; outline: none; }

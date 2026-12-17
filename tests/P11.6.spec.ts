@@ -178,7 +178,7 @@ test.describe('P11.6 maths', () => {
 
   test('the lesson text quotes these numbers', () => {
     const src = readFileSync(LESSON, 'utf8');
-    for (const s of ['$9$ of $15$', '$13$ of $15$', '$0.792$ against $0.881$', '$-1.159$', '$2.25$', '$0.247$', '$0.011$', '$9.03$', '$5.28$', '$-0.505$', '$0.261$', '$0.298$', '$-0.901$', '$0.137$', '$0.3574$',
+    for (const s of ['$9$ of $15$', '$13$ of $15$', '$0.792$ with one shot and $0.881$ with five', '=0.9933$', '$6{,}169$', '$1{,}116$', '$-1.159$', '$2.25$', '$0.247$', '$0.011$', '$9.03$', '$5.28$', '$-0.505$', '$0.261$', '$0.298$', '$-0.901$', '$0.137$', '$0.3574$',
       '0.9526', '0.0486', '$0.1419$', '1.953', '$x=2.5$', '=15{,}504$', '=0.9997$', '$11$ right with 1 shot and $10$ with 5']) expect(src, s).toContain(s);
   });
 });
@@ -325,6 +325,20 @@ test.describe('P11.6 widgets', () => {
       });
       expect(hits, `theta ${th}`).toEqual([]);
     }
+  });
+
+  test('tap targets of the lesson’s own controls are at least 44 px', async ({ page }) => {
+    await page.goto(URL);
+    const w = pe(page);
+    await ready(w);
+    await t(w, 'pe-k5').click();
+    const sizes = async (loc: Locator) => (await loc.evaluateAll((els) => els.map((e) => { const r = e.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; })));
+    for (const id of ['pe-k1', 'pe-k5', 'pe-next', 'pe-q-prev', 'pe-q-next']) for (const [wd, ht] of await sizes(t(w, id))) { expect(wd, id).toBeGreaterThanOrEqual(44); expect(ht, id).toBeGreaterThanOrEqual(44); }
+    for (const [wd, ht] of await sizes(w.locator('[data-testid^="pe-support-"] circle:first-child'))) { expect(wd).toBeGreaterThanOrEqual(43); expect(ht).toBeGreaterThanOrEqual(43); }
+    for (const [wd, ht] of await sizes(w.locator('[data-testid^="pe-query-"] circle:first-child'))) { expect(wd).toBeGreaterThanOrEqual(43); expect(ht).toBeGreaterThanOrEqual(43); }
+    const m = mt(page);
+    for (const id of ['mt-pre', 'mt-maml', 'mt-fo']) for (const [, ht] of await sizes(t(m, id))) expect(ht, id).toBeGreaterThanOrEqual(44);
+    for (const [, ht] of await sizes(m.locator('input[type=range]'))) expect(ht).toBeGreaterThanOrEqual(44);
   });
 
   test('no horizontal overflow of the widgets at the phone width, and no animation (Lite Mode safe)', async ({ page }) => {
