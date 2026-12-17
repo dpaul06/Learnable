@@ -32,7 +32,7 @@
     if (kind === 'cost') note = `Each group moved to its own lowest-cost threshold: A ${f2(a)}, B ${f2(b)}.`;
     else {
       const what = { dp: 'select the same share', eo: 'catch the same share of positives', odds: 'come as close as possible on true and false positive rates', pp: 'have the same precision' }[kind];
-      note = `Group A stays at ${f2(keep)}. Group B moved to ${f2(b)} so that the groups ${what}.${kind === 'odds' ? ' Two thresholds cannot meet both rates exactly here.' : ''}`;
+      note = `Group A stays at ${f2(keep)}. Group B moved to ${f2(b)} so that the groups ${what}.${kind === 'odds' && !holds(summary(a, b, r).gaps.odds) ? ' Two thresholds cannot meet both rates exactly here.' : ''}`;
     }
   }
 
@@ -148,6 +148,7 @@
 <style>
   .fl .btn { min-height: 44px; }
   .fl .btn-small { min-height: 44px; }
+  .fl :global(input[type='range']) { height: 44px; }
   .lock { width: 100%; text-align: left; font-size: 0.9rem; }
   .lock.active, .rb.active { border-color: var(--accent); background: var(--accent-soft); }
   .snapb { flex: 1 1 calc(50% - 0.5rem); font-size: 0.85rem; padding: 0.3rem 0.4rem; }

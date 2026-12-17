@@ -91,9 +91,19 @@ if __name__ == "__main__":
     d = make()
     data = {"seed": SEED, "n": N, "beta": {k: list(v) for k, v in BETA.items()},
             "groups": {k: dict(zip(("neg", "pos"), counts(*d[k]))) for k in d}}
+    # Population (not sample) precision, TPR, FPR and selection at 0.50 for the Beta set-up: score >= 50 means p >= 0.495.
+    grid = (np.arange(2_000_000) + 0.5) / 2_000_000
+    pop = {}
+    for k, (a_, b_) in BETA.items():
+        from math import lgamma
+        lf = lgamma(a_ + b_) - lgamma(a_) - lgamma(b_)
+        f = np.exp(lf + (a_ - 1) * np.log(grid) + (b_ - 1) * np.log1p(-grid)) / 2_000_000
+        m = grid >= 0.495
+        sel = f[m].sum(); tp = (grid * f)[m].sum(); pos = (grid * f).sum()
+        pop[k] = dict(base_rate=pos, sel=sel, ppv=tp / sel, tpr=tp / pos, fpr=(sel - tp) / (1 - pos))
     with open("src/widgets/engineering/fairnessData.json", "w") as f:
         json.dump(data, f, separators=(",", ":"))
-    ref = {"positives": {k: int(d[k][1].sum()) for k in d}, "same50": summary(d, 50, 50), "snaps": {}}
+    ref = {"population50": pop, "positives": {k: int(d[k][1].sum()) for k in d}, "same50": summary(d, 50, 50), "snaps": {}}
     for kind in ("dp", "eo", "odds", "pp"):
         ref["snaps"][kind] = summary(d, *snap(d, kind, 50))
     for r in (1, 2, 4):

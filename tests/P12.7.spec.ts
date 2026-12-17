@@ -94,6 +94,12 @@ test.describe('P12.7 numbers', () => {
     expect([pp.tb, p1(pp.ra.ppv), p1(pp.rb.ppv), p1(pp.ra.fpr), p1(pp.rb.fpr), p1(pp.ra.tpr), p1(pp.rb.tpr)]).toEqual([55, '72.8', '72.2', '9.1', '27.0', '57.0', '70.2']);
     expect(holds(pp.gaps.pp)).toBe(true);
     expect(holds(od.gaps.odds)).toBe(false);
+    // population values for the Beta set-up (script), quoted in the text and the Math tab
+    const pop = REF.population50;
+    expect([pop.A.ppv, pop.B.ppv, pop.A.tpr, pop.B.tpr].map((x: number) => x.toFixed(3))).toEqual(['0.682', '0.730', '0.532', '0.738']);
+    expect((100 * (pop.B.ppv - pop.A.ppv)).toFixed(1)).toBe('4.8');
+    expect([(0.1 / 0.9) * 0.8, (0.3 / 0.7) * 0.8].map((x) => x.toFixed(4))).toEqual(['0.0889', '0.3429']);
+    expect((0.3 / 0.7 / (0.1 / 0.9)).toFixed(2)).toBe('3.86');
     // costs
     expect([snap('cost', 50, 1), summary(...snap('cost', 50, 1)).cost, s.cost]).toEqual([[53, 43], 474, 480]);
     expect([pp.errors, eo.errors, od.errors, dp.errors]).toEqual([477, 493, 506, 532]);
@@ -136,7 +142,7 @@ test.describe('P12.7 numbers', () => {
 
   test('the numbers are in the lesson text', () => {
     const src = readFileSync(LESSON, 'utf8');
-    for (const s of ['$23.5\\%$ of group A is selected and $55.1\\%$ of group B', '$57.0\\%$ of A’s positives and $76.4\\%$', '$72.8\\%$ of A and $69.3\\%$ of B', 'B moves to $0.77$', '$39.4\\%$ against A’s $57.0\\%$', '$2.33$ times A’s', '$0.527$ (A) and $0.659$ (B)', '$0.212$ and $0.376$', '$474$ errors', '$480$', '$477$', '$493$', '$506$', '$532$', '$1.333$', '$44.9\\%$', '$23.5\\%$ for White', '$18{,}610$', '| Black | 990 | 805 | 532 | 1,369 |', '| White | 1,139 | 349 | 461 | 505 |', '$26.3$ points', '$18.3$', '$1.7$', '=0.029$', '$0.034$', '$0.078$', '$p=0.5143$', '$0.4485$', '$0.2345$', 'Equation 2.6', 'Theorem 1.1', '0.15.0 on PyPI, October 12, 2026', '0.6.1 on PyPI, April 2024', '3.4$ point precision gap']) expect(src, s).toContain(s);
+    for (const s of ['$23.5\\%$ of group A is selected and $55.1\\%$ of group B', '$57.0\\%$ of A’s positives and $76.4\\%$', '$72.8\\%$ of A and $69.3\\%$ of B', 'moves B to $0.77$', '$2.33$ times A’s', '$0.527$ (A) and $0.659$ (B)', '$0.212$ and $0.376$', '$474$ errors', '$480$', '$477$', '$493$', '$506$', '$532$', '$1.333$', '$44.9\\%$', '$23.5\\%$ for White', '$18{,}610$', '| Black | 990 | 805 | 532 | 1,369 |', '| White | 1,139 | 349 | 461 | 505 |', '$26.3$ points', '$18.3$', '$1.7$', '=0.029$', '$0.034$', '$0.078$', '$p=0.5143$', '$0.4485$', '$0.2345$', 'Equation 2.6', 'Theorem 1.1', '0.15.0 on PyPI, October 12, 2026', '0.6.1 on PyPI, April 2024', '$68.2\\%$ for A and $73.0\\%$ for B', '$3.4$ points (A higher)', 'Seed 370 was picked by a search']) expect(src, s).toContain(s);
   });
 
   test('the Fairlearn documentation example gives the numbers in the Code tab (NumPy)', () => {
@@ -216,6 +222,14 @@ test.describe('P12.7 lab', () => {
     await t(w, 'fl-snap-odds').click();
     await expect(t(w, 'fl-note')).toContainText('cannot meet both rates exactly');
     await expect(t(w, 'fl-gap-odds')).toHaveAttribute('data-holds', 'false');
+    // the note about two thresholds appears only when the odds gap is not met
+    await t(w, 'fl-lock').click();
+    await page.getByRole('slider', { name: /Group A threshold/ }).fill('0');
+    await t(w, 'fl-snap-odds').click();
+    await expect(t(w, 'fl-gap-odds')).toHaveAttribute('data-holds', 'true');
+    await expect(t(w, 'fl-note')).not.toContainText('cannot meet');
+    await t(w, 'fl-snap-same').click();
+    await t(w, 'fl-snap-odds').click();
     // cost buttons and the lowest-cost snap
     await t(w, 'fl-r-2').click();
     await expect(t(w, 'fl-r-2')).toHaveAttribute('aria-pressed', 'true');
@@ -283,7 +297,7 @@ test.describe('P12.7 lab', () => {
     }
     for (const s of ['Group A threshold', 'Group B threshold']) {
       const b = await page.getByRole('slider', { name: new RegExp(s) }).boundingBox();
-      expect(b!.height).toBeGreaterThanOrEqual(35.5);
+      expect(b!.height).toBeGreaterThanOrEqual(43.5);
     }
   });
 
