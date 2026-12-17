@@ -1,0 +1,345 @@
+---
+id: P11.7
+title: Privacy and federated learning
+description: Models can leak the data they were trained on, and removing names does not make data anonymous. Learn differential privacy (the Laplace and Gaussian mechanisms, composition, DP-SGD), and federated averaging, where phones train locally and share only updates, with non-IID drift, secure aggregation and why sharing updates is still not private by itself.
+minutes: 55
+difficulty: 3
+prerequisites: [P1.D3, P1.D4, P1.F4, P4.16]
+whyItMatters:
+  summary: "Models are trained on data about people, and a trained model can give some of that data away. Differential privacy limits how much any one person can change what a model reveals, and federated learning trains a model without collecting the raw data in one place."
+  uses:
+    - text: "Large language models can repeat rare training sequences, so pretraining pipelines remove personal data and researchers test for memorisation."
+      lesson: P10.B1
+    - text: "Rating tables from a recommender look anonymous but can be matched to public records, which is why releasing them needs more than removing names."
+      lesson: P11.3
+    - text: "The first step of private training, clipping every example's gradient to a fixed length, is the same gradient clipping that keeps ordinary training stable."
+      lesson: P4.16
+objectives:
+  - Say what a trained model can leak (membership, memorised text) and why removing names does not make a dataset anonymous
+  - Use the definition of $(\varepsilon,\delta)$-differential privacy, and add Laplace noise of scale $\Delta f/\varepsilon$ to a count
+  - Describe DP-SGD (clip each example's gradient, sum, add Gaussian noise) and how the privacy loss adds up over many steps
+  - Run federated averaging by hand, explain client drift on non-IID data, and say what secure aggregation and differential privacy each add and do not add
+summary:
+  - "Trained models can leak: an attacker can sometimes tell whether a record was in the training set, or make a language model repeat training text. Removing names is not anonymisation, because a few ordinary facts can pick out one person."
+  - "A mechanism is $(\\varepsilon,\\delta)$-differentially private if adding or removing one person changes the chance of any output by at most a factor $e^{\\varepsilon}$, plus $\\delta$. Noise scaled to the sensitivity, $\\mathrm{Lap}(\\Delta f/\\varepsilon)$ or Gaussian, achieves it; the budget adds up over repeated releases."
+  - "DP-SGD clips each example's gradient to norm $C$, sums, adds $\\mathcal{N}(0,\\sigma^2C^2\\mathbf{I})$ and takes a step. Abadi et al. report 95% on MNIST at $\\varepsilon=2$ against 98.3% without privacy."
+  - "Federated averaging sends the model to the phones, lets each run $E$ local steps, and averages the changes weighted by data size. With $E=1$ it equals ordinary gradient descent; with more local steps and non-IID data the phones drift apart."
+  - "Federated learning is not private by itself: gradients can be inverted. Secure aggregation hides each update from the server but not the sum; differential privacy on the sum (DP-FedAvg) gives a guarantee for each user."
+reviewed: 2026-12-17
+---
+import FedAvgPhones from '../../../../widgets/electives/FedAvgPhones.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+Your phone keyboard learns the words you type. Could it learn from everyone’s typing without collecting anyone’s messages, and could the finished model be published without giving them away? **Federated learning** keeps the data on the phones and sends only model updates. **Differential privacy** adds carefully sized noise so that one person’s data changes the result only a little. Neither is enough alone, and the widget shows why.
+
+<Figure caption="Eight phones fit one line to 160 invented examples (synthetic, seed 1107) without sharing them. Each round, every phone runs E local steps from the global line and sends back its change; the server averages the changes. Switch the data split (non-IID: each phone holds one slice of the x axis), E, and plain averaging against clip-and-noise (differential privacy).">
+<FedAvgPhones client:visible />
+</Figure>
+
+Things to notice:
+
+- **Plain, IID, $E=5$.** Press **Step**: the pink lines are the phones’ own lines after five local steps and the blue line is their average. The distance to the one-server solution is $1.177$ after round 1, first drops below $0.1$ at round 5 and is $0.006$ after round 30.
+- **$E=1$.** The IID and non-IID curves coincide ($0.044$ after 30 rounds): with one step per round, federated averaging is gradient descent.
+- **Non-IID, $E=100$.** The distance never gets below $0.1$ and settles at $0.313$; the test error is $1.146$ against $0.915$ for the one-server line.
+- **Clip and noise** ($C=1$, $z=1$, IID, $E=5$, first noise draw): test error $0.988$ and $\varepsilon\approx41.3$ after 30 rounds. With $z=4$ the error is $2.082$ and $\varepsilon\approx7.5$.
+
+## Why privacy is a machine learning problem
+
+A trained model is a compressed summary of its data, and a summary can give some of it away. Three measured results show how.
+
+**Membership inference.** Given a record and black-box access to a model, was the record in the training set? Shokri et al. (2017) train *shadow models* on data they control, then train an attack classifier to tell a model’s outputs on training records from its outputs on unseen ones. Against models built with Google’s and Amazon’s machine-learning services on 10,000-record retail-purchase datasets, with default settings, the attack reached median accuracy of 94% and 74% (their introduction). Overfitting (P3.A5) is a common reason, but the paper says it is not the only one.
+
+**Training-data extraction.** Carlini et al. (2021) sampled text from GPT-2 (1.5 billion parameters) and checked which samples were verbatim training text. Of 1,800 candidates, 604 unique sequences were confirmed as memorised, including (public) names, phone numbers and email addresses; some occurred in just one training document. The 604 counts what they found, not everything the model memorised. P10.B1 covers how training sets are filtered and P10.G6 the copyright side.
+
+**Names are not anonymity.** Sweeney (2000) used 1990 US Census summary data and estimated that 87% of the US population (216 million of 248 million) had a combination of 5-digit ZIP code, gender and birth date that was probably unique, so hospital data released without names could be joined to a voter list that has them. Narayanan and Shmatikov (2008) did the same to a table like the one in P11.3: with 8 movie ratings (2 of which may be wrong) and dates known to within 14 days, 99% of the anonymous Netflix Prize records were uniquely identified. Each fact alone is harmless; a handful together are a fingerprint.
+
+The useful question is what a training procedure can reveal, whatever the attacker already knows. Differential privacy answers it.
+
+## Randomised response: privacy by deniability
+
+A survey trick (Warner, 1965) shows the idea. Each person flips a coin: tails, answer truthfully; heads, flip again and answer “yes” or “no” for heads or tails (Dwork and Roth 2014, Section 3.2). A person whose true answer is yes says “yes” with probability $\tfrac12+\tfrac14=\tfrac34$; a person whose true answer is no says “yes” with probability $\tfrac14$. A “yes” on a form proves nothing, because it may come from the second coin. The ratio of the two probabilities is $3$, so the protocol is $(\ln3,0)$-differentially private (their Claim 3.5), and $\ln3\approx1.10$.
+
+The pollster still learns the population’s answer. If a share $p$ is truly “yes”, the expected share of “yes” replies is $q=\tfrac14+\tfrac12p$, so $\hat p=2\hat q-\tfrac12$. With 1,000 people of whom 30% are truly “yes”, about 400 reply “yes” and $\hat p$ has a standard deviation of about $0.031$. Deniability costs noise, and averaging over many people recovers the signal.
+
+## Differential privacy
+
+### The definition
+
+Two datasets are **neighbours** if one is the other with one person’s record added or removed (the distance used by Dwork and Roth, Definition 2.4; some authors swap one record instead). A randomised algorithm $M$ is **$(\varepsilon,\delta)$-differentially private** if for all neighbours $D$, $D'$ and every set of outputs $S$
+
+$$\Pr[M(D)\in S]\le e^{\varepsilon}\,\Pr[M(D')\in S]+\delta.$$
+
+Whatever output you see, it was almost as likely to come from the dataset without you. The factor is $e^{0.1}=1.105$ for $\varepsilon=0.1$, $e^{1}=2.718$ for $\varepsilon=1$ and $e^{10}=22{,}026$ for $\varepsilon=10$, so a large $\varepsilon$ promises little. The $\delta$ is a small chance that the guarantee fails; it should be far below $1/n$, because $\delta\approx1/n$ would allow publishing a few people’s records in full (their Section 2.3).
+
+The guarantee belongs to the **algorithm**, not to one output, and it holds whatever side information the attacker has. It survives **post-processing**: any computation on the output of an $(\varepsilon,\delta)$-private mechanism is still $(\varepsilon,\delta)$-private (Proposition 2.1), so a private model can be used freely. Protecting a group of $k$ people costs up to $k\varepsilon$ (Theorem 2.2, for $\delta=0$).
+
+### Sensitivity and the Laplace mechanism
+
+The **sensitivity** $\Delta f$ of a query $f$ is the most one person can change its answer; a count has $\Delta f=1$. The **Laplace mechanism** adds noise with density $\frac1{2b}e^{-|x|/b}$ and scale $b=\Delta f/\varepsilon$, and is $(\varepsilon,0)$-private (Theorem 3.6).
+
+Ten people, four over 60: $f(D)=4$; without one of them $f(D')=3$. Take $\varepsilon=1$, so $b=1$. If the published number is $4.5$, its density is $\tfrac12e^{-0.5}=0.3033$ under $D$ and $\tfrac12e^{-1.5}=0.1116$ under $D'$. The ratio is $e^{1}=2.718$, exactly the allowed factor; at any output it is at most $e^{\varepsilon}$. With $b=1$ the noise is within $\pm1$ with probability $1-e^{-1}=0.632$. At $\varepsilon=0.1$ the scale is $10$: useless for a count of 4, but a relative error near 0.1% for a count of 10,000. **Privacy is cheap for large groups and costly for small ones.**
+
+<CodeRunner client:visible title="Laplace noise on a count: checking the ε bound" code={`
+import numpy as np
+
+rng = np.random.default_rng(7)
+d = [23, 41, 67, 35, 72,
+     58, 64, 29, 70, 45]
+f = lambda p: sum(a > 60 for a in p)
+d2 = d[:8] + d[9:]
+print("counts:", f(d), f(d2))
+n = 200_000
+for e in (0.5, 1.0):
+    a = 4 + rng.laplace(0, 1 / e, n)
+    b = 3 + rng.laplace(0, 1 / e, n)
+    hi = lambda x: (x > 4.5).mean()
+    lo = lambda x: (x < 2.5).mean()
+    h, l = hi(a)/hi(b), lo(b)/lo(a)
+    print(e, h.round(3), l.round(3),
+          np.exp(e).round(3))
+`} expected={`counts: 4 3
+0.5 1.653 1.656 1.649
+1.0 2.717 2.725 2.718`} />
+
+Columns: $\varepsilon$, the ratio of the chances of “output above $4.5$” with and without the person, the same for “below $2.5$”, and the limit $e^{\varepsilon}$. For these events the exact ratio is $e^{\varepsilon}$, so differences are sampling error (two estimates land slightly above the limit for that reason).
+
+### The Gaussian mechanism
+
+Machine learning releases vectors, whose natural size is the Euclidean norm. The **$\ell_2$ sensitivity** $\Delta_2 f$ is the largest change of $\lVert f(D)-f(D')\rVert$ between neighbours. The **Gaussian mechanism** adds $\mathcal{N}(0,\sigma^2)$ to every coordinate; for $\varepsilon<1$ it is $(\varepsilon,\delta)$-private if $\sigma\ge\sqrt{2\ln(1.25/\delta)}\,\Delta_2 f/\varepsilon$ (Dwork and Roth, Theorem A.1). For $\varepsilon=0.5$ and $\delta=10^{-5}$ that is $\sigma\ge9.69\,\Delta_2 f$. The noise is proportional to the sensitivity, which is why the rest of the lesson works so hard to *bound* it.
+
+### Composition: the privacy budget
+
+Every release spends privacy. **Basic composition**: $k$ mechanisms that are $(\varepsilon_i,\delta_i)$-private together are $(\sum\varepsilon_i,\sum\delta_i)$-private (Theorem 3.16), so 100 queries at $\varepsilon=0.1$ cost $\varepsilon=10$. **Advanced composition** (Theorem 3.20) gives $\varepsilon'=\sqrt{2k\ln(1/\delta')}\,\varepsilon+k\varepsilon(e^{\varepsilon}-1)$ at an extra failure chance $\delta'$: for the same 100 queries and $\delta'=10^{-5}$ it is $5.85$, since for small $\varepsilon$ the first term dominates and grows like $\sqrt k$, not $k$.
+
+Training takes thousands of steps, so the bookkeeping matters. Abadi et al. (2016) built the **moments accountant**, a tighter tracker for Gaussian noise. For $q=0.01$, $\sigma=4$, $\delta=10^{-5}$ and 100 epochs, their Section 3.1 and Figure 2 give $\varepsilon=9.34$ with the strong composition theorem and $\varepsilon=1.26$ with the moments accountant.
+
+## DP-SGD: private training
+
+A gradient has no bound on its size, and differential privacy needs one. **DP-SGD** (Abadi et al. 2016, Algorithm 1) takes one step with a random lot of $L$ examples like this:
+
+1. Compute each example’s gradient $\mathbf{g}_i$ separately.
+2. **Clip** each to norm at most $C$: $\bar{\mathbf{g}}_i=\mathbf{g}_i/\max(1,\lVert\mathbf{g}_i\rVert/C)$.
+3. **Sum**, add noise and divide: $\tilde{\mathbf{g}}=\frac1L\big(\sum_i\bar{\mathbf{g}}_i+\mathcal{N}(0,\sigma^2C^2\mathbf{I})\big)$.
+4. Step: $\boldsymbol\theta\leftarrow\boldsymbol\theta-\eta\tilde{\mathbf{g}}$.
+
+Adding or removing one example changes the sum by at most $C$, so noise of standard deviation $\sigma C$ is calibrated to it. (Clipping after averaging, as in P4.16, would not bound one example’s influence.) The privacy cost depends on $\sigma$, the sampling ratio $q=L/N$ and the number of steps, not on $C$. A small $C$ shrinks the gradients; a large $C$ needs more noise; Abadi et al. suggest the median of the unclipped gradient norms.
+
+<GoDeeper title="One DP-SGD step on four examples (cell)">
+
+<CodeRunner client:visible title="One DP-SGD step on four examples" code={`
+import numpy as np
+
+g = np.array([[3, 4], [0.3, -0.4],
+              [-6, 8], [0, 2.]])
+C = 1.0
+norm = np.linalg.norm(g, axis=1)
+scale = np.minimum(1, C / norm)
+gc = g * scale[:, None]
+print("norms ", norm)
+print("scale ", scale)
+print("mean  ", g.mean(0))
+print("clip  ", gc.mean(0))
+rng = np.random.default_rng(4)
+z = rng.normal(0, 1, 2)
+avg = (gc.sum(0) + z * C) / 4
+print("noisy ", avg.round(3))
+sd = C / np.array([4, 600])
+print("sd", sd.round(4))
+`} expected={`norms  [ 5.   0.5 10.   2. ]
+scale  [0.2 1.  0.1 0.5]
+mean   [-0.675  3.4  ]
+clip   [0.075 0.55 ]
+noisy  [-0.088  0.506]
+sd [0.25   0.0017]`} />
+
+The first gradient (norm 5) is scaled by $0.2$. The mean of the clipped gradients, $(0.075,0.55)$, differs from the true mean $(-0.675,3.4)$: that is the bias clipping costs. With $\sigma=1$ and $C=1$ the noise has standard deviation $\sigma C/L=0.25$ per coordinate for a lot of 4, which swamps the signal, and $0.0017$ for a lot of 600. Noise per example shrinks like $1/L$, so private training prefers large lots (P4.15).
+
+</GoDeeper>
+
+**What it costs.** Abadi et al. report, for $\delta=10^{-5}$:
+
+- **MNIST** (60-dimensional PCA projection, one hidden layer of 1,000 units, lot size 600, each layer’s gradient clipped at norm 4): 98.30% without privacy; with privacy **90%** at $\varepsilon=0.5$, **95%** at $\varepsilon=2$ and **97%** at $\varepsilon=8$ (Section 5.2).
+- **CIFAR-10** with convolution layers pretrained on CIFAR-100, which they treat as public data: **67%, 70% and 73%** at $\varepsilon=2$, $4$ and $8$ ($\sigma=6$, clipping norm 3), against about 80% without privacy for the same set-up: a gap of about 7 points, against 1.3 for MNIST (Section 5.3). Their CIFAR training time per epoch rose from about 40 to 180 seconds with their settings.
+
+
+## Federated learning
+
+**Federated learning** (FL) is a setting in which many clients (phones, or organisations) train one model under a central server, each client’s raw data stays on the client, and only focused updates are sent for aggregation (Kairouz et al. 2021). Phones are the *cross-device* case; a few hospitals or banks are the *cross-silo* case.
+
+### From FedSGD to FedAvg
+
+Client $k$ holds $n_k$ examples ($n=\sum n_k$). McMahan et al. (2017) call the fraction of clients chosen per round $C$; here it is $q$, because $C$ is the clipping norm. **FederatedAveraging** (their Algorithm 1) also has $E$, the passes over the local data per round, and $B$, the local batch size.
+
+1. Each chosen client starts from the global $\mathbf{w}_t$, runs $E$ epochs of minibatch SGD on its own data and returns its **update** $\Delta_k=\mathbf{w}^k_{t+1}-\mathbf{w}_t$.
+2. The server averages, weighted by data size: $\mathbf{w}_{t+1}=\sum_k\frac{n_k}{n}\mathbf{w}^k_{t+1}=\mathbf{w}_t+\sum_k\frac{n_k}{n}\Delta_k$ (over the chosen clients; the paper’s erratum fixed a sum over all clients).
+
+With $E=1$ and $B=\infty$ (the whole local dataset as one batch) each client takes one gradient step, and $\sum_k\frac{n_k}{n}\nabla F_k=\nabla f$, the gradient on all the data pooled. This is **FedSGD**: exactly full-batch gradient descent, whatever the split. In the widget, over 30 rounds both splits agree with gradient descent on the pooled 160 examples to better than $10^{-12}$ in $w$ and $b$.
+
+**Why more local steps?** Communication rounds are the expense; local computing on the phone is nearly free. In the widget (IID split) the rounds needed to come within $0.1$ of the one-server solution fall from 24 at $E=1$ to 5, 2 and 1 at $E=5$, $20$ and $100$. McMahan et al. report it on MNIST with 100 clients of 600 examples and 10% of clients per round: to reach 99% with a CNN, FedSGD needed 626 rounds (IID split) and FedAvg with $E=5$, $B=50$ needed 29 (21.6 times fewer; their Table 2). Gboard’s next-word model (Hard et al. 2018) was trained this way: 100 to 500 client updates per round from phones that were charging, idle and on an unmetered network, converging after 3,000 rounds (4 to 5 days; 600 million sentences from 1.5 million clients).
+
+### Non-IID data and client drift
+
+The averaging argument needs each client’s data to look like all the data (**IID**: independent and identically distributed). A phone’s data do not: each person types differently. McMahan et al. call this *non-IID* and add that clients are *unbalanced* and *massively distributed*. In the widget the non-IID split gives each phone one slice of the $x$ axis, so the line that fits a slice differs a lot from the line for all data: alone, the eight phones’ best lines have slopes from $0.15$ to $4.94$, against $2.23$ for the one-server line.
+
+With one local step the average is the true gradient. With many steps each phone runs towards **its own** best line: **client drift**. A tiny exact case: the model is $y=wx$, phone A holds the point $(1,2)$ and phone B the point $(4,4)$. The best $w$ for all the data is $18/17=1.059$; phone A alone wants $2$ and phone B alone wants $1$. With $E=1$ and a small step, $w$ converges to $1.059$. With very many local steps each phone ends at its own optimum and the average is $(2+1)/2=1.5$: a different fixed point. The all-data optimum weights each phone by how strongly its data pins down $w$ (here $x^2$: 1 against 16), while averaging weights by $n_k$.
+
+In the widget the non-IID distance after 30 rounds is $0.117$ at $E=5$, $0.251$ at $E=20$ and $0.313$ at $E=100$, and the test error rises from $0.915$ to $1.146$. McMahan et al. saw it on MNIST with digits sorted so each client held two classes: with $B=\infty$ and $E=5$, FedAvg needed 1,000 rounds to reach 99% against 483 for FedSGD (Table 2), while on IID data it was 3.5 times faster. Remedies include fewer local steps and drift-correcting methods such as FedProx (a proximal term) and SCAFFOLD (control variates), both surveyed by Kairouz et al.
+
+## Federated learning is not private by itself
+
+The data never leave the phone, so it is tempting to call the system private. McMahan et al. already say the privacy benefit “depends on the content of the updates”: for a sparse bag-of-words model, the non-zero gradient entries reveal exactly which words a user entered (their footnote 1).
+
+**Gradients can be inverted.** Zhu et al. (2019), *Deep Leakage from Gradients*: start from random dummy inputs and labels, and adjust them until the gradient they produce matches the shared gradient. The recovery matches images pixel by pixel and text token by token. Their experiments recover batches of up to 8 images at up to $64\times64$ pixels, and larger batches need more iterations (ResNet-20 on CIFAR: 270, 602, 1,173 and 2,711 for batch sizes 1, 2, 4 and 8; Table 1). Noise large enough to stop the attack (variance $10^{-2}$) also cut CIFAR-100 accuracy from 76.3% to 45.3% (Table 3), and it carried no differential-privacy guarantee, since it was not tied to a bound on each person’s influence.
+
+<GoDeeper title="A gradient that contains the input">
+
+For one example and a layer $\mathbf{z}=\mathbf{W}\mathbf{x}+\mathbf{b}$, the gradients are $\partial L/\partial\mathbf{W}=\boldsymbol\delta\,\mathbf{x}^\top$ and $\partial L/\partial\mathbf{b}=\boldsymbol\delta$, with $\boldsymbol\delta=\partial L/\partial\mathbf{z}$. Dividing a row of the weight gradient by the matching bias gradient returns $\mathbf{x}$, with no optimisation. This is a derivation for one example and one such layer, not the attack of Zhu et al., which handles batches and deep networks.
+
+<CodeRunner client:visible title="Recovering an input from one gradient" code={`
+import numpy as np
+
+rng = np.random.default_rng(1)
+x = np.array([0.5, -1.2, 2.0])
+W = rng.normal(0, 1, (3, 3))
+y = np.array([0, 1, 0.])
+z = W @ x
+p = np.exp(z) / np.exp(z).sum()
+d = p - y
+gW, gb = np.outer(d, x), d
+print(gW[0] / gb[0])
+print(gW[1] / gb[1])
+`} expected={`[ 0.5 -1.2  2. ]
+[ 0.5 -1.2  2. ]`} />
+
+For softmax cross-entropy, $\boldsymbol\delta=\mathbf{p}-\mathbf{y}$. Both rows give back the same $\mathbf{x}$.
+
+</GoDeeper>
+
+### Secure aggregation
+
+If the server saw only the **sum** of the updates, no single phone’s gradient could be inverted. **Secure aggregation** (Bonawitz et al.) does that with masks. Every pair of phones agrees on a random number; one adds it to its update and the other subtracts it. Take three phones holding $3$, $5$ and $2$ and pairwise masks $4$ (A, B), $-1$ (A, C) and $6$ (B, C). They send $3+4-1=6$, $5-4+6=7$ and $2+1-6=-3$. The server sees three random-looking numbers, and their sum $10$ equals $3+5+2$, because every mask is added once and subtracted once. The real protocol adds modular arithmetic and secret sharing so that it survives dropouts: the workshop version read for this lesson tolerates up to a third of the users failing, against an *honest-but-curious* server (one that follows the protocol and only watches).
+
+**What it does not hide.** The server still learns the sum, and the finished model carries what the sum contains. If a phone is in one round’s group and not the next, the difference of the two sums is that phone’s update (the lesson’s own reasoning, from the arithmetic). Secure aggregation protects updates *in transit*, not what the *model* reveals; that is the job of differential privacy.
+
+### Differential privacy at the user level
+
+An example-level guarantee is the wrong unit for a keyboard, since one person types thousands of sentences. **User-level** privacy makes datasets neighbours if they differ by all the data of one user (McMahan et al. 2018, Definition 2). **DP-FedAvg** applies the DP-SGD recipe to clients: clip each *client’s update* to norm $C$, add Gaussian noise to the sum, divide, and account with the moments accountant. The widget’s **Clip and noise** uses equal weights and all eight phones in every round:
+
+$$\mathbf{w}_{t+1}=\mathbf{w}_t+\frac1K\Big(\sum_{k=1}^{K}\mathrm{clip}_C(\Delta_k)+z\,C\,\boldsymbol\xi_t\Big),\qquad\boldsymbol\xi_t\sim\mathcal{N}(0,\mathbf{I}).$$
+
+Adding or removing one phone changes the sum by at most $C$, so each round is a Gaussian mechanism with sensitivity $C$ and noise $zC$. The widget counts the cost with *zero-concentrated DP* (Bun and Steinke 2016): noise $\sigma$ on sensitivity $\Delta$ is $\rho$-zCDP with $\rho=\Delta^2/2\sigma^2$ (Proposition 1.6), values of $\rho$ add over rounds (Lemma 2.3), and $\rho$-zCDP implies $(\rho+2\sqrt{\rho\ln(1/\delta)},\delta)$-DP (Proposition 1.3). Here $\rho=1/(2z^2)$ per round, so after 30 rounds with $z=1$ and $\delta=10^{-5}$, $\rho=15$ and $\varepsilon=15+2\sqrt{15\ln10^5}=41.28$. This is an upper bound (tighter accountants report somewhat less), and the widget gets no credit for random sampling of clients because every phone takes part in every round.
+
+**What the toy shows.** IID split, $E=5$, 30 rounds, mean of 5 noise draws:
+
+- No noise ($z=0$, clipping only): test error $0.930$ (one-server line: $0.915$); no guarantee.
+- $C=1$: $z=1$ gives $\varepsilon=41.3$ and test error $0.958$; $z=2$ gives $16.9$ and $1.093$; $z=4$ gives $7.5$ and $1.686$.
+- At $z=4$ with $C=0.5$, $\varepsilon$ is still $7.5$ but the test error is $1.096$: the noise size is $zC$, and clipping at $0.5$ only slows learning (typical updates have norm near 1).
+
+Even $\varepsilon=7.5$ is a weak guarantee, and eight phones are a small crowd: the noise on the average is $zC/K$ per coordinate. **A useful $\varepsilon$ needs thousands of users per round.** McMahan et al. (2018), on 763,430 users: the non-private model reached 17.5% next-word accuracy in 4,120 rounds with 100 users per round; DP-FedAvg with about 5,000 users per round reached it with $(4.6,10^{-9})$-DP in 4,980 rounds, roughly 60 times the computation. They report that the same computation on $10^8$ users would give $(1.2,10^{-9})$, and conclude that, given enough users, privacy costs computation and not accuracy.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Each phone is a student who studies a private textbook and sends a one-line change to the class notes; the server averages the lines. Differential privacy caps the length of every line and blurs it, so no line reveals which textbook a student had. The analogy breaks because the blur must be tuned exactly to the cap.
+
+</Tab>
+<Tab name="Math">
+
+Per round, $\Delta_2=C$ and $\sigma=zC$, so $\rho=1/(2z^2)$; after $T$ rounds $\rho_T=T/(2z^2)$ and $\varepsilon=\rho_T+2\sqrt{\rho_T\ln(1/\delta)}$. For $z=4$, $T=30$: $\rho_T=0.9375$, $\varepsilon=7.51$. For quadratic client losses with optima $w_k^\star$ and curvatures $\mathbf{A}_k$, many local steps put each phone at $w_k^\star$, so FedAvg settles at $\sum_k\frac{n_k}{n}w_k^\star$, while the global optimum is $(\sum_k n_k\mathbf{A}_k)^{-1}\sum_k n_k\mathbf{A}_kw_k^\star$. They agree when all $\mathbf{A}_k$ are equal or all $w_k^\star$ are equal.
+
+</Tab>
+<Tab name="Code">
+
+One DP-FedAvg round (static code, not run here; `d` has one row per phone, its change $\Delta_k$):
+
+```python
+def dp_round(w, d, C, z, rng):
+    n = np.linalg.norm(d, axis=1)
+    s = np.minimum(1, C / n)
+    clipped = d * s[:, None]
+    noise = z * C * rng.normal(
+        size=w.shape)
+    return w + (clipped.sum(0)
+                + noise) / len(d)
+```
+
+Rows are scaled to norm at most `C`, summed, noised and divided by the number of phones.
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think federated learning is private because the data never leave the phone. The updates do leave it, and a gradient can contain an input. Federated learning removes the central copy of the data; a guarantee needs differential privacy, and secure aggregation if the server should not see single updates.
+</Misconception>
+
+<Misconception>
+It is tempting to read $\varepsilon=8$ as an 8% chance of a leak. It bounds how much one person can change the odds of any output, by a factor $e^{\varepsilon}$, and $e^{8}\approx2981$. Read $\varepsilon$, $\delta$ and the neighbour definition (one example or one user) before trusting a claim of “private”.
+</Misconception>
+
+## Try it
+
+1. Choose **Non-IID split**. Run 30 rounds with $E=1$, then 30 with $E=20$. Which gets below $0.1$ first, and which ends closer to the one-server line?
+2. Turn on **Clip and noise** with $C=1$ and $z=2$. Run 30 rounds for each of the five noise draws and compare the test errors. Then set $C=0.5$.
+3. In the first cell, change `(0.5, 1.0)` to `(0.1, 2.0)`. Do the ratios stay close to $e^{\varepsilon}$, which is $1.105$ and $7.389$?
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A count is released with Laplace noise of scale $1/\\varepsilon$ (a count has sensitivity 1). The privacy parameter is lowered from $\\varepsilon=1$ to $\\varepsilon=0.1$. What happens to the noise?',
+    options: [
+      'It becomes about 10 times larger on average, because the scale $1/\\varepsilon$ rises from 1 to 10',
+      'It becomes about 10 times smaller, because a smaller $\\varepsilon$ means a smaller chance of a leak',
+      'It stays the same size, because a count changes by at most 1 whatever $\\varepsilon$ is',
+      'It becomes about 3 times larger, because the scale grows with the square root of $1/\\varepsilon$',
+    ],
+    answer: 0,
+    explain: 'The scale is $\\Delta f/\\varepsilon$, so lowering $\\varepsilon$ from 1 to 0.1 multiplies the typical noise by 10: stronger privacy costs more noise. The sensitivity stays 1, but the scale divides by $\\varepsilon$, with no square root.',
+  },
+  {
+    q: 'Federated averaging with $E=1$ local step on the whole local dataset ($B=\\infty$), weighting each phone by $n_k/n$, is compared with centralised gradient descent on all the data pooled. What is the relation?',
+    options: [
+      'It is one step of full-batch gradient descent on the pooled data, because the weighted gradients add up to the total',
+      'It is a noisier version of that step when the split is non-IID, because the gradients of the phones disagree with each other',
+      'It is a step on the largest phone’s data only, because that phone gets the largest weight in the average of the updates',
+      'It is a step that grows with the number of phones, because every phone adds one more full gradient step to the global model',
+    ],
+    answer: 0,
+    explain: 'The overall gradient is $\\sum_k\\frac{n_k}{n}\\nabla F_k$, which is what the server averages, whatever the split; disagreeing gradients still average to the right total. The weights sum to 1, so the step does not grow with the number of phones. Drift appears only when phones take more than one step.',
+  },
+  {
+    q: 'A server runs secure aggregation over 100 phones and sees only the sum of their updates. Which privacy risk is still left?',
+    options: [
+      'The sum and the model built from it still hold information on the phones’ data, so a formal bound is still needed',
+      'The server reads each phone’s raw examples directly, because the masks only hide the labels and leave the inputs',
+      'No risk is left, because the server never sees an individual update and the masks cannot be undone by anyone at all',
+      'The server cannot compute the average any more, because the masks make the sum inexact and the model stops training',
+    ],
+    answer: 0,
+    explain: 'Secure aggregation hides single updates, but the sum and the final model still carry information about the data. The masks cancel in the sum, so the average is exact, and the server never gets raw examples.',
+  },
+  {
+    q: 'DP-SGD clips each example’s gradient to norm $C$ before the noise is added. What is the main reason for clipping?',
+    options: [
+      'It limits what one example adds to the summed gradient, so noise of scale $\\sigma C$ is enough to hide it',
+      'It stops exploding gradients, which is its only purpose, so the noise is no longer needed to protect the examples',
+      'It makes the average gradient unbiased, because the largest gradients are the ones that carry most of the signal',
+      'It makes a small lot safe, because clipped gradients all point the same way as the average gradient does',
+    ],
+    answer: 0,
+    explain: 'Without a bound, one gradient could be arbitrarily large and no fixed noise would hide it; clipping makes the sensitivity of the sum at most $C$. It does not replace the noise, and it biases the gradient (see the cell).',
+  },
+]} />
+
+## Exercises
+
+1. A count is answered with Laplace noise at $\varepsilon=0.5$. What is the scale, and the probability that the noisy count is within $\pm2$ of the true count? <Answer>The scale is $1/0.5=2$, and $\Pr[|X|\le2]=1-e^{-2/2}=0.632$.</Answer>
+2. In coin-flip randomised response, 460 of 1,000 people reply “yes”. Estimate the true share. <Answer>$\hat p=2(0.46)-0.5=0.42$, about 42%.</Answer>
+3. Phone A (10 examples) sends the update $0.4$ and phone B (30 examples) sends $0.8$. What does plain FedAvg add to the global model? With clipping at $C=0.5$, equal weights and no noise? <Answer>Plain: $(10\cdot0.4+30\cdot0.8)/40=0.7$. Clipped: B’s update becomes $0.5$, so $(0.4+0.5)/2=0.45$.</Answer>
+4. Twenty releases each satisfy $(0.5,0)$ differential privacy. What does basic composition give, and is it a strong guarantee? <Answer>$20\times0.5=10$, so $(10,0)$-DP. Since $e^{10}\approx22{,}026$ it is weak, and a tighter accountant would report less for the same noise.</Answer>
+
+**Next:** P11.8 turns from protecting the data to shrinking the model: removing weights from a trained network with little loss of accuracy.
