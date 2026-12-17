@@ -63,6 +63,8 @@
   let stream: MediaStream | null = null;
   let actx: AudioContext | null = null;
   let queue: Float32Array[] = [];
+  const QUEUE_MAX = 400; // blocks of 128 samples (about a second): anything more is dropped, so memory cannot grow
+  let micToken = 0; // changes whenever the microphone is stopped, so a start that is still waiting for permission can tell it was cancelled
   let decAcc = 0;
   let decN = 0;
   let factor = 1;
@@ -112,6 +114,7 @@
     for (let i = 0; i < n; i++) { push(loop[loopPos]); loopPos = (loopPos + 1) % loop.length; }
   }
   function loadDemo(id: SoundId) {
+    stopMic(); // choosing a demo sound always releases the microphone first
     sound = id;
     source = 'demo';
     rate = RATE;
@@ -155,7 +158,7 @@
       } else if (mic === 'on') {
         drain();
         catchUp();
-        if (lite && wrote >= COLS * hop + win) stopMic(); // Lite Mode: record three seconds, then stop
+        if (lite && wrote >= COLS * hop + win) stopMic('Stopped after three seconds (Lite Mode). The microphone is released and the raw sound is cleared; the picture stays until you pick a sound.', true); // Lite Mode: record three seconds, then stop
       }
     } else queue = [];
     if (dirty) draw();
@@ -187,11 +190,14 @@
       micMsg = 'This browser (or this page address) cannot give a web page the microphone. The demo sounds still work.';
       return;
     }
+    const token = ++micToken;
     mic = 'asking';
     micMsg = 'Waiting for your browser to ask for permission…';
+    let got: MediaStream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+      got = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
     } catch (e) {
+      if (token !== micToken) return;
       mic = 'error';
       const name = (e as DOMException)?.name;
       micMsg = name === 'NotAllowedError' ? 'The microphone was not allowed, so nothing was started. The demo sounds still work.'
@@ -199,20 +205,24 @@
         : 'The microphone could not be started. The demo sounds still work.';
       return;
     }
+    if (token !== micToken) { got.getTracks().forEach((t) => t.stop()); return; } // Stop was pressed while the browser was asking
+    stream = got;
     try {
-      actx = new AudioContext();
-      await actx.resume();
+      const ctx = new AudioContext();
+      actx = ctx;
+      await ctx.resume();
       const url = URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' }));
-      await actx.audioWorklet.addModule(url);
+      await ctx.audioWorklet.addModule(url);
       URL.revokeObjectURL(url);
-      const node = new AudioWorkletNode(actx, 'tap', { numberOfOutputs: 1, outputChannelCount: [1] });
-      node.port.onmessage = (e) => { if (running) queue.push(e.data as Float32Array); };
-      const silent = actx.createGain();
+      if (token !== micToken) return; // stopMic has already released everything
+      const node = new AudioWorkletNode(ctx, 'tap', { numberOfOutputs: 1, outputChannelCount: [1] });
+      node.port.onmessage = (e) => { if (mic === 'on' && running && queue.length < QUEUE_MAX) queue.push(e.data as Float32Array); };
+      const silent = ctx.createGain();
       silent.gain.value = 0; // the sound is never played: this only keeps the graph running
-      actx.createMediaStreamSource(stream).connect(node);
-      node.connect(silent).connect(actx.destination);
-      factor = Math.max(1, Math.round(actx.sampleRate / RATE));
-      rate = actx.sampleRate / factor;
+      ctx.createMediaStreamSource(got).connect(node);
+      node.connect(silent).connect(ctx.destination);
+      factor = Math.max(1, Math.round(ctx.sampleRate / RATE));
+      rate = ctx.sampleRate / factor;
       source = 'mic';
       resetBuffers();
       running = true;
@@ -220,18 +230,33 @@
       micMsg = 'Listening. The sound is drawn here and nothing is kept or sent.';
       recomputeAll();
     } catch {
+      if (token !== micToken) return;
       stopMic();
       mic = 'error';
       micMsg = 'The microphone could not be started. The demo sounds still work.';
     }
   }
-  function stopMic() {
+  // Releases the microphone and clears the last seconds of sound. keepPicture: Lite Mode keeps the picture it drew.
+  function stopMic(why = 'Stopped. The microphone is released and the last seconds of sound are cleared.', keepPicture = false) {
+    micToken++;
     stream?.getTracks().forEach((t) => t.stop());
     stream = null;
     if (actx) { void actx.close(); actx = null; }
     queue = [];
-    if (mic === 'on') { mic = 'off'; micMsg = 'Stopped. The microphone is released. The last picture stays until you pick another sound.'; }
-    else if (mic === 'asking') mic = 'off';
+    if (mic === 'on' || mic === 'asking') {
+      const wasOn = mic === 'on';
+      mic = 'off';
+      micMsg = wasOn ? why : 'Cancelled. Nothing was started.';
+      if (wasOn) {
+        hist.fill(0);
+        decAcc = 0; decN = 0;
+        if (!keepPicture) {
+          store = new Array(COLS); lastPower = null; recent = []; lastRows = null;
+          sum = { hz: 0, db: -120, peaks: 0 };
+          dirty = true;
+        }
+      }
+    }
   }
 
   // ---- playing the demo aloud ----
@@ -260,10 +285,14 @@
   onMount(() => {
     const sync = () => {
       lite = document.documentElement.dataset.lite === 'true' || matchMedia('(prefers-reduced-motion: reduce)').matches;
-      if (lite) running = false;
+      if (lite) { running = false; stopMic('Stopped (Lite Mode). The microphone is released and the last seconds of sound are cleared.'); }
     };
+    const hidden = () => { if (document.hidden) stopMic('Stopped because this tab was hidden. The microphone is released and the last seconds of sound are cleared.'); };
+    const leave = () => stopMic();
     sync();
     window.addEventListener('lml-lite-change', sync);
+    document.addEventListener('visibilitychange', hidden);
+    window.addEventListener('pagehide', leave);
     loadDemo(sound);
     raf = requestAnimationFrame(tick);
     // make the other demo sounds in idle moments, so that choosing one is quick
@@ -275,6 +304,8 @@
       cancelAnimationFrame(raf);
       window.clearTimeout(timer);
       window.removeEventListener('lml-lite-change', sync);
+      document.removeEventListener('visibilitychange', hidden);
+      window.removeEventListener('pagehide', leave);
       stopMic();
       stopAudio();
     };
@@ -305,12 +336,12 @@
   <div class="ls-mic">
     <div class="ls-row">
       {#if mic === 'on' || mic === 'asking'}
-        <button type="button" class="ls-pill ls-primary" data-testid="ls-mic-stop" onclick={stopMic}>Stop the microphone</button>
+        <button type="button" class="ls-pill ls-primary" data-testid="ls-mic-stop" onclick={() => stopMic()}>Stop the microphone</button>
       {:else}
         <button type="button" class="ls-pill ls-primary" data-testid="ls-mic" onclick={startMic}>Use my microphone</button>
       {/if}
     </div>
-    <p class="ls-sm" data-testid="ls-privacy">This asks your browser for permission. The sound is analysed inside this page and is <b>not recorded, saved or sent anywhere</b>: only the last few seconds stay in memory, to draw the picture. Stop releases the microphone.</p>
+    <p class="ls-sm" data-testid="ls-privacy">This asks your browser for permission. The sound is analysed inside this page and is <b>not recorded, saved or sent anywhere</b>: only the last few seconds stay in memory, to draw the picture. Stop (or choosing a demo sound, or hiding this tab) releases the microphone and clears those seconds.</p>
     <p class="ls-sm ls-status" role="status" data-testid="ls-micmsg">{micMsg}</p>
   </div>
 
@@ -334,21 +365,23 @@
 
   <div class="ls-pic">
     <div class="ls-yaxis" aria-hidden="true">
-      {#each ticks as t (t.f)}<span style={`bottom:${t.y * 100}%`}>{label(t.f)}</span>{/each}
+      {#each ticks as t (t.f)}<span style={`bottom:${t.y * 100}%;transform:translateY(${t.y > 0.95 ? '100%' : t.y < 0.05 ? '0' : '50%'})`}>{label(t.f)}</span>{/each}
     </div>
     <canvas bind:this={canvas} width={COLS} height={ROWS} role="img" aria-label={describe} data-testid="ls-canvas"></canvas>
   </div>
   <div class="ls-xaxis" aria-hidden="true"><span>3 s ago</span><span>2 s</span><span>1 s</span><span>now</span></div>
 
   <div class="ls-ctl ls-play">
-    <button type="button" class="ls-pill" aria-pressed={running} data-testid="ls-run" onclick={() => (running = !running)}>{running ? 'Pause' : 'Play'}</button>
+    {#if source === 'demo'}
+      <button type="button" class="ls-pill" aria-pressed={running} data-testid="ls-run" onclick={() => (running = !running)}>{running ? 'Pause' : 'Play'}</button>
+    {/if}
     <label class="ls-range">Range shown: <output data-testid="ls-range-out">{range} dB</output>
       <input type="range" min="30" max="100" step="5" bind:value={range} aria-valuetext={`${range} decibels`} data-testid="ls-range" />
     </label>
     {#if source === 'demo'}
       <label class="ls-check"><input type="checkbox" bind:checked={listen} data-testid="ls-listen" /> Play aloud (lower your volume first)</label>
     {/if}
-    {#if lite}<p class="ls-sm" data-testid="ls-lite">Lite Mode: the picture stays still until you press Play, and the microphone listens for three seconds and then stops.</p>{/if}
+    {#if lite}<p class="ls-sm" data-testid="ls-lite">Lite Mode: the picture stays still until you press Play, and the microphone listens for three seconds and then stops by itself.</p>{/if}
   </div>
 
   <div class="ls-read" data-testid="ls-read">
@@ -367,7 +400,8 @@
   .ls-row { display: flex; flex-wrap: wrap; gap: 0.35rem; }
   .ls-pill { min-height: 44px; min-width: 44px; padding: 0.2rem 0.6rem; font: 600 0.8rem var(--font-body, inherit); color: var(--text); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
   .ls-sm-pill { padding: 0.2rem 0.35rem; }
-  .ls-pill[aria-pressed='true'], .ls-primary { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); background: var(--accent-soft); }
+  .ls-pill[aria-pressed='true'] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); background: var(--accent-soft); }
+  .ls-primary { border: 2px solid var(--accent); border-radius: 999px; padding-inline: 1rem; }
   .ls-mic { display: grid; gap: 0.25rem; padding: 0.4rem 0.5rem; border: 1px solid var(--border); border-left: 4px solid var(--c-value); border-radius: var(--radius-sm); background: var(--bg-elev); }
   .ls-mic p { margin: 0; }
   .ls-sm { margin: 0; color: var(--text-muted); font-size: 0.78rem; overflow-wrap: anywhere; }
@@ -375,7 +409,7 @@
   .ls-pic { display: grid; grid-template-columns: 3.4rem minmax(0, 1fr); gap: 0.3rem; align-items: stretch; }
   .ls-pic canvas { width: 100%; height: 15rem; display: block; border: 1px solid var(--border); background: #000004; image-rendering: auto; }
   .ls-yaxis { position: relative; height: 15rem; font-size: 0.7rem; color: var(--text-muted); }
-  .ls-yaxis span { position: absolute; right: 0; transform: translateY(50%); white-space: nowrap; }
+  .ls-yaxis span { position: absolute; right: 0; white-space: nowrap; }
   .ls-xaxis { display: flex; justify-content: space-between; padding-left: 3.7rem; font-size: 0.7rem; color: var(--text-muted); }
   .ls-play { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.9rem; }
   .ls-range { display: grid; gap: 0.1rem; font-weight: 600; }

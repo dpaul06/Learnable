@@ -384,6 +384,89 @@ test.describe('P11.2 microphone path with Chrome\'s fake microphone', () => {
   });
 });
 
+test.describe('P11.2 the microphone is released whenever the page says it is', () => {
+  const launch = () => chromium.launch({
+    channel: 'chrome',
+    args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', `--use-file-for-fake-audio-capture=${wavPath}`, '--autoplay-policy=no-user-gesture-required'],
+  });
+  // wraps getUserMedia: remembers every stream (to check that its tracks end) and can delay the answer (the permission prompt)
+  const spy = (delayMs: number) => `(() => {
+    const orig = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    window.__streams = [];
+    navigator.mediaDevices.getUserMedia = async (c) => {
+      await new Promise((r) => setTimeout(r, ${delayMs}));
+      const st = await orig(c);
+      window.__streams.push(st);
+      return st;
+    };
+  })();`;
+  const live = (page: import('@playwright/test').Page) => page.evaluate(() => (window as any).__streams.flatMap((s: MediaStream) => s.getTracks()).filter((t: MediaStreamTrack) => t.readyState === 'live').length);
+  async function open(delayMs = 0) {
+    const browser = await launch();
+    const context = await browser.newContext({ baseURL: `http://localhost:${process.env.TEST_PORT || 4322}`, permissions: ['microphone'] });
+    const page = await context.newPage();
+    await page.addInitScript(spy(delayMs));
+    await page.goto(URL);
+    const w = root(page);
+    await ready(w);
+    return { browser, page, w };
+  }
+  async function micOn(page: import('@playwright/test').Page, w: ReturnType<typeof root>) {
+    await t(w, 'ls-mic').click();
+    await expect(w).toHaveAttribute('data-mic', 'on', { timeout: 10_000 });
+    expect(await live(page)).toBeGreaterThan(0);
+  }
+
+  test('choosing a demo sound while the microphone is on stops it (the tracks end)', async () => {
+    const { browser, page, w } = await open();
+    try {
+      await micOn(page, w);
+      await t(w, 'ls-sound-tone').click();
+      await expect(w).toHaveAttribute('data-mic', 'off');
+      await expect(w).toHaveAttribute('data-source', 'demo');
+      expect(await live(page)).toBe(0);
+    } finally { await browser.close(); }
+  });
+
+  test('Stop while the browser is still asking for permission cancels the start', async () => {
+    const { browser, page, w } = await open(1500);
+    try {
+      await t(w, 'ls-mic').click();
+      await expect(w).toHaveAttribute('data-mic', 'asking');
+      await t(w, 'ls-mic-stop').click();
+      await expect(w).toHaveAttribute('data-mic', 'off');
+      await page.waitForTimeout(3000);
+      await expect(w).toHaveAttribute('data-mic', 'off');
+      expect(await live(page)).toBe(0);
+    } finally { await browser.close(); }
+  });
+
+  test('there is no Pause while the microphone is on, and Lite Mode releases it', async () => {
+    const { browser, page, w } = await open();
+    try {
+      await micOn(page, w);
+      await expect(t(w, 'ls-run')).toHaveCount(0);
+      await page.evaluate(() => { document.documentElement.dataset.lite = 'true'; window.dispatchEvent(new Event('lml-lite-change')); });
+      await expect(w).toHaveAttribute('data-mic', 'off');
+      expect(await live(page)).toBe(0);
+    } finally { await browser.close(); }
+  });
+
+  test('hiding the tab releases the microphone, and Stop clears what was heard', async () => {
+    const { browser, page, w } = await open();
+    try {
+      await micOn(page, w);
+      await expect.poll(async () => Number(await attr(w, 'data-frames')) > 20).toBe(true);
+      await page.evaluate(() => { Object.defineProperty(document, 'hidden', { value: true, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); });
+      await expect(w).toHaveAttribute('data-mic', 'off');
+      await expect(t(w, 'ls-micmsg')).toContainText('tab was hidden');
+      expect(await live(page)).toBe(0);
+      await expect(t(w, 'ls-micmsg')).toContainText('cleared');
+      await expect(w).toHaveAttribute('data-peak-db', '-120');
+    } finally { await browser.close(); }
+  });
+});
+
 test.describe('P11.2 lesson text', () => {
   test('every runnable cell fits (36 characters) and the static code fits (38, or 33 inside tabs)', async ({ page }) => {
     await page.goto(URL);
