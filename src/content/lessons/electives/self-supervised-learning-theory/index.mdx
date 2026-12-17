@@ -1,0 +1,373 @@
+---
+id: P11.5
+title: Self-supervised learning theory
+description: "Why a model can learn from data that has no labels, and why it can fail: pretext tasks and why they gave way, the two-view recipe and what augmentations teach, complete and dimensional collapse in a small trainable demo, and the four ways to prevent collapse (negatives, batch statistics, asymmetry, predicting embeddings). InfoNCE as a bound on mutual information and its limit, reconstruction against joint-embedding against JEPA, how to judge features (linear probe, k-NN, fine-tuning), and what theory does and does not explain."
+minutes: 45
+difficulty: 3
+prerequisites: [P5.16, P7.10, P1.E5, P1.D7]
+whyItMatters:
+  summary: "Most large models start from a self-supervised objective, and their features are useful only if the objective avoids collapse."
+  uses:
+    - text: "Embedding models and CLIP-style models are trained with InfoNCE, whose negatives and bound this lesson explains."
+      lesson: P10.E4
+    - text: "Linear probes, k-NN and fine-tuning judge self-supervised features before they are reused."
+      lesson: P5.10
+objectives:
+  - Tell complete from dimensional collapse using spread, correlation and effective rank
+  - Place the main methods (SimCLR to I-JEPA) on a map of families and say what stops collapse in each
+  - Compute InfoNCE on a small batch and say why the log of the batch size caps its mutual-information reading
+  - Choose between a linear probe, k-NN and fine-tuning
+summary:
+  - "**Self-supervised learning** makes the data supply its own target (a masked word, a missing patch, the other **view** of an item); the encoder is kept and the task head dropped."
+  - "Hand-made **pretext tasks** let networks use **shortcuts**; two-view methods replaced them, and **the augmentations decide what the embedding ignores**."
+  - "Pulling views together alone is solved by a constant (**complete collapse**). **Dimensional collapse** is quieter: points fill a line while each dimension looks healthy. Check the correlation or the **effective rank**."
+  - "Four fixes: **negatives** (InfoNCE), **batch statistics** (Barlow Twins, VICReg), **asymmetry** (BYOL, SimSiam, DINO) and **targets that cannot collapse** (MAE, I-JEPA). Why asymmetry works is only partly understood."
+  - "$\\ln K-L$ lower-bounds the mutual information between views and cannot exceed $\\ln K$. A **linear probe**, **k-NN** and **fine-tuning** measure different things and can rank methods differently."
+reviewed: 2026-12-17
+---
+import JointEmbeddingMap from '../../../../widgets/electives/JointEmbeddingMap.svelte';
+import SslCollapseLab from '../../../../widgets/electives/SslCollapseLab.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+Crop and tint a photo of a dog and ask a network for an embedding of each version. Now give it one rule: the two embeddings must be the same. The cheapest way to obey is to ignore the photo and output the same numbers for every picture. The loss is then exactly zero and the embedding is useless. Self-supervised learning is largely the study of how to say "the same" without allowing "nothing". The lab below trains a tiny encoder with four losses so that you can watch it happen.
+
+Scope: P5.16 teaches SimCLR, MoCo, DINO and MAE with their numbers; this lesson is the view across them. Mutual information is in P1.E5, CLIP in P8.13, speech in P11.2.
+
+<KeyIdea>
+Every self-supervised method answers two questions. **What is the free target?** (the other view, a masked word, the missing pixels.) **What stops the model meeting it in a useless way?** (negatives, batch statistics, an asymmetric branch, or a target that cannot collapse.)
+</KeyIdea>
+
+<Figure caption="The joint-embedding family on one diagram. Pick a family: the boxes show what each branch computes (dashed boxes are a moving average of the left branch) and the text names the loss and what prevents collapse. Reconstruction (MAE) is included for contrast.">
+<JointEmbeddingMap client:visible />
+</Figure>
+
+Compare **Contrastive** with **Batch statistics** (same branches, different loss), see that in **Asymmetric** the right branch gets no gradient, and compare **JEPA** with **Reconstruct**.
+
+## Why learn without labels
+
+Labels cost human time; raw images, text and audio are nearly free. **Self-supervised learning** turns raw data into a prediction task whose answer is in the data: hide a word and predict it (BERT, P7.10), predict the next word (GPT, P10.B2), hide image patches (MAE, P5.16), or show one item in two disguises and ask for matching embeddings (SimCLR, P5.16). The task is a **pretext task**, not the goal: afterwards the encoder is kept, the head is dropped, and the encoder is reused with few labels (P5.10; P0.3 places this among the kinds of learning). The question is always what the free task forces the network to learn. A task that can be solved by a trick teaches the trick.
+
+## Pretext tasks, and why they gave way
+
+Before about 2018 the usual way was to invent a task by hand. Each of these had a shortcut that its authors found.
+
+- **Context prediction** (Doersch, Gupta and Efros, 2015): which of eight neighbouring positions is a second patch in? One shortcut was **chromatic aberration** (a lens focuses colours slightly differently), which reveals a patch's position without understanding the picture. Fixes: gaps, jitter, removing colour cues.
+- **Jigsaw** (Noroozi and Favaro, 2016): which of $9!=362{,}880$ orders were the tiles of a $3\times3$ grid shuffled in (1,000 orders were used)? Edge continuity was a shortcut; a random gap between tiles was a fix.
+- **Colourisation** (Zhang, Isola and Efros, 2016): predict colours from lightness, as classification over 313 quantised colours.
+- **Rotation** (Gidaris and co-authors, 2018): which of $0$, $90$, $180$, $270$ degrees?
+
+The rotation paper's Table 5 freezes an AlexNet trained without labels, trains a linear classifier on the features of its conv5 layer and reports ImageNet top-1 accuracy:
+
+| Pretext task (AlexNet, conv5) | Linear top-1 |
+|---|---|
+| ImageNet labels (supervised) | 50.5% |
+| Rotation | 36.5% |
+| Colourisation | 30.3% |
+| Context prediction | 29.6% |
+| Jigsaw | 27.1% |
+| Random weights | 14.1% |
+
+All beat random weights and none reaches labels. From 2019 on, joint-embedding methods reported linear accuracies of 60.6% (MoCo) to 74.3% (BYOL) with a ResNet-50 (76.5% with labels in the same tables), which is not a controlled comparison: network, training time and recipe all changed. A common reading, an interpretation and not a measured fact, is that a hand-made task teaches whatever solves it, shortcuts included, while two augmented views teach invariance with one loss for any data.
+
+## The two-view recipe
+
+Take an item $x$, make two views $x'$ and $x''$ by random augmentations (crops, colour changes, noise, masks), and pass both through an encoder $f$ to get $\mathbf z'=f(x')$ and $\mathbf z''=f(x'')$. In its simplest form the loss asks for agreement:
+
+$$
+\mathcal L_{\text{pull}}=\mathbb E\,\lVert \mathbf z'-\mathbf z''\rVert^2 .
+$$
+
+**The augmentations define what is learned.** What differs between the views must be thrown away by the encoder, and what they share is kept: if colours are shifted, the embedding cannot depend on colour. P5.16 reports that crop and colour change matter most for SimCLR. The I-JEPA paper adds that augmentations are hand-chosen biases: images and audio need different ones, and classification and segmentation do not need the same invariances. In the lab below each item has two input numbers: the first barely changes between views (noise standard deviation $0.2$), the second more ($0.6$).
+
+**Agreement is met by ignoring the input.** If $f$ outputs the same constant for every $x$, then $\mathcal L_{\text{pull}}=0$, the lowest value possible.
+
+## Collapse, and a lab to watch it
+
+**Complete collapse**: all embeddings are (almost) one point, so the spread of every dimension is near zero.
+
+**Dimensional collapse**: the embeddings fill only a subspace, such as a line in 2-D or a plane in 128-D, while each dimension may still have a healthy spread. The **correlation** of two dimensions is $\pm1$ when they are copies of each other. The **effective rank** counts how many directions are used: take the eigenvalues $\lambda_1,\dots,\lambda_d$ of the covariance matrix of the embeddings (P1.D7, P1.B12), form shares $p_i=\lambda_i/\sum_j\lambda_j$ and compute $\exp(-\sum_i p_i\ln p_i)$. It is $1$ when one direction carries all the variation and $d$ when all carry the same. It ignores the overall scale, so a tiny round blob has rank $d$: only the spread sees complete collapse.
+
+<Figure caption="Collapse lab. A 2-by-2 matrix encodes 24 points and is trained live with the loss you pick: switch the loss and drag the step slider. Faint rings mark the start. The readout (spread of each dimension, correlation, effective rank) is computed in this page from the points shown.">
+<SslCollapseLab client:visible />
+</Figure>
+
+What to try (one fixed starting point; the lesson's test also checks seven others):
+
+1. **Pull only**, then **Train to step 300**. The spreads fall from $1.26$ and $0.96$ to $0.005$ and $0.006$ and the loss to $0.000$: the best possible loss for a useless embedding. At step 60 the points lie on a line (rank $1.00$) and only later shrink to a point, so dimensional collapse can be the first stage of complete collapse.
+2. **+ negatives (InfoNCE)**. The embedding has unit length, so the points sit on the dashed circle. After 300 steps the effective rank is $1.94$ and the spreads are about $0.73$ and $0.71$ (an even ring has $0.707$ in each).
+3. **+ variance**. The spreads are $1.05$ and $1.04$, above the target of $1$, and a per-dimension check says all is well. But the correlation is $-1.00$ and the effective rank $1.00$: the points are on a line. At step 10 the rank is still $1.99$; the failure shows only with more training (rank $1.04$ at step 100).
+4. **+ variance + covariance**. The spreads are $0.92$ and $0.95$, the correlation $-0.22$ and the effective rank $1.95$.
+
+Why a line? Row by row, the encoder matrix at step 300 is $(0.709,-0.019)$ and $(-0.704,0.016)$: both outputs read only the first input, the one with little augmentation noise, and the second output is the negative of the first. That meets the variance term at the lowest cost in invariance. The covariance term is what charges for using the same direction twice.
+
+This is not only a toy effect. Jing, Vincent, LeCun and Tian (2022) train SimCLR on ImageNet for 100 epochs and find that a number of singular values of the covariance matrix of its 128-dimensional embeddings fall to zero (their Figure 2). In simplified linear networks they find two mechanisms: weights shrink to zero along a direction where the variance added by augmentation exceeds the variance of the data (their Theorem 1), and in networks with more than one layer gradient descent drifts toward low-rank solutions even without that condition. The lab's line is a small cousin, not an instance of their theorem.
+
+## Four ways to stop collapse
+
+### Negatives: contrastive
+
+Push different items apart. For a batch of $K$ items, **InfoNCE** asks each embedding $\mathbf z_i$ to pick its own partner among all $K$ candidates $\mathbf z'_1,\dots,\mathbf z'_K$:
+
+$$
+L=-\frac1K\sum_{i=1}^{K}\ln\frac{e^{s_{ii}/\tau}}{\sum_{j=1}^{K}e^{s_{ij}/\tau}},
+$$
+
+where $s_{ij}=\cos(\mathbf z_i,\mathbf z'_j)$. This is the cross-entropy of P1.E3 with the partner as the right answer; the other $K-1$ candidates are the **negatives**. If all embeddings were one point, every score would be equal and the loss would be $\ln K$, so collapse is penalised. The temperature $\tau$ sets how sharply the softmax favours the closest candidates (P5.16 has a hand-worked batch; Cell 1 below runs four pairs). The cost: many negatives (SimCLR batches of 256 to 8,192, a queue of 65,536 for MoCo; P5.16), some of them from the positive's own class.
+
+Wang and Isola (2020) name two properties of unit-length embeddings: **alignment**, the mean squared distance between positive pairs, and **uniformity**, how evenly points cover the sphere (formulas in the Math tab; lower is better for both). A constant has the worst uniformity, $0$. Their Theorem 1: as negatives grow in number, the loss minus the log of that number approaches an alignment-like term plus a uniformity-like term.
+
+### Batch statistics: VICReg and Barlow Twins
+
+Instead of comparing items, put terms on the statistics of the batch, as the lab's last two buttons do. **VICReg** (Bardes, Ponce and LeCun, 2022) has three terms on batches $Z$ and $Z'$ of $d$-dimensional embeddings:
+
+$$
+\begin{aligned}
+\ell={}&\lambda\,s(Z,Z')+\mu\,[v(Z)+v(Z')]\\
+&+\nu\,[c(Z)+c(Z')]
+\end{aligned}
+$$
+
+- **Invariance** $s$: the mean squared distance between the two embeddings of each item.
+- **Variance** $v(Z)=\frac1d\sum_j\max(0,\gamma-S_j)$, with $S_j$ the standard deviation of dimension $j$ over the batch and $\gamma=1$: no cost once a dimension has spread $\gamma$. It stops complete collapse. (The paper uses the standard deviation because the variance's gradient vanishes as points approach their mean.)
+- **Covariance** $c(Z)=\frac1d\sum_{i\ne j}[C(Z)]_{ij}^2$: the squared off-diagonal entries of the covariance matrix. It makes dimensions carry different information, so it stops dimensional collapse.
+
+The ImageNet weights are $\lambda=\mu=25$, $\nu=1$. In Table 7 of the paper (an ablation set-up, not the $73.2\%$ of its main table) all three terms give $68.6\%$ linear top-1, invariance plus variance only $57.5\%$, and without the variance term the representation collapses at once. The table also reports collapse at weights $(1,1,1)$, which the lab uses in 2-D: weights need tuning in a real network.
+
+**Barlow Twins** (Zbontar and co-authors, 2021) uses the **cross-correlation matrix** $C$ between the two embedding batches (computed over the batch) and the loss
+
+$$
+\mathcal L_{BT}=\sum_i(1-C_{ii})^2+\lambda\sum_i\sum_{j\ne i}C_{ij}^2 ,
+$$
+
+with $\lambda=0.005$: a diagonal of $1$ means the views agree dimension by dimension, an off-diagonal of $0$ that dimensions are decorrelated ("redundancy reduction", after a 1961 principle of H. Barlow). In its 300-epoch ablation (ResNet-50, linear top-1) the full loss gives $71.4\%$, the diagonal term alone $57.3\%$, the off-diagonal term alone $0.1\%$.
+
+### Asymmetry: BYOL, SimSiam, DINO
+
+In 2020 came methods with no negatives and no statistics term that still do not collapse. In **BYOL** (Grill and co-authors, 2020) an online network plus a **predictor** matches the output of a **target** network, a slow exponential moving average (EMA) of the online one that gets no gradient. **SimSiam** (Chen and He, 2020) drops the average: the target is the same encoder with a **stop-gradient**, and a predictor stays. **DINO** (P5.16) matches a student to an EMA teacher, with centring (stops one dimension dominating but pushes toward a uniform output) and sharpening (the opposite) balancing each other.
+
+What is known is experimental. SimSiam reaches $67.7\pm0.1\%$ linear top-1 in 100 epochs with the stop-gradient and $0.1\%$, chance level, without it; the standard deviation of its normalised outputs is near $1/\sqrt d$ when healthy and near zero when collapsed. BYOL reports $74.3\%$ (P5.16) and collapses without the predictor or without the target network.
+
+What is not known is why. BYOL's authors hypothesise that the predictor and the slow target together push the online projection to hold more and more information; SimSiam's authors hypothesise an alternating, k-means-like optimisation. Tian, Chen and Ganguli (2021) analyse simple linear networks: predictor, stop-gradient, moving average and weight decay all take part (a simplified model, not a ResNet with augmentations). Ablations show what cannot be removed; no general proof says a recipe avoids collapse. The fourth way, a target that cannot collapse, is in the section on generation and prediction below.
+
+## InfoNCE and mutual information
+
+P1.E5 previewed InfoNCE as a lower bound on mutual information. Van den Oord, Li and Vinyals (2018, Section 2.3 and Appendix A.1) show that for $N$ candidates, one positive and $N-1$ negatives, the optimal score is proportional to $p(x\mid c)/p(x)$ and
+
+$$
+I(x;c)\;\ge\;\ln N-L_N ,
+$$
+
+in expectation and under the paper's assumptions. Because $L_N\ge0$, the bound cannot exceed $\ln N$. Poole and co-authors (2019, Section 2.3) restate this: the estimate is loose when the true mutual information is larger than $\ln K$, and accurate estimates then need a large batch. Values: $\ln 24=3.178$ (the lab's batch), $\ln 256=5.545$, $\ln 65{,}536=11.09$. In the lab's InfoNCE mode, $\ln 24-L$ is about $0.97$ at step 300, far from its ceiling.
+
+The reading has a deeper limit: nobody has shown that more mutual information between views is why the features are useful. Tschannen and co-authors (2020) argue that mutual information is unchanged by any invertible transformation of the embedding, so maximising it cannot by itself select a useful representation, and that results depend strongly on the encoder architecture and the estimator. Treat $\ln K-L$ as a way to read a loss, not as the explanation.
+
+<Depth>
+<Tab name="Intuition">
+
+Two photographers shoot one statue. "The descriptions must agree" can be met by two honest descriptions, or by both writing "a thing". The families forbid "a thing" in four ways: compare with other statues (negatives), require descriptions that use all the available words without repeating (batch statistics), let one photographer predict the other's description while the other may not adapt (asymmetry), or ask for a description precise enough to redraw the statue (reconstruction).
+
+</Tab>
+<Tab name="Math">
+
+**Constant minimises the pull loss.** For a constant embedding, $\lVert\mathbf z'-\mathbf z''\rVert^2=0$, and a square is never negative. In the lab the pull-only gradient is proportional to the weights, so each step shrinks them.
+
+**InfoNCE at equal scores.** Every softmax row is uniform, the partner has probability $1/K$ and $L=\ln K$. Well-separated points at low temperature give $L$ near $0$.
+
+**The bound** (van den Oord and co-authors, Appendix A.1, Equations 6 to 11). With the optimal score, $L_N^{\text{opt}}=\mathbb E\ln\Big[1+\frac{p(x)}{p(x\mid c)}\sum_{j\ne\text{pos}}\frac{p(x_j\mid c)}{p(x_j)}\Big]$. The paper replaces the sum by its expectation $N-1$ (an approximation that improves with $N$) and drops the $1$, so $L_N^{\text{opt}}\gtrsim\ln N-I(x;c)$. Hence $I\ge\ln N-L_N$, also for non-optimal scores, whose $L_N$ is higher.
+
+**Alignment and uniformity** (Wang and Isola), unit-length $f$:
+
+$$
+\begin{aligned}
+\mathcal L_{\text{align}}&=\mathbb E_{(x,y)\sim p_{\text{pos}}}\\
+&\qquad\lVert f(x)-f(y)\rVert^2,\\
+\mathcal L_{\text{uniform}}&=\ln\mathbb E_{x,y}\,e^{-2\lVert f(x)-f(y)\rVert^2}.
+\end{aligned}
+$$
+
+**Standard deviation in VICReg's hinge.** The variance has gradient $\frac{2(x_i-\bar x)}{n-1}$, which vanishes as points approach $\bar x$. For $S=\sqrt{\text{Var}+\varepsilon}$ the gradient is $\frac{x_i-\bar x}{(n-1)S}$, the variance gradient divided by $2S$, and $S$ is small exactly when collapse is near.
+
+</Tab>
+<Tab name="Code">
+
+A VICReg-style loss and the effective rank in PyTorch, tried on a point-like, a line-like and a healthy cloud of 200 points (the second view is the first plus noise of std $0.1$):
+
+```python
+import torch
+
+def vicreg(za, zb, g=1.0):
+    n, d = za.shape
+    inv = (za - zb).pow(2)
+    inv = inv.sum(1).mean()
+    v = c = 0.0
+    for z in (za, zb):
+        z = z - z.mean(0)
+        s = z.var(0) + 1e-4
+        S = s.sqrt()
+        h = (g - S).clamp(min=0)
+        v = v + h.mean()
+        C = z.T @ z / (n - 1)
+        e = torch.diag(C)
+        off = C - torch.diag(e)
+        q = (off ** 2).sum() / d
+        c = c + q
+    return inv, v, c
+
+def eff_rank(z):
+    z = z - z.mean(0)
+    C = z.T @ z / (len(z) - 1)
+    ev = torch.linalg.eigvalsh(C)
+    p = ev.clamp(min=1e-12)
+    p = p / p.sum()
+    h = -(p * p.log()).sum()
+    return h.exp()
+
+torch.manual_seed(0)
+t = 1.5 * torch.randn(200)
+z = torch.randn(200, 2)
+line = torch.stack([t, t], 1)
+cases = {"point": 0.5 + 0.01 * z,
+         "line": line,
+         "healthy": 1.5 * z}
+for k, a in cases.items():
+    n = 0.1 * torch.randn_like(a)
+    i, v, c = vicreg(a, a + n)
+    r = eff_rank(a)
+    print(k, f"{r:.2f}")
+    print(f"  {v:.3f} {c:.3f}")
+```
+
+Output (PyTorch 2.9.1, on the machine used for this lesson): the effective rank on the first line of each case, then the variance and covariance terms (summed over the two branches):
+
+```text
+point 1.99
+  1.882 0.000
+line 1.00
+  0.000 8.931
+healthy 1.99
+  0.000 0.152
+```
+
+The line pays no variance penalty and a large covariance penalty; the point pays the opposite. Its rank of $1.99$ shows that the rank ignores scale (the point has a spread of only $0.01$).
+
+</Tab>
+</Depth>
+
+## Generate, compare or predict
+
+There are three ways to turn a missing piece into a loss; the I-JEPA paper draws them side by side.
+
+- **Joint embedding** (above): embed two views and compare. It needs a collapse-prevention mechanism and learns what the augmentations keep.
+- **Generative**: predict the hidden part in input space. MAE predicts the pixels of 75% hidden patches (P5.16), BERT masked tokens (P7.10). Nothing needs preventing, since the target is the input and a constant cannot predict it. The I-JEPA paper calls such representations "typically of a lower semantic level" and says they underperform invariance-based methods under linear probing, so fine-tuning is needed.
+- **Joint-embedding predictive** (JEPA): predict the hidden part in embedding space. In I-JEPA (Assran and co-authors, 2023) a **context block** (85 to 100% of the image, target regions removed) goes through the context encoder, and a **predictor**, told where each hidden block is, outputs an embedding for each of 4 target blocks (each 15 to 20% of the image). The targets come from a **target encoder**, an EMA of the context encoder (momentum $0.996$ rising to $1$), run on the whole image; the loss is the L2 distance. The blocks are cut from the target encoder's *output*, not its input, to keep targets high level. The paper says an EMA target encoder "has proven essential" and that large target blocks and an informative context are crucial, and it uses no hand-made view augmentations.
+
+As printed in the I-JEPA paper: Table 1 (ImageNet linear probe) I-JEPA ViT-H/14, 300 epochs, $79.3\%$; MAE ViT-H/14, 1,600 epochs, $77.2\%$. Table 7 (1% of labels, linear probe) predicting target-encoder embeddings (ViT-L/16, 500 epochs) $66.9\%$, predicting pixels (ViT-L/16, 800 epochs) $40.7\%$. The paper conjectures that representation-space targets remove irrelevant pixel detail; it does not prove it.
+
+The same pattern, targets that cannot collapse, appears in speech (P11.2): wav2vec 2.0 picks the true quantised unit among distractors, and HuBERT predicts cluster ids made by an offline step.
+
+## How to judge the features
+
+The pretext loss tells little: it is near zero in the collapsed lab runs. Three evaluations measure different things:
+
+- **Linear probe** (P5.10): freeze the encoder, train one linear layer on labels. It measures what is already *linearly available*; invariance-based methods do well under it.
+- **k-NN** (P3.B1): label a point by its nearest training points. No training; it measures how neighbourhoods are organised.
+- **Fine-tuning**: train everything. It measures the encoder as an *initialisation*, and a strong network can repair weak features.
+
+They can disagree. In DINO's Table 2 (ResNet-50, ImageNet top-1, linear and k-NN) SimCLR has $69.1$ and $60.7$, Barlow Twins $73.2$ and $66.0$, BYOL $74.4$ and $64.8$: BYOL beats Barlow Twins by $1.2$ points linearly and loses by $1.2$ with k-NN. In the MAE paper's Table 1 (ViT-L/16, 800 epochs), going from 1 to 8 decoder blocks leaves fine-tuning at $84.8\%$ to $84.9\%$ while the linear probe rises from $65.5\%$ to $73.5\%$. With 1% of the ImageNet labels, supervised ResNet-50 reaches $25.4\%$ top-1 and pre-training plus fine-tuning reaches $48.3\%$ (SimCLR) to $55.0\%$ (Barlow Twins), in the Barlow Twins paper's Table 2 (its supervised baseline is copied from an earlier paper). Always report the protocol: architecture, epochs, layer, probe training.
+
+## What theory explains, and what it does not
+
+**Established in the stated settings.** A pull loss has a constant minimiser. InfoNCE is bounded by the log of the number of candidates and, under assumptions, bounds mutual information from below. As negatives grow, the contrastive loss splits into alignment-like and uniformity-like parts. Dimensional collapse occurs in contrastive training, with mechanisms shown in simplified linear networks, and the dynamics of predictor-based methods can be analysed in simple linear networks.
+
+**Not established.** Why BYOL and SimSiam do not collapse in real networks; why a bound on mutual information between views should give useful features; which augmentations or masks suit a new kind of data (found by experiment); general guarantees on downstream accuracy (some results exist for contrastive learning under assumptions on the views, cited in the related work of Jing and co-authors from Arora, Lee and Tosh, but not for the large networks of the benchmark tables).
+
+The practical lesson is the lab's: do not trust a falling loss. Track the spread of each dimension and the effective rank during training, and evaluate with the protocol that matches the use.
+
+## Try it
+
+<Figure caption="Cell 1. InfoNCE on four pairs of unit vectors in 2-D, and its distance below the ceiling ln 4.">
+<CodeRunner client:visible title="InfoNCE and its ceiling" code={`
+import numpy as np
+
+def unit(deg):
+    r = np.radians(deg)
+    return np.c_[np.cos(r), np.sin(r)]
+
+def infonce(a, b, tau):
+    s = a @ b.T / tau
+    p = np.exp(s)
+    p /= p.sum(1, keepdims=True)
+    return -np.log(np.diag(p)).mean()
+
+a = unit([0, 90, 180, 270])
+b = unit([10, 80, 200, 270])
+n = len(a)
+print("ln n =", round(np.log(n), 3))
+for tau in (1.0, 0.5, 0.1):
+    L = infonce(a, b, tau)
+    gap = np.log(n) - L
+    print(tau, f"{L:.3f} {gap:.3f}")
+c = unit([0, 0, 0, 0])
+L = infonce(c, c, 0.5)
+print("collapsed", round(L, 3))
+
+`} />
+</Figure>
+
+1. In Cell 1, lower $\tau$ to $0.01$ for the first batch. What happens to the loss and to $\ln 4-L$, and why can $\ln 4-L$ never go above $\ln 4$? <Answer>The loss goes to about $0$ and $\ln 4-L$ approaches $1.386$, because every partner gets nearly all of the softmax mass. It cannot exceed $\ln 4$ because $L\ge0$. That ceiling limits the bound for a batch of four.</Answer>
+2. In the lab, run **+ variance** to step 300 and then press **+ variance + covariance** without moving the slider. What do you see, and what does it tell you about the covariance term? <Answer>The plot shows the new loss after the same 300 steps from the same start: a rank of about $1.95$ instead of $1.00$. The only difference between the runs is the covariance term, so that term alone keeps the two output dimensions from copying each other.</Answer>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that an embedding is fine if every dimension has a healthy spread. The lab's variance-only run has spreads of $1.05$ and $1.04$, yet its points lie on a line (correlation $-1.00$, effective rank $1.00$). A per-dimension check cannot see dimensional collapse, because dimensions can be copies of one another: check the correlation or the eigenvalues as well.
+</Misconception>
+
+<Misconception>
+It is tempting to think that self-supervised learning works because it maximises the mutual information between views, so a higher bound means better features. Mutual information does not change if the embedding is passed through any invertible map, even one that ruins a linear probe, and Tschannen and co-authors find that results depend strongly on the architecture and the estimator. The bound reads a loss; it does not explain why features are good.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: "A model is trained only to give two augmented views of each image the same embedding. After a long run the loss is almost zero. What is the most likely reason, and what should you check?",
+    options: [
+      "The encoder collapsed to a near-constant output, so check each dimension's spread",
+      "The augmentations were too weak, so compare the two views pixel by pixel to see",
+      "The classes separated well, so check the embeddings with a linear probe on the labels",
+      "The learning rate was too small, so check whether the loss changed in epoch one",
+    ],
+    answer: 0,
+    explain: "A constant output gives two identical embeddings for any pair of views, so the pull loss is exactly zero: it is the cheapest solution, and a spread near zero in every dimension is the sign. Separation by class needs a force that pushes different items apart, which this loss does not have. Weak augmentations or a tiny learning rate would not give a loss near zero after a long run.",
+  },
+  {
+    q: "A batch has K = 256 items, and InfoNCE is read as a lower bound on the mutual information between the two views. What does the bound tell you?",
+    options: [
+      "It is at most ln 256, about 5.5 nats, so a larger true value still reads as no more",
+      "It equals the mutual information exactly, so a lower loss means the views share more",
+      "It is at least ln 256, about 5.5 nats, so any trained encoder reports at least that much",
+      "It grows with the temperature, so a high temperature gives the tightest estimate",
+    ],
+    answer: 0,
+    explain: "The loss is never below zero, so $\\ln K-L$ is at most $\\ln K=\\ln 256\\approx5.5$ nats, and the estimate saturates when the real mutual information is larger. It is a lower bound under assumptions and not the quantity itself. It is not a floor, because a poor encoder can have a loss near $\\ln K$ and so a bound near zero. The ceiling is set by the number of candidates and not by the temperature.",
+  },
+  {
+    q: "Two methods are compared on ImageNet with a ResNet-50. Method X beats method Y by one point under a linear probe, but Y beats X by one point under k-NN. What is the sensible conclusion?",
+    options: [
+      "The tests measure different things, so report each with the protocol and the epochs",
+      "Method X is better, because the linear probe is the standard and k-NN only approximates it",
+      "Method Y is better, because k-NN needs no training and so no probe settings",
+      "One result must be an error, because correct tests of the same features agree",
+    ],
+    answer: 0,
+    explain: "A linear probe measures what is linearly separable and k-NN measures how neighbourhoods are organised, so features can rank differently on them; in DINO's Table 2, BYOL beats Barlow Twins by $1.2$ points linearly and loses by $1.2$ points with k-NN. Neither is the single right test, and a result of this size can also depend on training length and recipe. Calling one result an error assumes that the two tests should agree.",
+  },
+]} />
+
+## Exercises
+
+1. A batch has $K=1{,}024$ items. What is the ceiling of the InfoNCE bound in nats, and what is the loss of an encoder whose scores are all equal? <Answer>The ceiling is $\ln 1024=6.931$ nats, and an encoder with all scores equal has loss $\ln 1024=6.931$, so its bound is $0$.</Answer>
+2. A $128$-dimensional embedding has a covariance matrix with $4$ equal non-zero eigenvalues and $124$ eigenvalues equal to zero. What is its effective rank, and what would it be if all $128$ eigenvalues were equal? <Answer>The shares are $p_i=1/4$ for four directions, so the effective rank is $\exp(-4\cdot\tfrac14\ln\tfrac14)=4$, although the embedding has $128$ dimensions. With $128$ equal eigenvalues the shares are $1/128$ and the rank is $128$.</Answer>
+
+**Next:** P11.6 asks how a model can adapt to a new task from a handful of examples, which is one use of the features that self-supervised training produces.
