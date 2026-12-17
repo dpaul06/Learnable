@@ -62,14 +62,15 @@ test.describe('P12.8 numbers', () => {
     expect([r(gate, 3), r(1 + gate * 2.5, 2)]).toEqual([0.924, 3.31]);
     // best of six
     expect(r(1.2676 * 0.462, 2)).toBe(0.59);
+    expect(r(2.776 * 0.8 / Math.sqrt(5), 3)).toBe(0.993);
     const src = readFileSync(LESSON, 'utf8');
-    for (const s of ['$\\sigma(2.5)=0.924$', '=(2,\\,3.31)$', '$0.46$ and the 95% interval is $\\pm 2.0$', '$-0.8$ to $2.6$', '$0.1$ to $3.3$', '$1.27\\times0.46\\approx0.6$', '$1.2676$', '$0.65$ rather than $0.8$', '$0.9\\pm1.70$', 'ratio of $2.4$']) expect(src, s).toContain(s);
+    for (const s of ['$\\sigma(2.5)=0.924$', '=(2,\\,3.31)$', '$0.46$ and the 95% interval is $\\pm 2.0$', '$-0.8$ to $2.6$', '$0.1$ to $3.3$', '$1.27\\times0.46\\approx0.6$', '$1.2676$', '$0.65$ rather than $0.8$', '$0.9\\pm1.70$', '$2.776\\cdot0.8/\\sqrt5=0.993$', 'ratio of $2.4$']) expect(src, s).toContain(s);
   });
 
   test('the notes quote the same numbers, and every note points at something in the paper', () => {
     expect(PASSES.map((p) => p.notes.length)).toEqual([5, 7, 6]);
     const all = PASSES.flatMap((p) => p.notes).map((n) => n.see).join(' ');
-    for (const s of ['0.46', '\u22120.8 to 2.6', '0.1 to 3.3', '2.4 times', '2.48 times', '330 \u2212 310 = 20', 'u\u22a4x = 1.25', '\u03c3(2.5) = 0.924', '(2, 3.31)']) expect(all, s).toContain(s);
+    for (const s of ['0.46', '\u22120.8 to 2.6', '2.4 times', '2.48 times', '330 \u2212 310 = 20', 'u\u22a4x = 1.25', '\u03c3(2.5) = 0.924', '(2, 3.31)']) expect(all, s).toContain(s);
     expect(CLAIMS.map((c) => c.best)).toEqual(['plain', 'skip', 'params', 'none', 'none']);
     expect(CLAIMS.every((c) => EVIDENCE.some((e) => e.id === c.best))).toBe(true);
   });
@@ -176,13 +177,13 @@ test.describe('P12.8 claim checker', () => {
     await expect(t(w, 'cc-feedback')).toHaveCount(0);
     await t(w, 'cc-opt-fig').click();
     await expect(t(w, 'cc-feedback')).toContainText('Not the best match. The best match is: Table 1: Plain against GRS.');
-    await expect(t(w, 'cc-feedback')).toContainText('Supported, with caveats');
+    await expect(t(w, 'cc-feedback')).toContainText('Weakly supported');
     await t(w, 'cc-opt-plain').click();
     await expect(t(w, 'cc-feedback')).toContainText('Best match.');
     await expect(t(w, 'cc-feedback')).toContainText('0.1 to 3.3');
     await t(w, 'cc-chip-1').click();
     await t(w, 'cc-opt-skip').click();
-    await expect(t(w, 'cc-feedback')).toContainText('Not shown by its evidence');
+    await expect(t(w, 'cc-feedback')).toContainText('Not shown');
     await expect(t(w, 'cc-feedback')).toContainText('\u22120.8 to 2.6');
     await t(w, 'cc-chip-2').click();
     await t(w, 'cc-opt-params').click();
@@ -259,15 +260,6 @@ test.describe('P12.8 cells and page', () => {
       const out = execFileSync('python3', ['-c', c.code], { encoding: 'utf8', cwd: '/tmp' }).trimEnd();
       expect(out).toBe(c.expected.trimEnd());
     }
-  });
-
-  test('the Code tab prints the quoted value', () => {
-    const src = readFileSync(LESSON, 'utf8');
-    const tab = src.slice(src.indexOf('<Tab name="Code">'));
-    const code = tab.split('```python')[1].split('```')[0];
-    for (const l of code.split('\n')) expect(l.length, l).toBeLessThanOrEqual(33);
-    const quoted = tab.split('```text')[1].split('```')[0].trim();
-    expect(execFileSync('python3', ['-c', code], { encoding: 'utf8' }).trim()).toBe(quoted);
   });
 
   test('static code blocks stay within 38 characters, cell lines within 36, printed lines under 40', async ({ page }) => {

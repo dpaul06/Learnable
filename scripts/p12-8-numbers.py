@@ -23,6 +23,7 @@ for lam in (2.0, 0.0, 10.0, -10.0):
 r = np.random.default_rng(1)
 m = r.normal(size=(2_000_000, 6)).max(1).mean()
 print("E[max of 6 N(0,1)] simulated", m.round(4), " x se 0.462 =", (m * 0.8 / np.sqrt(3)).round(3), " x sd 0.8 =", (m * 0.8).round(3))
+print('GRS half-width with 5 seeds, same s:', round(2.776 * 0.8 / np.sqrt(5), 3))
 try:
     from scipy import stats
     print("scipy t.975 df2, df4:", stats.t.ppf(.975, 2).round(3), stats.t.ppf(.975, 4).round(3))
