@@ -50,9 +50,9 @@ test.describe('P12.9 data and numbers', () => {
     for (const q of QUESTIONS) expect(q.needs.length).toBeLessThanOrEqual(2);
     expect(SRC).toContain('Eighteen questions');
     // the baseline needs the results to answer "is 0.884 good?"
-    expect(open(['baseline']).map((q) => q.q)).toContain('Is 0.884 good for this task?');
-    expect(open(['results']).map((q) => q.q)).toContain('Is 0.884 good for this task?');
-    expect(open(['baseline', 'results']).map((q) => q.q)).not.toContain('Is 0.884 good for this task?');
+    expect(open(['baseline']).map((q) => q.q)).toContain('Is the score good for this task?');
+    expect(open(['results']).map((q) => q.q)).toContain('Is the score good for this task?');
+    expect(open(['baseline', 'results']).map((q) => q.q)).not.toContain('Is the score good for this task?');
   });
 
   test('the LeafCheck numbers of the text', () => {
@@ -66,9 +66,10 @@ test.describe('P12.9 data and numbers', () => {
     expect(((mean(d) - mean(c)) / sd(c)).toFixed(2)).toBe('0.45');
     expect((1 - 0.61).toFixed(3)).toBe('0.390'); expect((1 - 0.884).toFixed(3)).toBe('0.116');
     expect((0.116 / 0.39).toFixed(2)).toBe('0.30');
+    expect((309 / 390).toFixed(3)).toBe('0.792'); expect((1000 - 121) / 1000).toBe(0.879); expect(81 / 121).toBeGreaterThan(0.5);
     const e = [.912, .905, .918, .909, .911];
     expect(mean(e).toFixed(3)).toBe('0.911'); expect(sd(e).toFixed(4)).toBe('0.0047'); expect(sd(e).toFixed(3)).toBe('0.005');
-    for (const s of ['$0.610$', '$0.390$ to $0.116$', '0.884 ± 0.005 accuracy on 1,000 held-out photos', '$0.8862-0.8840=0.0022$', '$0.911$ and the sample standard deviation is $0.0047$']) expect(SRC, s).toContain(s);
+    for (const s of ['$0.610$', '$0.390$ to $0.116$', '0.884 ± 0.005 (mean ± standard deviation, 5 seeds) accuracy on 1,000 held-out photos', '$0.8862-0.8840=0.0022$', '$0.911$ and the sample standard deviation is $0.0047$']) expect(SRC, s).toContain(s);
   });
 
   test('the results cell prints what the lesson says (run with python3, after the two-space strip)', () => {
@@ -147,10 +148,10 @@ test.describe('P12.9 checker', () => {
     await t(w, 'wc-sec-results').click();
     await expect(t(w, 'wc-headline')).toHaveCount(0);
     await expect(w).toHaveAttribute('data-open', '17');
-    await expect(t(w, 'wc-open')).toContainText('Is 0.884 good for this task?');
+    await expect(t(w, 'wc-open')).toContainText('Is the score good for this task?');
     await t(w, 'wc-sec-baseline').click();
     await expect(w).toHaveAttribute('data-open', '15');
-    await expect(t(w, 'wc-open')).not.toContainText('Is 0.884 good for this task?');
+    await expect(t(w, 'wc-open')).not.toContainText('Is the score good for this task?');
     await t(w, 'wc-strong').click();
     await expect(w).toHaveAttribute('data-open', '0');
     await expect(t(w, 'wc-count')).toContainText('All 18 questions are answered');
@@ -249,7 +250,7 @@ test.describe('P12.9 page', () => {
     const errors = watchErrors(page);
     await page.goto(URL);
     await expect(page.locator('h1')).toContainText('Building a portfolio');
-    for (const h of ['What a portfolio is for', 'Choosing a project', 'The anatomy of a write-up', 'Reporting honestly', 'What not to claim', 'Where to put it', 'Contributing to open source', 'Writing about your work', 'A checklist to copy', 'Common mistakes', 'Quiz', 'Exercises', 'Where to go from here']) {
+    for (const h of ['What a portfolio is for', 'Choosing a project', 'The anatomy of a write-up', 'Reporting honestly, and what not to claim', 'Where to put it', 'Contributing to open source', 'Writing about your work', 'A checklist to copy', 'Common mistakes', 'Quiz', 'Exercises', 'Where to go from here']) {
       await expect(page.getByRole('heading', { name: h })).toHaveCount(1);
     }
     for (const s of ['Indicates a good issue for first-time contributors', 'a static site hosting service', 'run on compute and require a paid plan to create', 'read 2026-12-17']) expect(SRC, s).toContain(s);

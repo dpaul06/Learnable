@@ -10,13 +10,13 @@
 </script>
 
 <div class="widget pp" data-testid="pp-root" data-interest={interest} data-scope={scope}>
-  <p class="lbl">I am curious about</p>
-  <ul class="ints" aria-label="Interests">
+  <p class="lbl">Topic</p>
+  <ul class="ints" aria-label="Topics">
     {#each INTERESTS as i (i.id)}
       <li><button type="button" class="btn" class:active={interest === i.id} aria-pressed={interest === i.id} data-testid={`pp-int-${i.id}`} onclick={() => (interest = i.id)}>{i.name}</button></li>
     {/each}
   </ul>
-  <p class="lbl">Time I have</p>
+  <p class="lbl">Time available</p>
   <div class="row" role="group" aria-label="Scope">
     <button type="button" class="btn" class:active={scope === 'weekend'} aria-pressed={scope === 'weekend'} data-testid="pp-scope-weekend" onclick={() => (scope = 'weekend')}>A weekend</button>
     <button type="button" class="btn" class:active={scope === 'weeks'} aria-pressed={scope === 'weeks'} data-testid="pp-scope-weeks" onclick={() => (scope = 'weeks')}>A few weeks</button>
