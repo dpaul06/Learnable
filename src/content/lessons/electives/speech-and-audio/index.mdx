@@ -1,0 +1,465 @@
+---
+id: P11.2
+title: Speech and audio
+description: "How machines read sound: samples, frames and the short-time Fourier transform, the trade-off between time and pitch detail, decibels, the mel scale and Whisper's log-mel input; CTC for text without timing; wav2vec 2.0 and HuBERT, which learn from unlabelled audio; Whisper, trained on 680,000 hours of labelled audio; and word error rate. A scrolling spectrogram runs on demo sounds or, after a button press, on your microphone."
+minutes: 45
+difficulty: 3
+prerequisites: [P5.2, P7.9, P7.15]
+whyItMatters:
+  summary: "Speech models read frames of a spectrogram, or learn something like them from raw samples, so knowing what a frame, a window and a mel band are tells you what a model can and cannot resolve."
+  uses:
+    - text: "Text-to-speech systems and audio generators predict mel spectrogram frames, and a vocoder turns them into sound."
+      lesson: P8.14
+    - text: "A multimodal language model hears through an audio encoder such as Whisper's, whose output positions join the prompt."
+      lesson: P10.E7
+    - text: "Hiding stretches of unlabelled audio and predicting them is the speech version of masked language modelling."
+      lesson: P7.10
+objectives:
+  - Build a log-mel spectrogram from samples, count its frames, and explain the trade-off between time and frequency detail
+  - Collapse a CTC path and compute the probability of a transcript by summing alignments in a tiny example
+  - Describe how wav2vec 2.0, HuBERT and Whisper are trained, with the numbers of the papers
+  - Compute word error rate, and say why it can pass 100 percent and depends on text normalisation
+summary:
+  - "Sound is a list of **samples**; at a rate $f_s$ only pitches below $f_s/2$ can be told apart. A **spectrogram** takes the Fourier transform of overlapping windowed frames. A window of $N$ samples gives a frequency step of $f_s/N$ and blurs timing over about $N/f_s$ seconds."
+  - "Loudness goes on a log scale (decibels) and pitch on the **mel** scale. Whisper reads an 80-band log-mel spectrogram on 25 ms windows with a 10 ms hop: $3{,}000$ frames for 30 s."
+  - "**CTC** lets the model emit a letter or a blank at every frame, merges repeats, drops blanks, and trains on the sum over all alignments of the right text."
+  - "**wav2vec 2.0** picks the true quantised target of masked frames among distractors (10 minutes of labels: $4.8/8.2$ WER). **HuBERT** predicts cluster ids. **Whisper** trains on $680{,}000$ labelled hours, with no self-supervised stage."
+  - "**WER** is $(S+D+I)/N$. It can pass $1$ and depends on text normalisation."
+reviewed: 2026-12-17
+---
+import LiveSpectrogram from '../../../../widgets/electives/LiveSpectrogram.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+Thirty seconds of speech at $16{,}000$ samples a second is $480{,}000$ numbers, and drawn as a line nobody can find a word in it. Cut the sound into short slices, measure how much of each pitch is in each slice, and stack the slices side by side: now the words are bright patches that a person, or a neural network, can learn to read. That picture is a **spectrogram**. The widget draws one for demo sounds made in your browser, or for your own voice if you press the microphone button.
+
+Scope: the spectrogram, the mel scale, CTC, wav2vec 2.0, HuBERT, Whisper and word error rate. P7.15 counted Whisper's tokens and made a two-tone spectrogram. Codecs and audio generators are in P8.14, audio inside a language model in P10.E7. The course has no Fourier lesson, so this one gives the part a spectrogram needs.
+
+<KeyIdea>
+A speech model reads **frames**: one short slice of sound every 10 or 20 ms, each described by how much energy it has at each pitch. (Whisper computes them with a Fourier transform. wav2vec 2.0 learns them with a convolutional encoder.) Three choices shape them: the length of a slice (time against pitch detail), the spacing of pitch (the mel scale) and the squashing of loudness (a logarithm).
+</KeyIdea>
+
+<Figure caption="A scrolling spectrogram, newest sound at the right: up is pitch and brightness is loudness. Pick a demo sound made by code in this page, or press the microphone button; nothing is recorded or sent. The text under the picture describes what it shows.">
+<LiveSpectrogram client:visible />
+</Figure>
+
+Things to try:
+
+1. **Sweep**: a rising tone is a diagonal line.
+2. **Two close tones**, with the "To 2 kHz" button: a 10 ms window shows one thick band and a 200 ms window two lines. The "Frequency step" readout says why.
+3. **Clicks**: now the long window fails and smears each click into a bar.
+4. **Vowel**: at 50 ms or more you see thin lines, the harmonics of a 120 Hz buzz. At 10 ms you see vertical stripes (one for each puff of the buzz) and two bright regions, the resonances of an "ah" and an "ee".
+5. **Linear** against **Mel**: mel stretches low pitches and squeezes high ones.
+
+## Sound as numbers
+
+A microphone turns air-pressure changes into a voltage that the computer reads at fixed instants. Each reading is a **sample**, and the readings per second are the **sampling rate** $f_s$: $8{,}000$ (traditional telephone lines), $16{,}000$ (Whisper and wav2vec 2.0), $24{,}000$ (the codec of P8.14) or $44{,}100$ (CD audio). Pitches above the **Nyquist frequency** $f_s/2$ ($8{,}000$ Hz at $16{,}000$) cannot be told apart. They fold back to a lower pitch, which is called **aliasing**: at $16{,}000$ a second, a $9{,}000$ Hz tone shows up at $7{,}000$ Hz, so recorders filter such pitches out first. The **bit depth** is the precision of each sample: $16$ bits give $2^{16}=65{,}536$ levels, a range of about $96$ dB (decibels are defined below). Networks take samples as numbers between $-1$ and $1$.
+
+## From waveform to spectrogram
+
+### The Fourier idea, in numbers
+
+Any short stretch of sound is a sum of sine waves. The **discrete Fourier transform** (DFT) of $N$ samples $x_0,\dots,x_{N-1}$ says how much of each frequency:
+
+$$
+X_k=\sum_{n=0}^{N-1}x_n\,e^{-2\pi i\,kn/N}.
+$$
+
+$X_k$ is a dot product (P1.B3) of the samples with a sine and a cosine that complete $k$ cycles in the $N$ samples. Its size $\lvert X_k\rvert$ is the strength of that frequency, and its angle (the **phase**) is where in its cycle the wave starts. For $x=(0,1,0,-1)$, a sine of one cycle in four samples, $\lvert X\rvert=(0,2,0,2)$: all the strength is at $k=1$, and $k=3$ is its mirror image. For real signals only $N/2+1$ bins are independent, and bin $k$ sits at $f_k=kf_s/N$, so bins are $f_s/N$ Hz apart. The fast Fourier transform (FFT) computes them all in about $N\log N$ steps.
+
+### Frames, windows and the hop
+
+The spectrogram cuts the clip into **frames** of $N_\text{win}$ samples that start every $N_\text{hop}$ samples. A clip of $n$ samples gives $T=1+\lfloor(n-N_\text{win})/N_\text{hop}\rfloor$ frames when nothing is added at the edges. Each frame is multiplied by a **window** that fades to zero at both ends, usually the **Hann** window $\tfrac12-\tfrac12\cos(2\pi n/N)$, because a hard cut smears energy over all frequencies. Whisper (Section 2.2 of its paper and its published code) uses $16{,}000$ Hz, a window of $25$ ms $=400$ samples and a hop of $10$ ms $=160$ samples. That is $201$ bins, $40$ Hz apart, and one second gives $98$ frames without padding (P7.15's $3{,}000$ frames for $30$ s include padding at the edges).
+
+### The trade-off: time against pitch
+
+A window of $N$ samples lasts $N/f_s$ seconds and has bins $f_s/N$ Hz apart. The product is $1$: a longer window gives finer pitch and blurrier timing. At $16{,}000$ Hz, windows of $10$, $25$, $50$, $100$ and $200$ ms give steps of $100$, $40$ (Whisper's), $20$, $10$ and $5$ Hz. As a rule of thumb for a Hann window, pitches closer than about two steps blur together, and events closer than about one window blur in time. In the widget the tones $75$ Hz apart merge at $25$ ms (two steps are $80$ Hz) and separate at $50$ ms (two steps are $40$ Hz), and the clicks $250$ ms apart stay separate but fatten as the window grows.
+
+<GoDeeper title="Zero padding, leakage and aliasing">
+
+The widget pads each window with zeros to $1{,}024$ points or more before the transform. That draws a smoother picture and adds no detail: the detail is set by the window length alone.
+
+A tone whose period does not fit a whole number of times into the frame has a cut-off end, and the transform treats the frame as if it repeated forever, so the jump at the edge looks like a click with energy at every frequency. This is **leakage**. A window that fades to zero removes the jump at the price of a slightly wider peak. Hann is a common compromise; Hamming and Blackman trade the two differently.
+
+Aliasing happens at the microphone: a frequency $f$ with $f_s/2<f<f_s$ gives the same samples, up to a sign, as $f_s-f$, so their spectra look the same: $16{,}000-9{,}000=7{,}000$.
+
+</GoDeeper>
+
+### Magnitude, power and the logarithm
+
+A spectrogram keeps only the **magnitude** $\lvert X_k\rvert$ or the **power** $\lvert X_k\rvert^2$, not the phase (see Common mistakes). Loudness goes on a log scale, because hearing is roughly logarithmic in intensity and loud and quiet sounds differ by orders of magnitude. The unit is the **decibel**:
+
+$$
+\begin{aligned}
+\text{level in dB}&=10\log_{10}\frac{P}{P_\text{ref}}\\
+&=20\log_{10}\frac{A}{A_\text{ref}}.
+\end{aligned}
+$$
+
+Ten times the amplitude is $20$ dB and twice the amplitude is about $6$ dB. The widget takes a full-scale sine (amplitude $1$) as the reference, so a tone of amplitude $0.5$ sits at $-6$ dB. Models add a tiny constant before the log, because $\log 0$ is minus infinity.
+
+### Mel bands
+
+Pitch perception is not linear: the step from $200$ to $300$ Hz sounds much bigger than the step from $6{,}200$ to $6{,}300$ Hz. The **mel scale** (Stevens, Volkmann and Newman, 1937) spaces pitch by how far apart it sounds. Several formulas are in use. This lesson uses $m=2595\log_{10}(1+f/700)$, which gives $1{,}000$ Hz $=1{,}000$ mel, $4{,}000$ Hz $=2{,}146$ mel and $8{,}000$ Hz $=2{,}840$ mel. A **mel filterbank** puts one triangle on each of $80$ centres that are equally spaced in mel, so they are narrow at low pitch and wide at high pitch, and each triangle adds up the power near its centre. For a $400$-sample window it is an $80\times201$ matrix. Its product with the power spectrogram is the mel spectrogram, and the logarithm of that is the **log-mel spectrogram**. Cell 1 builds one.
+
+<GoDeeper title="Whisper's exact steps, and the Slaney variant">
+
+The filters in Whisper's published code come from the `librosa` library, whose default is another variant (Slaney's: linear below $1{,}000$ Hz, logarithmic above). The shape is similar, but its first band is centred at $37.2$ Hz against $22.1$ Hz here. After the filterbank, the code (file `audio.py`) takes $\log_{10}$ of the power, floors it at $10^{-10}$, clips values to at most $8$ below the loudest value of the clip, and maps them with $(x+4)/4$. Eight units of $\log_{10}$ power are $80$ dB, so no value is more than $80$ dB below the peak.
+
+</GoDeeper>
+
+<GoDeeper title="MFCCs, the older feature">
+
+Before deep networks read log-mel spectrograms, systems usually fed a few numbers called **MFCCs** (mel-frequency cepstral coefficients) to simpler models. An MFCC vector is the discrete cosine transform of one frame's log-mel energies, of which the first $13$ values are kept. The transform decorrelates neighbouring bands, so a handful of numbers capture the rough shape of the spectrum (roughly, the shape of the vocal tract) and drop the fine detail. Adding the first and second differences over time gives $39$ numbers, which are the first targets of HuBERT below. Deep models mostly take the log-mel values, or the waveform, because a network can learn its own mixing.
+
+</GoDeeper>
+
+<Figure caption="Cell 1. A log-mel filterbank in NumPy with Whisper's sizes: a 400-sample window at 16,000 Hz, 201 bins and 80 mel bands.">
+<CodeRunner client:visible title="A mel filterbank" code={`
+import numpy as np
+
+def mel(f):
+    return 2595*np.log10(1 + f/700)
+
+def hz(m):
+    return 700 * (10**(m/2595) - 1)
+
+fs, n, M = 16000, 400, 80
+fr = np.arange(n//2 + 1) * fs / n
+print("bins:", len(fr), fs/n)
+for f in (1000, 4000, 8000):
+    print(f, "Hz:", round(mel(f)))
+
+top = mel(fs / 2)
+e = hz(np.linspace(0, top, M + 2))
+fb = np.zeros((M, len(fr)))
+for i in range(M):
+    lo, c, hi = e[i:i+3]
+    up = (fr - lo) / (c - lo)
+    dn = (hi - fr) / (hi - c)
+    w = np.minimum(up, dn)
+    fb[i] = np.maximum(0, w)
+print("filterbank:", fb.shape)
+print("centres:", e[1:4].round(1))
+print("last:", e[-2].round(1))
+used = (fb > 0).sum(axis=1)
+print("bins used, bands 0/40/79:",
+      used[[0, 40, 79]])
+print("empty:", (used == 0).sum())
+
+# one frame of a 1000 Hz tone
+t = np.arange(n) / fs
+x = np.sin(2*np.pi*1000*t)
+x = x * np.hanning(n)
+p = np.abs(np.fft.rfft(x))**2
+m = fb @ p
+k = m.argmax()
+print("loudest band", k, "at",
+      e[k + 1].round(1), "Hz")
+print("10x amplitude =",
+      round(20*np.log10(10)), "dB")
+`} />
+</Figure>
+
+## What speech models are asked to do
+
+All start from the same frames. **Speech recognition** (ASR) is audio in, text out. **Speech translation**, **language identification** and **voice activity detection** (is anyone speaking?) take the same input. **Speaker identification** turns a clip into one vector and compares it with others, as the embeddings of P10.E4 do. **Keyword spotting** listens for a few trigger words, usually with a small model. **Text to speech** (TTS) goes the other way. Whisper does recognition, translation, language identification and voice activity detection with one model, told which job to do by special tokens (Section 2.3 of its paper).
+
+## The alignment problem and CTC
+
+Recognition has a problem that a picture classifier does not. The audio is a long sequence of frames, the transcript is a short sequence of letters, and nobody marked which frames belong to which letter. A $3$-second clip is $149$ frames at wav2vec 2.0's rate (computed below), and "the cat sat on the mat" has $22$ characters.
+
+**CTC** (connectionist temporal classification; Graves and co-authors, 2006) lets the model output, at every frame, a distribution over the letters plus a **blank**, written `-`, that means "nothing new here". One symbol per frame is a **path**. To read a path, merge each run of the same symbol and then delete the blanks: `hh-eell-llo-` becomes `h-el-lo-` and then `hello`. The blank also separates two real copies of a letter: `hhelllooooo` gives `helo`.
+
+Many paths give the same text, and the probability of a text $\ell$ is the sum over all the paths that collapse to it:
+
+$$
+p(\ell\mid\mathbf{x})=\sum_{\pi:\,\mathcal{B}(\pi)=\ell}\ \prod_{t=1}^{T}y^{t}_{\pi_t},
+$$
+
+where $y^t_k$ is the probability of symbol $k$ at frame $t$ and $\mathcal{B}$ is the collapse rule. The loss is $-\log p(\ell\mid\mathbf{x})$, a negative log-likelihood like the cross-entropy of P1.E3. There are too many paths to list, but a dynamic programme like the forward algorithm of hidden Markov models sums them exactly (Section 4.1 of the paper), and the model finds its own timing.
+
+Check it by hand with two frames, the symbols `a` and blank, and $p(\texttt{a})=0.4$, $p(\texttt{-})=0.6$ at each frame. The paths `aa`, `a-` and `-a` read `a` with $0.16$, $0.24$ and $0.24$, and `--` reads the empty text with $0.36$. So $p(\texttt{a})=0.64$, although the single most probable path (`--`) does not give that text. Reading the best symbol at each frame can therefore fail (the paper says best-path decoding is not guaranteed to find the most probable labelling, Section 3.2), and better decoders keep several candidates in a beam search, often with a language model. Two limits: the text cannot be longer than the number of frames, and the paper's output rule (Equation 2) assumes the outputs at different frames are conditionally independent given the network's internal state, so any link between neighbouring letters has to come from inside the network. wav2vec 2.0's results below are decoded with a language model (Section 4.4).
+
+<Figure caption="Cell 2. Collapse CTC paths, the two-frame example with all four paths, and a count of alignments for 4 frames over a, b and blank.">
+<CodeRunner client:visible title="CTC: collapse and sum" code={`
+from itertools import product
+
+def collapse(path):
+    out, prev = [], None
+    for s in path:
+        if s != prev and s != "-":
+            out.append(s)
+        prev = s
+    return "".join(out)
+
+print(collapse("hh-eell-llo-"))
+print(collapse("hhelllooooo"))
+
+# two frames; symbols: a and blank
+p = {"a": 0.4, "-": 0.6}
+tot = {}
+for path in product("a-", repeat=2):
+    q = p[path[0]] * p[path[1]]
+    lab = collapse(path)
+    tot[lab] = tot.get(lab, 0) + q
+    print("".join(path), repr(lab),
+          round(q, 2))
+for lab, v in tot.items():
+    print(repr(lab), round(v, 2))
+
+# 4 frames; symbols: a, b, blank
+P = list(product("ab-", repeat=4))
+for lab in ("ab", "aa"):
+    n = sum(collapse(k) == lab
+            for k in P)
+    print(lab, n, "of", len(P))
+`} />
+</Figure>
+
+Of the $81$ paths of $4$ frames over `a`, `b` and blank, $15$ read `ab` and only $5$ read `aa`, because a double letter needs a blank between its copies. A second design is an **attention encoder-decoder** (P7.9), where the decoder writes the text token by token and cross-attention finds the alignment: that is Whisper. A third, the transducer, is outside this lesson.
+
+## Learning from audio without labels: wav2vec 2.0
+
+Transcribed speech is scarce: systems need thousands of hours, which most of the nearly $7{,}000$ languages lack, while untranscribed audio is easy to get. wav2vec 2.0 (Baevski, Zhou, Mohamed and Auli, 2020) uses masked prediction (P7.10): hide parts of the input, learn to predict them, then fine-tune on a little labelled data. The model (Section 2) has four parts.
+
+1. **A convolutional feature encoder** on the raw waveform: seven blocks of 1-D convolutions (P5.2) with kernels $(10,3,3,3,3,2,2)$, strides $(5,2,2,2,2,2,2)$ and $512$ channels. The strides multiply to $5\cdot2^6=320$ samples, so $1$ s ($16{,}000$ samples) gives $49$ frames and $3$ s gives $149$: about one every $20$ ms, each seeing $400$ samples ($25$ ms).
+2. **A Transformer** (P7.7) that turns the latent frames into context vectors $\mathbf{c}_t$.
+3. **A quantiser** that maps each latent frame to learned vectors: $G=2$ codebooks of $V=320$ entries, one chosen from each, which allows $320^2=102{,}400$ combinations.
+4. **Masking**: start points are drawn with probability $0.065$ and each hides $10$ frames, so about $49\%$ are hidden ($1-0.935^{10}=0.489$). Hidden frames are replaced by one trained vector.
+
+Pre-training is a **contrastive task**. For a masked frame $t$, $\mathbf{c}_t$ must pick the true quantised vector $\mathbf{q}_t$ out of $K+1$ candidates: the true one and $K=100$ distractors taken from other masked frames of the same clip. With cosine similarity and a temperature $\kappa=0.1$,
+
+$$
+L_m=-\log\frac{\exp(\text{sim}(\mathbf{c}_t,\mathbf{q}_t)/\kappa)}{\sum_{\tilde{\mathbf{q}}}\exp(\text{sim}(\mathbf{c}_t,\tilde{\mathbf{q}})/\kappa)}
+$$
+
+(Equation 3), the form of the contrastive loss of P8.13. A diversity loss with weight $0.1$ keeps all codebook entries in use. To recognise speech, add a linear layer to the characters ($29$ character tokens and a word boundary for LibriSpeech) and train with CTC on labelled data, with the feature encoder frozen (Section 4.3). The unlabelled audio is LibriSpeech ($960$ h, LS-960) or LibriVox ($53{,}200$ h, LV-60k).
+
+Results, as word error rate (WER, defined below) on the LibriSpeech test-clean and test-other sets (Tables 1 and 2; base has $95$ million parameters, large $317$ million; the language model used in decoding matters):
+
+- **10 minutes of labels** ($48$ clips of about $12.5$ s): an earlier method (Discrete BERT, LS-960, 4-gram language model) $16.3/25.2$; base (LS-960) $9.1/15.6$ with a 4-gram model and $6.9/12.9$ with a Transformer language model; large (LV-60k, Transformer language model) $4.8/8.2$.
+- The same large model with **1 hour**: $2.9/5.8$; **10 hours**: $2.6/4.9$; **100 hours**: $2.0/4.0$; all **960 hours** (Table 2): $1.8/3.3$.
+
+Ten minutes is $1/5{,}760$ of the labels, yet the error rises only from $1.8/3.3$ to $4.8/8.2$. This is read speech, and the Whisper section shows why one benchmark does not settle the matter.
+
+<GoDeeper title="HuBERT: predicting cluster ids instead of choosing among distractors">
+
+HuBERT (Hsu and co-authors, 2021) keeps masked prediction and drops the contrastive loss, the quantiser and the Gumbel-softmax. An offline step gives each frame a **cluster id**, and the model, given a masked input, predicts the ids of the hidden frames with an ordinary classification loss. The abstract says the loss is applied over the masked regions only.
+
+The first targets are cheap: $k$-means (P3.C1) with $100$ clusters on the $39$-number MFCC vectors. The second round uses $k$-means with $500$ clusters on layer $6$ of the first-round base model, which gives better targets. The paper's point is that the targets need to be **consistent**, not correct. The base ($90$ million parameters) is trained for two rounds on LibriSpeech. The large ($300$ million) and extra-large ($1$ billion) models are trained for one round on $60{,}000$ hours, with targets from the second-round base model.
+
+With 10 minutes of labels and a Transformer language model, HuBERT large gets $4.7/7.6$ and extra-large $4.6/6.8$, against $4.8/8.2$ for wav2vec 2.0 large (Table II of the paper, test-clean/test-other).
+
+</GoDeeper>
+
+<GoDeeper title="More about wav2vec 2.0's quantiser">
+
+For each codebook $g$, the quantiser turns a latent frame into $V$ logits $l_{g,v}$ and picks entry $v$ with a softmax over $l_{g,v}+n_v$ at temperature $\tau$, where $n_v=-\log(-\log u)$ is Gumbel noise made from uniform samples $u$ (Equation 1). The forward pass uses the entry with the highest probability and the backward pass uses the gradient of the soft probabilities (a straight-through estimator). The temperature is annealed from $2$ to a minimum of $0.5$ for the base model and $0.1$ for the large one. The two chosen entries, joined and passed through a linear map, make $\mathbf{q}_t$. The quantiser reads the feature encoder's output before masking, and the Transformer reads the masked version of the same frames.
+
+</GoDeeper>
+
+## Whisper: weak supervision at scale
+
+**Whisper** (Radford and co-authors, 2022) takes the opposite route and has no self-supervised stage. The paper says it "departs noticeably from most recent state-of-the-art speech recognition systems due to the lack of unsupervised pre-training or self-teaching methods", and finds those not necessary (Section 6). It trains a standard model on a huge set of *labelled* audio whose labels are imperfect, transcripts from the internet. That is **weak supervision**. The numbers match P7.15 (Sections 2.1 and 2.2):
+
+- **Data**: $680{,}000$ hours. Of these, $117{,}000$ cover $96$ languages besides English and $125{,}000$ are speech in other languages with English text. The clips are cut into $30$-second segments, and heuristics remove transcripts that look machine-made.
+- **Input and encoder**: $16{,}000$ Hz audio, an $80$-channel log-mel spectrogram on $25$ ms windows with a $10$ ms hop ($3{,}000$ frames for $30$ s), a stem of two convolutions (width $3$, the second with stride $2$) that gives $1{,}500$ positions of $20$ ms, then sinusoidal positions and Transformer blocks.
+- **Decoder and sizes**: the decoder writes text with cross-attention (P7.9), using GPT-2's byte-level BPE (P10.A2) in the English-only models. Sizes run from Tiny ($4$ layers, width $384$, $39$ million parameters) to Large ($32$ layers, width $1{,}280$, $1{,}550$ million).
+
+The new part is the **multitask format** (Section 2.3). The decoder's first tokens say what to do: start of transcript, a language token ($99$ languages), `transcribe` or `translate`, timestamps or not, then the text and an end token. A "no speech" token covers silence, and timestamps come in steps of $20$ ms. One set of weights does recognition, translation, language identification and voice activity detection, steered by tokens in the prompt. The loss is the token loss of P10.B2.
+
+The paper's argument for scale is robustness (Table 2). It compares the best zero-shot Whisper model (Large V2, with no training data from any test set) with a wav2vec 2.0 Large model fine-tuned on LibriSpeech and decoded without a language model, both after the paper's text normaliser. On LibriSpeech test-clean both have WER $2.7$. On Common Voice it is $29.9$ against $9.0$, and the average over the 14 rows of the table is $29.3$ against $12.8$, a $55.2\%$ average relative error reduction (the paper's number). A model that is good on one clean benchmark can be far worse elsewhere.
+
+The paper also lists failures (Section 6): repeat loops, missing the first or last words of a segment, and a transcript "entirely unrelated to the actual audio". Long audio is read in consecutive $30$ s windows (Section 4.5), and an error in one window can carry into the next.
+
+## Word error rate
+
+Recognition is scored by aligning the system's text with the reference by the cheapest set of edits and counting them: $S$ substitutions, $D$ deletions and $I$ insertions. The **word error rate** (WER) is $(S+D+I)/N$, where $N$ is the number of words in the **reference**. Dynamic programming over a table of edit distances finds the cheapest alignment. For the reference "the cat sat on the mat" ($N=6$) and the output "the cat sit on mat" there is one substitution and one deletion, so $\text{WER}=2/6=0.333$. Insertions count too, so WER can pass $1$: for the reference "yes" and the output "oh yes yes yes" it is $3/1=3.0$. The same measure on characters is the character error rate.
+
+WER counts every difference, including some that nobody calls an error. "Hello, world!" against "hello world" gives $1.0$ until both are normalised. The Whisper authors say WER "penalizes all differences between the model's output and the reference transcript including innocuous differences in transcript style", and they released a text normaliser (Section 3.2). WERs are comparable only for the same references, the same normalisation and the same test set.
+
+<Figure caption="Cell 3. Word error rate by edit distance, with the counts of S, D and I, an insertion-heavy case, and the effect of normalising the text.">
+<CodeRunner client:visible title="Word error rate" code={`
+import numpy as np
+
+def wer(ref, hyp):
+    r, h = ref.split(), hyp.split()
+    R, H = len(r), len(h)
+    d = np.zeros((R+1, H+1), int)
+    d[:, 0] = np.arange(R + 1)
+    d[0, :] = np.arange(H + 1)
+    for i in range(1, R + 1):
+        for j in range(1, H + 1):
+            s = r[i-1] != h[j-1]
+            d[i, j] = min(
+                d[i-1, j-1] + s,
+                d[i-1, j] + 1,
+                d[i, j-1] + 1)
+    # walk back to count S, D, I
+    i, j, c = R, H, [0, 0, 0]
+    while i or j:
+        ok = i > 0 and j > 0
+        e = ok and r[i-1] != h[j-1]
+        v = ok and d[i-1, j-1] + e
+        u = i and d[i-1, j] + 1
+        if ok and d[i, j] == v:
+            c[0] += e
+            i, j = i - 1, j - 1
+        elif d[i, j] == u:
+            c[1] += 1
+            i -= 1
+        else:
+            c[2] += 1
+            j -= 1
+    return d[R, H] / R, c
+
+ref = "the cat sat on the mat"
+hyp = "the cat sit on mat"
+w, (s, dl, ins) = wer(ref, hyp)
+print("S, D, I:", s, dl, ins)
+print("WER:", round(w, 3))
+x = wer("yes", "oh yes yes yes")
+print(x[0])
+
+def norm(t):
+    t = t.lower()
+    k = [x for x in t if x.isalnum()
+         or x == " "]
+    return "".join(k)
+
+a = "Hello, world!"
+b = "hello world"
+print(wer(a, b)[0])
+print(wer(norm(a), norm(b))[0])
+`} />
+</Figure>
+
+## Text to speech, briefly
+
+Tacotron 2 (Shen and co-authors, 2017) maps text to a mel spectrogram with a sequence-to-sequence network, and a WaveNet-style vocoder (P6.13) turns the spectrogram into a waveform. A spectrogram has no phase (Common mistakes), so the vocoder has to supply one. Newer routes, with codec tokens or diffusion, are in P8.14.
+
+## Three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A spectrogram is **sheet music for a sound**: each column says which notes play now and how loudly, and reading across gives the tune. The window length is how long you listen before writing a column. Listen briefly and you know exactly when something happened but not its pitch; listen longer and the pitch is clear but the moment is blurred. Where it breaks: sheet music holds a few chosen symbols, and a spectrogram also holds noise and the voice's texture, and it has dropped the exact timing of each wave (the phase), so you cannot play it back without a guess.
+
+CTC is a **stenographer who may write a dash for "nothing new yet"**. Nobody says when each word starts: at every tick she writes a letter or a dash, and the clean text comes from removing repeats and dashes. It breaks here: a stenographer keeps one record, and CTC counts every record that spells the right text.
+
+</Tab>
+<Tab name="Math">
+
+- **DFT**: $X_k=\sum_{n=0}^{N-1}x_ne^{-2\pi ikn/N}$, bin $k$ at $kf_s/N$ Hz.
+- **Frames**: $T=1+\lfloor(n-N_\text{win})/N_\text{hop}\rfloor$; step $f_s/N$, duration $N/f_s$.
+- **Level**: $10\log_{10}(P/P_\text{ref})=20\log_{10}(A/A_\text{ref})$.
+- **Mel**: $m=2595\log_{10}(1+f/700)$; log-mel $=\log(\mathbf{F}\mathbf{P}+\epsilon)$ with $\mathbf{F}\in\mathbb{R}^{80\times201}$.
+- **CTC**: $p(\ell\mid\mathbf{x})=\sum_{\mathcal{B}(\pi)=\ell}\prod_t y^t_{\pi_t}$.
+- **wav2vec 2.0**: contrastive loss with $K=100$, $\kappa=0.1$; $320$ samples per frame.
+- **WER**: $(S+D+I)/N$.
+
+</Tab>
+<Tab name="Code">
+
+PyTorch and `librosa` (not run in the browser), following Whisper's published preprocessing: a Hann window of $400$, a hop of $160$, power, the $80$-band filters, then log, clip and scale. The input is a 1,000 Hz tone of amplitude 0.5 that lasts 30 s.
+
+```python
+import torch, librosa
+t = torch.arange(480000) / 16000
+x = 0.5 * torch.sin(
+    2000 * torch.pi * t)
+w = torch.hann_window(400)
+S = torch.stft(
+    x, 400, 160, window=w,
+    return_complex=True)
+P = S[..., :-1].abs() ** 2
+F = librosa.filters.mel(
+    sr=16000, n_fft=400,
+    n_mels=80)
+M = torch.from_numpy(F) @ P
+L = M.clamp(min=1e-10).log10()
+L = torch.maximum(L, L.max() - 8)
+L = (L + 4) / 4
+print(tuple(S.shape))
+print(tuple(P.shape))
+print(tuple(L.shape))
+print(round(L.min().item(), 2))
+print(round(L.max().item(), 2))
+```
+
+Output from the local run (PyTorch 2.9.1, librosa 0.11.0):
+
+```text
+(201, 3001)
+(201, 3000)
+(80, 3000)
+-0.56
+1.44
+```
+
+The transform gives $3{,}001$ columns because it pads the edges, and the last is dropped. The range of $2$ is the $8$ units of $\log_{10}$ divided by $4$.
+
+</Tab>
+</Depth>
+
+## Try it
+
+1. In Cell 1, set `fs` to $8{,}000$ and `n` to $200$. What are the bin spacing and the highest pitch? <Answer>The window is still $25$ ms, the bins are $40$ Hz apart, and the highest pitch is $4{,}000$ Hz, with $101$ bins. The $80$ bands now fit in $\text{mel}(4000)=2146$, and the "empty" line prints $1$: the lowest band is narrower than the bin spacing and holds no bin.</Answer>
+2. In the widget, pick **Two close tones** and find the shortest window that shows two lines. <Answer>$50$ ms: the step is $20$ Hz, so two steps are $40$ Hz, less than the $75$ Hz gap. At $25$ ms two steps are $80$ Hz, more than the gap, and the tones merge.</Answer>
+3. In Cell 3, add a pair with a repeated word and check the counts by hand.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that a spectrogram stores the sound, so that a vocoder only has to read it back. A magnitude spectrogram has dropped the phase of every frequency in every frame. The vocoder has to supply a plausible phase, so the rebuilt sound can differ from the original even when the picture looks the same.
+</Misconception>
+
+<Misconception>
+It is tempting to think that a low WER on a standard benchmark means a system works on any speech. In the Whisper paper a supervised LibriSpeech model and zero-shot Whisper have the same WER, $2.7$, on LibriSpeech test-clean, and on Common Voice the first has $29.9$ and the second $9.0$.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: "A system must tell apart two pure tones that are 30 Hz apart, with audio at 16,000 samples a second. Which window gives the finest frequency step, and what does it cost?",
+    options: [
+      "A 200 ms window, whose step is 5 Hz, at the price of blurring fast changes in time",
+      "A 10 ms window, whose step is 100 Hz, at the price of blurring fast changes in time",
+      "A 10 ms window, because short windows resolve pitch best, at the price of using more memory",
+      "A 200 ms window, whose step is 5 Hz, at the price of losing all the high pitches",
+    ],
+    answer: 0,
+    explain: "A window of $N$ samples has a frequency step of $f_s/N$, so $3{,}200$ samples (200 ms) give $16000/3200=5$ Hz, which is far finer than the 30 Hz gap, and the cost is that events inside that window blur in time. The 10 ms window has the coarsest step, $100$ Hz. Short windows are good at timing, not pitch. A long window does not remove high pitches: the limit on those is the Nyquist frequency, $8{,}000$ Hz.",
+  },
+  {
+    q: "A CTC model outputs the frame labels -aa-a- (the dash is the blank). What text does it read, and why?",
+    options: [
+      "aa, because the blank keeps the last a from merging into the pair before it",
+      "aaa, because every a is a letter the model chose, and merging is not applied",
+      "a, because letters that repeat in a path are always merged into one letter",
+      "a a, because each blank is read as a space between two groups of letters",
+    ],
+    answer: 0,
+    explain: "First merge runs of the same symbol: the run aa becomes a, and the path is -a-a-. Then delete the blanks: aa. The blank is what stops the last a from merging with the earlier ones. Without any merging the answer would be aaa, but CTC always merges. Merging is not applied across a blank, so one a is wrong. A blank is not a space; word breaks need their own symbol.",
+  },
+  {
+    q: "Which statement about how wav2vec 2.0 and Whisper learn is correct, according to their papers?",
+    options: [
+      "wav2vec 2.0 pre-trains on unlabelled audio and fine-tunes with CTC; Whisper uses labelled audio only",
+      "Whisper pre-trains on unlabelled audio and fine-tunes with CTC; wav2vec 2.0 uses only labelled audio data",
+      "wav2vec 2.0 and Whisper each pre-train on unlabelled audio with a contrastive loss, then fine-tune",
+      "wav2vec 2.0 and Whisper are each trained on labelled audio only, with CTC as the loss",
+    ],
+    answer: 0,
+    explain: "wav2vec 2.0 learns by picking the true quantised target of masked frames among distractors, on unlabelled audio, and is then fine-tuned with a CTC loss on a little labelled speech. Whisper has no self-supervised stage: its decoder is trained on $680{,}000$ hours of audio with imperfect transcripts. The other options swap the two methods, or give the two systems the same recipe.",
+  },
+]} />
+
+## Exercises
+
+1. Find the mel value of $2{,}000$ Hz with $m=2595\log_{10}(1+f/700)$. <Answer>$2595\log_{10}(1+2000/700)=2595\log_{10}3.857=1{,}521.4$ mel. The scale is close to linear at low pitch ($1{,}000$ Hz is $1{,}000$ mel) and compresses above it.</Answer>
+2. How many paths of $3$ frames over the symbols `a` and blank collapse to the text `a`? <Answer>Six: `a--`, `-a-`, `--a`, `aa-`, `-aa` and `aaa`. The path `a-a` reads `aa` and `---` reads the empty text. A loop over `product("a-", repeat=3)` with Cell 2's `collapse` gives the same count.</Answer>
+3. The reference is "turn the lights off now" and the system writes "turn lights of now please". Count $S$, $D$ and $I$, and give the WER. <Answer>"the" is deleted ($D=1$), "off" becomes "of" ($S=1$) and "please" is added ($I=1$), so $\text{WER}=3/5=0.6$.</Answer>
+
+**Next:** This lesson ends the speech thread. P8.14 explains how audio is generated, from WaveNet and neural codecs to diffusion on mel spectrograms, and P10.E7 shows how an audio encoder's frames enter a language model. P11.4 returns to signals over time, and P11.5 looks at self-supervised learning in general, of which masked prediction on audio is one case.
