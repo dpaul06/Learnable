@@ -111,17 +111,21 @@
   </div>
   <p class="legend" data-testid="he-legend">
     {#if metric.diverging}
-      Scale: {metric.lo.toFixed(1)} to {metric.hi.toFixed(1)}; {metric.id === 'copy' ? 'blue is positive, pink is negative' : 'blue: the score of the right name rises; red: it falls'}.
+      Scale: {metric.lo.toFixed(1)} to {metric.hi.toFixed(1)}.
+      {#if metric.id === 'copy'}Blue: attending to a token raises its own score; pink: lowers it.
+      {:else if metric.id === 'rep'}Pink: the loss rises when the head is removed; blue: it falls.
+      {:else if metric.id === 'patch'}Blue: patching this head in restores part of the clean logit difference; pink: it lowers it.
+      {:else}Blue: the score of the right name rises when the head is removed; pink: it falls.{/if}
     {:else if isComp}
       Scale: {metric.lo} to {metric.hi}. A random pair of heads scores about {randomBaseline.toFixed(3)}. Grey cells are heads in the same or a later layer, which cannot feed head {headName(sel)}.
     {:else}
-      Scale: {metric.lo} to {metric.hi}{metric.id === 'rep' ? ' nats (darker red: the loss rises more)' : ''}.
+      Scale: {metric.lo} to {metric.hi}.
     {/if}
   </p>
 
   <div class="readout" aria-live="polite" data-testid="he-readout-head">
     <p>Chosen head <b data-testid="he-head">{headName(sel)}</b> (layer {chosenLayer}, head {sel % NH}).{#if !isComp}{' '}<span class="hidden-v" data-testid="he-value-wrap">{metric.short}: <b data-testid="he-value">{selVal.toFixed(metric.digits)}</b></span>{/if}</p>
-    <p class="small">Induction <b data-testid="he-ind">{w2(sv('ind'))}</b>, duplicate token <b data-testid="he-dup">{w2(sv('dup'))}</b>, previous token <b data-testid="he-prev">{w2(sv('prev'))}</b>, OV copying <b>{fmtSigned(sv('copy'))}</b>. Removing it (mean-ablated): loss on the second copy <b data-testid="he-rep">{fmtSigned(sv('ablRepMean'))}</b> nats, logit difference <b data-testid="he-ioi">{fmtSigned(sv('ablIoiMean'))}</b>; zero-ablated: <b>{fmtSigned(sv('ablRepZero'))}</b> nats, <b>{fmtSigned(sv('ablIoiZero'))}</b>. Patched in: <b data-testid="he-patch">{fmtSigned(sv('patchIoi'))}</b> of the clean logit difference returns.</p>
+    <p class="small">Induction <b data-testid="he-ind">{w2(sv('ind'))}</b>, duplicate token <b data-testid="he-dup">{w2(sv('dup'))}</b>, previous token <b data-testid="he-prev">{w2(sv('prev'))}</b>, copying <b data-testid="he-copy">{fmtSigned(sv('copy'))}</b>. Removing it (mean-ablated): loss on the second copy <b data-testid="he-rep">{fmtSigned(sv('ablRepMean'))}</b> nats, logit difference <b data-testid="he-ioi">{fmtSigned(sv('ablIoiMean'))}</b>; zero-ablated: <b>{fmtSigned(sv('ablRepZero'))}</b> nats, <b>{fmtSigned(sv('ablIoiZero'))}</b>. Patched in: <b data-testid="he-patch">{fmtSigned(sv('patchIoi'))}</b> of the clean logit difference returns.</p>
   </div>
   <p class="lab2">{isComp ? `Earlier heads that feed head ${headName(sel)} most (${metric.short})` : `Top 5 heads by ${metric.short.toLowerCase()}`}</p>
   <div class="widget-row tops" data-testid="he-tops">

@@ -39,8 +39,8 @@ export function inductionTarget(t: TextData, q: number): number {
 /** Composition score of head `src` (earlier layer) into head `dst`: kind K, Q or V (Elhage et al. 2021, Frobenius form). */
 export function compScore(kind: 'K' | 'Q' | 'V', src: number, dst: number): number {
   if (Math.floor(src / NH) >= Math.floor(dst / NH)) return NaN;
-  const k = (src * NL * NH + dst) * 2;
-  return ((IDX[comp[kind][k]] * 64 + IDX[comp[kind][k + 1]]) / 4095) * COMP_SCALE;
+  const k = (src * NL * NH + dst) * 3;
+  return ((IDX[comp[kind][k]] * 4096 + IDX[comp[kind][k + 1]] * 64 + IDX[comp[kind][k + 2]]) / 262143) * COMP_SCALE;
 }
 
 export const randomBaseline = data.meta.randomBaselineK as number;
@@ -64,7 +64,7 @@ export type Metric = {
 const maxAbs = (a: number[]) => Math.max(...a.map(Math.abs));
 const rep = scores.ablRepMean;
 const ioi = scores.ablIoiMean;
-const repHi = Math.ceil(maxAbs(rep));
+const repHi = Math.ceil(maxAbs(rep) * 10) / 10;
 const ioiHi = Math.ceil(maxAbs(ioi) * 2) / 2;
 
 export const metrics: Metric[] = [
@@ -74,14 +74,14 @@ export const metrics: Metric[] = [
     note: 'Mean attention from each second-copy word to the same word in the first copy (200 random lists).' },
   { id: 'prev', label: 'Previous-token score', short: 'Previous token', values: scores.prev, lo: 0, hi: 1, diverging: false, digits: 2, pos: 'var(--c-value)', neg: 'var(--c-value)',
     note: 'Mean attention from each word to the word just before it (200 random lists).' },
-  { id: 'copy', label: 'OV copying score', short: 'OV copying', values: scores.copy, lo: -1, hi: 1, diverging: true, digits: 2, pos: 'var(--c-value)', neg: 'var(--c-second)',
-    note: 'Sum of the OV matrix eigenvalues divided by the sum of their absolute values: +1 means every eigenvalue is positive.' },
-  { id: 'rep', label: 'Loss rise when removed (repeated words)', short: 'Remove: words', values: rep, lo: 0, hi: repHi, diverging: false, digits: 2, pos: 'var(--c-bad)', neg: 'var(--c-bad)',
+  { id: 'copy', label: 'Token-space copying score', short: 'Copying', values: scores.copy, lo: -1, hi: 1, diverging: true, digits: 2, pos: 'var(--c-value)', neg: 'var(--c-second)',
+    note: 'Eigenvalues of the OV circuit seen from tokens to logits: their sum divided by the sum of their absolute values. +1 means attending to a token raises its own score; adapted from Olsson et al. (2022).' },
+  { id: 'rep', label: 'Change in loss when removed (repeated words)', short: 'Remove: words', values: rep, lo: -repHi, hi: repHi, diverging: true, digits: 2, pos: 'var(--c-second)', neg: 'var(--c-value)',
     note: 'Change in the mean loss on words 2 to 12 of the second copy when this head is mean-ablated, in nats.' },
-  { id: 'ioi', label: 'Change in logit difference when removed (names)', short: 'Remove: names', values: ioi, lo: -ioiHi, hi: ioiHi, diverging: true, digits: 2, pos: 'var(--c-value)', neg: 'var(--c-bad)',
+  { id: 'ioi', label: 'Change in logit difference when removed (names)', short: 'Remove: names', values: ioi, lo: -ioiHi, hi: ioiHi, diverging: true, digits: 2, pos: 'var(--c-value)', neg: 'var(--c-second)',
     note: 'Change in the mean score of the right name minus the other name on 200 sentences, when this head is mean-ablated.' },
-  { id: 'patch', label: 'Share of the logit difference restored when patched in (names)', short: 'Patch: names', values: scores.patchIoi, lo: -0.5, hi: 0.5, diverging: true, digits: 2, pos: 'var(--c-value)', neg: 'var(--c-bad)',
-    note: 'Output of this head on the clean sentence copied into the run with the last name replaced. 1 means the whole clean logit difference returns.' },
+  { id: 'patch', label: 'Share of the logit difference restored when patched in (names)', short: 'Patch: names', values: scores.patchIoi, lo: -0.5, hi: 0.5, diverging: true, digits: 2, pos: 'var(--c-value)', neg: 'var(--c-second)',
+    note: 'Output of this head on the clean sentence copied into the run with the last name replaced. 1 means the whole gap between the two runs (3.80 against 0.06) is restored.' },
   { id: 'K', label: 'Key composition into the chosen head', short: 'K-composition', values: null, lo: 0, hi: 0.12, diverging: false, digits: 3, pos: 'var(--c-value)', neg: 'var(--c-value)',
     note: 'How much this earlier head writes into the subspace that the chosen head reads to build its keys.' },
   { id: 'Q', label: 'Query composition into the chosen head', short: 'Q-composition', values: null, lo: 0, hi: 0.12, diverging: false, digits: 3, pos: 'var(--c-value)', neg: 'var(--c-value)',

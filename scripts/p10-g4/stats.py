@@ -9,8 +9,9 @@ def att(tx, head, i, j):
     T = len(tx['tokens']); blk = T*(T+1)//2
     return IDX[tx['att'][head*blk + i*(i+1)//2 + j]] / 63
 def comp(kind, src, dst):
-    k = (src*144+dst)*2
-    return (IDX[d['comp'][kind][k]]*64 + IDX[d['comp'][kind][k+1]]) / 4095 * meta['compScale']
+    k = (src*144+dst)*3
+    c = d['comp'][kind]
+    return (IDX[c[k]]*4096 + IDX[c[k+1]]*64 + IDX[c[k+2]]) / 262143 * meta['compScale']
 print('meta', {k: v for k, v in meta.items() if k != 'alpha'})
 tex = {t['id']: t for t in d['texts']}
 for t in d['texts']: print(t['id'], len(t['tokens']), list(enumerate(t['tokens'])))

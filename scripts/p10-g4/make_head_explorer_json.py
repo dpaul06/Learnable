@@ -14,6 +14,7 @@ What it computes
   5. Value-vector size at the start token against other tokens, and a few group ablations.
 """
 import json
+import os
 import re
 import sys
 
@@ -238,14 +239,15 @@ base_loss2_s = rep_loss([], NS)[0]
 ZERO_HEADS = [(5, 5), (6, 9), (5, 1), (7, 10), (7, 2), (4, 11), (0, 1), (3, 0), (9, 9), (9, 6), (10, 0), (10, 7), (11, 10), (7, 3), (8, 6)]
 abl_rep = {'zero': np.full((NL, NH), np.nan), 'mean': np.zeros((NL, NH))}
 abl_ioi = {'zero': np.full((NL, NH), np.nan), 'mean': np.zeros((NL, NH))}
-for l in range(NL):
-    for h in range(NH):
-        abl_rep['mean'][l, h] = rep_loss([(l, h, 'mean')], NS)[0] - base_loss2_s
-        abl_ioi['mean'][l, h] = ioi_metrics([(l, h, 'mean')])[0] - b_ld
-        if (l, h) in ZERO_HEADS:
-            abl_rep['zero'][l, h] = rep_loss([(l, h, 'zero')], NS)[0] - base_loss2_s
-            abl_ioi['zero'][l, h] = ioi_metrics([(l, h, 'zero')])[0] - b_ld
-    print('layer', l, 'done', file=sys.stderr, flush=True)
+if not os.environ.get('SKIP_SWEEP'):
+    for l in range(NL):
+        for h in range(NH):
+            abl_rep['mean'][l, h] = rep_loss([(l, h, 'mean')], NS)[0] - base_loss2_s
+            abl_ioi['mean'][l, h] = ioi_metrics([(l, h, 'mean')])[0] - b_ld
+            if (l, h) in ZERO_HEADS:
+                abl_rep['zero'][l, h] = rep_loss([(l, h, 'zero')], NS)[0] - base_loss2_s
+                abl_ioi['zero'][l, h] = ioi_metrics([(l, h, 'zero')])[0] - b_ld
+        print('layer', l, 'done', file=sys.stderr, flush=True)
 
 # ---------------------------------------------------------------- 4. composition scores
 G = []
@@ -332,7 +334,7 @@ groups = {
 gres = {}
 for name, abl in groups.items():
     gres[name] = rep_loss(abl)
-    print('group', name, 'copy2 %.3f copy1 %.3f' % gres[name])
+    print('group', name, 'copy2 %.4f copy1 %.4f' % gres[name])
 # five random heads of layers 5-7, mean ablation, 10 draws
 rr = np.random.default_rng(3)
 cand = [(l, h) for l in range(12) for h in range(12) if (l, h) not in ind_heads + [(4, 11)]]
@@ -340,7 +342,7 @@ draws = []
 for _ in range(10):
     ch = [cand[i] for i in rr.choice(len(cand), 5, replace=False)]
     draws.append(rep_loss([(l, h, 'mean') for l, h in ch])[0])
-print('five random other heads, mean ablation, copy2 loss: mean %.3f min %.3f max %.3f' % (np.mean(draws), np.min(draws), np.max(draws)))
+print('five random other heads, mean ablation, copy2 loss: mean %.4f min %.4f max %.4f' % (np.mean(draws), np.min(draws), np.max(draws)))
 ioi_groups = {
     'name movers zero': [(9, 9, 'zero'), (9, 6, 'zero'), (10, 0, 'zero')],
     'name movers mean': [(9, 9, 'mean'), (9, 6, 'mean'), (10, 0, 'mean')],
@@ -351,8 +353,10 @@ ioi_groups = {
 ires = {}
 for name, abl in ioi_groups.items():
     ires[name] = ioi_metrics(abl)
-    print('ioi group', name, 'logit diff %.3f IO>S %.3f IOprob %.3f' % ires[name])
+    print('ioi group', name, 'logit diff %.4f IO>S %.4f IOprob %.4f' % ires[name])
 
+if os.environ.get('SKIP_SWEEP'):
+    sys.exit(0)  # only the group ablations and the value-norm numbers were wanted
 # ---------------------------------------------------------------- write
 def r3(x):
     return [None if np.isnan(v) else round(float(v), 3) for v in x.reshape(-1)]
@@ -374,7 +378,7 @@ data = {
 }
 with open('src/widgets/llm/headExplorer.json', 'w') as f:
     f.write(json.dumps(data, separators=(',', ':')))
-np.save('/tmp/claude-1000/s/324158313396/scratchpad/P10.G4/full.npy', {'comp': comp, 'ind': ind, 'prev': prev, 'copy': copy, 'abl_rep': abl_rep, 'abl_ioi': abl_ioi}, allow_pickle=True)
+np.save('scripts/p10-g4/full_scores.npy', {'comp': comp, 'ind': ind, 'prev': prev, 'copy': copy, 'abl_rep': abl_rep, 'abl_ioi': abl_ioi}, allow_pickle=True)
 print('wrote', sum(len(t['att']) for t in out_texts), 'attention chars')
 for nm, arr in [('ind', ind), ('prev', prev), ('copy', copy), ('ablRepMean', abl_rep['mean']), ('ablRepZero', abl_rep['zero']), ('ablIoiMean', abl_ioi['mean']), ('ablIoiZero', abl_ioi['zero'])]:
     flat = sorted(((arr[l, h], f'{l}.{h}') for l in range(NL) for h in range(NH) if not np.isnan(arr[l, h])), reverse=True)

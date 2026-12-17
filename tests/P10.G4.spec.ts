@@ -30,8 +30,8 @@ function att(tx: { tokens: string[]; att: string }, head: number, i: number, j: 
   return IDX[tx.att[head * ((T * (T + 1)) / 2) + (i * (i + 1)) / 2 + j]] / 63;
 }
 const comp = (kind: string, src: number, dst: number) => {
-  const k = (src * 144 + dst) * 2;
-  return ((IDX[DATA.comp[kind][k]] * 64 + IDX[DATA.comp[kind][k + 1]]) / 4095) * DATA.meta.compScale;
+  const k = (src * 144 + dst) * 3;
+  return ((IDX[DATA.comp[kind][k]] * 4096 + IDX[DATA.comp[kind][k + 1]] * 64 + IDX[DATA.comp[kind][k + 2]]) / 262143) * DATA.meta.compScale;
 };
 const S = DATA.scores as Record<string, number[]>;
 
@@ -41,7 +41,7 @@ test.describe('P10.G4 data', () => {
     for (const k of ['ind', 'dup', 'prev', 'copy', 'ablRepZero', 'ablRepMean', 'ablIoiZero', 'ablIoiMean', 'patchIoi', 'toStart', 'startValueRatio']) expect(S[k]).toHaveLength(144);
     expect(DATA.texts.map((x: { id: string }) => x.id)).toEqual(['random', 'ioi', 'fox']);
     for (const x of DATA.texts) expect(x.att).toHaveLength(144 * ((x.tokens.length * (x.tokens.length + 1)) / 2));
-    for (const k of 'KQV') expect(DATA.comp[k]).toHaveLength(144 * 144 * 2);
+    for (const k of 'KQV') expect(DATA.comp[k]).toHaveLength(144 * 144 * 3);
     expect(DATA.meta.licence).toBe('MIT');
   });
 
@@ -49,7 +49,9 @@ test.describe('P10.G4 data', () => {
     expect(S.ind[N(5, 5)]).toBeCloseTo(0.901, 2);
     expect(S.ind[N(6, 9)]).toBeCloseTo(0.882, 2);
     expect(S.prev[N(4, 11)]).toBeCloseTo(0.983, 2);
-    expect(S.copy[N(5, 5)]).toBeCloseTo(0.74, 1);
+    expect(S.copy[N(5, 5)]).toBeCloseTo(0.79, 2);
+    expect(S.copy[N(7, 2)]).toBeCloseTo(-0.36, 2);
+    expect(S.copy.filter((v) => v > 0.9)).toHaveLength(42);
     expect(DATA.meta.baseLoss2).toBeCloseTo(0.939, 3);
     expect(DATA.meta.baseLoss1).toBeCloseTo(13.248, 3);
     // 4.11 is the top K-composition source among earlier heads for 5.5, 6.9, 5.1 and 7.10
@@ -69,6 +71,26 @@ test.describe('P10.G4 data', () => {
 });
 
 test.describe('P10.G4 explorer', () => {
+  test('the widget shows the same rounded values as the lesson text (the four review cases)', async ({ page }) => {
+    await page.goto(URL);
+    const w = he(page);
+    await ready(w);
+    await t(w, 'he-cell-5-5').click();
+    await expect(t(w, 'he-ioi')).toHaveText('−1.07');
+    await t(w, 'he-cell-8-6').click();
+    await expect(t(w, 'he-ioi')).toHaveText('−1.37');
+    await t(w, 'he-cell-11-9').click();
+    await expect(t(w, 'he-rep')).toHaveText('+0.24');
+    await t(w, 'he-cell-9-6').click();
+    await expect(t(w, 'he-ioi')).toHaveText('+0.48');
+    await t(w, 'he-cell-8-10').click();
+    await expect(t(w, 'he-patch')).toHaveText('+0.25');
+    await t(w, 'he-cell-5-5').click();
+    await t(w, 'he-metric-K').click();
+    await expect(t(w, 'he-top-4.7')).toContainText('0.090');
+    await expect(t(w, 'he-top-4.11')).toContainText('0.097');
+  });
+
   test('starts on head 5.5, induction, query 17: weight 0.97 on position 6; the pink frame sits on column 6', async ({ page }) => {
     const errors = watchErrors(page);
     await page.goto(URL);

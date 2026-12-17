@@ -86,7 +86,7 @@ for l in range(NL):
         rec[l, h] = (tot / n - LDk) / (LDc - LDk)
     print('layer', l, file=sys.stderr, flush=True)
 flat = sorted(((rec[l, h], f'{l}.{h}') for l in range(NL) for h in range(NH)), reverse=True)
-print('top recovery', [(nm, round(float(v), 3)) for v, nm in flat[:10]], 'bottom', [(nm, round(float(v), 3)) for v, nm in flat[-4:]])
+print('top recovery', [(nm, round(float(v), 4)) for v, nm in flat[:10]], 'bottom', [(nm, round(float(v), 3)) for v, nm in flat[-4:]])
 # duplicate-token score: mean attention from each second-copy word to the same word in the first copy (200 lists, as P10.E2)
 import re
 L, N, SEED = 12, 200, 2024
@@ -104,8 +104,8 @@ for i in range(0, N, 50):
 print('top duplicate-token', sorted(((dup[l, h], f'{l}.{h}') for l in range(NL) for h in range(NH)), reverse=True)[:6])
 p = 'src/widgets/llm/headExplorer.json'
 data = json.load(open(p))
-data['scores']['dup'] = [round(float(v), 3) for v in dup.reshape(-1)]
-data['scores']['patchIoi'] = [round(float(v), 3) for v in rec.reshape(-1)]
+data['scores']['dup'] = [round(float(v), 4) for v in dup.reshape(-1)]
+data['scores']['patchIoi'] = [round(float(v), 4) for v in rec.reshape(-1)]
 data['meta']['ioiCleanLD'] = round(LDc, 3)
 data['meta']['ioiCorruptLD'] = round(LDk, 3)
 open(p, 'w').write(json.dumps(data, separators=(',', ':')))
