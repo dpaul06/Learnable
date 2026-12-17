@@ -92,8 +92,8 @@
       <polyline class="model" fill="none" points={boundary} />
     </g>
     {#if kind === 'patch'}
-      <rect class="patchbox" x={SX(-0.35)} y={SY(2.8)} width={SX(0.35) - SX(-0.35)} height={SY(1.4) - SY(2.8)} />
-      <text class="tk" x={SX(0.45)} y={SY(2.45)}>noisy patch</text>
+      <rect class="patchbox" x={SX(-0.12)} y={SY(2.6)} width={SX(0.12) - SX(-0.12)} height={SY(1.6) - SY(2.6)} />
+      <text class="tk" x={SX(0.3)} y={SY(2.1)}>noisy patch</text>
     {/if}
     {#each P.x as p, i (i)}
       {#if !labSet.has(i)}<circle class="un" cx={SX(p[0])} cy={SY(p[1])} r="1.9" />{/if}
@@ -115,7 +115,7 @@
     <span><svg viewBox="0 0 12 12"><circle class="un" cx="6" cy="6" r="1.9" /></svg> not labelled</span>
     <span><svg viewBox="0 0 12 12"><circle class="ring" cx="6" cy="6" r="4.6" /></svg> picked this round</span>
   </div>
-  <p class="note">Run 0 of the strategy you chose. The solid line is the model’s boundary (probability one half), the shaded band is where it says between 25% and 75%, the dotted line is the true boundary.</p>
+  <p class="note">Run 0 of the chosen strategy. Solid line: the model’s boundary. Band: where it says 25% to 75%. Dotted: the true boundary.</p>
 
   <div class="sl">
     <Slider label="Labels used" bind:value={r} min={0} max={R_MAX} step={1} digits={0} format={(v) => `${labelsAt(batch, Math.round(v))}`} />
@@ -162,7 +162,7 @@
       {/each}
     </tbody>
   </table>
-  <p class="note">Accuracy: mean over {RUNS} runs that start from different sets of 6 labels, on {N_TEST.toLocaleString('en-US')} fresh test points. The last column counts run 0 only. Made-up data; the numbers are for this toy, not a rule.</p>
+  <p class="note">Accuracy: mean of {RUNS} runs on {N_TEST.toLocaleString('en-US')} test points; patch picks: run 0 only. Made-up data, not a rule.</p>
 </div>
 
 <style>

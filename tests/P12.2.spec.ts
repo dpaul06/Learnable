@@ -121,6 +121,23 @@ test.describe('P12.2 maths', () => {
     expect(pp10('patch|10|spread')).toBeCloseTo(8.45, 10);
     const batches = Array.from({ length: 6 }, (_, j) => D.run0['patch|10|unc'].picks.slice(j * 10, j * 10 + 10).filter((i: number) => D.pool.patch.patch[i] === 1).length);
     expect(batches).toEqual([0, 0, 5, 10, 10, 10]);
+    // review fixes: accuracy at 16 labels, medians and paired counts, all computed in the script
+    const S = D.stats;
+    expect([S['clean|1|random|at16_mean'], S['clean|1|random|at16_median'], S['clean|1|unc|at16_median'], S['clean|1|unc_ahead_of_random_at16']]).toEqual([94.84, 96.7, 97.9, 16]);
+    expect([S['clean|10|unc|at16_median'], S['clean|10|spread|at16_median'], S['clean|10|spread_ahead_of_unc_at16']]).toEqual([97.38, 97.58, 11]);
+    expect([S['patch|1|unc|at66_mean'], S['clean|1|unc|at66_mean']].map((v: number) => v.toFixed(1))).toEqual(['98.0', '98.0']);
+    // Northcutt Table 2 row for ImageNet: 598 + 1,428 + 597 + 293 = 2,916
+    expect(598 + 1428 + 597 + 293).toBe(2916);
+    // exercises 2 and 3 of the text
+    const Hb = (p: number[]) => -p.reduce((a, x) => a + x * Math.log2(x), 0);
+    expect([1 - 0.45, 1 - 0.5]).toEqual([0.55, 0.5]);
+    expect(0.45 - 0.45).toBe(0);
+    expect(0.5 - 0.25).toBe(0.25);
+    expect([Hb([0.45, 0.45, 0.1]).toFixed(3), Hb([0.5, 0.25, 0.25]).toFixed(3)]).toEqual(['1.369', '1.500']);
+    const cmb = (n: number, j: number): number => (j === 0 ? 1 : (cmb(n, j - 1) * (n - j + 1)) / j);
+    const mj = (p: number, n: number) => { let a = 0; for (let j = (n + 1) / 2; j <= n; j++) a += cmb(n, j) * p ** j * (1 - p) ** (n - j); return a; };
+    expect([mj(0.7, 7).toFixed(3), mj(0.7, 9).toFixed(3)]).toEqual(['0.874', '0.901']);
+    expect((5000 * 9 * 20) / 3600).toBe(250);
     // the line x = 0 and the toy's ceiling
     expect(pc1(1963 / 2000)).toBe('98.2');
     expect((100 * 1963) / 2000).toBeCloseTo(98.15, 10);
@@ -146,9 +163,7 @@ test.describe('P12.2 maths', () => {
     const maj = (p: number, n: number) => { let s = 0; for (let j = (n + 1) / 2; j <= n; j++) s += comb(n, j) * p ** j * (1 - p) ** (n - j); return s; };
     expect([1, 3, 5, 7].map((n) => maj(0.8, n).toFixed(4))).toEqual(['0.8000', '0.8960', '0.9421', '0.9667']);
     expect(0.8 ** 3 + 3 * 0.8 ** 2 * 0.2).toBeCloseTo(0.896, 12);
-    expect(10000 * 7 * 12).toBe(840000);
-    expect(840000 / 3600).toBeCloseTo(233.33, 2);
-    // uncertainty scores of exercise 2 (bits)
+        // uncertainty scores of exercise 2 (bits)
     const H = (p: number[]) => -p.filter((x) => x > 0).reduce((a, x) => a + x * Math.log2(x), 0);
     const lc = (p: number[]) => 1 - Math.max(...p);
     const mg = (p: number[]) => { const s = [...p].sort((a, b) => b - a); return s[0] - s[1]; };
@@ -397,7 +412,6 @@ test.describe('P12.2 cells and page', () => {
     const r1 = spawnSync('python3', ['-I', '-c', c[0]], { encoding: 'utf8' });
     expect(r1.status, r1.stderr).toBe(0);
     expect(r1.stdout.trim().split('\n')).toEqual([
-      'po 0.80 pe 0.500 kappa 0.600', 'po 0.95 pe 0.951 kappa -0.025',
       '1 annotators: 0.8', '3 annotators: 0.896', '5 annotators: 0.942',
     ]);
     const r2 = spawnSync('python3', ['-I', '-c', c[1]], { encoding: 'utf8' });
@@ -418,7 +432,7 @@ test.describe('P12.2 cells and page', () => {
   });
   test('the text quotes the recorded numbers', () => {
     const src = readFileSync(LESSON, 'utf8');
-    for (const s of ['94.8%', '97.7%', 'needs 57 labels', 'needs 11', '47.7 of its next 60', '47 of run 0', '97.5%', '95.8%', '0.75', '1.6 for', '8.0 for random', '$\\kappa=(0.80-0.50)/(1-0.50)=0.60$', '$\\kappa=(0.95-0.9512)/(1-0.9512)=-0.025$', '0.896', '0.942', '0.967', '1.571', '3.3%', '2,916', '5.83%', '10.12%', '0.15%', '0.66', '0.69', '45.5%', '2.8 times'])
+    for (const s of ['94.8%', '97.7%', '96.7% against 97.9%', '16 of the 20', '11 of 20 runs', '97.6% against 97.4%', '1,428', '14 participants', '47.7 of its next 60', '97.5%', '95.8%', '0.75', '1.6 for', '8.0 for random', '$\\kappa=(0.80-0.50)/(1-0.50)=0.60$', '$\\kappa=(0.95-0.9512)/(1-0.9512)=-0.025$', '0.896', '0.942', '0.967', '1.571', '3.3%', '2,916', '5.83%', '10.12%', '0.15%', '0.66', '0.69', '45.5%', '2.8 times'])
       expect(src.includes(s), s).toBe(true);
   });
   test('quiz options: the correct option is neither the longest (ties count) nor the shortest in most questions, no position words', () => {

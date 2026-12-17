@@ -123,5 +123,29 @@ for kind in ("clean", "patch"):
             out["acc"][key] = accs
             out["first_spread"][key] = round(float(np.mean(fs)), 3)
             out["patch_picks"][key] = pp
+A = out["acc"]
+def col(k, r):
+    return [row[r] for row in A[k]]
+def pct(v):
+    return round(100 * float(v) / N_TEST, 2)
+st = {}
+# accuracy after 16 labels (round 10 with 1 label per round, round 1 with 10): mean, median run, runs ahead
+for kind in ("clean", "patch"):
+    for b, r in ((1, 10), (10, 1)):
+        for s_ in ("random", "unc", "spread"):
+            k = f"{kind}|{b}|{s_}"
+            if k in A:
+                c = col(k, r)
+                st[f"{k}|at16_mean"] = pct(np.mean(c))
+                st[f"{k}|at16_median"] = pct(np.median(c))
+                st[f"{k}|at16_min"] = pct(min(c))
+        for a_, b_ in (("unc", "random"), ("spread", "unc")):
+            ka, kb = f"{kind}|{b}|{a_}", f"{kind}|{b}|{b_}"
+            if ka in A:
+                st[f"{kind}|{b}|{a_}_ahead_of_{b_}_at16"] = int(sum(x > y for x, y in zip(col(ka, r), col(kb, r))))
+    for s_ in ("random", "unc"):
+        k = f"{kind}|1|{s_}"
+        st[f"{k}|at66_mean"] = pct(np.mean(col(k, 60)))
+out["stats"] = st
 json.dump(out, open("src/widgets/engineering/activeLabData.json", "w"), separators=(",", ":"))
 print("wrote src/widgets/engineering/activeLabData.json")
