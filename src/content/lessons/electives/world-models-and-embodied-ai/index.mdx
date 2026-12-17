@@ -1,0 +1,322 @@
+---
+id: P11.11
+title: World models and embodied AI
+description: A world model is a learned guess of what happens next when an agent acts. Fit a small one, imagine with it, watch the imagined future drift from the real one, and see a planner walk through a rock the model has never met. Then the published lines of work (World Models, PlaNet, Dreamer, MuZero), robots (domain randomisation, demonstrations, RT-2), video as a world model (Genie, Sora, V-JEPA) and what is still open.
+minutes: 50
+difficulty: 3
+prerequisites: [P1.B11, P9.8, P9.10]
+whyItMatters:
+  summary: "Trying an action in the real world can be slow, costly or dangerous, so an agent that can predict what an action will do can practise and plan in its head. How good that prediction must be, and where it breaks, decides whether the plans work."
+  uses:
+    - text: "Dreamer learns a world model and then trains its actor and critic on imagined trajectories, so it needs fewer real steps (P9.8 gives the algorithm)."
+      lesson: P9.8
+    - text: "A robot policy can be trained by copying demonstrations, and drifts into states the demonstrator never visited unless the data covers them (behaviour cloning and DAgger)."
+      lesson: P9.10
+    - text: "Video generators are sometimes described as world simulators, which raises the question of when a picture of a future is also a prediction of consequences."
+      lesson: P8.14
+objectives:
+  - Say what a world model is (a learned model of how the state changes when an action is taken), and what an agent can do with one
+  - Fit a linear world model by least squares from random-play data, and measure how the error of its imagined rollouts grows with the horizon
+  - Explain why a planner exploits the mistakes of its model, and why replanning every step helps with some mistakes but not with a rock the model has never met
+  - Describe the main published designs (World Models, PlaNet, Dreamer, MuZero), the three ways robots get around slow real data (simulation, demonstrations, vision-language-action models) and what video world models such as Genie claim and where they are limited
+summary:
+  - "A world model predicts the next state from the current state and an action, $\\hat s_{t+1}=f_\\theta(s_t,a_t)$ (or a distribution over it), often in a compact learned space. An agent can plan with it, practise inside it, or both."
+  - "Imagined rollouts feed the model its own outputs, so small one-step errors compound, and they grow fastest where the pushes take the state away from the data the model was fitted on. In the lesson's toy the one-step error is $0.010$ and the gap after 30 imagined steps of a looping push is $1.49$."
+  - "A planner picks the plan that looks best in the model, which favours plans that use the model's mistakes. Replanning every step corrects a drifting speed; it cannot correct a model that has no rock in it: $0$ of $100$ runs reached the goal."
+  - "Published routes: learn a latent model and train in it (World Models, PlaNet, Dreamer), plan with a learned model that predicts only reward, value and policy (MuZero), or avoid world models with simulation plus domain randomisation, demonstrations, and vision-language-action policies such as RT-2."
+  - "Video models such as Genie and Sora are called world models or simulators by their authors, and both reports list failures of physics and of long horizons. Judge a world model by whether its predictions help an agent act, not by how real a video looks."
+reviewed: 2026-12-17
+---
+import WorldModelToy from '../../../../widgets/electives/WorldModelToy.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+You can plan a walk across a dark room without moving: you picture each step and the table you must go round. A robot that has to learn by walking into the table a thousand times will wear out first. A **world model** is a learned picture of what happens next, so that an agent can try actions in its head. The picture is only a guess, and the lesson is about when to trust it.
+
+<Figure caption="A point mass (blue) is pushed round a 10 by 10 arena towards the goal circle. A linear world model (pink), fitted from 1,500 random-play steps (synthetic, seed 1111), imagines the same pushes. Imagine: choose the pushes and how many steps to imagine. Plan: a random-shooting planner picks pushes using the model or the true simulator. Add a rock to the world and compare.">
+<WorldModelToy client:visible />
+</Figure>
+
+Things to notice:
+
+- **Imagine, open arena, Loop.** The one-step error of the model is $0.010$ (position, in arena units). The gap between the imagined and the true point is $0.03$ after 5 steps, $0.26$ after 15 and $1.49$ after 30.
+- **Imagine, with a rock, Push right, 15 steps.** The true point is stopped by the rock at $(4.48, 5.00)$. The model, fitted on data that never came near the rock, imagines it at $(6.63, 4.98)$.
+- **Plan, with a rock, linear model, again every step, Run to end (draw 1).** The planner pushes against the rock and ends $3.52$ from the goal. Switch to the true simulator: it goes round and ends $0.18$ from the goal.
+
+## What a world model is
+
+An agent acts in an environment (P9.1). A **world model** (also called a dynamics model) is a learned guess of what the environment does: given the state $s_t$ and the action $a_t$, what is the next state?
+
+$$
+\hat s_{t+1}=f_\theta(s_t,a_t),
+$$
+
+or, if chance is involved, a distribution over the next state:
+
+$$
+\hat p_\theta(s_{t+1}\mid s_t,a_t).
+$$
+
+Often the model also predicts the reward, and often it works on a compact **latent** state $z_t$ (a short vector the model invents) instead of on raw pixels: an encoder turns the observation $o_t$ into $z_t$, and the model predicts $z_{t+1}$ from $z_t$ and $a_t$. P9.8 introduced models for planning (Dyna-Q, tree search); this lesson asks what happens when the model is learned and imperfect, and what that means for robots.
+
+What an agent can do with a model:
+
+1. **Plan.** Try many action sequences in the model and carry out the best (model predictive control, MPC: plan, take the first action, plan again).
+2. **Practise.** Train a policy on imagined experience, as Dyna-Q does with its table and Dreamer does with a latent model. Imagined steps cost computing time, not robot time.
+3. **Represent.** The state a model needs to predict the future is also a useful input for a policy.
+
+The reasons are practical. Real steps can be slow (a robot runs in real time), costly (hardware wears) or unsafe (a wrong action breaks something). PlaNet’s authors write that planning with a learned model can be more data efficient than model-free reinforcement learning. A model can also be wrong, and the agent then plans in a world that does not exist.
+
+## Fitting one, and imagining with it
+
+The simplest world model is linear: next state $=$ a matrix times (state, action, 1). Fit it by least squares (P1.B11) from transitions recorded under random play: find $W$ that minimises $\sum_t\lVert s_{t+1}-[s_t,a_t,1]\,W\rVert^2$. The toy in the figure has state $(x,y,u,v)$ (position and velocity), five actions (coast, or push by $0.08$ in one of four directions) and a drag that **grows with speed**, $d=0.05+0.4\cdot\text{speed}$. A linear model cannot represent that, so it has to pick one average drag. The cell below does the same in one dimension, so that every number can be checked.
+
+<CodeRunner client:visible title="Fit a linear world model from random play" code={`
+import numpy as np
+
+def step(s, a):
+    d = 0.05 + 0.4 * abs(s[1])
+    u = (1 - d) * s[1] + 0.08 * a
+    return np.array([s[0] + u, u])
+
+rng = np.random.default_rng(3)
+Z, N = [], []
+for _ in range(100):
+    s = np.zeros(2)
+    for _ in range(15):
+        a = rng.integers(-1, 2)
+        n = step(s, a)
+        Z.append([*s, a, 1])
+        N.append(n)
+        s = n
+Z, N = np.array(Z), np.array(N)
+W = np.linalg.lstsq(Z, N, None)[0]
+print(np.round(W, 3) + 0.0)
+e = (N - Z @ W)[:, 0]
+r = np.sqrt(np.mean(e ** 2))
+print("one-step rmse", r.round(4))
+
+s = m = np.zeros(2)
+gap = []
+for h in range(30):
+    s = step(s, 1)
+    m = np.r_[m, 1, 1] @ W
+    gap.append(abs(s[0] - m[0]))
+for h in (1, 5, 10, 20, 30):
+    print(h, round(gap[h - 1], 3))
+`} expected={`[[1.    0.   ]
+ [0.881 0.881]
+ [0.08  0.08 ]
+ [0.    0.   ]]
+one-step rmse 0.003
+1 0.0
+5 0.003
+10 0.313
+20 2.048
+30 4.304`} />
+
+Rows of $W$ are the inputs $x$, $u$, $a$ and the constant, columns the outputs $x'$, $u'$. The fit says $u'\approx0.881\,u+0.080\,a$: the push is right, and the drag is a single average, $0.119$. The one-step error is tiny, $0.003$. Now imagine 30 steps of pushing right: the gap is $0.003$ after 5 steps, $0.313$ after 10, $2.048$ after 20 and $4.304$ after 30. A model that looks nearly perfect one step ahead is far off 30 steps ahead.
+
+## Compounding error
+
+An imagined rollout feeds the model its own output: $\hat s_2=f(\hat s_1,a_1)$, not $f(s_1,a_1)$. Each step starts from a state that is already a little wrong, and adds its own new error on top. P9.8 gave the arithmetic for independent mistakes; here the error is systematic. Write $\hat s_{t+1}=\hat A\hat s_t$ for a linear model and $s_{t+1}=As_t$ for the world. Then
+
+$$
+\begin{aligned}
+\hat s_{t+1}-s_{t+1}&=\hat A\,(\hat s_t-s_t)\\
+&\quad+(\hat A-A)\,s_t .
+\end{aligned}
+$$
+
+The old error is carried forward by $\hat A$, and a new error, proportional to the state, is added at every step. Two things follow, and the toy shows both.
+
+**Errors grow with the horizon.** For 200 random 30-step push programs in the open arena (mean over the programs) the gap is $0.030$ after 5 steps, $0.098$ after 10, $0.221$ after 15, $0.368$ after 20 and $0.680$ after 30.
+
+**Errors grow fastest where the data is thin.** Random pushes keep the point slow, close to where the model was fitted. The Loop of the widget pushes in one direction for six steps at a time, reaches higher speeds than any in the data, and has a gap of $1.49$ after 30 steps, more than twice the random average. The model is a fit to the data it saw, and has no reason to be right outside it (a fit is only checked on data it has not seen, P3.A4; the training error says little about unfamiliar states). The rock is the extreme case: there is nothing to extrapolate from.
+
+<GoDeeper title="Why one prediction is not always enough">
+
+When the world has chance in it, a single predicted next state is the average of possible futures, which may be a state that cannot happen. Ha and Schmidhuber’s model outputs a mixture of Gaussians for the next latent vector, and a temperature $\tau$ controls how random the samples are. PlaNet’s model has a deterministic and a stochastic part for the same reason, and trains with a multi-step objective (“latent overshooting”) so that predictions several steps ahead are accurate, not only the first. The toy here is deterministic, so a point prediction is enough.
+
+</GoDeeper>
+
+## Planning with a model
+
+The planner in the widget is **random shooting**. It draws 200 candidate plans. Each holds one random push for 5 steps at a time, for 30 steps in all. It rolls each plan out in the model, scores it by the summed squared distance to the goal, and keeps the cheapest. Two ways to use the plan:
+
+- **Open loop**: plan once for all 40 steps, then carry it out without looking.
+- **Replanning (MPC)**: plan 30 steps ahead, carry out only the first push, observe the true state, plan again. This costs 40 planning calls, and each starts from where the point really is.
+
+The numbers below are means over 100 random draws (seeds $0$ to $99$) of the planner, 40 steps, replanning every step; “reached” counts the draws that came within $0.5$ of the goal at some step.
+
+- **Open arena.** True simulator: final distance $0.22$ (100 of 100 reached). Model A (fitted near the start): $1.25$ (100 of 100). Model B (fitted on random play over the whole arena): $0.25$ (100 of 100).
+- **With a rock.** True simulator: $0.30$ (84 of 100). Model A: $3.52$ (0 of 100). Model B: $3.52$ (0 of 100).
+
+Three lessons come out of this.
+
+**Replanning repairs a wrong speed.** In the open arena model A uses one average drag and misjudges how fast the point moves, and still every run comes within the goal circle at some step, because each new plan starts from the true state. Planning once and acting blind is worse: model A’s open-loop plans came within the circle in $68$ of $100$ runs and ended $2.03$ from the goal on average.
+
+**Planning exploits the model’s mistakes.** With the rock, model A’s open-loop plans promised $2.64$ from the goal. The same planner with the exact simulator only manages $2.74$, and the true result of model A’s plans was $4.17$. The model’s plans looked better than anything the real world allows, because the planner searched for the plan the model liked most, and the model liked a route through the rock. Ha and Schmidhuber saw the same thing and wrote that the agent can “easily find an adversarial policy”: one that looks good under the model and fails in the real environment. Their Take Cover agent trained at $\tau=0.1$ scored $2086\pm140$ steps in its own dream and $193\pm58$ in the real game, below the $210\pm108$ of a random policy; at $\tau=1.15$ it scored $918\pm546$ in the dream and $1092\pm556$ in the real game (their Table 2). The authors report that a higher $\tau$ makes it harder for the controller to use the model’s imperfections, and that too high a $\tau$ makes the dream too hard to learn from. (Scores are time steps survived.)
+
+**Replanning cannot repair a missing rock.** Every new plan again goes straight through it. More data of the same kind does not help either: model B was fitted on random play from everywhere, rock included, and still ends $3.52$ away. A linear model has no way to say “stopped by an object”. Two repairs are standard: a model that *can* represent contacts (a neural network), and **data from where the planner goes**. PlaNet’s Algorithm 1 starts with a few random episodes, then repeats: train the model, collect an episode by planning (with exploration noise), add it to the data. Then the rock is in the data after the first crash. Both are needed: a flexible model without data from the rock, or data without a model that can use it, fails in the same way.
+
+<GoDeeper title="Why the best-looking plan is flattered">
+
+Suppose the model’s score of each of 200 candidates is the true score plus an independent error with mean $0$ and standard deviation $1$ (in the units of the score). The planner keeps the candidate with the best *scored* value. The expected largest of 200 standard normal numbers is $2.75$, so the winner’s error in its favour is about $2.75$ standard deviations, even though no single error is biased. The more candidates, and the more uneven the model’s errors, the larger the flattery. This is the optimiser’s curse, and it is why a planner may be more trusting of a model than the model deserves.
+
+</GoDeeper>
+
+## World models from pixels: four published designs
+
+The toy is handed its state. A camera does not hand over a state. Four designs learn a model from images; P9.8 explains the last three in more detail.
+
+- **World Models** (Ha and Schmidhuber, 2018). A variational autoencoder $V$ (P8.3) compresses each frame into a latent vector $z$ (32 numbers in CarRacing, 64 in VizDoom). A recurrent network with a mixture-density output, $M$, predicts $P(z_{t+1}\mid a_t,z_t,h_t)$. A single linear layer $C$ with 867 parameters (CarRacing) picks actions from $z_t$ and $M$’s hidden state $h_t$, and is trained by an evolution strategy (CMA-ES). The data are 10,000 rollouts from a random policy. On CarRacing the full model scored $906\pm21$ over 100 trials (Table 1); the task counts as solved at an average of 900, and the same table gives $632\pm251$ with $V$ alone. In VizDoom Take Cover the controller was trained **entirely inside $M$’s dream** and transferred to the real game, as in the numbers above.
+- **PlaNet** (Hafner et al., 2019) learns a latent model with deterministic and stochastic parts and plans in latent space at every step with the cross-entropy method (a population method that refits a Gaussian over action sequences to the best ones); for each action it uses horizon $12$, $10$ iterations and $1000$ candidates. Its abstract reports fewer episodes than strong model-free methods, and a final performance close to and sometimes higher than theirs.
+- **Dreamer** (Hafner et al., 2020) does not search for actions at run time: an actor network chooses them, and the actor and a critic are trained on imagined latent trajectories, 15 steps long (P9.8). **DreamerV3** (2023) reports a single configuration on more than 150 tasks and describes itself as the first algorithm to collect diamonds in Minecraft from scratch without human data or curricula.
+- **MuZero** (Schrittwieser et al., 2020) plans with tree search in a learned model whose hidden state only has to predict reward, value and policy, not the next picture (P9.8). A world model need not look like the world.
+
+## Embodied AI: when the agent has a body
+
+A body adds trouble. Data arrive in real time. Contact (a hand on a cube, a wheel on mud) is the part that a smooth model gets wrong, as the rock showed. Exploration can break things. Tobin et al. put the point plainly: deep reinforcement learning “employs random exploration, which can be dangerous on physical hardware”, and often needs hundreds of thousands or millions of samples. Three ways round it, with different relations to world models.
+
+**1. Simulate, then transfer.** A physics simulator is a world model somebody wrote by hand; it is cheap and safe, and differs from reality (the **reality gap**). **Domain randomisation** (Tobin et al., 2017) closes it from the other side: randomise textures, lighting, camera position and object positions in the simulator, so that “the real world may appear to the model as just another variation”. They trained an object detector only on simulated images with non-realistic random textures (hundreds of thousands of rendered images) and report that it is accurate to 1.5 cm on real objects. OpenAI’s Rubik’s cube work (2019) trained a control policy and a vision model only in simulation, using **automatic domain randomisation** that widens the randomised ranges as the policy improves, and ran them on a real five-fingered hand. Their best policy, trained for months at a larger scale, solved cubes that needed 15 face rotations $60\%$ of the time and cubes that needed 26 face rotations (the worst case, which only about three cube states need) $20\%$ of the time, over 10 trials. The link to this lesson: a policy trained across many wrong simulators cannot depend on the mistakes of any one of them.
+
+**2. Learn from demonstrations.** Record a person doing the task and copy it (behaviour cloning, P9.10). It needs no model, and the clone drifts into states the demonstrator never visited, so P9.10’s DAgger and offline methods apply unchanged to robots.
+
+**3. Start from a large pretrained model.** **RT-2** (Brohan et al., 2023) fine-tunes a vision-language model on robot trajectories together with web data. The robot’s action is written as text: each of the 6 position and rotation displacement values, the gripper and a termination flag becomes an integer (256 bins for each continuous value), so “the robot action can be represented using ordinals of the discrete bins as 8 integer numbers”. The paper calls such models vision-language-action models and reports about a $2\times$ improvement over the strongest baselines (RT-1 and MOO) on unseen objects, backgrounds and environments, from 6,000 evaluation trials. The 55-billion-parameter version ran at 1 to 3 Hz, the 5-billion-parameter one at about 5 Hz. The authors list as limits that the robot learns no new motions from the web data, and that computing cost may become a bottleneck for fast control. RT-2 is a **policy**, not a world model: it maps what it sees and is told to an action, and predicts no consequences.
+
+## Video as a world model
+
+If a model can predict the next frame given an action, it is a world model whose state is a picture. Three reports push this idea.
+
+**Genie** (Bruce et al., 2024) is described by its authors as “the first generative interactive environment trained in an unsupervised manner from unlabelled Internet videos”. It has a video tokenizer, an autoregressive dynamics model and a **latent action model** that infers a small set of discrete actions between frames, with no action labels (8 in the paper’s experiments); the user picks one of them at each step. The 11-billion-parameter model was trained on 30,000 hours of filtered 2D-platformer gameplay videos (frames of 160 by 90 pixels at 10 frames per second). The paper lists its limits: it can “hallucinate unrealistic futures”, it has 16 frames of memory, and it ran at around 1 frame per second at the time.
+
+**Sora.** OpenAI’s technical report (15 February 2024, titled “Video generation models as world simulators”) states: “Our results suggest that scaling video generation models is a promising path towards building general purpose simulators of the physical world.” The same report says: “Sora currently exhibits numerous limitations as a simulator. For example, it does not accurately model the physics of many basic interactions, like glass shattering.” and names incoherence in long samples and objects appearing from nowhere. Sora is a closed model, and this lesson says only what the report says.
+
+**V-JEPA** (Bardes et al., 2024) predicts the **features** of hidden parts of a video, not their pixels (P11.5 explains the joint-embedding idea). Trained on 2 million videos, its largest model, with the backbone frozen, reaches $81.9\%$ on Kinetics-400, $72.2\%$ on Something-Something-v2 and $77.9\%$ on ImageNet-1K. It is a representation learner: the paper does not use it as an action-conditioned world model.
+
+The test for a video model as a world model is the one the toy gave: does its prediction help someone choose actions? A frame that looks real is not the same as a frame that is right.
+
+## Open problems
+
+- **Evaluation.** Next-frame accuracy or video quality is not decision quality. In the toy a model with a one-step error of $0.010$ never reached the goal in $100$ runs with a rock. Genie reports video fidelity (FVD) and how much the actions change the video as two separate measures.
+- **Physical consistency.** Sora’s report names shattering glass; the toy’s model walked through a rock.
+- **Long horizons.** Errors compound, Genie remembers 16 frames, and Sora’s report names incoherence over long samples.
+- **Cost.** RT-2’s large model ran at 1 to 3 Hz; PlaNet’s planner rolls out $10\times1000\times12$ steps per action.
+- **Safety.** A policy trained or planned in a model carries the model’s blind spots into the real world, where mistakes cost something. Testing in the model does not remove that.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A world model is a sketch map drawn from walks near home. Inside the walked area it is good. Past the edge it is a guess, and a planner asked for the shortest route happily uses the part of the map whose guesses favour it. The analogy breaks in one place: a map does not redraw itself after each step, while an imagined rollout does, from its own last drawing.
+
+</Tab>
+<Tab name="Math">
+
+Least squares: $W=(Z^\top Z)^{-1}Z^\top N$, with the rows of $Z$ equal to $[s_t,a_t,1]$ and the rows of $N$ equal to $s_{t+1}$. For one-dimensional pushes with drag $d(u)=d_0+d_1|u|$ the true speed settles where the push equals the drag, $(d_0+d_1u)\,u=F$. A linear model with one average drag $\bar d$ settles at $F/\bar d$ instead. If the two speeds differ by $\Delta u$, the position gap grows by about $\Delta u$ per step once both have settled, which is the slope the gap approaches; the cell’s gap already grows by about $0.23$ per step between steps 20 and 30.
+
+</Tab>
+<Tab name="Code">
+
+The replanning step (static code, not run here; `model` steps a state forward by one action, `cost_of` sums the squared distances to the goal along a rollout):
+
+```python
+def first_action(model, s):
+    best, cost = None, 1e18
+    for _ in range(200):
+        a = random_blocks(30)
+        c = cost_of(model, s, a)
+        if c < cost:
+            best, cost = a, c
+    return best[0]
+```
+
+Call it at every step with the *true* state `s`, and take only the first action.
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to judge a world model by its one-step error. The toy’s model had a one-step error of $0.010$ and could not get round a rock. What matters is the error on the states the planner will visit, over the horizon it uses, and whether the model can represent the features that decide success.
+</Misconception>
+
+<Misconception>
+It is tempting to say that a video generator that looks right understands physics. Both the Genie and the Sora reports list failures of physics or of long-range consistency. A video can be convincing while the consequences it shows are wrong.
+</Misconception>
+
+## Try it
+
+1. In the figure choose **Imagine**, **Open arena**, **Loop**. Move the slider from 1 to 30 steps and note where the gap passes $0.1$ and $1$. Then change the pushes to **Up, then right**.
+2. Choose **With a rock** and **Push right**. At which step count does the imagined point first pass the rock’s left side, $x=4.5$, while the true point stays behind it?
+3. In **Plan**, with the rock, switch between **Again every step** and **Once, then act** for the linear model, then for the true simulator. Press **New random draw** a few times. Which combinations ever reach the goal circle?
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A planner compares action sequences before acting. What must its world model be able to do that a policy network does not need to do?',
+    options: [
+      'Name the single best action in the present state, because comparing plans needs one chosen action at a time',
+      'Report the total reward of the whole episode, because comparing plans needs only one number for each episode',
+      'Predict the next state for an action not yet taken, because comparing plans needs predicted outcomes of each',
+      'Draw the future scene in every pixel, because comparing plans needs a full picture of each possible future ahead',
+    ],
+    answer: 2,
+    explain: 'A planner scores plans by what the model says would happen, so the model must answer “what if” for actions that were never taken. Naming a best action is the job of a policy, and an episode total is a value; neither supports comparing alternatives. Pixels are not needed: MuZero’s model predicts only reward, value and policy.',
+  },
+  {
+    q: 'A world model has a one-step position error of $0.01$. A 30-step imagined rollout of a looping push ends with a gap of $1.49$. What is the best reading?',
+    options: [
+      'The error compounds, because each imagined step starts from the model’s own outputs and the push leaves the data',
+      'The model is broken, because a one-step error of $0.01$ should give a 30-step gap of at most $0.30$ in any case here',
+      'The environment is random, because a gap this large can only come from chance that the model did not see in the data',
+      'The rollout is too short, because a model should keep a gap near $0.01$ once it has seen enough steps of the push',
+    ],
+    answer: 0,
+    explain: 'Errors feed on themselves in an imagined rollout, and the loop pushes to speeds the data did not contain, so the gap exceeds the sum $30\\times0.01$ of independent small errors. The toy world has no chance in it. A model need not keep its gap at the one-step level, and no amount of steps makes the fit exact outside its data.',
+  },
+  {
+    q: 'A planner using the linear model replans every step in the world with the rock and still presses against it. Why does replanning not help?',
+    options: [
+      'The planner draws too few candidate plans, because a few thousand would find the detour in the model',
+      'The model cannot represent the rock, because each new plan again predicts a clear path straight through it',
+      'Replanning only works if the first action is repeated, because the plan is then carried out without a break',
+      'The planner starts every plan from the model’s own state, because it does not look at the true point',
+    ],
+    answer: 1,
+    explain: 'Replanning restarts from the true state, which corrects a drifting speed, but the model’s prediction near the rock is the same every time: a clear path. More candidates would still rank the path through the rock best in the model. The planner does use the true position, and repeating the first action is not what replanning means.',
+  },
+  {
+    q: 'What is the idea of domain randomisation in Tobin et al. (2017)?',
+    options: [
+      'Average over many simulators, because random mistakes in rendering cancel out and leave an exact simulator behind',
+      'Replace the robot data with noise, because noise images look like real photographs to a trained detector',
+      'Run the real robot at random settings, because trials with random settings need no model of the world at all',
+      'Vary the simulator widely, because the real world then looks like one more variation of the training set it saw',
+    ],
+    answer: 3,
+    explain: 'The detector was trained only on randomised simulated images, so that real images fall inside the range of what it saw. Randomising does not make any one simulator exact. The images are rendered scenes, not noise, and the point is to avoid real-robot trials during training.',
+  },
+  {
+    q: 'Which statement about Genie (Bruce et al., 2024) matches the paper?',
+    options: [
+      'It infers a small set of latent actions from unlabelled video, because the clips came without action labels of the players',
+      'It was trained on frames paired with recorded joystick inputs, because the model needs real action labels to be steerable',
+      'It generated frames at the speed of a console game, because its dynamics model needs only the last frame to predict the next',
+      'It keeps a long memory of earlier frames, because the video tokenizer stores the whole episode in each step of the rollout',
+    ],
+    answer: 0,
+    explain: 'Genie’s latent action model learns discrete actions between frames without labels, which is the paper’s main claim. The paper lists the opposite of the other three: no recorded action labels, about 1 frame per second at the time, and 16 frames of memory.',
+  },
+]} />
+
+## Exercises
+
+1. A one-dimensional world has $u'=(1-d)u+0.08\,a$ with $d=0.05+0.4u$. A model uses a single drag $d=0.12$. Pushing with $a=1$ for a long time, at what speed does each settle? <Answer>The model settles where $0.12\,u=0.08$, so $u=0.667$. The true world settles where $(0.05+0.4u)u=0.08$, that is $0.4u^2+0.05u-0.08=0$, so $u=0.389$. The model imagines a speed $1.7$ times too large, and the position gap grows by about $0.28$ per step.</Answer>
+2. The planner draws 200 candidates of 30 steps. How many model steps are used by one planning call, by a 40-step replanning episode, and by one open-loop 40-step plan? How does that compare with PlaNet’s $10\times1000\times12$ per action? <Answer>One call is $200\times30=6{,}000$ steps. A replanning episode of 40 calls is $240{,}000$. An open-loop plan is $200\times40=8{,}000$. PlaNet’s count is $120{,}000$ model steps for every action, $20$ times a call of the toy, and its steps are neural-network evaluations.</Answer>
+3. Data A never reaches beyond $x=3.7$, and the rock starts at $x=4.5$. Say what data would let a flexible model learn the rock, and how a planner could collect it. <Answer>It needs transitions in which the point touches or nears the rock, where the position stays put and the velocity drops to zero. A planner that acts on the real world collects some by failing: after the first crash into the rock, the crash is in the data, and refitting the model (PlaNet’s loop of train, collect, add) can teach it. A linear model still could not use them.</Answer>
+
+**Next:** Part 12 turns from research ideas to practice, starting with the life cycle of an ML project in P12.1.
