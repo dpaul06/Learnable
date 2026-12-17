@@ -1,0 +1,493 @@
+---
+id: P11.6
+title: Meta-learning and few-shot learning
+description: "How a model can recognise a new class from one to five examples. Learn the N-way K-shot episode with its support and query sets, prototypical networks (class means in an embedding space), MAML and its first-order cousins (a starting point that adapts in a few gradient steps), the strong-baseline finding that a good embedding goes a long way, and how GPT-3’s few-shot prompting differs. Play with an episode in a 2-D embedding, step MAML on a toy family of tasks, and run both by hand in the browser."
+minutes: 45
+difficulty: 3
+prerequisites: [P4.8, P5.10]
+whyItMatters:
+  summary: "A new class or task often has only a handful of labelled examples, far too few to train from scratch. Few-shot methods learn an embedding in which a few examples are enough, or a starting point that a few gradient steps can adapt."
+  uses:
+    - text: "Prompting a language model with a few worked examples is the few-shot setting of GPT-3, adapted without any gradient step."
+      lesson: P10.E2
+    - text: "A frozen pretrained backbone with a small classifier on top, the strong baseline of this lesson, is the feature-extraction recipe of transfer learning."
+      lesson: P5.10
+    - text: "Nearest-neighbour search over embedding vectors, as in semantic search, is the same ‘compare with stored examples’ idea that prototypical networks use."
+      lesson: P10.E4
+objectives:
+  - Describe an N-way K-shot episode, its support and query sets, and why meta-training uses episodes of classes that are kept apart from the meta-test classes
+  - Compute prototypes, squared distances and class probabilities for a prototypical network by hand, and say why the class mean pairs with squared Euclidean distance
+  - Write the inner and outer loops of MAML, say where its second-order term comes from, and say what first-order MAML and Reptile drop
+  - Summarise the strong-baseline findings, read a few-shot benchmark number with its setting, and say how GPT-3’s few-shot prompting differs
+summary:
+  - "A **few-shot** task has $N$ new classes with $K$ labelled examples each (the **support set**) and a **query set** to label. Training uses many **episodes** built from other classes."
+  - "**Prototypical networks** classify a query by a softmax over negative squared distances to class means (**prototypes**) of the support embeddings."
+  - "**MAML** learns a starting point that a few gradient steps adapt; its outer gradient has a Hessian term that **first-order MAML** drops."
+  - "A pretrained embedding with a linear classifier is a strong baseline. GPT-3’s few-shot prompting updates no weights."
+reviewed: 2026-12-17
+---
+import ProtoEpisode from '../../../../widgets/electives/ProtoEpisode.svelte';
+import MamlToy from '../../../../widgets/electives/MamlToy.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+Show a child one photograph of an okapi and she will pick out okapis in other photographs. A standard image classifier (P5.7) would need hundreds. **Few-shot learning** asks for the child’s skill: recognise a new class from one to five labelled examples.
+
+The model is not starting from nothing. It has practised on many other classes, and learned either a space in which a few examples place a new class (the **metric** approach) or a starting point from which a few gradient steps suffice (the **optimisation** approach). This lesson covers both, a finding that a plain pretrained embedding is a strong rival, and how the few-shot prompts of language models differ.
+
+Below is one few-shot task in a 2-D embedding. Three new classes have one labelled example each (the filled marks). The large outlined marks are the **prototypes**, the shading shows which class wins where, and the hollow marks are the queries to label. Press **5 shots**, then **New episode**, and drag a filled mark.
+
+<Figure caption="One 3-way episode in a 2-D embedding (there is no network here: the points are already embedded). Filled = support, hollow = query, large outlined = prototype, dashed ring = a query sent to the wrong class. Drag a filled mark, or focus it and use the arrow keys. Tap a hollow mark, or use the arrows below, to see its distances and probabilities.">
+<ProtoEpisode client:visible />
+</Figure>
+
+Things to notice:
+
+- In episode 1, **1 shot** gives $9$ of $15$ queries right. With **5 shots** the same classes give $13$ of $15$: a prototype that is the mean of five points sits nearer the middle of its class.
+- Drag one 5-shot point by $1$ unit: its prototype moves only $0.2$. With one shot the prototype *is* the support point.
+- More shots do not help in every episode: episode 3 gives $11$ right with 1 shot and $10$ with 5. Over many random episodes they do help, as the code cell below shows ($0.792$ against $0.881$).
+
+## The few-shot problem
+
+In ordinary supervised learning (P3.A1) the classes are fixed and each has many examples. In **few-shot classification** the classes at test time are new, each with only a few labelled examples, and re-training a network on them “would severely overfit” (Snell et al., 2017, Section 1). The standard set-up:
+
+- An **$N$-way $K$-shot** task has $N$ classes and $K$ labelled examples per class.
+- The **support set** is those $N\times K$ labelled examples: the training set of the task.
+- The **query set** holds further examples of the same classes, to be labelled: the test set of the task.
+- One support set plus one query set is an **episode** (or task). Chance on a 5-way task is $20\%$.
+- **Meta-training**, **meta-validation** and **meta-test** classes do not overlap. The meta-test classes appear only at the end.
+
+### Why training uses episodes
+
+Meta-training repeatedly builds a **training episode**: pick $N$ meta-training classes at random, draw a support and a query set, let the model use the support set to label the query set, and take a gradient step on the query loss. Vinyals et al. (2016, Section 2.2) call this a form of meta-learning, since the procedure “explicitly learns to learn from a given support set”. Training then matches testing: in the words of Finn et al. (2017, Section 2.1) the problem “treats entire tasks as training examples”. At test time, accuracy is the mean over many random episodes of the meta-test classes ($600$ or $1{,}000$ in the papers below), with a confidence interval.
+
+## Three families
+
+1. **Metric-based:** learn an embedding and compare a query with the support examples in it; nothing is trained on the new classes.
+2. **Optimisation-based:** learn initial weights that a few gradient steps on the support set adapt well.
+3. **Model-based (black-box):** learn a network that reads the support set as input and answers in one forward pass.
+
+Fine-tuning (P5.10) continues training pretrained weights on a new dataset of modest size; few-shot methods are built for $1$ to $5$ examples per class, with training shaped by episodes.
+
+## Metric-based: compare in an embedding space
+
+All metric methods use an **embedding function** $f_{\boldsymbol{\varphi}}$, a network (P5.9) trained on the meta-training classes so that examples of one class lie close together. **Siamese networks** (Koch et al., 2015, cited by Vinyals et al. and Finn et al.) embed two inputs with the same network and score whether they share a class; a query is scored against each support example. **Matching networks** (Vinyals et al., 2016, Equation 1) label a query by a vote, $\hat{y}=\sum_i a(\hat{\mathbf{x}},\mathbf{x}_i)\,y_i$, with weights $a$ from a softmax over cosine similarities of embeddings: a soft nearest-neighbour classifier built from attention (P7.3). They also introduced episode training and the miniImageNet benchmark.
+
+### Prototypical networks
+
+Snell et al. (2017) simplify further. With $S_k$ the support examples of class $k$, the **prototype** is the mean of their embeddings (their Equation 1), and the probability of class $k$ is a softmax over negative distances $d_k$ from the query to the prototypes (their Equation 2):
+
+$$
+\begin{aligned}
+\mathbf{c}_k&=\frac{1}{|S_k|}\sum_{(\mathbf{x}_i,y_i)\in S_k} f_{\boldsymbol{\varphi}}(\mathbf{x}_i),\\
+d_k&=d\bigl(f_{\boldsymbol{\varphi}}(\mathbf{x}),\mathbf{c}_k\bigr),\\
+p(y=k\mid\mathbf{x})&=\frac{\exp(-d_k)}{\sum_{k'}\exp(-d_{k'})}.
+\end{aligned}
+$$
+
+The distance $d$ is the **squared Euclidean distance** $\lVert\mathbf{u}-\mathbf{v}\rVert^2$ (P1.B4). The episode loss is the average of $-\log p(y=k\mid\mathbf{x})$ over its queries (cross-entropy, P1.E3 and P3.A8; their Algorithm 1). The prediction is the nearest prototype, as in the widget.
+
+### Worked example
+
+Two classes, two shots, in a 2-D embedding. Class A has support points $(0,1)$ and $(2,1)$; class B has $(4,0)$ and $(4,2)$.
+
+1. Prototypes: $\mathbf{c}_A=(1,1)$ and $\mathbf{c}_B=(4,1)$.
+2. Query $(2,2)$, true class A: squared distances $(2-1)^2+(2-1)^2=2$ to A and $(2-4)^2+(2-1)^2=5$ to B. The probability of A is $e^{-2}/(e^{-2}+e^{-5})=0.9526$, and the loss is $-\log 0.9526=0.0486$.
+3. Query $(2.8,1.5)$, true class A: squared distances $3.49$ to A and $1.69$ to B. The probability of A is only $0.1419$ and of B $0.8581$, so it is classified **wrong**, with loss $1.953$.
+4. The edge between the two regions is the line $x=2.5$, halfway between the prototypes.
+
+In step 3, the single support point nearest to $(2.8,1.5)$ is $(2,1)$, which belongs to A (squared distance $0.89$). A one-nearest-neighbour rule on the support points would say A. The prototypical network says B, because it compares the query with the *mean* of each class, and A’s mean is pulled left by $(0,1)$. Run it:
+
+<CodeRunner client:visible title="A prototypical episode by hand, then many random ones" code={`
+import numpy as np
+
+SA = np.array([[0, 1], [2, 1.]])
+SB = np.array([[4, 0], [4, 2.]])
+P = np.stack([SA, SB]).mean(axis=1)
+print("prototypes:")
+print(P)
+
+def probs(q):
+    d = ((q - P) ** 2).sum(axis=1)
+    e = np.exp(-d)
+    return d, e / e.sum()
+
+for q in ([2, 2.], [2.8, 1.5]):
+    d, p = probs(np.array(q))
+    L = -np.log(p[0])
+    print("query", q)
+    print(" dist2", d.round(2))
+    print(" probs", p.round(4))
+    print(" loss", L.round(4))
+
+rng = np.random.default_rng(5)
+n = rng.normal
+norm = np.linalg.norm
+
+def apart(c):
+    d = [c[0] - c[1], c[0] - c[2],
+         c[1] - c[2]]
+    return min(map(norm, d))
+
+def episode():
+    while True:
+        c = n(0, 1.8, (3, 2))
+        if apart(c) >= 2.2:
+            if abs(c).max() < 3:
+                break
+    z = (3, 5, 2)
+    S = c[:, None] + n(size=z)
+    Q = c[:, None] + n(size=z)
+    return S, Q
+
+def accuracy(S, Q, k):
+    P = S[:, :k].mean(axis=1)
+    d = ((Q[:, :, None] - P) ** 2)
+    pred = d.sum(-1).argmin(-1)
+    y = np.arange(3)[:, None]
+    return (pred == y).mean()
+
+a1, a5 = [], []
+for _ in range(2000):
+    S, Q = episode()
+    a1.append(accuracy(S, Q, 1))
+    a5.append(accuracy(S, Q, 5))
+m1, m5 = np.mean(a1), np.mean(a5)
+print("1-shot", round(m1, 3))
+print("5-shot", round(m5, 3))
+`} expected={`prototypes:
+[[1. 1.]
+ [4. 1.]]
+query [2, 2.0]
+ dist2 [2. 5.]
+ probs [0.9526 0.0474]
+ loss 0.0486
+query [2.8, 1.5]
+ dist2 [3.49 1.69]
+ probs [0.1419 0.8581]
+ loss 1.953
+1-shot 0.792
+5-shot 0.881`} />
+
+The first part reproduces the numbers above. The second part draws random episodes like the widget’s: three classes with centres from a normal distribution (kept at least $2.2$ apart), five support and five query points per class, spread $1$. Over $2{,}000$ episodes the mean accuracy is $0.792$ with one shot and $0.881$ with five. It is a toy with a given embedding and Gaussian classes, so it shows the effect of averaging, not what a real network reaches.
+
+### Why the mean, and why squared Euclidean distance
+
+The class mean has the smallest total squared distance to the class’s points, so with squared Euclidean distance the prototype is the best single summary of the support set. Snell et al. (Section 2.3) generalise this to any **Bregman divergence** (a family that contains squared Euclidean distance): the mean is the best representative, and the softmax over negative distances is the class posterior of an equal-weight mixture model. Cosine distance is not a Bregman divergence. They found squared Euclidean distance “greatly outperforms” cosine (Section 1) and conjecture that this is why (Section 2.6).
+
+<GoDeeper title="The prototypical classifier is a linear classifier">
+
+Expand the squared distance: $-\lVert f(\mathbf{x})-\mathbf{c}_k\rVert^2=-\lVert f(\mathbf{x})\rVert^2+2\mathbf{c}_k^\top f(\mathbf{x})-\mathbf{c}_k^\top\mathbf{c}_k$. The first term is the same for every class, so it cancels in the softmax, and what is left is a linear score $\mathbf{w}_k^\top f(\mathbf{x})+b_k$ with $\mathbf{w}_k=2\mathbf{c}_k$ and $b_k=-\mathbf{c}_k^\top\mathbf{c}_k$ (Snell et al., Equations 7 and 8).
+
+In the worked example, $\mathbf{w}_A=(2,2)$, $b_A=-2$, $\mathbf{w}_B=(8,2)$ and $b_B=-17$. For the query $(2.8,1.5)$ the scores are $6.6$ for A and $8.4$ for B, and their difference, $1.8$, equals $3.49-1.69$. So at test time the classifier is linear in the embedding and the non-linearity lives in $f_{\boldsymbol{\varphi}}$. Its weights are *computed* from the support set, not trained by gradient descent.
+
+</GoDeeper>
+
+<GoDeeper title="Training choices in Snell et al.">
+
+Using more classes per episode than the test will use can help, and shots are best matched between training and testing (Section 2.6). Their Omniglot models train on $60$-way episodes and their miniImageNet models on $30$-way (1-shot) or $20$-way (5-shot) episodes, and test on $5$-way. They conjecture that a harder training task forces finer decisions (Section 3.2).
+
+</GoDeeper>
+
+<GoDeeper title="Matching networks: full context embeddings">
+
+A plain matching network embeds each support example alone. Vinyals et al. (Section 2.1.2) propose **full context embeddings**: a bidirectional LSTM (P6.9) reads the support set so each embedding depends on the whole set, and the support set can also change how the query is embedded. They report about two points of gain on miniImageNet (Section 4.1.2). Snell et al. note that this imposes an arbitrary order on a set, and reach the same level with simpler choices.
+
+</GoDeeper>
+
+## Optimisation-based: learn a starting point
+
+A pretrained network is a good starting point *on average*. MAML asks for more: a starting point from which **a few gradient steps on one small support set** give a good model. Finn et al. (2017) call it **model-agnostic meta-learning** because it needs only a model trained by gradient descent, whether for classification, regression or reinforcement learning (their Section 3).
+
+### The two loops
+
+Let $\boldsymbol{\theta}$ be the parameters, $L_{\mathcal{T}_i}$ the loss of task $\mathcal{T}_i$ and $\alpha$ the inner step size. For each task in a batch (Finn et al., Algorithm 2 and Equation 1):
+
+1. **Inner loop.** A gradient step on the task’s support set: $\boldsymbol{\theta}_i'=\boldsymbol{\theta}-\alpha\nabla_{\boldsymbol{\theta}}L_{\mathcal{T}_i}(\boldsymbol{\theta})$ (several steps are allowed).
+2. **Outer loop.** Score the adapted $\boldsymbol{\theta}_i'$ on the task’s *query* set, and update the *starting point* with step size $\beta$:
+
+$$
+\boldsymbol{\theta}\leftarrow\boldsymbol{\theta}-\beta\,\nabla_{\boldsymbol{\theta}}\sum_{i}L_{\mathcal{T}_i}\bigl(\boldsymbol{\theta}_i'\bigr).
+$$
+
+The outer loop minimises the loss *after* adapting; plain pretraining minimises it *before*, as the toy below shows. (The paper writes $\alpha$ and $\beta$; the rest of the course uses $\eta$.)
+
+### A toy family of tasks
+
+Take the smallest regression problem: $f(x)=\theta\,x$, one parameter. Task $i$ has targets $y=a_i x$ and inputs of mean square $h_i$, so its loss is the parabola $L_i(\theta)=\tfrac{h_i}{2}(\theta-a_i)^2$, with minimum at $a_i$ and curvature $h_i$. Four tasks: $a=-2,-1$ with $h=1$ ($\mathrm{T}_1$, $\mathrm{T}_2$, easy) and $a=1.5,3$ with $h=0.1$ ($\mathrm{T}_3$, $\mathrm{T}_4$, hard). Support and query losses are the same parabola, a noise-free simplification.
+
+One inner step is $\theta_i'=\theta-\alpha h_i(\theta-a_i)$: the distance to the task’s optimum is multiplied by $1-\alpha h_i$. At $\alpha=1$ an easy task lands exactly on $a_i$ in one step, and a hard task closes only a tenth of the gap.
+
+<Figure caption="Four tasks with different best values (marks on the axis) and different curvature. The dashed grey curve is the average loss before any step, the blue curve is the average loss after one inner step of size α. The black line is the shared starting value θ. Use the sliders, or jump to the pretrained value, the MAML value or the first-order value.">
+<MamlToy client:visible />
+</Figure>
+
+Things to notice, starting at $\alpha=1$:
+
+- The **pretrained value** (the minimum of the grey curve) is $-1.159$. One step lands exactly on $-2$ and $-1$ for the easy tasks but only reaches $-0.893$ and $-0.743$ for the hard ones. Average loss after one step: $0.247$.
+- Press **MAML value**: the start jumps to $2.25$ and the average after-step loss falls to $0.011$, about 20 times lower. In the *before* column, $\mathrm{T}_1$ has loss $9.03$ and $\mathrm{T}_2$ $5.28$: the start is poor for the easy tasks, repaired by one step, and placed where the hard tasks need it.
+- At $\alpha=0.5$ the easy tasks no longer land exactly. The MAML value is $-0.505$ (average after-step loss $0.261$, against $0.298$ at the pretrained value), and the **first-order value** is $-0.901$. The next part says why.
+
+### The second-order term
+
+The outer gradient differentiates *through* the inner step. By the chain rule (P1.C3), with $\mathbf{H}_i$ the Hessian of the support loss (P1.C8):
+
+$$
+\nabla_{\boldsymbol{\theta}}L_{\mathcal{T}_i}(\boldsymbol{\theta}_i')=\bigl(\mathbf{I}-\alpha\mathbf{H}_i(\boldsymbol{\theta})\bigr)\,\nabla L_{\mathcal{T}_i}(\boldsymbol{\theta}_i').
+$$
+
+The second factor is the query-loss gradient at the adapted weights. The first, the Jacobian of the inner step, is the **second-order term**: it needs Hessian-vector products, an extra backward pass (Finn et al., Section 2.2). In the toy it is $1-\alpha h_i$, which is why an easy task at $\alpha=1$ gets zero weight.
+
+**First-order MAML** replaces that Jacobian by the identity (Nichol et al., 2018, Section 2): it still takes the query gradient at the adapted weights but treats them as if they did not depend on $\boldsymbol{\theta}$. In the toy the task weights change from $h_i(1-\alpha h_i)^2$ to $h_i(1-\alpha h_i)$, so it *settles* elsewhere ($-0.901$ against $-0.505$ at $\alpha=0.5$). On miniImageNet Finn et al. found it nearly as good ($48.07\pm1.75\%$ against $48.70\pm1.84\%$ for 5-way 1-shot, and $63.15\pm0.91\%$ against $63.11\pm0.92\%$ for 5-shot; their Table 1) and about 33% faster in network computation; they suggest ReLU networks are locally almost linear, so second derivatives are small (Section 5.2). The gradient formula can be checked numerically in the code below.
+
+<GoDeeper title="Check the meta-gradient in code">
+
+<CodeRunner client:visible title="MAML on the toy family" code={`
+import numpy as np
+
+a = np.array([-2, -1, 1.5, 3])
+h = np.array([1, 1, 0.1, 0.1])
+
+def inner(t, al):
+    return t - al * h * (t - a)
+
+def meta_loss(t, al):
+    tp = inner(t, al)
+    loss = 0.5 * h * (tp - a) ** 2
+    return loss.mean()
+
+def meta_grad(t, al, first=False):
+    g = h * (inner(t, al) - a)
+    j = 1 if first else 1 - al * h
+    return (g * j).mean()
+
+t, al, e = 0.3, 0.5, 1e-6
+up = meta_loss(t + e, al)
+dn = meta_loss(t - e, al)
+fd = (up - dn) / (2 * e)
+gf = meta_grad(t, al)
+g1 = meta_grad(t, al, True)
+print("finite diff", round(fd, 4))
+print("full MAML  ", round(gf, 4))
+print("first-order", round(g1, 4))
+
+pre = (h * a).sum() / h.sum()
+print("pretrained", round(pre, 3))
+t = 0.0
+for _ in range(200):
+    t -= 10 * meta_grad(t, 1.0)
+print("MAML start", round(t, 3))
+m0 = meta_loss(pre, 1.0)
+m1 = meta_loss(t, 1.0)
+print("pre loss", round(m0, 4))
+print("MAML loss", round(m1, 4))
+`} expected={`finite diff 0.137
+full MAML   0.137
+first-order 0.3574
+pretrained -1.159
+MAML start 2.25
+pre loss 0.2467
+MAML loss 0.0114`} />
+
+The finite-difference slope matches the full formula ($0.137$) and not the first-order one ($0.3574$). Gradient descent on the exact meta-objective ends at $2.25$, the widget’s MAML value.
+
+</GoDeeper>
+
+### Reptile and ANIL
+
+**Reptile** (Nichol et al., 2018, Algorithm 1) samples a task, runs $k$ steps of SGD or Adam on it to reach weights $\tilde{\boldsymbol{\phi}}$, and moves the starting point a fraction $\epsilon$ toward them: $\boldsymbol{\phi}\leftarrow\boldsymbol{\phi}+\epsilon(\tilde{\boldsymbol{\phi}}-\boldsymbol{\phi})$. It needs no support/query split or Hessian. **ANIL** (Almost No Inner Loop; Raghu et al., 2020) adapts only the last layer (the head) in the inner loop. Freezing all four convolutional layers at test time hardly changed MAML’s accuracy (their Table 1), so they concluded that **feature reuse** matters more than **rapid learning**, and ANIL runs about $1.7\times$ faster in training and $4.1\times$ at inference.
+
+<GoDeeper title="Reptile and ANIL: results, and why Reptile works">
+
+On 5-way miniImageNet, 1-shot and 5-shot (Nichol et al., Table 1): Reptile $47.07\pm0.26\%$ and $62.74\pm0.37\%$; with their transduction option (the test examples share information through batch normalisation) $49.97\pm0.32\%$ and $65.99\pm0.58\%$. They note that Finn et al. also evaluate MAML with transduction. ANIL reaches $46.7\pm0.4\%$ and $61.5\pm0.5\%$ against $46.9\pm0.2\%$ and $63.1\pm0.4\%$ for MAML (Raghu et al., Table 2).
+
+For small $\alpha$ and $k=2$ inner steps (Nichol et al., Equations 33 to 35) the expected update of MAML, first-order MAML and Reptile is a sum of two terms: the gradient of the average loss over tasks, and the gradient of the *inner product between gradients of different minibatches of one task*, which grows when a step on one minibatch also helps another. The methods differ in the coefficients only. This is their explanation of why a first-order method can work; it holds for small $\alpha k$.
+
+</GoDeeper>
+
+## Model-based (black-box) methods
+
+A third family trains a network, often recurrent, that reads the support examples in turn and then answers the query: the “learning” happens in its hidden state, with no gradient step at test time. Finn et al. name memory-augmented networks (Santoro et al., 2016) and recurrent policies for fast reinforcement learning (Duan et al., 2016; Wang et al., 2016). The meta-learner LSTM of Ravi and Larochelle (2017) sits between the families: an LSTM learns the update rule that adapts a classifier.
+
+## A good embedding may be most of the story
+
+If the embedding does the heavy lifting, a plain network trained on all the meta-training classes at once, with no episodes, might do as well. Two papers tested this.
+
+**Chen et al. (2019).** Their **Baseline** trains a feature extractor and a linear classifier on all base classes, then freezes the extractor and trains a new linear classifier on the support set (their Figure 1). **Baseline++** uses cosine similarity to class weight vectors. Under a common set-up, with matching, prototypical and relation networks and MAML as rivals:
+
+- With a four-layer network, Baseline++ was competitive on 5-way miniImageNet.
+- Deeper backbones “significantly reduce the performance differences among methods on datasets with limited domain differences” (abstract).
+- A domain shift favours the baseline. Trained on miniImageNet, tested on CUB, ResNet-18, 5-shot (Table 3): Baseline $65.57\pm0.70\%$, ProtoNet $62.02\pm0.70\%$, MAML $51.34\pm0.72\%$. They suggest meta-learning cannot adapt to classes too different from its training episodes.
+
+<GoDeeper title="More numbers from Chen et al.">
+
+Conv-4, 5-way miniImageNet, 1-shot and 5-shot (their Table 2): Baseline $42.11\pm0.71\%$ and $62.53\pm0.69\%$; ProtoNet $44.42\pm0.84\%$ and $64.24\pm0.72\%$; MAML $46.47\pm0.82\%$ and $62.71\pm0.71\%$; Baseline++ $48.24\pm0.75\%$ and $66.43\pm0.63\%$. With ResNet-18 on miniImageNet 5-shot (Table A5): Baseline $74.27\pm0.63\%$, Baseline++ $75.68\pm0.63\%$, ProtoNet $73.68\pm0.65\%$, MAML $65.72\pm0.77\%$. They also report that earlier work trained the baseline without data augmentation, which underestimated it.
+
+</GoDeeper>
+
+**Tian et al. (2020).** Learn an embedding by ordinary classification on all meta-training classes (a ResNet-12), freeze it, and train a logistic regression on the support embeddings of each test task (their Figure 2). **Self-distillation** (P10.F2: a student of the same architecture learns from the labels and the first model’s soft predictions) adds a gain. Table 1, 5-way miniImageNet, 1-shot and 5-shot:
+
+- ResNet-12 plus logistic regression: $62.02\pm0.63\%$ and $79.64\pm0.44\%$; with distillation $64.82\pm0.60\%$ and $82.14\pm0.43\%$.
+- MetaOptNet, a meta-learning method with the same ResNet-12: $62.64\pm0.61\%$ and $78.63\pm0.46\%$.
+- Prototypical networks, four-layer network with $64$-$64$-$64$-$64$ filters: $49.42\pm0.78\%$ and $68.20\pm0.66\%$. MAML with $32$-$32$-$32$-$32$ filters: $48.70\pm1.84\%$ and $63.11\pm0.92\%$.
+
+The last line has smaller backbones, so its gap to the first two is *not* a comparison of algorithms. The same-backbone comparison is the first two lines: close at 1-shot, the baseline about one point ahead at 5-shot. Training recipes differ too.
+
+So on these image benchmarks a well-trained embedding with a simple classifier is a strong competitor; Tian et al. say their results “motivate a rethinking of few-shot image classification benchmarks and the associated role of meta-learning algorithms”. That does not make meta-learning useless: MAML-style methods also handle regression and reinforcement learning (Finn et al., Section 3), where no frozen image embedding exists.
+
+## Benchmarks and their limits
+
+- **Omniglot** (Lake et al., 2015; described as in Vinyals et al., Section 4.1.1): $1{,}623$ handwritten characters from $50$ alphabets, $20$ drawers each. Vinyals et al. and Snell et al. train on $1{,}200$ characters (with $90$-degree rotations) and test on the other $423$. It is nearly solved: prototypical networks reach $98.8\%$ (5-way 1-shot) in Snell et al.’s Table 1.
+- **miniImageNet** (Vinyals et al.): $60{,}000$ colour $84\times84$ images, $100$ ImageNet classes of $600$ each. The common split of Ravi and Larochelle (2017) has $64$ training, $16$ validation and $20$ test classes (Snell et al., Section 3.2; Tian et al., Section 4.2). **tieredImageNet** (Tian et al.) splits $608$ classes by higher-level category, so test classes differ more from training classes.
+
+Limits:
+
+- **Few classes.** With $20$ test classes there are only $\binom{20}{5}=15{,}504$ sets of five classes, and episodes reuse the same images.
+- **Narrow domain.** All classes come from one data set, and Chen et al. show methods rank differently under a domain shift.
+- **Settings differ between papers:** backbone, augmentation, classes per training episode, transduction, and whether validation classes were also used for training (Tian et al. mark such rows).
+
+## Few-shot prompting is a different mechanism
+
+Brown et al. (2020, Section 2) define **few-shot** for GPT-3 as giving the model $K$ demonstrations of the task at inference time as conditioning, *with no weight updates*; $K$ is typically $10$ to $100$, as many as fit in the context window. They call this **in-context learning**, the “inner loop” of a process whose outer loop is pretraining (their Figure 1.1, captioned “Language model meta-learning”).
+
+The demonstrations play the role of the support set and the final unanswered example is the query. The differences: there is **no gradient step** and no embedding of new classes, since everything happens in the forward pass (it resembles the model-based family, which is this lesson’s reading and not the paper’s statement); the task is named by text, and Brown et al. (footnote 1) stay neutral on whether the model “learns new tasks from scratch at inference time or simply recognizes patterns seen during training”; and the outer loop is next-token prediction on a huge corpus (P10.B2), not episodes. Prompt writing is P10.E1, why it works is P10.E2, and parameter-efficient fine-tuning (P10.E3) is the next step when prompts are not enough; the episode vocabulary here is an analogy, not an explanation.
+
+## Which method when?
+
+- **Plenty of labelled data per class:** ordinary training (P3.A1) or fine-tuning (P5.10).
+- **A few examples per class and a good pretrained backbone:** a frozen embedding with a simple classifier or nearest class mean, the strong baseline above.
+- **New classes arrive often and must be added without retraining:** prototypes; a new class is one more mean.
+- **Many related small tasks, regression or reinforcement learning:** MAML-style methods, first-order when second derivatives cost too much. Every outer step runs inner loops, so meta-training is expensive.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+A student who has done many past papers does better on a new subject after a short study session. Prototypes are like learning one typical example of each topic and judging new questions by closeness to it. MAML is like finding the posture from which a short study session pays off most. Where it breaks: the networks above practise only on episodes of *other* classes and never see the test classes before the test.
+
+</Tab>
+<Tab name="Math">
+
+MAML with one inner step: $\boldsymbol{\theta}'=\boldsymbol{\theta}-\alpha\nabla L_S(\boldsymbol{\theta})$, meta-loss $L_Q(\boldsymbol{\theta}')$, and
+
+$$
+\begin{aligned}
+\nabla_{\boldsymbol{\theta}}L_Q(\boldsymbol{\theta}')&=\bigl(\mathbf{I}-\alpha\mathbf{H}_S(\boldsymbol{\theta})\bigr)\\
+&\quad\times\nabla L_Q(\boldsymbol{\theta}').
+\end{aligned}
+$$
+
+First-order MAML keeps only $\nabla L_Q(\boldsymbol{\theta}')$. In the toy family the minimum of the meta-objective is the weighted mean $\sum_i w_i a_i/\sum_i w_i$ with $w_i=h_i(1-\alpha h_i)^2$ for MAML, $w_i=h_i(1-\alpha h_i)$ for the point where first-order MAML stops, and $w_i=h_i$ for pretraining.
+
+</Tab>
+<Tab name="Code">
+
+The same meta-gradient with PyTorch autograd. `create_graph=True` keeps the graph of the inner gradient, so the outer gradient includes the Hessian term; with `False` the inner gradient is a constant and the result is first-order MAML. Static code; the output is from the machine used for this lesson.
+
+```python
+import torch
+T = torch.tensor
+grad = torch.autograd.grad
+
+a = T([-2, -1, 1.5, 3.])
+h = T([1, 1, .1, .1])
+
+def meta_loss(t, al, first):
+    cg = not first
+    tp = []
+    for i in range(4):
+        e = t - a[i]
+        L = h[i] * e**2 / 2
+        g, = grad(L, t,
+            create_graph=cg)
+        tp.append(t - al * g)
+    d = torch.stack(tp) - a
+    return (h * d**2 / 2).mean()
+
+for first in (False, True):
+    t = T(.3, requires_grad=True)
+    m = meta_loss(t, 0.5, first)
+    g, = grad(m, t)
+    print(round(g.item(), 4))
+```
+
+```text
+0.137
+0.3574
+```
+
+It matches the browser cell above. Real implementations batch the tasks and use a library for the functional inner step.
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to read “few-shot” as “trained on very few examples”. The model is trained on many classes with many examples each. Only the *new* classes at test time have a handful.
+</Misconception>
+
+<Misconception>
+It is tempting to think MAML finds a model that is good on every task before any step. In the toy at $\alpha=1$ its start has a loss of $9.03$ on $\mathrm{T}_1$ before the step. MAML optimises the loss *after* adapting.
+</Misconception>
+
+## Try it
+
+1. In the widget, press **5 shots** and go through the eight episodes. In which episodes does 5 shots do worse than 1 shot? <Answer>Episodes 3 and 7: $11\to10$ and $14\to13$ correct. In the other six, 5 shots is better.</Answer>
+2. In the MAML widget, set $\alpha=0.5$, press **Pretrained value**, then **MAML value**, then **First-order value**. Which of the three gives the lowest average loss after one step, and by how much?
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'For the query $(2.8,1.5)$ of the worked example, what does the prototypical network predict?',
+    options: [
+      'Class B, because the B prototype is the nearer one in squared distance',
+      'Class A, because one A support point is the closest to the query',
+      'Class A, because the A prototype at $(1,1)$ is nearer to the query point',
+      'Class B, because the B support points are further apart than the A ones',
+    ],
+    answer: 0,
+    explain: 'The rule compares the query with the class means: $(4,1)$ is at squared distance $1.69$ and $(1,1)$ at $3.49$. Using the closest single support point would give class A, which is a nearest-neighbour rule and not a prototypical network. The A prototype is not the nearer one. How far apart the support points are does not enter the rule.',
+  },
+  {
+    q: 'What does first-order MAML leave out of the meta-gradient?',
+    options: [
+      'The Hessian term; it keeps the query gradient at the adapted weights',
+      'The inner loop; it keeps one gradient step on the whole batch of tasks',
+      'The query set; it keeps the support-loss gradient at the starting point',
+      'The outer step size; it keeps the inner step on the support set',
+    ],
+    answer: 0,
+    explain: 'The chain rule gives the query gradient at the adapted weights times $(\\mathbf{I}-\\alpha\\mathbf{H})$. First-order MAML drops the Hessian factor and keeps the gradient at the adapted weights, so it still adapts with an inner step. The inner loop and the query set both remain, and the outer step size is still needed.',
+  },
+  {
+    q: 'In GPT-3’s few-shot setting, what happens to the weights when the $K$ demonstrations are in the prompt?',
+    options: [
+      'They stay fixed; the demonstrations only condition the output',
+      'They take one gradient step on each demonstration, then are reset',
+      'Only the last layer is trained on them, as in the ANIL algorithm',
+      'They are averaged per class, as in a prototypical network',
+    ],
+    answer: 0,
+    explain: 'Brown et al. define few-shot as demonstrations given as conditioning with no weight updates. The weights are not changed even temporarily, so there is no inner gradient step. ANIL trains the last layer with gradient steps, and averaging embeddings per class is the prototypical network, which is not how GPT-3 is described.',
+  },
+  {
+    q: 'Two papers report $49.4\\%$ and $62.0\\%$ for 5-way 1-shot miniImageNet. What must be checked first?',
+    options: [
+      'The backbone and recipe, because both change accuracy greatly',
+      'The number of queries, because more queries raise accuracy',
+      'The method’s name, because a newer method has a higher accuracy',
+      'The image size, because 84 by 84 pixels is used by all the papers',
+    ],
+    answer: 0,
+    explain: 'In the tables above, $49.4\\%$ comes from a four-layer network and $62.0\\%$ from a ResNet-12, so the backbone alone can account for the gap. More queries narrow the confidence interval but do not raise the mean accuracy. Newness is not evidence. The image size is fixed by the data set, so it is not what differs.',
+  },
+]} />
+
+## Exercises
+
+1. Two classes, two shots. A has support $(0,0)$ and $(2,0)$; B has $(0,4)$ and $(2,4)$. Find the prototypes and the probability that the query $(1,1)$ is class A. <Answer>The prototypes are $(1,0)$ and $(1,4)$. The squared distances are $1$ and $9$, so $p(\mathrm{A})=e^{-1}/(e^{-1}+e^{-9})=1/(1+e^{-8})=0.9997$.</Answer>
+2. In the toy family at $\alpha=1$, tasks $\mathrm{T}_1$ and $\mathrm{T}_2$ get weight $0$ in the MAML objective. Why? <Answer>For them $h=1$, so one inner step multiplies the distance to the best value by $1-\alpha h=0$. They land exactly on their best value from any start, so the starting value does not matter for them, and the weight $h(1-\alpha h)^2$ is $0$.</Answer>
+
+**Next:** P11.7 leaves the single model and asks how to learn from data that must stay private, with differential privacy and federated learning.
