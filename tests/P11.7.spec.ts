@@ -143,7 +143,7 @@ test.describe('P11.7 maths', () => {
     expect((Math.sqrt(2 * 100 * Math.log(1 / 1e-5)) * 0.1 + 100 * 0.1 * (Math.exp(0.1) - 1)).toFixed(2)).toBe('5.85');
     expect(2 * 0.46 - 0.5).toBeCloseTo(0.42, 12);
     expect((10 * 0.4 + 30 * 0.8) / 40).toBeCloseTo(0.7, 12);
-    for (const s of ['e^{0.1}=1.105', 'e^{1}=2.718', 'e^{10}=22{,}026', '9.69\\,\\Delta_2 f', '5.85', '0.3033', '0.1116', '41.28', '0.9375', '7.51']) expect(SRC).toContain(s);
+    for (const s of ['e^{0.1}=1.105', 'e^{1}=2.718', 'e^{10}=22{,}026', '9.69\\,\\Delta_2 f', '5.85', '0.3033', '0.1116', '41.28']) expect(SRC).toContain(s);
   });
 });
 

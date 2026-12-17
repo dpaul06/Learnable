@@ -98,7 +98,7 @@
   const scaleNow = $derived(t > 0 ? full.scale[t - 1] : null);
   const test = $derived(mse(th));
   const dist = $derived(full.dist[t]);
-  const epsText = $derived(!dp ? 'none (no noise)' : z <= 0 ? 'no guarantee (z = 0 only clips)' : t === 0 ? 'ε = 0 so far' : `ε ≈ ${fmt(eps, 1)} at δ = 10⁻⁵ (zCDP bound)`);
+  const epsText = $derived(!dp ? 'none (no noise)' : z <= 0 ? 'no guarantee (z = 0 only clips)' : t === 0 ? 'ε = 0 so far' : `ε ≈ ${fmt(eps, 1)} at δ = 10⁻⁵ (zCDP bound)${eps > 20 ? '; essentially no protection' : ''}`);
 </script>
 
 <div class="widget fp" data-testid="fp-root" data-mode={mode} data-e={E} data-dp={dp} data-c={C} data-z={z} data-seed={seed} data-t={t}
