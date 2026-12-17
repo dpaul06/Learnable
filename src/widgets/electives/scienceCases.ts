@@ -33,7 +33,7 @@ export const CASES: Case[] = [
       },
       {
         head: 'A blind test (CASP14), then structures released after training',
-        body: 'In CASP14 (2020), on 87 domains, the median backbone error was 0.96 Å for AlphaFold and 2.8 Å for the next best method (r.m.s.d. at 95% coverage). On recent chains with no close template the median was 1.46 Å. The pLDDT scores followed the true accuracy (Pearson r = 0.76).',
+        body: 'In CASP14 (2020), on 87 domains, the median backbone error was 0.96 Å for AlphaFold and 2.8 Å for the next best method (r.m.s.d. at 95% coverage). On recent chains with no close template the median was 1.46 Å. On 10,795 recent chains, a chain’s pLDDT correlated with its true accuracy (Pearson r = 0.76).',
         src: 'Main text, Fig. 1a, Fig. 2a and 2c',
       },
       {
@@ -75,7 +75,7 @@ export const CASES: Case[] = [
       },
       {
         head: 'One forecast only, blurred at long range, needs weather prediction to start',
-        body: 'The forecast is deterministic, and training with mean squared error makes the model express uncertainty by blurring. Its ground truth is ERA5, and the paper notes that ERA5 precipitation has known biases. The authors say the approach should not be regarded as a replacement for traditional forecasting.',
+        body: 'The forecast is deterministic, and training with mean squared error makes the model express uncertainty by blurring. Its ground truth is ERA5, and the paper notes that ERA5 precipitation has known biases. The forecast starts from a state produced by traditional weather prediction (data assimilation of observations), and the authors say the approach should not be regarded as a replacement.',
         src: 'Main text, “Conclusions”; verification methods',
       },
     ],
@@ -107,7 +107,7 @@ export const CASES: Case[] = [
       },
       {
         head: 'DFT calculations, later experiments, a more accurate functional',
-        body: 'Filtered candidates were computed with density functional theory (DFT), the method that also made the training labels. Six rounds fed the results back as new training data. The final hit rate was above 80% with structure and 33% per 100 trials with formula only. Of the stable structures, 736 match structures made independently, and 84% of binary and ternary crystals stayed stable under the more accurate r2SCAN functional.',
+        body: 'Filtered candidates were computed with density functional theory (DFT), the method that also made the training labels. Six rounds fed the results back as new training data. The final hit rate was above 80% with structure and 33% per 100 trials with formula only. Of the stable structures, 736 match structures made independently, and for 84% of discovered binary and ternary crystals the more accurate r2SCAN functional also gave negative phase-separation energies.',
         src: 'Main text, “Active learning”; Fig. 2d; “Validation through experimental matching and r2SCAN”',
       },
       {

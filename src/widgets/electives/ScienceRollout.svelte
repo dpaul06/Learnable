@@ -84,13 +84,14 @@
       {/each}
     </tbody>
   </table>
-  <p class="note">Error / σ: the error in units of the spread of the weather. The thin grey line at 1.00 is the error of always guessing the long-run average, and the one at 1.41 is the error between two unrelated states.</p>
+  <p class="note">Start error is in the toy’s own units (0.1 is about 0.03 σ). Error / σ: the error in units of the spread of the weather. The thin grey line at 1.00 is the error of always guessing the long-run average, and the one at 1.41 is the error between two unrelated states.</p>
   <p class="note" data-testid="sr-rough">
-    {#if view === 'single'}Roughness of one forecast map: {rough.toFixed(2)} (1.00 is as rough as the true map).{:else}Roughness of the ensemble-mean map: {roughMean.toFixed(2)} (1.00 is as rough as the true map). The ensemble has {MEMBERS} members.{/if}
+    {#if view === 'single'}Spatial spread of one forecast map (standard deviation across the 40 values, divided by the true map’s): {rough.toFixed(2)}.{:else}Spatial spread of the ensemble-mean map, as a share of the true map’s: {roughMean.toFixed(2)}. The ensemble has {MEMBERS} members.{/if}
   </p>
 </div>
 
 <style>
+  .widget-row :global(.btn-small) { min-height: 44px; }
   .widget-row .active { border-color: var(--accent); background: var(--accent-soft); }
   .lab { font-size: 0.85rem; font-weight: 600; align-self: center; }
   .chart { display: block; width: 100%; max-width: 30rem; height: auto; margin: 0.4rem auto 0; }
@@ -105,10 +106,10 @@
   .l-quad { stroke: var(--c-value); }
   .l-exact { stroke: var(--c-value); stroke-dasharray: 2 3; }
   .l-perfect { stroke: var(--text); stroke-dasharray: 9 3 2 3; }
-  .l-mean { stroke: var(--c-good); }
-  .l-spread { stroke: var(--c-grad); stroke-dasharray: 7 3; }
+  .l-mean { stroke: var(--c-second); }
+  .l-spread { stroke: var(--c-second); stroke-dasharray: 7 3; }
   .dot.l-persist { fill: var(--c-neutral); } .dot.l-lin { fill: var(--c-second); } .dot.l-quad, .dot.l-exact { fill: var(--c-value); }
-  .dot.l-perfect { fill: var(--text); } .dot.l-mean { fill: var(--c-good); } .dot.l-spread { fill: var(--c-grad); }
+  .dot.l-perfect { fill: var(--text); } .dot.l-mean, .dot.l-spread { fill: var(--c-second); }
   .chips { display: flex; flex-wrap: wrap; gap: 0.35rem; margin: 0.4rem 0; }
   .chip { display: inline-flex; align-items: center; gap: 0.35rem; min-height: 44px; padding: 0 0.6rem; font: inherit; font-size: 0.8rem; background: var(--bg-elev); color: var(--text); border: 1px solid var(--border-strong); border-radius: 999px; cursor: pointer; }
   .chip[aria-pressed='true'] { border-color: var(--accent); background: var(--accent-soft); font-weight: 600; }

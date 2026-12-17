@@ -34,6 +34,7 @@
 </div>
 
 <style>
+  .widget-row :global(.btn-small) { min-height: 44px; }
   .widget-row .active { border-color: var(--accent); background: var(--accent-soft); }
   .paper { margin: 0.4rem 0.1rem; font-size: 0.82rem; color: var(--text-muted); }
   .stages { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.3rem; }

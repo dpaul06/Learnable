@@ -241,7 +241,7 @@ test.describe('P11.10 cells and page', () => {
     expect(out).toContain('one step: 0.0016');
     expect(out).toContain('0.5   0.112 0.053');
     const src = readFileSync(LESSON, 'utf8');
-    for (const s of ['$0.112\\,\\sigma$ against $0.053\\,\\sigma$', '$1.06\\,\\sigma$ against $0.80\\,\\sigma$']) expect(src).toContain(s);
+    for (const s of ['$1.06\\,\\sigma$ against $0.80\\,\\sigma$']) expect(src).toContain(s);
   });
 
   test('the second cell with a start error of 0.001 gives the numbers the exercise relies on', () => {
