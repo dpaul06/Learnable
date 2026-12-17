@@ -10,15 +10,13 @@ whyItMatters:
   uses:
     - text: "Comparing a feature today with a reference period uses KL divergence and its symmetric relatives, with smoothing for empty bins."
       lesson: P1.E4
-    - text: "A falling recall or precision on newly labelled data is the first sign that a model needs attention."
-      lesson: P3.A9
     - text: "Testing many features at once makes false alarms likely: the multiple comparisons problem."
       lesson: P1.D13
     - text: "When an alert is real, the way back is a retrained or restored model, put live as the deployment lesson teaches."
       lesson: P12.4
 objectives:
   - List what to monitor in a deployed model, and say which layers need labels
-  - Define covariate shift, label shift and concept drift, and name the sudden, gradual and recurring patterns
+  - Define covariate shift, label shift and concept drift, and name the sudden, incremental, gradual and recurring patterns
   - Compute PSI and the KS statistic on a reference and a live window, and say why window size changes what a p-value means
   - Design an alert (threshold, window, persistence, owner, action) and explain why 50 per-feature alerts raise false alarms
   - Read an input alarm together with an accuracy reading and say which of four situations holds
@@ -33,9 +31,7 @@ import DriftingDistribution from '../../../../widgets/engineering/DriftingDistri
 import ShiftKinds from '../../../../widgets/engineering/ShiftKinds.svelte';
 import CodeRunner from '../../../../components/CodeRunner.svelte';
 
-A deployed model does not crash when the world changes. It keeps returning answers, every answer looks well formed, and the answers slowly get worse. Rabanser et al. (2019) put it this way: machine learning systems “tend to fail silently,” unlike conventional software, where many bugs trigger an error. This lesson is about making the failure loud: what to watch, how to measure that data has moved, when to raise an alarm, and what to do next.
-
-P12.1 introduced monitoring as the last stage of the project loop. This lesson goes deeper into the measuring, and does not repeat P12.1’s delivery-service case.
+A deployed model does not crash when the world changes. It keeps returning answers, every answer looks well formed, and the answers slowly get worse. Rabanser et al. (2019) note that machine learning systems “tend to fail silently,” where well-designed software would “fire off warnings.” This lesson makes the failure loud: what to watch, how to measure that data moved, when to alarm, and what to do. P12.1 gave the project loop; its delivery case is not reused here.
 
 <Figure caption="Drifting distribution. One made-up feature (say, minutes of use per week) has a training distribution, the outline, and a live window each week, the blue bars. Choose how the feature drifts and how many rows each weekly window holds, then step through the 12 weeks. The statistics are computed from seeded synthetic data by scripts/p12-5-drift.py; nothing is random in the browser. The red triangles are weeks in which the PSI alert fires.">
 <DriftingDistribution client:visible />
@@ -43,18 +39,19 @@ P12.1 introduced monitoring as the last stage of the project loop. This lesson g
 
 ## Why models decay after launch
 
-A model summarises the data it was trained on, and it stays useful while new data keeps the same patterns (the assumption of P3.A1). Four things break that:
+A model summarises the data it was trained on, and it stays useful while new data keeps the same patterns (the assumption of P3.A1). Three things break that:
 
 - **The world changes:** prices, seasons, laws. A house-price model trained on 2022 sales meets a different market later.
 - **The users change:** a new product brings new customers, or people learn to game the system.
 - **The data pipeline changes:** a sensor is replaced, a column gets a new unit, a join starts returning nulls. The world did not move, but the numbers the model sees did.
-- **The model changes its own world:** its alerts change what happens next, and so what the logs say (P12.1, Section 7).
+
+A fourth cause, a model that changes the data it later learns from, is covered in P12.1 (Section 7).
 
 ## What to monitor
 
 Monitoring is a set of layers, each answering a different question. The first four need no labels, so they can run all the time.
 
-1. **System health.** Is the service up, how long do requests take, how many fail? Necessary, and silent about prediction quality.
+1. **System health.** Is the service up, how fast, how many failures? Silent about prediction quality.
 2. **Data quality.** Is each input present, of the right type and in a plausible range? Typical checks: the share of missing values, the schema (columns and types), values outside a range (a wrong unit), categories never seen in training, duplicates and freshness. A failure here is a bug to fix, not a model to retrain.
 3. **Input distributions (data drift).** Does each feature still look like the training data? Most of this lesson is about this layer.
 4. **Predictions.** The share flagged, the mean score, the spread of the scores. A change here needs no labels and summarises many input changes in one number. P12.1 (Section 7) covers *prediction bias*, which compares predicted and observed rates.
@@ -69,13 +66,13 @@ Write $\mathbf{x}$ for the inputs and $y$ for the label. The joint distribution 
 - **Label shift** (prior shift): $p(y)$ changes and $p(\mathbf{x}\mid y)$ stays. Lipton et al. motivate it with diagnosis: in an outbreak more patients have the disease, but the way it shows up in an X-ray does not change.
 - **Concept drift:** $p(y\mid\mathbf{x})$ changes, so the same input now has a different right answer. Gama et al. (2014, Section 2.1) call this *real* concept drift; it can occur with or without a change in $p(\mathbf{x})$. Example: after a policy change the same loan application is more likely to be repaid.
 
-Names differ between sources: Gama et al. use *virtual drift* for a change in $p(\mathbf{x})$ alone, which the other papers call covariate shift. Check which distribution a paper or tool means.
+Gama et al. call a change in $p(\mathbf{x})$ alone *virtual drift*; the other papers call it covariate shift.
 
 A change also has a shape in time. Gama et al. (2014, Section 2.2 and Figure 2) show, on a feature whose mean changes: **sudden** (one concept switches to another), **incremental** (many small steps), **gradual** (old and new concepts both appear while the new one takes over) and **recurring** (an old concept returns, as in seasons). A single **outlier** is *not* drift: no adaptation is needed, so an alert design must not react to one odd week. Try each pattern in the widget above.
 
 ## Measuring input drift
 
-Compare a **reference** window (the training data, or a good period after launch) with a **live** window (the latest rows). Summary numbers such as the mean and the share of missing values are cheap but miss changes of shape. Two statistics compare whole distributions.
+Compare a **reference** window with a **live** window (the latest rows). The training data as reference shows distance from what the model knows; a recent period shows recent change. Summary numbers such as the mean and the share of missing values are cheap but miss changes of shape. Two statistics compare whole distributions.
 
 ### The population stability index
 
@@ -89,7 +86,7 @@ $$\mathrm{PSI}=\sum_{i=1}^{B}(a_i-e_i)\,\ln\frac{a_i}{e_i}.$$
 
 *Empty bins.* An empty live bin gives $\ln(0)$, and an empty reference bin gives a division by zero. The usual patch is to replace any share below a small $\varepsilon$ by $\varepsilon$; this lesson uses $10^{-4}$. For live shares $(0,0.2,0.3,0.5)$ the first bin contributes $(10^{-4}-0.25)\ln(10^{-4}/0.25)=1.955$ and PSI is $2.149$: one empty bin dominates, and the value depends on $\varepsilon$. A category never seen in training behaves the same way.
 
-*How big is big?* A widely quoted convention reads PSI below $0.1$ as little change, $0.1$ to $0.25$ as some and above $0.25$ as large. The sources read for this lesson give no derivation, so it is a convention. The Evidently documentation (read 2026-12-17) uses $0.1$ as the default PSI threshold. In this lesson’s set-up, a Gaussian mean shift of $\delta$ training standard deviations gives PSI of about $0.9\,\delta^2$ on a large window, so $0.1$ is a shift of roughly a third of a standard deviation and $0.25$ about half of one (a two-million-row simulation gives $0.083$ at $\delta=0.3$ and $0.233$ at $\delta=0.5$).
+*How big is big?* A widely quoted convention reads PSI below $0.1$ as little change, $0.1$ to $0.25$ as some and above $0.25$ as large. The sources read for this lesson give no derivation, so it is a convention. In this lesson’s set-up, a Gaussian mean shift of $\delta$ training standard deviations gives PSI of about $0.9\,\delta^2$ on a large window, so $0.1$ is a shift of roughly a third of a standard deviation and $0.25$ about half of one (about $0.09$ at $\delta=0.3$ and $0.24$ at $\delta=0.5$; the exact values for true Gaussian deciles are $0.086$ and $0.238$).
 
 ### The Kolmogorov–Smirnov statistic
 
@@ -99,7 +96,7 @@ $$D=\sup_z\,\bigl|F_{\text{ref}}(z)-F_{\text{live}}(z)\bigr|.$$
 
 Rabanser et al. (2019, Section 3.2, Equation 4) use it for each feature separately, and NannyML’s documentation (read 2026-12-17) calls it the D-statistic. A tiny example: reference $1,2,3,4,5,6$ and live $3,4,5,6,7,8$. At $z=2$ the reference CDF is $\tfrac{2}{6}$ and the live CDF is $0$, so $D=\tfrac13$.
 
-The KS **test** turns $D$ into a p-value, the probability of a gap at least this large if both windows came from one distribution. For $n$ and $m$ rows the usual approximation uses $\lambda=D\sqrt{nm/(n+m)}$ and $p\approx2\sum_{k\ge1}(-1)^{k-1}e^{-2k^2\lambda^2}$. P1.D13 explains what a p-value is and is not.
+The KS **test** turns $D$ into a p-value, the probability of a gap at least this large if both windows came from one distribution. For $n$ and $m$ rows the usual approximation uses $\lambda=D\sqrt{nm/(n+m)}$ and $p\approx2\sum_{k\ge1}(-1)^{k-1}e^{-2k^2\lambda^2}$. This lesson uses that plain formula. SciPy’s `ks_2samp` applies a finite-sample correction, so its p-values differ slightly, by up to about $0.02$ at $200$ rows in this lesson’s checks. P1.D13 explains what a p-value is and is not.
 
 ### Run it: PSI
 
@@ -183,26 +180,23 @@ The shift is the same in every row: $D$ settles near the true gap while $p$ fall
 - **Alert on an effect size:** PSI, $D$, or the shift of the mean in training standard deviations. They say how much the data moved, not how sure the test is that it moved. Choose the threshold from what the model can tolerate.
 - **Keep the p-value as a side check at most**, for windows of a few hundred to a few thousand rows.
 
-Evidently’s documentation (read 2026-12-17) reflects this: for a reference of up to 1,000 rows it tests numerical columns with the KS test at $p<0.05$, and for a larger one it switches to a normalised Wasserstein distance with threshold $0.1$.
-
 ## The noise floor, and choosing a window
 
-Even with no drift, a window of $n$ rows is a random sample, so PSI is above zero. With ten bins the expected PSI from noise is about $9/n$ plus $9/n_{\text{ref}}$ for the reference (the Math tab shows why). A simulation agrees: $0.046$ at $200$ rows, $0.0094$ at $1{,}000$ and $0.0007$ at $20{,}000$. At $200$ rows one of the twelve “No drift” weeks in the widget reaches $0.107$. So a threshold is tied to a window size:
+Even with no drift, a window of $n$ rows is a random sample, so PSI is above zero. With ten bins the expected PSI from noise is about $9/n$ plus $9/n_{\text{ref}}$ for the reference (the Math tab shows why). A simulation agrees: $0.046$ at $200$ rows, $0.0094$ at $1{,}000$ and about $0.001$ at $20{,}000$. At $200$ rows one of the twelve “No drift” weeks in the widget reaches $0.107$. So a threshold is tied to a window size:
 
 - **A window that is too small** gives noisy statistics and false alarms. Wait for more rows, or merge days.
 - **A window that is too large** averages away a short problem: a two-day fault hardly moves a monthly window.
-- **The reference matters too.** The training data detects distance from what the model knows; last month’s data detects recent change. They answer different questions.
 
 ### Seasons are not drift to repair
 
-Select “Seasonal”. The mean swings by $4$ units (0.4 standard deviations) over a 12-week cycle and returns. At $1{,}000$ rows PSI crosses $0.1$ in six of the twelve weeks and the KS test has $p<0.05$ in ten, yet nothing is broken. A recurring pattern needs a reference that covers a whole cycle, or the same weeks of last year. P11.4 discusses non-stationary series.
+Select “Seasonal”. The mean swings up to $4$ units (0.4 standard deviations) above and below its usual level over a 12-week cycle. At $1{,}000$ rows PSI crosses $0.1$ in six of the twelve weeks and the KS test has $p<0.05$ in ten, yet nothing is broken. A recurring pattern needs a reference that covers a whole cycle, or the same weeks of last year. P11.4 discusses non-stationary series.
 
 ## Many features at once
 
 A model has dozens or hundreds of inputs. Test each with a KS test at $\alpha=0.05$ and, with no drift at all, the chance of at least one false alarm among $50$ independent features is $1-0.95^{50}=0.92$, with $2.5$ expected per check. This is the multiple comparisons problem of P1.D13. Choices:
 
 - **Bonferroni:** test each feature at $\alpha/50=0.001$. Rabanser et al. (2019, Section 3.2) use it to combine per-feature KS tests, and in their experiments (Section 5, image data with the dimensions first reduced) multiple univariate tests did about as well as multivariate tests despite the heavy correction.
-- **Count the drifted features.** Evidently’s dataset-level rule declares drift when a share of the columns drifted (default $0.5$ in the documentation read). It is blunt: one important feature matters more than ten irrelevant ones.
+- **Count the drifted features.** A dataset-level rule can declare drift when a share of the columns drifted. It is blunt: one important feature matters more than ten irrelevant ones.
 - **Watch the predictions, and the important features.** The output depends on every input; Rabanser et al. found that a two-sample test on a pretrained classifier’s outputs worked best across the shifts they studied. It does not say which feature moved. Features the model relies on most deserve closer watch (P12.6).
 
 ## Data drift or concept drift?
@@ -218,30 +212,26 @@ An input alarm says $p(\mathbf{x})$ changed. It does not say the model got worse
 - **The rule moves, the inputs stay** (the label is now $1$ for $1<x<3$). PSI is $0.002$ and the model still calls $47.5\%$ of rows $1$, so no input or prediction alarm fires. Only $21.4\%$ are truly $1$ now, and accuracy is $0.661$. Only labels show it.
 - **Nothing changes.** PSI $0.002$, accuracy $0.893$ (sampling noise).
 
-The four cases fill a grid of alarm or quiet against accuracy fine or falling. Input checks cannot separate the first two or find the third, which is why the outcome layer stays in the plan. Methods that estimate accuracy without labels rest on an assumption about what did not change; Lipton et al. (2018), for example, assume label shift, which fails under concept drift. Label shift shows first in the predictions, and whether it needs action depends on whether the threshold still suits the new base rate (P3.A10).
+The four cases fill a grid of alarm or quiet against accuracy fine or falling. Input checks cannot separate the first two or find the third, which is why the outcome layer stays in the plan. Methods that detect or correct a shift without labels rest on an assumption about what did not change; Lipton et al. (2018), for example, assume label shift, which does not hold under concept drift. Label shift shows first in the predictions, and whether it needs action depends on whether the threshold still suits the new base rate (P3.A10).
 
 ## Designing alerts
 
 An alert is a message to a person who must do something.
 
 - **Name the action.** An alert with no runbook teaches people to ignore it.
-- **Choose the threshold from a tolerance,** not from the data at hand. The slider shows the trade-off: a low PSI threshold fires early and often, a high one is quiet and late. On “Gradual” drift at $1{,}000$ rows the first week with PSI at least $0.1$ is week 7, and at least $0.25$ is week 10.
+- **Choose the threshold from a tolerance,** not from the data at hand. The slider shows the trade-off: a low PSI threshold fires early and often, a high one is quiet and late.
 - **Require persistence.** “Need two weeks in a row” removes the one false alarm in the “No drift” run with $200$ rows, at the price of a week of delay on real drift. It does not help with seasons.
 - **Use tiers and count alerts.** A column that is all null pages someone now; a slow drift opens a ticket. If most alerts need no action, people stop reading, so review them and retire the useless ones.
 
 ## When an alert fires
 
-1. **Check the pipeline first.** A jump after a flat stretch, like “Sudden” in the widget ($0.015$ in week 6, $0.344$ in week 7 at $1{,}000$ rows), often has a mundane cause. Fix the pipeline; no retraining is needed.
+1. **Check the pipeline first.** A jump after a flat stretch, like “Sudden” in the widget ($0.015$ in week 6, $0.344$ in week 7 at $1{,}000$ rows), usually has a mundane cause. Fix the pipeline; no retraining is needed.
 2. **Measure the effect.** Look at the predictions and, when labels exist, the outcome metrics by slice (P12.1). Decide which of the four cases you are in.
 3. **Choose a response.**
    - **Roll back** to the last good model (P12.4) when the damage is large and the cause unclear.
-   - **Retrain on recent data** when the world really moved. Recent data fits the new world but is small; older data is larger but describes the old one. A sudden change favours a short window after it; a recurring one favours keeping the old season. Test the candidate like any new model: a held-out recent period, shadow mode, then an A/B test (P12.1, P1.D13).
-   - **Fix or add a feature** when a signal is missing, **re-choose the threshold** if only the base rate moved (P3.A9), **reframe the problem** if costs or the decision changed (P12.1), or **do nothing** and write down why.
-4. **Beware of the loop.** If the model’s alerts change the outcomes it later trains on, retraining on those labels can teach it the wrong thing (P12.1, Section 7).
-
-**Scheduled or triggered retraining?** A schedule is simple and may retrain when nothing changed. A trigger saves work but depends on good alerts. Either way, test the new model.
-
-Open-source tools such as Evidently and NannyML compute these statistics; their documentation (read 2026-12-17) lists KS, Jensen–Shannon, Wasserstein, chi-squared and PSI among the methods. Defaults change, so read the current documentation before depending on one.
+   - **Retrain on recent data** when the world really moved. Recent data fits the new world but is small; older data is larger but describes the old one. As a common rule of thumb, a sudden change favours a short window after it and a recurring one favours keeping the old season. Test the candidate like any new model: a held-out recent period, shadow mode, then an A/B test (P12.1, P1.D13). Beware of labels that the model’s own actions changed (P12.1, Section 7).
+   - **Fix or add a feature** when a signal is missing, **re-choose the threshold** if only the base rate moved (P3.A10), **reframe the problem** if costs or the decision changed (P12.1), or **do nothing** and write down why.
+Open-source tools such as Evidently and NannyML compute these statistics. The Evidently documentation (read 2026-12-17) lists KS, Jensen–Shannon, Wasserstein, chi-squared and PSI, with PSI’s default threshold at $0.1$. Its default numerical test depends on the reference size: KS with $p<0.05$ up to 1,000 rows, a normalised Wasserstein distance with threshold $0.1$ above that. NannyML’s documentation (same date) lists similar methods. Defaults change, so read the current documentation first.
 
 <GoDeeper title="Detecting drift with a classifier, and with labels">
 A **domain classifier** is trained to tell reference rows from live rows. If it does no better than chance, the windows look alike; if it does, the features it relies on show what changed. Rabanser et al. (2019) found such methods useful for describing a shift but weak with $100$ or fewer samples.
@@ -296,23 +286,19 @@ If a tool reports a drift score, find out which statistic, bins, threshold and w
 ## Common mistakes
 
 <Misconception>
-It is tempting to think that a significant KS test is a reason to retrain. With $20{,}000$ rows a week, a shift of $0.05$ training standard deviations (PSI $0.003$) is significant in every week. Alert on how much the data moved, and use the p-value only as a side check.
-</Misconception>
-
-<Misconception>
 It is tempting to think that quiet input dashboards mean a healthy model. Under concept drift the inputs and the model’s share of positive predictions can stay the same ($47.5\%$ against $48.7\%$) while accuracy falls from $0.89$ to $0.661$. Plan for labels, however late.
 </Misconception>
 
 ## Try it
 
-1. In the first widget choose “Gradual” and $1{,}000$ rows. In which week does the KS p-value first fall below $0.05$, and in which does PSI first reach $0.1$? Which would you trust to open a ticket, and why?
+1. In the first widget choose “Incremental” and $1{,}000$ rows. In which week does the KS p-value first fall below $0.05$, and in which does PSI first reach $0.1$? Which would you trust to open a ticket, and why?
 2. In the second widget, which of the four situations would an alert on the *share of positive predictions* have caught?
 
 ## Quiz
 
 <Quiz questions={[
   {
-    q: 'A team alerts when a feature’s KS p-value is below $0.05$. With $20{,}000$ rows a week it fires every week, though the feature moved only $0.05$ standard deviations. What is the best change?',
+    q: 'With $20{,}000$ rows a week, a KS alert at $p<0.05$ fires every week though the feature moved only $0.05$ standard deviations. What is the best change?',
     options: [
       'Alert on an effect size such as PSI, because a p-value shrinks as the window grows',
       'Shrink the weekly window until the alert stops, because small windows flag only big drift',
@@ -328,7 +314,7 @@ It is tempting to think that quiet input dashboards mean a healthy model. Under 
       'The inputs moved to where the model is still right, because $p(\\mathbf{x})$ alone leaves accuracy up',
       'The rule $p(y\\mid\\mathbf{x})$ changed, because a large PSI is exactly what concept drift looks like in the data',
       'The labels are late, because accuracy appears only once every label has been collected',
-      'The PSI is wrong, because accuracy and the input distribution always move together',
+      'A data-quality break, because a large PSI always comes from a missing column and not from real inputs',
     ],
     answer: 0,
     explain: 'Data drift changes $p(\\mathbf{x})$ and says nothing by itself about errors; the “familiar ground” case has PSI $2.86$ and accuracy $0.900$. Concept drift is a change of $p(y\\mid\\mathbf{x})$ and can occur with an unchanged PSI. The accuracy here was measured on labelled rows, so label delay does not explain it, and the two quantities can move apart.',
@@ -348,8 +334,8 @@ It is tempting to think that quiet input dashboards mean a healthy model. Under 
     q: 'A team tests $50$ independent features each week at $\\alpha=0.05$ and none has drifted. How many false alarms per check should it expect, and what is a standard fix?',
     options: [
       '$2.5$ per check, and a level of $\\alpha/50=0.001$ per feature, because many tests add false alarms',
-      '$0.05$ per check, and a level of $0.5$ per feature, because one test alone has a $5\\%$ false-alarm chance',
-      '$25$ per check, and no fix, because half of all tests fail by chance when nothing has drifted',
+      '$2.5$ per check, and a looser level of $0.25$ per feature, because a looser cut finds more real drift',
+      '$1$ per check, and no fix, because only one test in fifty fails by chance when nothing has drifted',
       '$2.5$ per check, and a larger window, because more rows make every false alarm disappear',
     ],
     answer: 0,
@@ -360,8 +346,8 @@ It is tempting to think that quiet input dashboards mean a healthy model. Under 
 ## Exercises
 
 1. A reference has two bins with shares $e=(0.5,0.5)$ and a live window has $a=(0.7,0.3)$. Compute the PSI. <Answer>$(0.7-0.5)\ln(0.7/0.5)+(0.3-0.5)\ln(0.3/0.5)=0.2\times0.3365+0.2\times0.5108=0.0673+0.1022=0.169$.</Answer>
-2. A live window has only $50$ rows and the PSI uses $10$ bins. Why is a PSI threshold of $0.1$ a poor choice? <Answer>Noise alone gives a PSI of roughly $9/n$ or more, and in a simulation of $2{,}000$ no-drift windows of $50$ rows the mean was $0.23$ and $86\%$ were at least $0.1$. The alert would fire almost every time. Use bigger windows, fewer bins or a higher threshold.</Answer>
-3. A team checks $20$ independent features at $\alpha=0.05$ with no drift. What is the chance of at least one false alarm, and the per-feature level that Bonferroni uses? <Answer>$1-0.95^{20}=0.64$, and $0.05/20=0.0025$.</Answer>
-4. Name the situation: inputs and the predicted positive rate are unchanged, but the share of true positives fell from $49\%$ to $21\%$ and accuracy dropped. What should the team do first? <Answer>Concept drift ($p(y\mid\mathbf{x})$ changed). First confirm with fresh labels that the effect is real and find what changed in the world or in how labels are made, then choose between retraining on recent data, adding a feature that explains the change, or reframing the problem.</Answer>
+2. A team checks $30$ independent features at $\alpha=0.01$ with no drift. What is the expected number of false alarms per check, the chance of at least one, and the Bonferroni level per feature? <Answer>$30\times0.01=0.3$ per check. At least one: $1-0.99^{30}=0.26$. Bonferroni: $0.01/30=0.00033$.</Answer>
+3. Noise alone pushes a weekly PSI over the threshold in 5% of weeks, independently. How many false alert weeks per 52 weeks, with an alert on every such week and with “two weeks in a row”? <Answer>Single week: $52\times0.05=2.6$. Two in a row: $0.05^2=0.0025$ per pair, so about $52\times0.0025=0.13$. Persistence cuts false alarms sharply and costs a week of delay on real drift.</Answer>
+4. The share of true positives is steady, but the model’s share of positive predictions jumps from $49\%$ to $65\%$ and one feature’s PSI is $0.4$. What are the likely situations, and what is checked first? <Answer>Either a data-quality or pipeline change in that feature, or real covariate shift. Check the feature’s source and quality first, then measure accuracy on a fresh labelled sample to see whether the shift does harm.</Answer>
 
 **Next:** P12.6 asks what a model is relying on when it makes a prediction, with feature importance, SHAP and LIME.

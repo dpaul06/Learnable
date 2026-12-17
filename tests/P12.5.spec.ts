@@ -77,7 +77,7 @@ test.describe('P12.5 numbers', () => {
       expect(r.p).toBeCloseTo(pKS(r.ks, D.ref_n, n), 9);
       expect(r.psi).toBeGreaterThan(0);
     }
-    const g = rowsOf('gradual', 1000);
+    const g = rowsOf('incremental', 1000);
     expect(g.find((r) => r.psi >= 0.1)!.w).toBe(7); expect(g.find((r) => r.psi >= 0.25)!.w).toBe(10);
     expect(g.find((r) => r.p < 0.05)!.w).toBe(3);
     expect(g[6].psi.toFixed(3)).toBe('0.143');
@@ -95,6 +95,9 @@ test.describe('P12.5 numbers', () => {
     expect(tiny.filter((r) => r.p < 0.0001).length).toBe(9);
     expect(Math.max(...tiny.map((r) => r.psi))).toBeLessThan(0.005);
     expect(Math.max(...tiny.map((r) => r.psi)).toFixed(3)).toBe('0.004');
+    expect(D.pop_psi['0.3'].toFixed(2)).toBe('0.09'); expect(D.pop_psi['0.5'].toFixed(2)).toBe('0.24'); expect(D.pop_psi['0.3']).toBe(0.0861); expect(D.pop_psi['0.5']).toBe(0.2377);
+    expect(D.none_mean_psi['20000'].toFixed(3)).toBe('0.001'); expect(D.none_mean_psi['200'].toFixed(3)).toBe('0.054');
+    expect(D.scipy_check.by_size['200']).toBeLessThan(0.02); expect(D.scipy_check.by_size['200']).toBeGreaterThan(D.scipy_check.by_size['20000']);
     expect(rowsOf('tiny', 200).filter((r) => r.p < 0.05).length).toBe(1);
     const c = D.concept; const by = Object.fromEntries(c.scenarios.map((x: { key: string }) => [x.key, x]));
     expect(c.train_acc).toBe(0.89); expect(c.train_pred_pos).toBe(0.4874); expect(c.cut.toFixed(2)).toBe('0.04');
@@ -113,9 +116,9 @@ test.describe('P12.5 drifting distribution', () => {
     await page.goto(URL);
     const w = dd(page);
     await ready(w);
-    await expect(w).toHaveAttribute('data-pattern', 'gradual');
+    await expect(w).toHaveAttribute('data-pattern', 'incremental');
     await expect(w).toHaveAttribute('data-size', '1000');
-    for (const [pat, n, week] of [['gradual', 1000, 7], ['sudden', 1000, 7], ['seasonal', 1000, 9], ['none', 200, 8], ['tiny', 20000, 3]] as const) {
+    for (const [pat, n, week] of [['incremental', 1000, 7], ['sudden', 1000, 7], ['seasonal', 1000, 9], ['none', 200, 8], ['tiny', 20000, 3]] as const) {
       await t(w, `dd-pattern-${pat}`).click();
       await expect(t(w, `dd-pattern-${pat}`)).toHaveAttribute('aria-pressed', 'true');
       await t(w, `dd-size-${n}`).click();
@@ -140,13 +143,15 @@ test.describe('P12.5 drifting distribution', () => {
     await expect(t(w, 'dd-first')).toContainText('week 8');
     await t(w, 'dd-twice').click();
     await expect(t(w, 'dd-first')).toContainText('week 7');
-    await t(w, 'dd-pattern-gradual').click();
+    await t(w, 'dd-pattern-incremental').click();
     await setRange(w, 0.25, 1);
     await expect(t(w, 'dd-first')).toContainText('week 10');
     await setRange(w, 0.1, 1);
     await expect(t(w, 'dd-first')).toContainText('week 7');
     await t(w, 'dd-pattern-seasonal').click();
     await expect(t(w, 'dd-counts')).toContainText('6 with PSI at least 0.10; 10 with KS p below 0.05');
+    await t(w, 'dd-twice').click();
+    await expect(t(w, 'dd-counts')).toContainText('4 with PSI at least 0.10 twice running; 10 with KS p below 0.05');
     expect(errors).toEqual([]);
   });
 
@@ -192,7 +197,7 @@ test.describe('P12.5 drifting distribution', () => {
     await cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
     const ds = await page.evaluate(async () => {
       const out: number[] = [];
-      for (const [kind, x] of [['click', 'dd-pattern-gradual'], ['range', 9], ['click', 'dd-size-200'], ['click', 'dd-step']] as const) {
+      for (const [kind, x] of [['click', 'dd-pattern-incremental'], ['range', 9], ['click', 'dd-size-200'], ['click', 'dd-step']] as const) {
         const t0 = performance.now();
         if (kind === 'click') (document.querySelector(`[data-testid="${x}"]`) as HTMLElement).dispatchEvent(new MouseEvent('click', { bubbles: true }));
         else { const inp = document.querySelector('[data-testid="dd-root"] input[type=range]') as HTMLInputElement; inp.value = String(x); inp.dispatchEvent(new Event('input', { bubbles: true })); }
@@ -216,7 +221,7 @@ test.describe('P12.5 data drift against concept drift', () => {
     await ready(w);
     const verdicts: Record<string, string> = {
       none: 'No alarm and accuracy is as before.',
-      harmless: 'The input alarm fires, but accuracy is fine: a false alarm for this model.',
+      harmless: 'The input alarm fires, but accuracy is fine: the data moved with no harm to accuracy.',
       hurts: 'The input alarm fires and accuracy fell: the alarm was right.',
       concept: 'No input alarm, yet accuracy fell: only labels reveal it.',
     };

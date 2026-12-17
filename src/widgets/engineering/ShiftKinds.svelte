@@ -12,7 +12,7 @@
   const dropped = $derived(s.acc < C.train_acc - 0.05);
   const verdict = $derived(
     !alarm && !dropped ? 'No alarm and accuracy is as before.'
-      : alarm && !dropped ? 'The input alarm fires, but accuracy is fine: a false alarm for this model.'
+      : alarm && !dropped ? 'The input alarm fires, but accuracy is fine: the data moved with no harm to accuracy.'
       : alarm && dropped ? 'The input alarm fires and accuracy fell: the alarm was right.'
       : 'No input alarm, yet accuracy fell: only labels reveal it.');
 
@@ -61,7 +61,8 @@
   .live { fill: var(--c-value); opacity: 0.75; }
   .ref { fill: none; stroke: var(--text); stroke-width: 1.5; }
   .axis { stroke: var(--border-strong); }
-  .rule { fill: var(--c-good); }
+  .rule { fill: none; stroke: var(--text); stroke-width: 2; }
+  .btn.active { background: var(--accent); border-color: var(--accent); color: var(--bg); }
   .model { fill: var(--c-second); }
   .tk { font-size: 10.5px; fill: var(--text-muted); }
   .tkv { font-size: 10.5px; fill: var(--c-value); font-weight: 600; }

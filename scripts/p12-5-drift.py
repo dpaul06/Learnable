@@ -53,7 +53,7 @@ def hist(x):
 
 PATTERNS = {
     'none': lambda w: 50.0,
-    'gradual': lambda w: 50.0 + 0.5 * w,
+    'incremental': lambda w: 50.0 + 0.5 * w,
     'sudden': lambda w: 50.0 if w <= 6 else 56.0,
     'seasonal': lambda w: 50.0 + 4.0 * math.sin(2 * math.pi * w / 12),
     'tiny': lambda w: 50.5,
@@ -75,6 +75,18 @@ for name, f in PATTERNS.items():
                          'psi': round(psi(e, a), 5), 'ks': round(d, 5), 'p': ks_p(d, REF_N, n), 'hist': hist(x)})
         out['patterns'][name][str(n)] = rows
 
+# extra facts quoted in the lesson
+def Phi(z): return 0.5 * (1 + math.erf(z / math.sqrt(2)))
+def pop_psi(delta):
+    from statistics import NormalDist
+    nd = NormalDist()
+    ed = [nd.inv_cdf(k / 10) for k in range(1, 10)]
+    cdf = [0.0] + [Phi(x - delta) for x in ed] + [1.0]
+    a = [cdf[i + 1] - cdf[i] for i in range(10)]
+    return float(sum((x - 0.1) * math.log(x / 0.1) for x in a))
+out['pop_psi'] = {str(d): round(pop_psi(d), 4) for d in (0.1, 0.2, 0.3, 0.5, 1.0)}
+out['none_mean_psi'] = {str(n): round(float(np.mean([r['psi'] for r in out['patterns']['none'][str(n)]])), 5) for n in SIZES}
+
 try:  # cross-check KS statistic and p-value with SciPy
     from scipy.stats import ks_2samp
     worst_d = worst_p = 0.0
@@ -87,7 +99,16 @@ try:  # cross-check KS statistic and p-value with SciPy
         r = ks_2samp(ref, x, method='asymp')
         worst_d = max(worst_d, abs(r.statistic - ks(ref, x)))
         worst_p = max(worst_p, abs(r.pvalue - ks_p(ks(ref, x), REF_N, n)))
-    out['scipy_check'] = {'max_abs_diff_D': worst_d, 'max_abs_diff_p': worst_p}
+    out['scipy_check'] = {'max_abs_diff_D': worst_d, 'max_abs_diff_p': float(worst_p)}
+    # compare shipped p-values with SciPy on fresh draws of each size (SciPy applies a finite-sample correction)
+    chk2 = np.random.default_rng(6)
+    out['scipy_check']['by_size'] = {}
+    for n in SIZES:
+        w = 0.0
+        for _ in range(200):
+            x = chk2.normal(chk2.uniform(49, 53), 10, n)
+            w = max(w, abs(ks_2samp(ref, x, method='asymp').pvalue - ks_p(ks(ref, x), REF_N, n)))
+        out['scipy_check']['by_size'][str(n)] = round(float(w), 4)
 except ImportError:
     pass
 

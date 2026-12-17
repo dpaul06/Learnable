@@ -6,10 +6,10 @@
   import Slider from '../kit/Slider.svelte';
   import { alertWeeks, firstAlert, fmtP, fmtPsi, type Row } from './drift';
 
-  const PATTERNS = [['none', 'No drift'], ['gradual', 'Gradual'], ['sudden', 'Sudden'], ['seasonal', 'Seasonal'], ['tiny', 'Tiny shift']] as const;
+  const PATTERNS = [['none', 'No drift'], ['incremental', 'Incremental'], ['sudden', 'Sudden'], ['seasonal', 'Seasonal'], ['tiny', 'Tiny shift']] as const;
   const SIZES = D.sizes as number[];
   const WEEKS = D.weeks.length;
-  let pattern = $state<string>('gradual');
+  let pattern = $state<string>('incremental');
   let size = $state(1000);
   let week = $state(1);
   let thr = $state(0.1);
@@ -23,7 +23,7 @@
   const alerts = $derived(alertWeeks(rows, thr, twice));
   const first = $derived(firstAlert(alerts));
   const pAlerts = $derived(rows.filter((r) => r.p < 0.05).length);
-  const psiAlerts = $derived(rows.filter((r) => r.psi >= thr).length);
+  const psiAlerts = $derived(alerts.filter(Boolean).length);
 
   function step() { if (week >= WEEKS) { playing = false; } else week += 1; }
   $effect(() => {
@@ -45,7 +45,7 @@
   const W = 326, H = 150, L = 8, R = 8, T0 = 8, B = 24;
   const NB = D.ref_hist.length;
   const bw = (W - L - R) / NB;
-  const ymax = 0.14;
+  const ymax = 0.18;
   const yy = (v: number) => H - B - (Math.min(v, ymax) / ymax) * (H - B - T0);
   // PSI timeline
   const CH = 126, CT = 8, CB = 36, CL = 34;
@@ -120,11 +120,12 @@
     <dt>KS statistic</dt><dd data-testid="dd-ks">{cur.ks.toFixed(3)}</dd>
     <dt>KS p-value</dt><dd data-testid="dd-p">{fmtP(cur.p)}{cur.p < 0.05 ? ' (below 0.05)' : ''}</dd>
     <dt>First PSI alert</dt><dd data-testid="dd-first">{first ? `week ${first}` : 'none in 12 weeks'}</dd>
-    <dt>Weeks over 12</dt><dd data-testid="dd-counts">{psiAlerts} with PSI at least {thr.toFixed(2)}; {pAlerts} with KS p below 0.05</dd>
+    <dt>Alert weeks (of 12)</dt><dd data-testid="dd-counts">{psiAlerts} with PSI at least {thr.toFixed(2)}{twice ? ' twice running' : ''}; {pAlerts} with KS p below 0.05</dd>
   </dl>
 </div>
 
 <style>
+  .btn.active { background: var(--accent); border-color: var(--accent); color: var(--bg); }
   .lbl { font-size: 0.9rem; font-weight: 600; }
   .note { font-size: 0.85rem; color: var(--text-muted); margin: 0.2rem 0; }
   svg { display: block; width: 100%; max-width: 360px; height: auto; margin: 0.3rem auto; background: var(--bg-sunken); border-radius: var(--radius-sm); }
