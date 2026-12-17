@@ -1,0 +1,489 @@
+---
+id: P11.3
+title: Recommender systems
+description: A shop has millions of items and each person has seen a few. Learn how recommenders fill in the blanks, from neighbourhood methods to matrix factorisation (users and items as vectors whose dot product is the score), implicit feedback, ranking metrics such as NDCG, cold start, and the two-tower models behind large-scale retrieval. Explore a map of invented movies and rate some yourself.
+minutes: 50
+difficulty: 3
+prerequisites: [P1.B3, P1.B13, P3.A6, P4.21]
+whyItMatters:
+  summary: "A feed, a shop or a music app must pick a few items out of millions for one person. Almost every method does it by giving each user and each item a vector and scoring a pair with a dot product, so the best items are the nearest vectors."
+  uses:
+    - text: "A score that is the dot product of a user vector and an item vector is the core of matrix factorisation and of two-tower retrieval models."
+      lesson: P1.B3
+    - text: "Finding the items whose vectors are nearest to a query vector is also how embedding search for language models works."
+      lesson: P10.E4
+    - text: "A recommender can be drawn as a graph with users and items as the two kinds of node, and a graph network can predict the missing links."
+      lesson: P11.1
+objectives:
+  - Explain why a rating table is mostly empty, and what implicit feedback and the long tail mean
+  - Predict a missing rating with a neighbourhood method and with $\hat{r}_{ui}=\mu+b_i+b_u+\mathbf{p}_u\cdot\mathbf{q}_i$, fitted to the known entries only
+  - Compute precision at $k$, recall at $k$ and NDCG, and say why a time-ordered split suits a recommender
+  - Describe a two-tower model, in-batch negatives and the retrieval-then-ranking pipeline
+summary:
+  - "A rating table is almost empty. A recommender ranks the items a user has not seen, so factors are fitted to the known entries only."
+  - "Neighbourhood methods predict from similar items (centre the ratings first). Matrix factorisation predicts $\\hat{r}_{ui}=\\mu+b_i+b_u+\\mathbf{p}_u\\cdot\\mathbf{q}_i$, fitted by SGD or alternating least squares."
+  - "Implicit feedback is a preference with a confidence, $c_{ui}=1+\\alpha r_{ui}$; BPR compares a chosen item with an unchosen one."
+  - "Judge on later held-out data: RMSE for rating error, precision, recall and NDCG at $k$ for the top of the list, and a live A/B test for the product."
+  - "A two-tower model scores by a dot product, so item vectors are precomputed and searched; big systems retrieve hundreds of candidates, then rank them."
+reviewed: 2026-12-17
+---
+import RecsysExplorer from '../../../../widgets/electives/RecsysExplorer.svelte';
+import RecsysTowers from '../../../../widgets/electives/RecsysTowers.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+A video app has millions of videos and you have watched a few dozen. Which five should it show next? It cannot read every video, but it has a huge table of what other people did. The idea of this lesson: **people who agreed in the past tend to agree again**. Every user and every item gets a short vector, and the score of a pair is a dot product (P1.B3).
+
+Below is a tiny version: **48 invented movies**, **100 invented users** and 1,223 invented ratings (synthetic data, see below the widget). A learned 2-D map places each movie, and each user is a point in the same map. Pick a user, or switch to **You**, select a movie and rate it.
+
+<Figure caption="Movie embedding explorer on synthetic data. Markers are movies (genre by colour and shape); the star is the chosen user and the dashed line the user vector. A score is the average + the movie's bias + the user's bias + the dot product of the two vectors. Numbers 1 to 5 mark the top five unrated movies. In You mode, rate the selected movie 1 to 5 (the same button again removes it). Arrow keys, the list and the buttons select a movie without a pointer.">
+<RecsysExplorer client:visible />
+</Figure>
+
+Things to notice:
+
+- With **User 0** and *Wrong Wedding, Right Cake* selected, the score is $3.56+(-0.10)+0.28+0.77\approx4.52$; the dot product of the user vector $(-0.60,-0.18)$ and the movie vector $(-1.42,0.47)$ is $0.77$. User 0 gave it 5 stars. The top pick is the comedy *Sunday Pancake Club*, $4.71$.
+- In **You** mode, **Fan of space adventures** gives *Beyond Kepler Row* ($4.17$), *Ion Storm Rising* ($3.99$), *Ribbons in the Rain* ($3.97$), *Deep Signal* ($3.70$) and *Red Planet Run* ($3.67$). The romance gets in through a high movie bias, not through taste.
+- **Clear** leaves a zero vector, so everyone gets the same list, headed by *Parallel Fingerprint* ($4.11$): the **cold start** problem. *Orbit Seven*'s nearest movies by angle are *Nova Drift* (cosine $1.000$) and *Deep Signal* ($0.993$).
+
+The data are synthetic: titles, users and ratings were invented with NumPy (any likeness to a real film is accidental), because common public movie data restrict passing the data on. The hidden structure is simple, so the map is cleaner than one learned from real people.
+
+## The problem: a table that is almost empty
+
+Put users in rows and items in columns. The entry $r_{ui}$ is the rating user $u$ gave item $i$. Most entries are **missing**.
+
+- Here: 100 users and 48 movies give $4{,}800$ cells, and $1{,}223$ are filled ($25.5\%$), a high rate on purpose.
+- Koren, Bell and Volinsky (2009) describe the Netflix Prize data: more than 100 million ratings, about 500,000 customers, more than 17,000 movies. That is about $8.5$ billion cells, so at most about one in 85 is filled.
+
+**Explicit feedback** (stars, thumbs) is clean but rare. **Implicit feedback** (clicks, purchases, minutes watched) is plentiful but gives only positives: a missing entry may mean dislike or may mean the user never saw the item (Hu, Koren and Volinsky 2008, Section 4).
+
+Three facts matter. **Sparsity**: few ratings per user. **The long tail**: here the 10 most-rated movies (of 48) hold $52\%$ of the ratings and the 24 least-rated hold $22\%$, so tail predictions are shaky. **Ratings are not random**: people rate what they chose to watch. The usual task is to **rank** the best few unseen items.
+
+## Two families: content-based and collaborative
+
+**Content-based filtering** describes items (genre, words) and users (past items, a questionnaire) and matches them. It works for a new item, but the descriptions must be created (Koren et al. give the Music Genome Project as an example).
+
+**Collaborative filtering** (CF) uses only the pattern of who liked what. It needs no descriptions and finds links that are hard to describe. Its weakness is the **cold start**: a new item or user has no history. CF has two main approaches: **neighbourhood methods** and **latent factor models**.
+
+## Neighbourhood methods
+
+A tiny table makes the idea concrete. Five users rated five movies, $1$ to $5$ stars; a dot means “not rated”.
+
+| | A | B | C | D | E |
+|---|---|---|---|---|---|
+| Ana | 5 | 4 | · | 1 | 1 |
+| Ben | 4 | 5 | 4 | · | 2 |
+| Cai | · | 4 | 3 | 3 | · |
+| Dee | 1 | · | 2 | 5 | 4 |
+| Eli | 2 | 1 | · | 4 | 5 |
+
+A and B are space adventures, D and E romances, C is in between. Predict Ana’s rating of **C**.
+
+**Item-based** method: find the movies most like C, and look at how Ana rated them. “Like C” needs a similarity. The cosine of two columns (P1.B3) is the natural choice, but on raw ratings it fails: all ratings are positive, so every pair looks similar. For C and D, the two users who rated both (Cai and Dee) give a cosine of $0.904$ even though they disagree about taste. The fix is to **centre** each user’s ratings first, by subtracting that user’s own mean. Ana’s mean is $2.75$, so her centred ratings are $+2.25$, $+1.25$, $\cdot$, $-1.75$, $-1.75$ for A to E. Cosines of the centred columns, using only users who rated both movies, are
+
+$$
+\begin{aligned}
+s_{CA}&=0.993, & s_{CB}&=0.153,\\
+s_{CD}&=-0.884, & s_{CE}&=-0.692.
+\end{aligned}
+$$
+
+C goes with A and B and against D and E. A prediction is the user’s mean plus the similarity-weighted average of her centred ratings (this formula is the lesson’s own simple version; real systems vary it):
+
+$$
+\begin{aligned}
+\hat{r}_{\text{Ana},C}&=\bar{r}_{\text{Ana}}+\frac{\sum_j s_{Cj}\,c_{\text{Ana},j}}{\sum_j\lvert s_{Cj}\rvert}\\
+&=2.75+\frac{5.182}{2.721}=4.65 .
+\end{aligned}
+$$
+
+Here $c_{\text{Ana},j}$ is Ana’s centred rating of movie $j$.
+
+A **user-based** method does the mirror image: find users similar to Ana and average their ratings of C. Weaknesses: a similarity from few shared ratings is noisy ($s_{CB}=0.153$ rests on two users), and neighbour lookup is slow on a big table. Koren et al. (2009) report that on Netflix data factorisation beat classic nearest-neighbour techniques.
+
+## Matrix factorisation
+
+### From the SVD to a fit on known entries
+
+P1.B13 showed that the best rank-$k$ approximation of a table keeps its top $k$ SVD layers and needs far fewer numbers. A recommender approximates the rating table $\mathbf{R}$ (users by items) by two thin matrices,
+
+$$
+\mathbf{R}\approx\mathbf{P}\,\mathbf{Q}^\top,\qquad \hat{r}_{ui}=\mathbf{p}_u\cdot\mathbf{q}_i .
+$$
+
+Row $\mathbf{p}_u$ is user $u$'s vector of $f$ **factors**, and row $\mathbf{q}_i$ is item $i$'s vector. With $f=2$, 100 users and 48 movies need $2\times148=296$ numbers instead of $4{,}800$.
+
+The SVD of P1.B13 needs **every** entry. Setting the missing ones to zero says the user rated them $0$, which no one did, and filling them with averages can distort the table (Koren et al.). The method that works fits the factors to the **known entries only**.
+
+### The model with biases
+
+Some users rate everything high, and some movies please everyone. These **biases** explain a lot before taste enters. Koren, Bell and Volinsky (Equation 4) predict
+
+$$
+\hat{r}_{ui}=\mu+b_i+b_u+\mathbf{p}_u\cdot\mathbf{q}_i ,
+$$
+
+with $\mu$ the average of all known ratings, $b_i$ and $b_u$ the deviations of the item and the user, and the dot product the part that depends on both. Here $\mu=3.56$, and for user 0 and *Wrong Wedding, Right Cake* the sum is $3.56-0.10+0.28+0.77\approx4.52$ (parts rounded). The dot product is large and positive when the two vectors point the same way, near $0$ at right angles and negative when opposite: the star on the map points toward the movies it rates high.
+
+### The loss: squared error on known entries
+
+The factors are the ones that minimise the **regularised squared error over the set $\mathcal{K}$ of known ratings** (Equation 5 of the paper):
+
+$$
+\begin{aligned}
+\min\sum_{(u,i)\in\mathcal{K}}\Bigl[&\bigl(r_{ui}-\hat{r}_{ui}\bigr)^2\\
+&+\lambda\bigl(\lVert\mathbf{p}_u\rVert^2+\lVert\mathbf{q}_i\rVert^2\\
+&\quad+b_u^2+b_i^2\bigr)\Bigr],
+\end{aligned}
+$$
+
+with $\hat{r}_{ui}$ the prediction above.
+
+The second part is L2 regularisation (P3.A6): a user with ten ratings and $f$ free numbers can match them almost exactly and still predict badly. Larger $\lambda$ shrinks the vectors, and so the predictions, toward the average. The widget's data use $\lambda=1$, chosen on held-out ratings.
+
+### Two ways to minimise it
+
+**Stochastic gradient descent** (SGD, P1.F4) loops over the known ratings. With error $e_{ui}=r_{ui}-\hat{r}_{ui}$ and learning rate $\eta$, the update (Koren et al., under Equation 2, where $\eta$ is written $\gamma$) is
+
+$$
+\begin{aligned}
+\mathbf{q}_i&\leftarrow\mathbf{q}_i+\eta\,(e_{ui}\,\mathbf{p}_u-\lambda\,\mathbf{q}_i),\\
+\mathbf{p}_u&\leftarrow\mathbf{p}_u+\eta\,(e_{ui}\,\mathbf{q}_i-\lambda\,\mathbf{p}_u).
+\end{aligned}
+$$
+
+Small numbers (no biases, centred target $2$): $\mathbf{p}_u=(0.5,-0.2)$, $\mathbf{q}_i=(1.0,0.4)$, $\eta=\lambda=0.1$. The prediction is $0.42$, so $e=1.58$. Using the old values, $\mathbf{q}_i\to(1.069,\,0.364)$ and $\mathbf{p}_u\to(0.653,\,-0.135)$; the new prediction is $0.649$.
+
+**Alternating least squares** (ALS). With all $\mathbf{q}_i$ **fixed**, the loss is a quadratic in each $\mathbf{p}_u$: each user is a small ridge regression (P1.B11, P3.A6) with the rows of $\mathbf{Q}$ for the items they rated as features. Solve it exactly, then fix the users and solve every item, and repeat. Each step cannot increase the loss. The paper notes ALS suits parallel computing (users are independent) and implicit data.
+
+The widget's data were fitted by ALS with biases, $f=2$, $\lambda=1$, 20 rounds.
+
+### Run it
+
+The cell fits **one** factor to the table above by ALS, with Ana’s rating of B (true value 4) hidden, for three values of $\lambda$.
+
+<CodeRunner client:visible title="ALS on the five-movie table" code={`
+import numpy as np
+
+R = np.array([[5,4,0,1,1],
+              [4,5,4,0,2],
+              [0,4,3,3,0],
+              [1,0,2,5,4],
+              [2,1,0,4,5]], float)
+M = R > 0
+M[0, 1] = False   # hide Ana-B
+mu = R[M].mean()
+D = np.where(M, R - mu, 0)
+Id = np.eye(1)
+
+def solve(X, T, mask, lam):
+    out = []
+    for t, m in zip(T, mask):
+        Xm = X[m]
+        A = Xm.T @ Xm + lam * Id
+        out.append(np.linalg.solve(
+            A, Xm.T @ t[m]))
+    return np.array(out)
+
+Q0 = np.linspace(-1, 1, 5)[:, None]
+for lam in (0.1, 2, 8):
+    Q = Q0
+    for step in range(10):
+        P = solve(Q, D, M, lam)
+        Q = solve(P, D.T, M.T, lam)
+    S = P @ Q.T + mu
+    E = (S - R)[M]
+    rmse = np.sqrt((E ** 2).mean())
+    h, c = S[0, 1], S[0, 2]
+    print(lam, rmse.round(3),
+          h.round(2), c.round(2))
+`} expected={`0.1 0.314 6.45 4.47
+2 0.673 4.38 3.71
+8 1.487 3.11 3.11`} />
+
+Columns: $\lambda$, training RMSE, hidden B, C. At $\lambda=0.1$ the fit is best ($0.314$) but the hidden rating is predicted as $6.45$ stars, which cannot exist: noise was fitted. At $\lambda=2$ the fit is worse ($0.673$) and the guess better ($4.38$ against $4$); Ana's C is $3.71$, the neighbourhood method gave $4.65$. At $\lambda=8$ every prediction is the average $\mu=3.11$ (error $1.487$, the spread of the ratings): the bias–variance trade-off (P3.A5) in miniature.
+
+<GoDeeper title="Reading the map, and adding a new user in the browser">
+
+Two things the widget does are worth saying exactly.
+
+**The axes have no names.** Only the dot products $\mathbf{p}_u\cdot\mathbf{q}_i$ are fixed by the data. Rotate every vector by the same angle and every score is unchanged, so the factors are only defined up to a rotation. In the widget the axes are turned so that factor 1 carries the most spread among the movies, and nothing more. The paper (Figure 3) reads meaning into the first two factors of the Netflix Prize factorisation, but that reading needs someone who knows the movies.
+
+**The genre colours were not used for training.** The model saw only ratings. The colours and shapes are labels added afterwards, and a movie can land among another genre’s movies. In this data, *The Rose Ledger* is labelled a period romance, but its vector $(-0.74,-0.10)$ points closest to the comedies, and its nearest neighbours are all comedies.
+
+**You mode is one ALS step.** The movie vectors and biases are fixed. Your vector $\mathbf{p}$ and bias $b_u$ are the three numbers that minimise the same ridge loss over the movies you rated, with $\lambda=1$ and rows $[1,\mathbf{q}_i]$. With no rating the answer is $0$. With one rating, 5 stars for *Orbit Seven*, the fitted vector is $(0.51,-0.24)$ and the bias $0.32$, and the top five are already mostly space adventures but still rough. For each of the 100 users in the data, running this step on their ratings gives back their stored vector, to within $10^{-4}$ (the numbers are stored with four decimals).
+
+</GoDeeper>
+
+## Implicit feedback
+
+Most real data are clicks, plays and purchases. Hu, Koren and Volinsky (2008) give a factor model for them (Section 4). Turn each count $r_{ui}$ into a **preference** and a **confidence**:
+
+$$
+\begin{aligned}
+p_{ui}&=\begin{cases}1&r_{ui}>0\\0&r_{ui}=0\end{cases}\\
+c_{ui}&=1+\alpha\,r_{ui}.
+\end{aligned}
+$$
+
+No contact gives $p_{ui}=0$ with the lowest confidence, because staying away has many causes besides dislike. With the paper’s $\alpha=40$ (a value that worked well on their TV viewing data), $r=0$ gives $c=1$, $r=1$ gives $c=41$ and $r=3$ gives $c=121$. The model minimises the confidence-weighted squared error over **all** user–item pairs, not only the observed ones:
+
+$$
+\begin{aligned}
+\min\ &\sum_{u,i}c_{ui}\bigl(p_{ui}-\mathbf{x}_u^\top\mathbf{y}_i\bigr)^2\\
+&+\lambda\Bigl(\sum_u\lVert\mathbf{x}_u\rVert^2+\sum_i\lVert\mathbf{y}_i\rVert^2\Bigr).
+\end{aligned}
+$$
+
+(The paper writes $\mathbf{x}_u$ and $\mathbf{y}_i$ for $\mathbf{p}_u$ and $\mathbf{q}_i$.) With all pairs in the loss the table is no longer sparse, so the paper uses an ALS whose running time is linear in the size of the data.
+
+**BPR** (Rendle et al. 2009) changes the **loss** instead: for triples (user $u$, an item $i$ they used, an item $j$ they did not) it maximises $\sum\ln\sigma(\hat{x}_{ui}-\hat{x}_{uj})$ minus an L2 penalty, with $\sigma$ the logistic function. It only asks which of two items should come first.
+
+## Evaluation
+
+### Split by time, and RMSE
+
+A recommender is used on the future, so test on the future: sort each user's ratings by time, train on the early ones and test on the later ones (P3.A4 with a time order). Here every user has an invented time order: the **last** rating is the test set (100 ratings), the one before it chooses $f$ and $\lambda$, and the rest train.
+
+**RMSE** of the predicted ratings is what the Netflix Prize used: a team had to beat the Netflix system's RMSE by 10 percent. Koren et al. (2009, Figure 4) give $0.9514$ for the Netflix system and $0.8563$ for the grand-prize target on the same data. On this lesson's synthetic test set:
+
+- the global average for everything: RMSE $1.118$;
+- average plus user and movie biases: $1.047$;
+- the factorisation ($f=2$, $\lambda=1$): $0.763$, against $0.415$ on its own training ratings (the overfitting gap of the cell above).
+
+### Ranking metrics: judge the top of the list
+
+A user sees five items, not 5,000, so the metrics look at the top $k$. A **relevant** item is one the user turned out to like (for example, rated 4 or more in the test period).
+
+- **Precision at $k$**: the fraction of the $k$ shown items that is relevant.
+- **Recall at $k$**: the fraction of all relevant items that appears in the top $k$.
+- **NDCG at $k$**: the order matters too. **DCG** adds $1/\log_2(\text{rank}+1)$ for each relevant item (rank 1 counts $1$, rank 2 $0.631$, rank 3 $0.5$), and NDCG divides by the DCG of the best possible list, so it lies between 0 and 1.
+
+Worked example: a user has 3 relevant items, and the five shown have relevance $1,0,1,0,0$. Precision at 5 is $2/5=0.4$ and recall is $2/3=0.667$. DCG $=1/\log_2 2+1/\log_2 4=1.5$. The best list has DCG $1+0.631+0.5=2.131$, so NDCG $=0.704$. With the same two hits at ranks 3 and 4, precision and recall are unchanged, but DCG is $0.931$ and NDCG falls to $0.437$.
+
+<CodeRunner client:visible title="Precision, recall and NDCG at 5" code={`
+import numpy as np
+
+def dcg(rel):
+    rel = np.array(rel)
+    k = np.arange(len(rel))
+    g = rel / np.log2(k + 2)
+    return g.sum()
+
+def report(rel, total):
+    n = len(rel)
+    hits = sum(rel)
+    r = hits / total
+    best = [1] * total
+    best += [0] * (n - total)
+    nd = dcg(rel) / dcg(best)
+    print("P@5", hits / n)
+    print("R@5", round(r, 3))
+    print("DCG", round(dcg(rel), 4))
+    print("NDCG", round(nd, 4))
+
+report([1, 0, 1, 0, 0], 3)
+print()
+report([0, 0, 1, 1, 0], 3)
+`} expected={`P@5 0.4
+R@5 0.667
+DCG 1.5
+NDCG 0.7039
+
+P@5 0.4
+R@5 0.667
+DCG 0.9307
+NDCG 0.4367`} />
+
+### Measured on the lesson's data
+
+For each of the 55 users whose held-out last rating is 4 or more, rank all movies they had not rated in training and see where that movie lands. NDCG at 5 is then $1/\log_2(\text{rank}+1)$ if it is in the top 5, else $0$.
+
+- Random order: top 5 for $13.7\%$ of users, NDCG at 5 $0.081$.
+- The most-rated movies (popularity): $38.2\%$ (21 of 55), NDCG $0.249$.
+- The factorisation: $41.8\%$ (23 of 55), NDCG $0.298$.
+
+Both beat random clearly, but the factorisation beats popularity by **two users out of 55**, which is not a reliable difference. Report how many cases stand behind a number.
+
+All of this is **offline**. Covington et al. (2016, Section 2) use offline metrics to guide development but rely on **live A/B testing** (P1.D13) for the final decision, because live results are not always correlated with offline experiments.
+
+## Cold start
+
+A new user has no ratings, and a new item has no learned $\mathbf{q}_i$. Remedies: **ask** the new user to rate a few items (the widget's **You** mode); add **side information** (Koren et al.'s Equation 6 adds a vector per user attribute or implicitly liked item); use item **content**, as the two-tower model below does; fall back on **popularity**; and **explore** by showing a new item to a few users on purpose (P9.2).
+
+## Two-tower models and the retrieval pipeline
+
+A pure factorisation gives each user and item its own free vector, learned from that ID's ratings alone. A **two-tower model** computes the vectors with two neural networks (P4.21 for embedding layers):
+
+- the **user tower** takes what is known about the user and context (history, device, time) and outputs $\mathbf{u}$;
+- the **item tower** takes the item's features (ID, text, category) and outputs $\mathbf{v}$;
+- the score is $\mathbf{u}\cdot\mathbf{v}$.
+
+The towers meet only at the dot product. Matrix factorisation is the special case where each tower is a lookup table. With real networks a new item with text and a category gets a sensible vector at once.
+
+<Figure caption="Top: the two-tower model. Bottom: a large system retrieves hundreds of candidates from millions of items, then ranks them with a richer model. The sizes (millions, hundreds, dozens) are those of Figure 2 in Covington et al. (2016).">
+<RecsysTowers client:visible />
+</Figure>
+
+### Why a dot product at the end
+
+The item tower does not depend on the user, so all item vectors are computed **once** and stored in an index. At request time the user tower runs once and the system finds the items with the largest dot product with $\mathbf{u}$: a **nearest-neighbour search**. Exact search over millions of items is too slow, so systems use **approximate** search (P10.E5 introduces one index, HNSW). Covington et al. (2016, Section 3) note that scoring millions of items within tens of milliseconds needs a scheme sublinear in the number of items.
+
+A network scoring each (user, item) pair would have to run for every item on every request. Rendle et al. (2020) revisited the experiments of a well-known neural collaborative filtering paper (He et al. 2017) and found that with proper tuning a plain dot product substantially outperformed learned MLP similarities; they suggest dot products as a better default.
+
+### Training: a softmax over millions of items
+
+Treat "which item is watched next" as classification with one class per item. Covington et al. (2016, Section 3.1) write the probability of the watched video $i$ as a softmax of dot products,
+
+$$
+P(i\mid\text{user})=\frac{e^{\mathbf{v}_i\cdot\mathbf{u}}}{\sum_{j\in V}e^{\mathbf{v}_j\cdot\mathbf{u}}} ,
+$$
+
+with the sum over the whole corpus $V$, millions of items. That is too slow per example, so they sample **negative** classes and compute the cross-entropy (P1.E3) over the true item and the sampled negatives only; several thousand negatives gave more than a 100 times speed-up in their setting.
+
+A cheap source of negatives is the rest of the **mini-batch**: for pair $i$ in a batch of $B$ pairs, the items of the other pairs are the **in-batch negatives**.
+
+### The sampling-bias problem
+
+A random batch contains popular items more often, so a popular item is a negative for many users and is pushed down more than a full softmax would push it. Yi et al. (2019, Section 3) subtract the log of each item's probability $p_j$ of being in a random batch from its logit:
+
+$$
+s^c(\mathbf{u}_i,\mathbf{v}_j)=\mathbf{u}_i\cdot\mathbf{v}_j-\log p_j ,
+$$
+
+applied to every logit of the batch softmax, the true item included, with $p_j$ estimated from the data stream. They also find that normalising both vectors to length 1 and dividing the logits by a temperature $\tau$ improves retrieval quality.
+
+Toy batch of three pairs, item probabilities $p=(0.5,0.3,0.05)$ (popular, medium, rare), dot products as in the cell below. The loss of each user's true item is $0.464,\ 0.572,\ 0.512$ without the correction and $1.347,\ 0.857,\ 0.083$ with it: the popular true item gets harder ($0.464\to1.347$) and the rare one easier ($0.512\to0.083$). The size of the effect depends on the chosen toy numbers.
+
+<GoDeeper title="Run the batch softmax with and without the correction">
+
+<CodeRunner client:visible title="In-batch softmax, plain and corrected" code={`
+import numpy as np
+
+s = np.array([[2.0, 1.0, 0.5],
+              [1.5, 2.0, 0.2],
+              [0.8, 0.6, 1.8]])
+p = np.array([0.5, 0.3, 0.05])
+
+def losses(z):
+    e = np.exp(z)
+    prob = e / e.sum(1)[:, None]
+    return -np.log(np.diag(prob))
+
+a = losses(s)
+c = losses(s - np.log(p))
+print("plain    ", a.round(3))
+print("corrected", c.round(3))
+`} expected={`plain     [0.464 0.572 0.512]
+corrected [1.347 0.857 0.083]`} />
+
+Row $i$ holds the scores of user $i$ against all three items in the batch. The true item of user $i$ is item $i$ (the diagonal).
+
+</GoDeeper>
+
+### From retrieval to ranking
+
+A two-tower model is cheap, so it covers the whole corpus, but it combines user and item only through a dot product. Covington et al. (2016, Section 2) therefore use two networks in sequence: **candidate generation** retrieves hundreds of videos from millions, and a **ranking** network scores each with rich features; the top dozens are shown. Their final ranking objective is generally a simple function of expected watch time per impression, so that clickbait is not rewarded merely for being clicked. Dense retrieval followed by a reranker is also the pipeline of P10.E4 and P10.E5.
+
+### A graph view
+
+A recommender is also a **bipartite graph** of users and items with an edge per rating or click. P11.1 listed "will this user like this item" as an **edge task**: predict a missing edge from the final vectors of its end nodes, for example by a dot product. Matrix factorisation is this with a free vector per node; a graph network computes each vector from the node's neighbours instead.
+
+## Feedback loops, popularity bias and filter bubbles
+
+A recommender decides what people see, what they see decides what they click, and the clicks are the next training data. Three mechanisms (not measured effects):
+
+- **Exposure bias.** Items never shown get no clicks, so the log records the previous system's choices, not what users would have chosen.
+- **Popularity bias.** A model trained on logs can drift toward items that are already popular. Here, popularity alone does nearly as well as the factorisation on the test set.
+- **Filter bubbles.** A system that shows only items near what a user liked may narrow their view. Whether and how much this happens in a real product is hard to measure, so treat it as a design concern, not a fact.
+
+Countermeasures include exploration (P9.2), diversity terms and logging what was shown. Fairness is P12.7.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Each movie is a point on a map and each person is an arrow. A person likes the movies in the direction their arrow points. The analogy breaks where real taste has more than two directions and changes over time.
+
+</Tab>
+<Tab name="Math">
+
+$\hat{r}_{ui}=\mu+b_i+b_u+\mathbf{p}_u\cdot\mathbf{q}_i$ with the loss of Equation 5. With the items fixed, user $u$'s ridge problem has the closed form $[b_u;\mathbf{p}_u]=(\mathbf{X}^\top\mathbf{X}+\lambda\mathbf{I})^{-1}\mathbf{X}^\top\mathbf{y}$, where each row of $\mathbf{X}$ is $[1,\mathbf{q}_i]$ for an item $u$ rated and $y=r-\mu-b_i$. 
+
+</Tab>
+<Tab name="Code">
+
+The one-user step of the widget (static code, not run here; the formulas are those above):
+
+```python
+def fit_user(Qs, r, bi, mu, lam):
+    n = len(r)
+    X = np.c_[np.ones(n), Qs]
+    y = r - mu - bi
+    A = X.T @ X + lam * np.eye(3)
+    b = X.T @ y
+    w = np.linalg.solve(A, b)
+    return w[0], w[1:]
+```
+
+`Qs` holds the rated movies’ vectors, `r` the ratings, `bi` their biases. It returns the user bias and the user vector. `np.linalg.solve` is used instead of an inverse for stability.
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to fill every missing rating with 0 and factorise the table, as in the SVD lesson. Then the model is trained to say the user rated every unseen movie 0 stars. Fit the factors to the known entries only.
+</Misconception>
+
+## Try it
+
+1. Find a user whose first pick is a space adventure (try users 7 and 42) and one whose first pick is a comedy. Where are their stars on the map?
+2. In **You** mode press **Fan of space adventures**, then rate *Beyond Kepler Row* 1 star. How does the top five change?
+3. In the first code cell, change `lam` to `0.5` and `1`. Which gives a hidden prediction closest to 4?
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A rating table has 100 users and 48 movies, and 1,223 entries are known. Why is it wrong to fill the missing entries with 0 before factorising?',
+    options: [
+      'It makes the table too large, because the zeros need more memory than the known entries do',
+      'It tells the model the user rated them 0 stars, so it learns that nothing is liked',
+      'It makes the factorisation exact, because a table with zeros always has full rank',
+      'It removes the biases, because the zeros pull the global average to exactly zero',
+    ],
+    answer: 1,
+    explain: 'The loss would try to reproduce $0$ for every unseen movie, so the model would learn that nothing is liked. The right fit uses the known entries only. Memory is not the issue, and a table with zeros is not automatically full rank.',
+  },
+  {
+    q: 'A user has 3 relevant items in the test period. Two lists have the same two relevant items in the top 5, at ranks 1 and 3 in one list and at ranks 3 and 4 in the other. Which metric differs?',
+    options: [
+      'Recall at 5, because the second list finds fewer of the relevant items than the first',
+      'Precision at 5, because the second list shows fewer relevant items than the first',
+      'NDCG at 5, because it discounts each hit by its rank and the second list has hits lower',
+      'Recall at 5 and precision at 5, because both of them depend on the order inside the list',
+    ],
+    answer: 2,
+    explain: 'Both lists contain two relevant items among five, so precision is $0.4$ and recall is $0.667$ for both. NDCG gives earlier hits more weight: $0.704$ for ranks 1 and 3, and $0.437$ for ranks 3 and 4.',
+  },
+  {
+    q: 'A two-tower model is trained with in-batch negatives. Why is each logit corrected by subtracting $\\log p_j$, where $p_j$ is the chance that item $j$ is in a random batch?',
+    options: [
+      'Rare items appear in batches more often, so uncorrected they are pushed down as negatives too much',
+      'Popular items are in batches more often, so they are pushed down as negatives too much',
+      'The dot product can be negative, so the logarithm shifts every logit to a positive value',
+      'The two towers differ in size, so the logarithm puts both vectors on the same scale',
+    ],
+    answer: 1,
+    explain: 'A popular item has a large chance $p_j$ of being in a random batch, so it is used as a negative far more often than a full softmax would use it. Subtracting $\\log p_j$ corrects for that (Yi et al. 2019). It has nothing to do with the sign of the dot product or the size of the towers.',
+  },
+]} />
+
+## Exercises
+
+1. The model of the lesson has $\mu=3.56$. For a movie with bias $b_i=0.43$ and a user with bias $b_u=-0.26$ whose dot product with the movie is $0.10$, what is the predicted rating? <Answer>$3.56+0.43-0.26+0.10=3.83$.</Answer>
+2. A list has relevance $1,1,0,0,1$ and the user has 3 relevant items in all. Compute precision at 5, recall at 5 and NDCG at 5. <Answer>Precision $3/5=0.6$ and recall $3/3=1$. The DCG is $1+0.631+0.387=2.018$ and the best DCG is $1+0.631+0.5=2.131$, so NDCG $=0.947$ (the third hit is at rank 5, discounted by $1/\log_2 6=0.387$).</Answer>
+
+**Next:** P11.4 turns to sequences of numbers over time and what deep networks add to classic forecasting.
