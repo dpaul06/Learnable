@@ -98,7 +98,7 @@ out['cost_flag_all'] = all_cost
 out['n'] = {n: int(m.sum()) for n, m in [('train', tr), ('val', va), ('test', te), ('live', lv)]}
 out['n_late'] = {n: int(y[m].sum()) for n, m in [('train', tr), ('val', va), ('test', te), ('live', lv)]}
 
-# --- baseline rule: flag if distance >= 5 km (threshold picked on training weeks)
+# --- baseline rule: flag if distance >= K km (K = 4 here) (threshold picked on training weeks)
 best = None
 for k in [3, 4, 5, 6, 7, 8]:
     c = cost_per_1000(table((D['dist'][tr] >= k).astype(int), y[tr]))
@@ -235,6 +235,49 @@ out['boot'] = {'model2_ci': q(c2b), 'rule_ci': q(crb), 'diff_ci': q(db), 'diff_g
 out['target'] = {'bar_pct': 20, 'max_cost': 0.8 * out['rule']['test']['cost'],
                  'v1_below_rule_pct': 100 * (1 - out['v1']['test']['cost'] / out['rule']['test']['cost']),
                  'v2_below_rule_pct': 100 * (1 - out['v2']['test']['cost'] / out['rule']['test']['cost'])}
+
+
+# --- development decisions are made on the VALIDATION weeks; the test weeks are opened once, for Model 2 and the rule
+tv = {}
+tv['rule'] = rt['val']
+tv['rule_cost'] = cost_per_1000(rt['val']); tv['rule_rec'] = prf(rt['val'])[1]; tv['rule_prec'] = prf(rt['val'])[0]
+tv['rule_auc'] = auc(D['dist'][va], y[va])
+t1v = table((s1[va] >= T1).astype(int), y[va])
+tv['v1_cost'] = cost_per_1000(t1v); tv['v1_auc'] = auc(s1[va], y[va]); tv['v1_below_rule_pct'] = 100 * (1 - tv['v1_cost'] / tv['rule_cost'])
+tv['v2_cost'] = cost_per_1000(table((s2[va] >= T2).astype(int), y[va])); tv['v2_auc'] = auc(s2[va], y[va])
+tv['bar_val'] = 0.8 * tv['rule_cost']
+zbv = va & (D['zone_b'] == 1)
+tv['zone_b_val'] = {'n': int(zbv.sum()), 'v1_rec': prf(table((s1[zbv] >= T1).astype(int), y[zbv]))[1], 'v2_rec': prf(table((s2[zbv] >= T2).astype(int), y[zbv]))[1]}
+tv['none_cost'] = 1000 * C_FN * float(y[va].mean())
+tv['leak'] = {'auc_with_wait': auc(s3[va], y[va]), 'auc_wait_unknown': auc(s3_real[va], y[va]), 't': best_t(s3, va, C_FN)[1]}
+T3v = tv['leak']['t']
+tv['leak']['cost_offline'] = cost_per_1000(table((s3[va] >= T3v).astype(int), y[va]))
+tv['leak']['cost_real'] = cost_per_1000(table((s3_real[va] >= T3v).astype(int), y[va]))
+tv['leak']['flag_off'] = float((s3[va] >= T3v).mean()); tv['leak']['flag_real'] = float((s3_real[va] >= T3v).mean())
+out['dev'] = tv
+
+# --- live: costs over the three ACTING weeks (22 to 24); week 21 is shadow (nobody acts)
+ac = mask(22, 24)
+fl_ac = (s2[ac] >= T2).astype(int); y_ac = y[ac]
+tac = table(fl_ac, y_ac); trl = table((D['dist'][ac] >= K).astype(int), y_ac)
+out['acting'] = {'n': int(ac.sum()), 'late_rate': float(y_ac.mean()), 'model_cost': cost_per_1000(tac), 'rule_cost': cost_per_1000(trl),
+                 'none_cost': 1000 * C_FN * float(y_ac.mean()), 'model_tab': tac, 'rule_tab': trl,
+                 'rule_rec': prf(trl)[1], 'model_rec': prf(tac)[1], 'long_late_rate': float(y[ac & (D['dist'] >= 4)].mean())}
+sh = mask(21, 21)
+tsh = table((s2[sh] >= T2).astype(int), y[sh])
+out['shadow'] = {'n': int(sh.sum()), 'late_rate': float(y[sh].mean()), 'tab': tsh, 'cost_if_acted': cost_per_1000(tsh), 'cost_no_one_acts': 1000 * C_FN * float(y[sh].mean())}
+
+# --- what moved in the live weeks: expected late rate of the generator on a large sample, one change at a time
+def expected_rate(rain_p, closure, n=400000, seed=5):
+    r = np.random.default_rng(seed)
+    dist = np.clip(r.gamma(3.0, 1.1, n), 0.3, 15.0)
+    peak = (r.random(n) < 0.45).astype(float); rain = (r.random(n) < rain_p).astype(float)
+    queue = r.poisson(4, n) + 3 * peak; zone_b = (r.random(n) < 0.15).astype(float)
+    cl = ((dist >= 4.0) & closure).astype(float)
+    lg = -4.9 + 0.28 * dist + 0.8 * rain + 0.55 * peak + 0.10 * queue + 0.55 * zone_b * dist + 0.9 * cl
+    return float((1 / (1 + np.exp(-lg))).mean())
+base = expected_rate(0.20, False)
+out['shift'] = {'base': base, 'rain_only': expected_rate(0.45, False), 'closure_only': expected_rate(0.20, True), 'both': expected_rate(0.45, True)}
 
 # --- a tiny table for the lesson's NumPy cell: validation confusion counts at 8 thresholds for model v2
 CELL_T = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]

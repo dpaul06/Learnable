@@ -4,7 +4,7 @@ import { PHONE_MS } from './phone-budget';
 
 const D = JSON.parse(readFileSync('src/widgets/engineering/lifecycleData.json', 'utf8'));
 const NAMES = ['Framing', 'Data', 'Baseline', 'Model and error analysis', 'Evaluation', 'Deployment', 'Monitoring'];
-const CASE: string[][] = [['688', '1,000'], ['0.971', '604', '222'], ['618.5', '0.679'], ['0.733', '559.0', '593', '190', '0.796', '441.5'], ['0.15', '0.251', '556', '470', '441.5', '618.5'], ['Week 21', 'shadow'], ['15.25%', '0.121', '0.150', '13%', '21%']];
+const CASE: string[][] = [['700', '1,000'], ['0.971', '616', '219'], ['602.25', '0.694'], ['0.726', '561.25', '593', '190', '0.798', '470.25'], ['0.15', '0.251', '556', '470', '441.5', '618.5'], ['Week 21', 'shadow'], ['15.25%', '0.121', '0.150', '13%', '21%', 'closure']];
 const URL = '/engineering/the-ml-project-lifecycle/';
 const SRC = readFileSync('src/content/lessons/engineering/the-ml-project-lifecycle/index.mdx', 'utf8');
 
@@ -42,86 +42,85 @@ const f1 = (x: number) => x.toFixed(1);
 
 test.describe('P12.1 numbers', () => {
   test('the costs follow from the saved counts, and the lesson quotes them', () => {
-    // sizes and rates
     expect(D.n).toEqual({ train: 12000, val: 4000, test: 4000, live: 4000 });
     expect(D.n_late).toEqual({ train: 1148, val: 350, test: 344, live: 610 });
     expect((100 * D.late_rate.train).toFixed(1)).toBe('9.6');
     expect(100 * D.late_rate.val).toBeCloseTo(8.75, 9);
     expect((100 * D.late_rate.test).toFixed(1)).toBe('8.6');
     expect(100 * D.late_rate.live).toBeCloseTo(15.25, 9);
-    // no model
-    expect(1000 * D.late_rate.test * 8).toBeCloseTo(688, 9);
-    expect(D.cost_flag_none.test).toBeCloseTo(688, 9);
-    expect(D.cost_flag_none.live).toBeCloseTo(1220, 9);
-    expect(D.cost_flag_all.test).toBe(1000);
-    // rule
+    // development numbers: validation weeks only
+    expect(1000 * D.late_rate.val * 8).toBeCloseTo(700, 9);
+    expect(D.dev.none_cost).toBeCloseTo(700, 9);
+    expect(D.dev.rule).toEqual([197, 988, 153, 2662]);
+    expect(cost(D.dev.rule)).toBe(602.25);
+    expect(D.dev.rule[0] + D.dev.rule[1]).toBe(1185);
+    expect(D.dev.rule_rec.toFixed(3)).toBe('0.563'); expect(D.dev.rule_prec.toFixed(3)).toBe('0.166');
+    expect(D.dev.rule_auc.toFixed(3)).toBe('0.694');
+    expect(0.8 * 602.25).toBeCloseTo(481.8, 9);
     expect(D.rule_km).toBe(4);
-    expect(D.rule.test.tab).toEqual([188, 1038, 156, 2618]);
-    expect(cost(D.rule.test.tab)).toBe(618.5);
-    expect(D.rule.test.tab[0] + D.rule.test.tab[1]).toBe(1226);
-    expect(D.rule.test.rec.toFixed(3)).toBe('0.547');
-    expect(D.rule.test.prec.toFixed(3)).toBe('0.153');
-    expect(D.v1.auc_rule_test.toFixed(3)).toBe('0.679');
-    expect(0.8 * 618.5).toBeCloseTo(494.8, 9);
-    expect(cost(D.rule.live.tab)).toBe(711.5);
-    // models
-    expect(cost(D.v1.test.tab)).toBe(559.0);
-    expect(D.v1.auc_test.toFixed(3)).toBe('0.733');
-    expect((100 * (1 - 559 / 618.5)).toFixed(1)).toBe('9.6');
-    expect(cost(D.v2.test.tab)).toBe(441.5);
-    expect(D.v2.auc_test.toFixed(3)).toBe('0.796');
-    expect((100 * (1 - 441.5 / 618.5)).toFixed(1)).toBe('28.6');
-    expect(D.v1.t).toBe(0.15); expect(D.v2.t).toBe(0.15);
-    expect(cost(D.live.tab)).toBe(713.0);
-    expect(D.live.cost_with_model).toBe(713.0);
-    expect(1220 - 713).toBe(507); expect(688 - 441.5).toBe(246.5);
-    // error analysis
+    expect(D.dev.v1_cost).toBe(561.25); expect(D.dev.v1_auc.toFixed(3)).toBe('0.726');
+    expect(D.dev.v1_below_rule_pct.toFixed(1)).toBe('6.8');
+    expect(D.dev.v2_cost).toBe(470.25); expect(D.dev.v2_auc.toFixed(3)).toBe('0.798');
+    expect((100 * (1 - 470.25 / 602.25)).toFixed(1)).toBe('21.9');
+    expect(D.dev.zone_b_val.n).toBe(593);
+    expect(D.dev.zone_b_val.v1_rec.toFixed(2)).toBe('0.45'); expect(D.dev.zone_b_val.v2_rec.toFixed(2)).toBe('0.86');
     const s = D.slices_val;
     expect(s.all.tab[2]).toBe(190); expect(s.zone_a.tab[2]).toBe(98); expect(s.zone_b.tab[2]).toBe(92);
     expect(s.zone_a.n).toBe(3407); expect(s.zone_b.n).toBe(593);
     expect((100 * s.zone_a.late_rate).toFixed(1)).toBe('5.4'); expect((100 * s.zone_b.late_rate).toFixed(1)).toBe('28.2');
     expect((100 * 593 / 4000).toFixed(1)).toBe('14.8'); expect((100 * 92 / 190).toFixed(1)).toBe('48.4');
-    expect(D.v2.zone_b_test.n).toBe(611);
-    expect(D.v2.zone_b_test.v1_rec.toFixed(2)).toBe('0.49'); expect(D.v2.zone_b_test.v2_rec.toFixed(2)).toBe('0.91');
-    // the leak
-    expect(D.leak.auc_test_with_wait.toFixed(3)).toBe('0.971');
-    expect(D.leak.auc_test_honest_v2.toFixed(3)).toBe('0.796');
-    expect(Math.round(D.leak.cost_real)).toBe(604); expect(Math.round(D.leak.cost_offline)).toBe(222);
-    expect((100 * D.leak.flag_rate_real).toFixed(1)).toBe('1.4'); expect((100 * D.leak.flag_rate_offline).toFixed(1)).toBe('11.6');
-    // thresholds on the validation grid
+    // the leak, on validation
+    expect(D.dev.leak.auc_with_wait.toFixed(3)).toBe('0.971'); expect(D.dev.leak.t).toBe(0.2);
+    expect(Math.round(D.dev.leak.cost_real)).toBe(616); expect(Math.round(D.dev.leak.cost_offline)).toBe(219);
+    expect((100 * D.dev.leak.flag_real).toFixed(1)).toBe('1.4'); expect((100 * D.dev.leak.flag_off).toFixed(1)).toBe('11.9');
+    // threshold grid on validation (Model 2)
     const g = D.v2.grid_val as Record<string, number[]>;
     expect(cost(g['0.15'])).toBe(470.25); expect(cost(g['0.5'])).toBe(555.75);
     expect(g['0.5'][0]).toBe(88); expect(g['0.5'][0] + g['0.5'][2]).toBe(350);
     expect((88 / 350).toFixed(3)).toBe('0.251');
+    expect(D.v2.t).toBe(0.15);
     const best = (m: number) => Object.keys(g).map(Number).sort((a, b) => a - b).reduce((b, x) => (cost(g[String(x)], m) < cost(g[String(b)], m) - 1e-9 ? x : b));
-    // for the ties on the grid the lowest cost wins; the first one found is kept
     expect([2, 4, 8, 16].map(best)).toEqual([0.65, 0.3, 0.15, 0.05]);
-    // the cell's table matches the saved counts
     const rows: Record<string, number[]> = { '0.05': [296, 1800, 54], '0.1': [227, 809, 123], '0.15': [192, 425, 158], '0.2': [167, 258, 183], '0.3': [130, 124, 220], '0.5': [88, 39, 262] };
     for (const [k, r] of Object.entries(rows)) expect(g[k].slice(0, 3)).toEqual(r);
-    // bootstrap
+    // the test weeks, opened once: Model 2 and the rule
+    expect(1000 * D.late_rate.test * 8).toBeCloseTo(688, 9);
+    expect(cost(D.rule.test.tab)).toBe(618.5); expect(cost(D.v2.test.tab)).toBe(441.5);
+    expect(D.cost_flag_all.test).toBe(1000);
+    expect((100 * (1 - 441.5 / 618.5)).toFixed(1)).toBe('28.6');
+    expect(0.8 * 618.5).toBeCloseTo(494.8, 9);
     expect(Math.round(D.boot.model2_ci[0])).toBe(394); expect(Math.round(D.boot.model2_ci[1])).toBe(490);
     expect(Math.round(D.boot.rule_ci[0])).toBe(570); expect(Math.round(D.boot.rule_ci[1])).toBe(667);
-    expect(D.boot.diff_ci[0]).toBeGreaterThan(140); expect(D.boot.diff_ci[1]).toBeLessThan(215);
-    // live and loop
+    // acting weeks 22 to 24 (week 21 is shadow)
+    expect(D.acting.n).toBe(3000);
+    expect(cost(D.acting.model_tab)).toBeCloseTo(733.6667, 3); expect(D.acting.model_cost.toFixed(1)).toBe('733.7');
+    expect(cost(D.acting.rule_tab)).toBe(698.0);
+    expect(D.acting.none_cost).toBeCloseTo(1208, 9);
+    expect((688 - 441.5)).toBe(246.5); expect((D.acting.none_cost - D.acting.model_cost).toFixed(1)).toBe('474.3');
+    expect((100 * (D.acting.model_cost / D.acting.rule_cost - 1)).toFixed(1)).toBe('5.1');
+    expect(D.shadow.cost_no_one_acts).toBeCloseTo(1256, 9);
+    expect(D.shadow.late_rate).toBeCloseTo(0.157, 9);
     expect((100 * D.closure_slice.late_rate).toFixed(1)).toBe('34.0');
+    // what moved: one change at a time (expected late rate of the generator)
+    expect((100 * D.shift.base).toFixed(1)).toBe('9.4'); expect((100 * D.shift.rain_only).toFixed(1)).toBe('10.9');
+    expect((100 * D.shift.closure_only).toFixed(1)).toBe('12.7'); expect((100 * D.shift.both).toFixed(1)).toBe('14.5');
+    // feedback loop
     expect(D.live.n_flagged_acting).toBe(593); expect(D.live.would_be_late_acting).toBe(252); expect(D.live.observed_late_acting).toBe(0);
     expect(D.loop.cost_obs).toBe(729.0); expect(D.loop.cost_true).toBe(681.5);
     expect(Math.round(100 * D.loop.flag_rate_obs)).toBe(13); expect(Math.round(100 * D.loop.flag_rate_true)).toBe(21);
-    const gaps = D.live_weeks.map((w) => ({ week: w.week, gap: Math.abs(w.mean_pred - w.late_rate) }));
-    const testGaps = gaps.filter((x) => x.week >= 17 && x.week <= 20).map((x) => x.gap);
-    const liveGaps = gaps.filter((x) => x.week >= 21).map((x) => x.gap);
+    const gaps = D.live_weeks.map((w: { week: number; mean_pred: number; late_rate: number }) => ({ week: w.week, gap: Math.abs(w.mean_pred - w.late_rate) }));
+    const testGaps = gaps.filter((x: { week: number }) => x.week >= 17 && x.week <= 20).map((x: { gap: number }) => x.gap);
+    const liveGaps = gaps.filter((x: { week: number }) => x.week >= 21).map((x: { gap: number }) => x.gap);
     expect(Math.min(...testGaps).toFixed(3)).toBe('0.005'); expect(Math.max(...testGaps).toFixed(3)).toBe('0.018');
     expect(Math.min(...liveGaps).toFixed(2)).toBe('0.03'); expect(Math.max(...liveGaps).toFixed(2)).toBe('0.05');
-    const w22 = D.live_weeks.find((w) => w.week === 22)!;
+    const w22 = D.live_weeks.find((w: { week: number }) => w.week === 22);
     expect(w22.mean_pred.toFixed(3)).toBe('0.121'); expect(w22.late_rate.toFixed(3)).toBe('0.150');
     // exercises
     expect(50 + 150 + 30 * 8).toBe(440); expect(80 * 8).toBe(640); expect(0.8 * 800).toBe(640);
-    expect(2 / 10).toBe(0.2);
     // lesson text carries the same numbers
-    for (const x of ['$618.5$', '$688$', '$559.0$', '$441.5$', '$713.0$', '$711.5$', '$0.733$', '$0.679$', '$0.796$', '$0.971$', '$604$', '$222$', '494.8',
-      '$0.547$', '$0.153$', '$0.251$', '$0.121$', '$0.150$', '$729.0$', '$681.5$', '1,220', '15.25%', '8.75%', '28.6%', '9.6%', '48.4%', '14.8%',
-      '1,226', '593', '252', '0.65', '(8, 4)']) {
+    for (const x of ['=602.25$', '$700$', '$688$', '$618.5$', '$561.25$', '$470.25$', '$441.5$', '$733.7$', '$698.0$', '$1208$', '$0.726$', '$0.694$', '$0.798$', '$0.971$', '$616$', '$219$',
+      '481.8', '494.8', '$0.563$', '$0.166$', '$0.251$', '$0.121$', '$0.150$', '$729.0$', '$681.5$', '15.25%', '8.75%', '28.6%', '21.9%', '6.8%', '5.1%',
+      '48.4%', '14.8%', '1,185', '593', '252', '0.65', '(8, 4)', '9.4%', '10.9%', '12.7%', '14.5%', '34.0%', '474.3', '246.5', '11.9%', '$0.45$', '$0.86$']) {
       expect(SRC, x).toContain(x);
     }
     expect(SRC).toContain('Alerts cost $(50+150)\\times1=200$');
