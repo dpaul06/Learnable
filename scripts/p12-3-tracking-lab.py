@@ -105,6 +105,18 @@ flat_runs = [(val[k][s], k, s) for k in range(len(LRS)) for s in SEEDS]
 best_val = max(r[0] for r in flat_runs)
 best_runs = [(k, s) for (v, k, s) in flat_runs if v == best_val]
 
+# selection versus easier validation set (computed here, quoted in the lesson)
+V = np.array(val); T = np.array(test)
+best_test = [test[k][s] for k, s in best_runs]
+within = [float(np.corrcoef(V[k], T[k])[0, 1]) for k in range(len(LRS))]
+selection = dict(
+    val_mean_all=r4(V.mean()), test_mean_all=r4(T.mean()), drop_all=r4(V.mean() - T.mean()),
+    best_val=r4(best_val), best_test_mean=r4(np.mean(best_test)), best_drop=r4(best_val - np.mean(best_test)),
+    selection_part=r4((best_val - np.mean(best_test)) - (V.mean() - T.mean())),
+    best_over_val_mean=r4(best_val - V.mean()), test_best_over_all=r4(np.mean(best_test) - T.mean()),
+    corr_within=[round(c, 2) for c in within], n_correct_all=int(round(T.sum() * N_TE)),
+)
+
 # the recorded run and the 5 things that can be lost
 REC_LR, REC_SEED = 0.3, 0
 GUESS = dict(lr=0.1, seed=5, init_scale=1.0)
@@ -135,19 +147,20 @@ data = dict(
     meta=dict(task="made-up two moons", noise=NOISE, n_train=N_TR, n_val=N_VA, n_test=N_TE, hidden=H, epochs=EPOCHS,
               batch=BS, data_seed=1, t_crit=T_CRIT_9, numpy=np.__version__, python=platform.python_version()),
     settings=[dict(id=LABELS[k], lr=LRS[k]) for k in range(len(LRS))],
-    seeds=SEEDS, val=val, test=test, summary=summary, winners=winners,
+    selection=selection, seeds=SEEDS, val=val, test=test, summary=summary, winners=winners,
     best_all=dict(val=r4(best_val), runs=[dict(setting=LABELS[k], seed=s, test=r4(test[k][s])) for k, s in best_runs]),
     record=dict(lr=REC_LR, seed=REC_SEED, val=r4(rec_val), exact_repeat=exact, guess=GUESS, flipped_labels=15,
                 fields=FIELDS, rerun=rerun),
 )
 json.dump(data, open("src/widgets/engineering/trackingLabData.json", "w"), indent=0)
-json.dump(dict(summary=summary, winners=winners, best_all=data["best_all"], record_val=r4(rec_val), exact=exact,
+json.dump(dict(selection=selection, summary=summary, winners=winners, best_all=data["best_all"], record_val=r4(rec_val), exact=exact,
                rerun=rerun), open("tests/data/P12.3-reference.json", "w"), indent=1)
 
 if __name__ == "__main__":
     for s in summary: print(s)
     print("winners by seed", winners)
     print("best all", data["best_all"])
+    print("selection", selection)
     print("record", rec_val, exact)
     for k, v in rerun.items():
         if sum(map(int, k)) <= 1 or k == "11111": print(k, v)

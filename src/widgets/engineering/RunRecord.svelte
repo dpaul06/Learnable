@@ -47,10 +47,9 @@
   .lead { margin: 0 0.1rem 0.5rem; font-size: 0.92rem; }
   .fields { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.3rem; }
   .fb { display: flex; align-items: center; gap: 0.5rem; width: 100%; text-align: left; font-size: 0.9rem; padding: 0.3rem 0.6rem; }
-  .fb.active { border-color: var(--c-bad); background: var(--accent-soft); }
-  .mark { font-weight: 800; width: 1.1rem; text-align: center; color: var(--c-good); }
-  .fb.active .mark { color: var(--c-bad); }
-  .nm { font-weight: 700; flex: 1; }
+  .fb.active { border-color: var(--accent); background: var(--accent-soft); }
+  .mark { font-weight: 800; width: 1.1rem; text-align: center; }
+    .nm { font-weight: 700; flex: 1; }
   .st { font-size: 0.78rem; color: var(--text-muted); }
   .desc { display: block; font-size: 0.8rem; color: var(--text-muted); margin: 0.1rem 0.2rem 0 0.3rem; }
   .status { margin: 0.6rem 0.1rem 0.2rem; font-size: 0.9rem; font-weight: 600; overflow-wrap: anywhere; }

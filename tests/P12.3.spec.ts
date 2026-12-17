@@ -59,6 +59,9 @@ test.describe('P12.3 numbers', () => {
     expect(SETTINGS.map((_, k) => f3(VAL[k][3]))).toEqual(['0.833', '0.840', '0.840', '0.840', '0.847']);
     // best of all 50
     expect(f3(BEST_ALL.val)).toBe('0.847');
+    const SEL = JSON.parse(readFileSync('src/widgets/engineering/trackingLabData.json', 'utf8')).selection;
+    expect([SEL.val_mean_all, SEL.test_mean_all, SEL.drop_all, SEL.best_test_mean, SEL.best_drop, SEL.selection_part, SEL.test_best_over_all]).toEqual([0.8269, 0.8045, 0.0225, 0.8166, 0.0301, 0.0076, 0.0121]);
+    expect(REF.selection).toEqual(SEL);
     expect(BEST_ALL.runs.map((r) => Math.round(r.test * 4000))).toEqual([3247, 3258, 3260, 3300]);
     expect([BEST_ALL.runs[0].test.toFixed(3), BEST_ALL.runs[3].test.toFixed(3)]).toEqual(['0.812', '0.825']);
     const all = TEST.flat();
@@ -101,7 +104,7 @@ test.describe('P12.3 numbers', () => {
 
   test('the numbers are in the lesson text', () => {
     const src = readFileSync(LESSON, 'utf8');
-    for (const s of ['0.804\\pm0.031', '0.830\\pm0.013', '0.840\\pm0.004', '0.833\\pm0.005', '0.828\\pm0.008', '3,247, 3,258, 3,260 and 3,300 correct out of 4,000, which is $0.812$ to $0.825$', '$0.8045$', 'C is on top in 7 seeds, B in 3, D in 2, E in 2 and A in none', '$0.774$', '$0.798$', '$0.811$', '$0.819$', '-9.0916', '0.0016', '$0.0278$ for three seeds', '$0.0139$ for five', '$0.0080$ for ten', 'bb7483e', '678bfd847c05', '3eec4ea80269']) expect(src, s).toContain(s);
+    for (const s of ['0.804\\pm0.031', '0.830\\pm0.013', '0.840\\pm0.004', '0.833\\pm0.005', '0.828\\pm0.008', '$0.8045$', '$0.827$ on validation and $0.8045$ on test', 'about $0.008$ is selection', 'C is on top in 7 seeds, B in 3, D in 2, E in 2 and A in none', '$0.774$', '$0.798$', '$0.811$', '$0.819$', '-9.0916', '0.0016', '$0.0278$ for three seeds', '$0.0139$ for five', '$0.0080$ for ten', 'bb7483e', '678bfd847c05', '3eec4ea80269']) expect(src, s).toContain(s);
   });
 });
 
@@ -135,7 +138,7 @@ test.describe('P12.3 lab', () => {
     await t(w, 'tl-peek').click();
     await expect(w.locator('th')).toHaveCount(5);
     await expect(t(w, 'tl-row-D')).toContainText('0.819');
-    await expect(t(w, 'tl-peek-note')).toContainText('4000');
+    await expect(t(w, 'tl-peek-note')).toContainText('4,000');
     await expect(w.locator('circle')).toHaveCount(50);
     expect(errors).toEqual([]);
   });

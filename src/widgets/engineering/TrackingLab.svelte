@@ -3,6 +3,7 @@
   // Step 1: one seed only, pick a winner. Step 2: reveal all ten seeds. Step 3 (optional): look at the test scores.
   import { SETTINGS, SEEDS, VAL, TEST, SUMMARY, META, winnersFor, winCounts, bestByMean, fmt } from './trackingLab';
 
+  const lrText = (x: number) => (Number.isInteger(x) ? x.toFixed(1) : String(x));
   let seed = $state(0);
   let pick = $state<string | null>(null);
   let revealed = $state(false);
@@ -59,7 +60,7 @@
     {#each SETTINGS as s, k (s.id)}
       <line class="base" x1={X0} y1={rowY(k) + 4} x2={X1} y2={rowY(k) + 4} />
       <text class="rl" class:mine={pick === s.id} x="2" y={rowY(k) - 2}>{s.id}</text>
-      <text class="tk" x="2" y={rowY(k) + 11}>lr {s.lr}</text>
+      <text class="tk" x="2" y={rowY(k) + 11}>lr {lrText(s.lr)}</text>
       {#if revealed}
         <line class="ci" x1={sx(SUMMARY[k].mean - SUMMARY[k].half)} x2={sx(SUMMARY[k].mean + SUMMARY[k].half)} y1={rowY(k) + 4} y2={rowY(k) + 4} />
         {#each allDots[k] as d (d.s)}
@@ -99,7 +100,7 @@
         <tbody>
           {#each SUMMARY as s, k (s.id)}
             <tr class:cur={s.id === meanBest} data-testid={`tl-row-${s.id}`}>
-              <td>{s.id} ({s.lr})</td><td>{fmt(s.mean)}</td><td>{fmt(s.half)}</td><td>{fmt(s.min, 2)}–{fmt(s.max, 2)}</td>{#if peek}<td>{fmt(s.test_mean)}</td>{/if}
+              <td>{s.id} ({lrText(s.lr)})</td><td>{fmt(s.mean)}</td><td>{fmt(s.half)}</td><td>{fmt(s.min, 2)}–{fmt(s.max, 2)}</td>{#if peek}<td>{fmt(s.test_mean)}</td>{/if}
             </tr>
           {/each}
         </tbody>
@@ -108,7 +109,7 @@
         <button type="button" class="btn" data-testid="tl-peek" aria-pressed={peek} onclick={() => (peek = !peek)}>{peek ? 'Hide the test scores' : 'Look behind the curtain: test scores'}</button>
       </div>
       {#if peek}
-        <p class="cap" data-testid="tl-peek-note">Test: the mean accuracy over the ten seeds on a separate test set of {META.n_test} examples. The lab computed it to show what the validation set could not. A real project opens its test set once, for the final choice only.</p>
+        <p class="cap" data-testid="tl-peek-note">Test: the mean accuracy over the ten seeds on a separate test set of {META.n_test.toLocaleString('en-US')} examples. The lab computed it to show what the validation set could not. A real project opens its test set once, for the final choice only.</p>
       {/if}
     </div>
   {/if}
