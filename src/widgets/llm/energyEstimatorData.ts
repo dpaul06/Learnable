@@ -55,7 +55,7 @@ export const PRESETS: Preset[] = [
     pubMWh: 7.5,
     pubT: 3.2,
     source: 'Patterson et al. 2021, Table 4 and Appendix D (200 TPU v2 chips for 6.8 days, measured 208 W, PUE 1.10, 0.431 kg per kWh)',
-    how: 'Measured on the real hardware in the real data centre. Patterson et al. report 3.2 t, 88 times lower than the projection.',
+    how: 'Recomputed by Patterson et al. from measured chip power, the real hardware and the real data centre: 3.2 t, 88 times lower than the projection.',
   },
   {
     id: 'gpt3',
@@ -91,7 +91,7 @@ export const PRESETS: Preset[] = [
     pubMWh: null,
     pubT: 291.42,
     source: 'Llama 2 model card: 1,720,320 GPU hours, 400 W, 291.42 tCO2eq. The card gives no grid figure: the one used here is implied by dividing.',
-    how: 'The card’s power is “adjusted for power usage efficiency”, so PUE is 1. The implied grid is 0.4235 kg per kWh.',
+    how: '400 W is the GPU’s rated power. The card gives no grid or PUE, so 0.4235 is an implied combined factor (grid times any overhead applied), with PUE set to 1.',
   },
   {
     id: 'llama31',
@@ -103,7 +103,7 @@ export const PRESETS: Preset[] = [
     pubMWh: null,
     pubT: 8930,
     source: 'Llama 3.1 model card: 30.84M GPU hours on H100, 700 W, 8,930 tons CO2eq location-based (0 market-based). The grid figure used here is implied by dividing.',
-    how: 'Location-based counts the local grid. The card’s market-based figure is 0 because Meta matches its electricity with renewable purchases.',
+    how: 'The card’s location-based figure counts the local grid; its market-based figure is 0 because Meta matches its electricity with renewable purchases. 700 W is the GPU’s rated power, so the grid value here is an implied combined factor, with PUE set to 1.',
   },
 ];
 

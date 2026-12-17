@@ -105,7 +105,6 @@ test.describe('P10.G6 energy calculator', () => {
     await expect(rows.nth(6)).toContainText('264.2 t');
     await expect(t(w, 'ee-grid-spread')).toContainText('factor of 25.4');
     await expect(t(w, 'ee-pue-row')).toHaveCount(4);
-    await expect(t(w, 'ee-pue-spread')).toContainText('factor of 1.46');
   });
 
   test('keyboard: the sliders change the answer and the select keeps focus', async ({ page }) => {
@@ -153,6 +152,7 @@ test.describe('P10.G6 release comparison', () => {
     await expect(t(w, 'rm-note')).toContainText('not a ranking');
     await expect(w).toHaveAttribute('data-model', 'gpt4');
     await expect(t(w, 'rm-row-weights')).toHaveAttribute('data-state', 'no');
+    await expect(t(w, 'rm-row-code')).toHaveAttribute('data-state', 'notstated');
     await expect(t(w, 'rm-row-code')).toContainText('contains no further details about the architecture');
     await expect(t(w, 'rm-row-datadesc')).toHaveAttribute('data-state', 'partly');
     await expect(t(w, 'rm-source')).toContainText('2303.08774');
@@ -173,7 +173,7 @@ test.describe('P10.G6 release comparison', () => {
     await expect(t(w, 'rm-summary')).toContainText('2 released, 1 partly, 1 custom terms, 1 not stated, 1 not released');
     await t(w, 'rm-model-mistral7b').click();
     await expect(t(w, 'rm-row-licence')).toContainText('Apache 2.0');
-    await expect(t(w, 'rm-summary')).toContainText('2 released, 1 not stated, 3 not released');
+    await expect(t(w, 'rm-summary')).toContainText('2 released, 4 not stated');
     await t(w, 'rm-model-olmo7b').click();
     await expect(t(w, 'rm-summary')).toContainText('6 released');
     await expect(t(w, 'rm-row-compute')).toContainText('239 MWh');
@@ -252,7 +252,7 @@ test.describe('P10.G6 cells and page', () => {
     await page.goto(URL);
     const text = ((await page.locator('main').textContent()) ?? '').replace(/−/g, '-');
     for (const s of ['284', '3.2', '88', '67.2', '18.7', '5,172', '453', '758', '12.2%', '25.1%', '19 percentage points', '1.32', '1.5 billion',
-      '3:24-cv-05417', '3:23-cv-03417', '1:23-cv-11195', '20 July 2026', '25 June 2025', '27 December 2023', '24.7', '185.8', '7.5', '50.5',
+      '3:24-cv-05417', '3:23-cv-03417', '1:23-cv-11195', 'Later developments are not covered here', '20 July 2026', '25 June 2025', '27 December 2023', '24.7', '185.8', '7.5', '50.5',
       '11,390', '592,570,000', '415', '945', '0.047', '2.907', '54', '58', 'Article 53', 'Strubell', 'Patterson', 'Luccioni', 'Kapoor']) {
       expect(text).toContain(s);
     }

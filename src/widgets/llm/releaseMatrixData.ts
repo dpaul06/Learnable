@@ -40,11 +40,11 @@ export const MODELS: Model[] = [
     sources: 'OpenAI, GPT-4 Technical Report (arXiv 2303.08774, March 2023), Scope and Limitations',
     cells: {
       weights: { state: 'no', note: 'Offered as a service, not as a download. The report gives no model size.' },
-      code: { state: 'no', note: 'The report says it “contains no further details about the architecture (including model size), hardware, training compute, dataset construction, training method, or similar”.' },
-      data: { state: 'no', note: 'Not released.' },
+      code: { state: 'notstated', note: 'Not stated: the report says it “contains no further details about the architecture (including model size), hardware, training compute, dataset construction, training method, or similar”.' },
+      data: { state: 'notstated', note: 'Not stated: the report omits “dataset construction” details.' },
       datadesc: { state: 'partly', note: 'Only that it used “publicly available data (such as internet data) and data licensed from third-party providers”.' },
       licence: { state: 'terms', note: 'Use is under the provider’s terms of service, not an open licence.' },
-      compute: { state: 'no', note: 'The report lists “hardware” and “training compute” among the details it leaves out.' },
+      compute: { state: 'notstated', note: 'Not reported: the report lists “hardware” and “training compute” among the details it leaves out.' },
     },
   },
   {
@@ -54,7 +54,7 @@ export const MODELS: Model[] = [
     sources: 'Meta, Llama 3 paper (arXiv 2407.21783, Section 1); Llama 3.1 model card and licence (llama-models repository, read 2026-12-17)',
     cells: {
       weights: { state: 'yes', note: 'Released: the paper says the models are “publicly” released “under an updated version of the Llama 3 Community License”.' },
-      code: { state: 'notstated', note: 'The paper describes training in prose. The sources read do not say training code was released.' },
+      code: { state: 'notstated', note: 'The paper describes training in prose and the sources read do not say training code was released. Reference inference code for Llama 3 is in Meta’s llama-models repository (listing read 2026-12-17).' },
       data: { state: 'no', note: 'Not released. The model card says about 15 trillion tokens “from publicly available sources”, cut-off December 2023.' },
       datadesc: { state: 'partly', note: 'Section 3.1 of the paper describes the data pipeline and mix in prose, without a dataset list.' },
       licence: { state: 'terms', note: 'Custom licence: “Built with Llama” notice, a naming rule for models trained with its outputs, and a separate licence request above 700 million monthly active users.' },
@@ -69,10 +69,10 @@ export const MODELS: Model[] = [
     cells: {
       weights: { state: 'yes', note: 'Released under the Apache 2.0 licence.' },
       code: { state: 'notstated', note: 'The paper mentions a reference implementation for deployment, not training code.' },
-      data: { state: 'no', note: 'Not released.' },
-      datadesc: { state: 'no', note: 'The paper describes architecture and results and does not describe the training data.' },
+      data: { state: 'notstated', note: 'Not stated: the paper does not describe or link the training data.' },
+      datadesc: { state: 'notstated', note: 'The paper describes architecture and results and does not describe the training data.' },
       licence: { state: 'yes', note: 'Apache 2.0, a widely used permissive licence.' },
-      compute: { state: 'no', note: 'The paper reports no training compute or energy.' },
+      compute: { state: 'notstated', note: 'The paper reports no training compute or energy.' },
     },
   },
   {

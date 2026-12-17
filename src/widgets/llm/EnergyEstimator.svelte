@@ -115,7 +115,6 @@
       </li>
     {/each}
   </ul>
-  <p class="widget-hint" data-testid="ee-pue-spread">The PUE values quoted span a factor of {fmtN(pueSpread)} ({PUE_REFS[0].v} to {PUE_REFS[PUE_REFS.length - 1].v}).</p>
   <details class="refs" data-testid="ee-refs">
     <summary>Where the grid and PUE values come from</summary>
     <p class="widget-hint">Grid: {CI_REFS.map((r) => `${r.label}, ${r.src}`).join('; ')}. PUE: {PUE_REFS.map((r) => `${r.label}, ${r.src}`).join('; ')}.</p>
