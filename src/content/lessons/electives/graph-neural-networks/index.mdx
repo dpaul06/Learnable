@@ -1,0 +1,452 @@
+---
+id: P11.1
+title: Graph Neural Networks
+description: Data made of things and links, such as molecules, road maps and citation networks, has no fixed order and no grid. Learn message passing, the GCN layer of Kipf and Welling, graph attention (GAT), GraphSAGE, readouts for whole graphs, and the limits of depth (over-smoothing, over-squashing) and of power (the Weisfeiler–Lehman test). Step through message passing on a ten-node graph, and run a GCN layer by hand in the browser.
+minutes: 45
+difficulty: 3
+prerequisites: [P4.5, P7.3]
+whyItMatters:
+  summary: "Molecules, road maps and social networks are things joined by links, with no grid and no fixed order. A graph neural network lets every node repeatedly gather messages from its neighbours, so one set of weights works on any graph."
+  uses:
+    - text: "Recommender systems can treat users and items as the two kinds of node in one graph, and predict the missing links."
+      lesson: P11.3
+    - text: "Property prediction for molecules treats atoms as nodes and bonds as edges (the QM9 benchmark of Gilmer et al.)."
+      lesson: P11.10
+    - text: "Self-attention is graph attention on a complete graph in which every token is linked to every other, with the order added back by positional encodings."
+      lesson: P7.2
+objectives:
+  - Write a graph as a feature matrix and an adjacency matrix, and say why renumbering the nodes must not change a model's answer
+  - Run one round of message passing (message, aggregate, update) by hand, and say which nodes it has reached after $k$ rounds
+  - Compute a GCN layer on a small graph, and say what a GAT layer changes
+  - Explain over-smoothing, over-squashing and the Weisfeiler–Lehman limit, each with a concrete example
+summary:
+  - "A graph is a feature matrix $\\mathbf{X}$ and an adjacency matrix $\\mathbf{A}$. Listing the nodes in another order must only reorder the output (equivariance) or leave it unchanged (invariance)."
+  - "Message passing: each node aggregates its neighbours’ messages with an order-free rule (sum, mean, max) and updates its own vector. After $k$ rounds it has used all nodes within $k$ hops."
+  - "GCN: $\\mathbf{H}^{(\\ell+1)}=\\sigma(\\hat{\\mathbf{A}}\\mathbf{H}^{(\\ell)}\\mathbf{W}^{(\\ell)})$ with $\\hat{\\mathbf{A}}=\\tilde{\\mathbf{D}}^{-1/2}\\tilde{\\mathbf{A}}\\tilde{\\mathbf{D}}^{-1/2}$. GAT learns the neighbour weights from the features."
+  - "Many rounds blur nodes together (over-smoothing), and long-range signals are squeezed into a fixed-size vector (over-squashing)."
+  - "A message-passing network cannot separate graphs that the 1-WL test cannot, such as a 6-cycle and two triangles. A sum aggregator, as in GIN, can reach that limit."
+reviewed: 2026-12-17
+---
+import GnnMessageFlow from '../../../../widgets/electives/GnnMessageFlow.svelte';
+import GnnPermutation from '../../../../widgets/electives/GnnPermutation.svelte';
+import CodeRunner from '../../../../components/CodeRunner.svelte';
+
+A molecule is atoms joined by bonds. A road map is junctions joined by roads. A citation network is papers joined by references. None of these is a grid of pixels (P5.1) or a line of tokens (P6.1). There is no “first” atom, no “left” neighbour, and the number of neighbours changes from node to node.
+
+A **graph neural network** (GNN) is built for this. The idea fits in one sentence: every node holds a vector, and in each round it collects its neighbours’ vectors and mixes them into its own.
+
+Below, ten nodes hold two numbers each, drawn as two bars. The left five start with a large first bar, the right five with a large second bar. Press **Next round** and watch node 5 (selected) read its neighbours. Then try the other rules and nodes.
+
+<Figure caption="Message passing on a ten-node graph, with no learned weights. Next round replaces every vector by a weighted sum of its own and its neighbours’ vectors. Pick the rule, and a node (tap it, or use the arrow keys) to see its weights and the nodes it has reached.">
+<GnnMessageFlow client:visible />
+</Figure>
+
+Things to notice, with **Mean** selected:
+
+- After one round, node 5 holds $(0.3,\,0.7)$: the average of nodes 4, 5, 6 and 7 (it was $(0.1,\,0.9)$).
+- After $k$ rounds a node has used the features of every node within $k$ hops, and no others. Node 0 has reached $1$, $3$, $4$, $5$, $6$, $8$ and all $10$ nodes after $0$, $1$, $2$, $3$, $4$, $5$ and $6$ rounds. Node 5, in the middle, needs only $4$.
+- The spread falls from $0.427$ at round 0 to $0.254$ at round 10 and $0.101$ at round 30: rounds blur the two sides together (**over-smoothing**, below).
+- **Sum** grows: the largest entry is $3.7$ after one round and about $4.6\times10^5$ after ten. That is why GCN and mean normalise.
+
+## Graphs as data
+
+A graph has **nodes** (also called vertices) and **edges** between them. A GNN needs numbers attached to them:
+
+- **Node features.** One row per node, collected in a matrix $\mathbf{X}$ with $N$ rows (nodes) and $d$ columns (features). An atom’s row might say which element it is; a paper’s row might be a bag of words (P6.1).
+- **Adjacency matrix** $\mathbf{A}$, an $N\times N$ table with $A_{ij}=1$ if there is an edge between nodes $i$ and $j$, and $0$ otherwise. It is symmetric for an **undirected** graph (a friendship) and not necessarily symmetric for a **directed** one (a follow, a citation).
+- **Weights and edge features** are optional (a road length, a bond type); an entry $A_{ij}$ may hold a weight.
+- The **degree** of a node is the number of its neighbours: the row sum of $\mathbf{A}$.
+
+Most real graphs are sparse. Cora, a citation network of $2{,}708$ papers with $5{,}429$ links (Kipf and Welling, Table 1), would need $2708^2=7{,}333{,}264$ entries as a full matrix but has at most $2\times5429=10{,}858$ non-zero ones, so software stores the edges.
+
+## What a GNN predicts
+
+The same machinery serves three kinds of task, depending on where the answer lives:
+
+- **Node tasks.** Predict a label per node. In Cora each paper has one of 7 topics. Kipf and Welling train on 20 labelled papers per class and test on 1,000 others, while all features and links are visible during training: **transductive** learning (P3.A1 for the supervised setup).
+- **Edge (link) tasks.** Predict whether an edge exists, or its type: will this user like this item (P11.3)? Both end nodes are combined, for example by a dot product of their final vectors (P1.B3).
+- **Graph tasks.** Predict one answer per graph, such as a property of a molecule. The QM9 benchmark of Gilmer et al. has about 130 thousand molecules with 13 properties each (13 regression tasks). This needs a **readout** (see Message passing).
+
+A model applied to graphs it never saw in training is **inductive**; GraphSAGE was built for that.
+
+## The order of the nodes means nothing
+
+Listing the nodes in another order must not change what the graph *is*. Below, a four-node graph (a triangle with a tail) is written in four orders. The matrix and the list of numbers change; the graph does not. The “new” column is a layer that gives each node the mean of its own number and its neighbours’ numbers, computed from the matrix and the list alone.
+
+<Figure caption="The same graph in four orders. The matrix and the list are rewritten and the output moves with the nodes, but the answer for each named node stays the same.">
+<GnnPermutation client:visible />
+</Figure>
+
+Two facts follow from the widget.
+
+1. A plain network (P4.3) that reads the matrix as a list of 16 numbers sees a different input for each order, so it would learn the same fact $4!=24$ times. For 30 atoms there are $30!$ orders.
+2. A good layer is **permutation equivariant**: renumbering the input renumbers the output the same way. With a permutation matrix $\mathbf{P}$ (one $1$ in each row and column; it reorders rows),
+
+$$
+f(\mathbf{P}\mathbf{A}\mathbf{P}^\top,\ \mathbf{P}\mathbf{X}) \;=\; \mathbf{P}\,f(\mathbf{A},\mathbf{X}).
+$$
+
+A prediction for the whole graph must be **permutation invariant**: $g(\mathbf{P}\mathbf{A}\mathbf{P}^\top,\mathbf{P}\mathbf{X})=g(\mathbf{A},\mathbf{X})$. Message passing is equivariant by construction, because each node combines its neighbours with a rule that ignores their order.
+
+## Message passing
+
+Gilmer et al. (2017, Section 2) give the general frame. In each round $t$, node $v$ with neighbours $\mathcal{N}(v)$ does three things:
+
+$$
+\begin{aligned}
+\mathbf{m}_v^{t+1}&=\sum_{w\in\mathcal{N}(v)}M_t\bigl(\mathbf{h}_v^{t},\mathbf{h}_w^{t},\mathbf{e}_{vw}\bigr),\\
+\mathbf{h}_v^{t+1}&=U_t\bigl(\mathbf{h}_v^{t},\mathbf{m}_v^{t+1}\bigr).
+\end{aligned}
+$$
+
+1. **Message.** A function $M_t$ builds one message from each neighbour (it may use the edge features $\mathbf{e}_{vw}$).
+2. **Aggregate.** Combine the messages by a rule that ignores their order: a sum in Gilmer et al.; mean and max also work.
+3. **Update.** A function $U_t$ combines the node’s old vector with the aggregated message. $M_t$ and $U_t$ are small neural networks.
+
+For whole-graph tasks a **readout** $R$ turns all final vectors into one, $\hat{y}=R(\{\mathbf{h}_v^{T}\mid v\in G\})$ (their Equation 3). It must ignore the node order: the sum, mean or max over nodes, then an ordinary classifier (P3.A8). A sum keeps the size of the graph (more atoms, a larger total); a mean does not. Every GNN below is one choice of $M$, aggregator and $U$. The widget used the simplest: fixed weights, no learned matrices.
+
+### How far a node can see
+
+Round 1 uses a node’s neighbours, round 2 their neighbours, and so on. After $k$ rounds the vector of node $v$ depends on the starting features of the nodes within $k$ hops of $v$ and on no others: its **receptive field**, as in a CNN (P5.6), but in hops, not pixels. In the widget, nodes outside the field of the selected node are faded and dashed. Stacking $\ell$ layers means $\ell$ rounds; node classifiers often use two or three layers, such as the two of Kipf and Welling.
+
+## GCN: the layer of Kipf and Welling
+
+Why not just add the neighbours’ vectors? The sum scales with the number of neighbours: in the widget, **Sum** grew every round, and a node with many neighbours gets a bigger vector than one with few.
+
+The graph convolutional network of Kipf and Welling (2017, Equation 2) fixes this with one matrix. Add a self-loop to every node, $\tilde{\mathbf{A}}=\mathbf{A}+\mathbf{I}$, so a node also hears itself. Let $\tilde{d}_i=1+\text{degree}(i)$ be the row sums of $\tilde{\mathbf{A}}$, and $\tilde{\mathbf{D}}$ the diagonal matrix of them. A layer is
+
+$$
+\begin{aligned}
+\mathbf{H}^{(\ell+1)}&=\sigma\!\Bigl(\hat{\mathbf{A}}\,\mathbf{H}^{(\ell)}\,\mathbf{W}^{(\ell)}\Bigr),\\
+\hat{\mathbf{A}}&=\tilde{\mathbf{D}}^{-1/2}\,\tilde{\mathbf{A}}\,\tilde{\mathbf{D}}^{-1/2}.
+\end{aligned}
+$$
+
+Here $\mathbf{H}^{(0)}=\mathbf{X}$, $\mathbf{W}^{(\ell)}$ is a learned weight matrix shared by all nodes and $\sigma$ an activation (P4.4). Read from the right: $\mathbf{H}\mathbf{W}$ is an ordinary dense layer (P4.5) on every node, then $\hat{\mathbf{A}}$ mixes each node with its neighbours. For one node,
+
+$$
+\begin{aligned}
+\mathbf{h}_i^{(\ell+1)}=\sigma\Bigl(&\sum_{j\in\{i\}\cup\mathcal{N}(i)}\\
+&\frac{1}{\sqrt{\tilde{d}_i\,\tilde{d}_j}}\,\mathbf{W}^\top\mathbf{h}_j^{(\ell)}\Bigr).
+\end{aligned}
+$$
+
+The weight $1/\sqrt{\tilde{d}_i\tilde{d}_j}$ is smaller when either end has many neighbours: a hub does not shout, and a node with one neighbour is not drowned out by it.
+
+### Worked example
+
+Take the triangle with a tail from above: nodes 0 to 3, edges 0–1, 0–2, 1–2 and 2–3, with
+
+$$
+\begin{aligned}
+\mathbf{X}&=\begin{pmatrix}1&0\\0&1\\1&1\\2&0\end{pmatrix},\\
+\mathbf{W}&=\begin{pmatrix}1&-0.5\\0.5&1\end{pmatrix}.
+\end{aligned}
+$$
+
+1. Degrees with the self-loop: $\tilde{d}=(3,3,4,2)$.
+2. Row 3 of $\hat{\mathbf{A}}$: node 3 hears itself with weight $1/\sqrt{2\cdot2}=0.5$ and node 2 with $1/\sqrt{2\cdot4}=0.3536$. So row 3 of $\hat{\mathbf{A}}\mathbf{X}$ is $0.5\,(2,0)+0.3536\,(1,1)=(1.3536,\,0.3536)$.
+3. All rows of $\hat{\mathbf{A}}\mathbf{X}$: $(0.622,0.622)$ twice (nodes 0 and 1 have the same neighbourhood), $(1.2458,0.5387)$ and $(1.3536,0.3536)$.
+4. Times $\mathbf{W}$: $(0.933,\,0.311)$ twice, $(1.5151,\,-0.0842)$ and $(1.5303,\,-0.3232)$.
+5. ReLU sets the negative entries to $0$: $(0.933,0.311)$, $(0.933,0.311)$, $(1.5151,0)$, $(1.5303,0)$.
+
+Run it below. The last lines relabel the nodes and check that the output moves with them.
+
+<CodeRunner client:visible title="One GCN layer by hand" code={`
+import numpy as np
+
+A = np.array([[0,1,1,0],
+              [1,0,1,0],
+              [1,1,0,1],
+              [0,0,1,0]], float)
+X = np.array([[1,0],[0,1],
+              [1,1],[2,0]], float)
+W = np.array([[1,-0.5],[0.5,1]])
+
+def layer(A, X, W):
+    At = A + np.eye(len(A))
+    d = At.sum(axis=1)
+    D = np.diag(d ** -0.5)
+    Ah = D @ At @ D
+    return Ah, np.maximum(Ah@X@W, 0)
+
+Ah, H = layer(A, X, W)
+print("Ah[3]:", Ah[3].round(4))
+print("Ah @ X:")
+print((Ah @ X).round(4))
+print("H1:")
+print(H.round(4))
+
+# list the nodes in another order
+p = [2, 0, 3, 1]
+P = np.eye(4)[p]
+_, H2 = layer(P @ A @ P.T, P @ X, W)
+print(np.allclose(H2, P @ H))
+`} expected={`Ah[3]: [0.     0.     0.3536 0.5   ]
+Ah @ X:
+[[0.622  0.622 ]
+ [0.622  0.622 ]
+ [1.2458 0.5387]
+ [1.3536 0.3536]]
+H1:
+[[0.933  0.311 ]
+ [0.933  0.311 ]
+ [1.5151 0.    ]
+ [1.5303 0.    ]]
+True`} />
+
+With the mean rule instead (`D = np.diag(1/d)` and `Ah = D @ At`), row 3 becomes $(0.5,\,0.5)$ on nodes 2 and 3, and node 3 gets $(1.5,\,0.5)$.
+
+<GoDeeper title="Where the formula comes from, and the self-loop">
+
+Kipf and Welling motivate Equation 2 as a first-order approximation of a spectral graph convolution (Section 2; P1.B12 introduces eigenvectors). Stacking the plain first-order filter $\mathbf{I}+\mathbf{D}^{-1/2}\mathbf{A}\mathbf{D}^{-1/2}$ can make numbers grow or shrink without bound, so they replace it by $\tilde{\mathbf{D}}^{-1/2}\tilde{\mathbf{A}}\tilde{\mathbf{D}}^{-1/2}$: the **renormalisation trick**. The self-loop lets a node keep its own information beside its neighbours’. The symmetric weight treats both ends of an edge alike; the **mean**, $1/\tilde{d}_i$, normalises only by the receiving node, and its matrix is not symmetric. The widget’s Mean and GCN rules give nearly the same numbers here, because every $\tilde{d}$ is 3 or 4.
+
+</GoDeeper>
+
+## GraphSAGE: sample, aggregate, concatenate
+
+A node may have very many neighbours, and the whole graph may not fit in memory. GraphSAGE (Hamilton et al., 2017) changes two things.
+
+- **Sampling.** For each node and layer, draw a fixed number of neighbours at random instead of using all of them, so the work per node is fixed. The experiments use two layers with samples of $25$ and $10$ neighbours (Section 4).
+- **Concatenation.** Algorithm 1 aggregates the neighbours into one vector, **concatenates** it to the node’s own vector, then applies a weight matrix and activation and scales each result to length 1. Keeping the node’s own vector apart acts like a skip connection (P4.20).
+
+The aggregator must be symmetric. The paper tries **mean** (close to GCN), **LSTM** (not symmetric, so neighbours are fed in a random order) and **pooling** (a small network per neighbour, then an element-wise max). It learns a function of a neighbourhood, not a vector per node, so it can embed unseen nodes: inductive learning.
+
+## GAT: let the neighbours compete for attention
+
+In GCN the weight of a message depends only on the degrees. Graph attention networks (Veličković et al., 2018) learn the weights from the features, with the idea of attention in transformers (P7.3). For node $i$ and each neighbour $j$ (including $i$, as in the paper), a small shared function gives a **score**, and a softmax over the neighbours turns scores into weights (Equations 1 to 3):
+
+$$
+\begin{aligned}
+e_{ij}&=\text{LeakyReLU}\bigl(\mathbf{a}^\top[\mathbf{W}\mathbf{h}_i\,\Vert\,\mathbf{W}\mathbf{h}_j]\bigr),\\
+\alpha_{ij}&=\frac{\exp(e_{ij})}{\sum_{k\in\mathcal{N}(i)}\exp(e_{ik})},\\
+\mathbf{h}_i'&=\sigma\Bigl(\sum_{j}\alpha_{ij}\,\mathbf{W}\mathbf{h}_j\Bigr).
+\end{aligned}
+$$
+
+Here $\Vert$ joins two vectors end to end, $\mathbf{a}$ is a learned vector and LeakyReLU has slope $0.2$ for negative inputs (P4.4). The attention is **masked**: scores exist only for edges, so the graph decides who may listen to whom. With **multi-head** attention (P7.5), $K$ copies run and their outputs are joined; the paper uses $K=8$ heads of 8 features in the first layer for Cora.
+
+The widget’s **Attention** rule uses these equations with $\mathbf{W}=\mathbf{I}$ and a hand-set $\mathbf{a}=(3,-3,3,-3)$: the score is $3\,(d_i+d_j)$ with $d=h_1-h_2$ (before the LeakyReLU), so a node listens most to neighbours leaning left. A real GAT *learns* $\mathbf{a}$. At round 0:
+
+- Node 4, at the edge between the two sides, gives itself $0.642$, its left neighbour node 3 $0.352$, and its right neighbour node 5 only $0.005$.
+- Node 5 listens to node 4 with $0.464$, to node 7 with $0.200$, to itself with $0.178$ and to node 6 with $0.158$.
+
+The weights of one node sum to $1$. They are not symmetric ($0.464$ from node 5 to node 4, but $0.005$ from node 4 to node 5), and they change every round, because they are computed from the current vectors. Choose **Attention** in the widget and look at the table of node 4 or 5.
+
+<Misconception>
+It is tempting to think that attention makes a GNN immune to blurring. The weights are still positive and sum to 1, so every round is an average. In the widget the Attention spread falls faster than the Mean spread ($0.069$ against $0.254$ at round 10), because this hand-set $\mathbf{a}$ makes everybody listen to the left side. Attention changes *who* is averaged in, not *whether* averaging happens.
+</Misconception>
+
+## Depth: why not 50 layers?
+
+### Over-smoothing
+
+Each round replaces a vector by a weighted average over a neighbourhood, and many averages blur all vectors together. Li et al. (2018) show that the GCN layer is a form of **Laplacian smoothing** and prove that repeated smoothing makes each connected component’s features converge to the same values (for the symmetric GCN rule: proportional to the square root of the degree; Section 3, Theorem 1).
+
+The widget measures it with one number. A node’s **left share** is its first entry divided by the sum of both, between 0 and 1 whatever the scale. The *spread* is the standard deviation of the left share over the ten nodes: $0.427$ at the start. With Mean it falls to $0.254$ after 10 rounds and $0.101$ after 30. GCN gives almost the same numbers ($0.254$ and $0.101$), and its vectors approach a constant times $\sqrt{\tilde{d}_i}$ (checked in this lesson’s reference computation): the same *direction*, different *sizes*. It is slow here because the two halves share one edge, 4–5; a more tightly connected graph blurs faster.
+
+<GoDeeper title="Over-smoothing on a real graph: Zachary’s karate club">
+
+Zachary’s karate club (1977) has 34 members, 78 friendships and a split into two groups of 17. This test uses no learning. Start from one-hot features, apply the GCN matrix $\hat{\mathbf{A}}$ a total of $k$ times, and give each member the group of the leader (node 0) or the instructor (node 33), whichever one’s row of $\hat{\mathbf{A}}^k$ points in the more similar direction (cosine similarity, P1.B3). The data are the `karate_club_graph` of `networkx` 3.6.1, with its `club` attribute.
+
+- $k=0$: 18 of 34 correct, no better than chance.
+- $k=1$ to $40$: 33 of 34 correct every time.
+- The largest difference between the two similarity scores shrinks: $0.862$ at $k=1$, $0.335$ at $k=10$, $0.052$ at $k=20$, $0.0008$ at $k=40$.
+
+So the answer survives, but the margin that a classifier would need disappears. In a real network, with trained weights and finite precision, margins that small cannot be used.
+
+</GoDeeper>
+
+Remedies, named only: few layers, residual connections (P4.20), normalisation layers (P4.19).
+
+### Over-squashing
+
+To use a signal from $r$ hops away a GNN needs $r$ layers, but the number of nodes within $r$ hops can grow exponentially. In a tree where every node has 3 neighbours the count within $k$ hops is $1+3(2^k-1)$: $4$ for $k=1$, $22$ for $k=3$, $190$ for $k=6$. All of it must pass through one fixed-size vector per node. Alon and Yahav (2021) call this **over-squashing**: a bottleneck that stops long-range information from arriving. On tasks built to need it, they report that GCN and GIN, which absorb all incoming edges equally, suffer more than GAT and GGNN.
+
+The two are different: over-smoothing is nodes becoming alike, over-squashing is information failing to arrive, and the appendix of Alon and Yahav gives a case with squashing but no smoothing. The widget’s bridge edge shows the idea: all that the left half knows must pass through nodes 4 and 5.
+
+## How powerful can a GNN be?
+
+Can two different graphs look the same to every message-passing network? Yes. Take two graphs of six nodes, every node of degree 2 and all features equal: a **6-cycle** and **two separate triangles**. In round 1 each node receives two identical messages, so all six vectors are equal in both graphs. Then round 2 repeats the situation, and so on: by induction every node of both graphs holds the same vector, for any weights and any number of layers, and any readout is equal too. Yet the graphs differ: the 6-cycle contains no triangle and the other graph contains 2. The cell below checks this with sums and the triangle count $\operatorname{trace}(\mathbf{A}^3)/6$.
+
+<CodeRunner client:visible title="Two graphs a message-passing net cannot separate" code={`
+import numpy as np
+
+def cycle(n, start):
+    A = np.zeros((6, 6))
+    for i in range(n):
+        a = start + i
+        b = start + (i + 1) % n
+        A[a, b] = A[b, a] = 1
+    return A
+
+C6 = cycle(6, 0)
+T2 = cycle(3, 0) + cycle(3, 3)
+print(C6.sum(1))
+print(T2.sum(1))
+
+def rounds(A, k):
+    h = np.ones(6)
+    for _ in range(k):
+        h = A @ h + h
+    return h
+
+print(rounds(C6, 3))
+print(rounds(T2, 3))
+
+def triangles(A):
+    return np.trace(A @ A @ A) / 6
+
+print(triangles(C6), triangles(T2))
+`} expected={`[2. 2. 2. 2. 2. 2.]
+[2. 2. 2. 2. 2. 2.]
+[27. 27. 27. 27. 27. 27.]
+[27. 27. 27. 27. 27. 27.]
+0.0 2.0`} />
+
+Xu et al. (2019) make this exact. The **Weisfeiler–Lehman (1-WL) test** for graph isomorphism repeatedly gives each node a new label built from its own label and the multiset of its neighbours’ labels. They prove that a GNN built from aggregation steps is at most as powerful as the WL test at telling graphs apart (Lemma 2), and that it reaches this level if aggregation and readout are *injective*: different multisets give different outputs (Theorem 3). The pair above is one the 1-WL test cannot separate; the paper lists regular graphs as a known exception for the test.
+
+The aggregator matters. A neighbourhood is a **multiset**: repeats count. For neighbours $\{1,1\}$ against $\{1\}$:
+
+- **Sum** gives $2$ and $1$: different.
+- **Mean** gives $1$ and $1$: the same.
+- **Max** gives $1$ and $1$: the same.
+
+With $\{1,3\}$ against $\{1,1,3,3\}$ the sum is $4$ against $8$, the mean $2$ against $2$, the max $3$ against $3$. This is the ranking of their Figure 2: sum sees the whole multiset, mean the proportions, max only which values occur. Their **Graph Isomorphism Network** (GIN, Equation 4.1) therefore uses a sum:
+
+$$
+\begin{aligned}
+\mathbf{h}_v^{(k)}=\text{MLP}^{(k)}\Bigl(&\bigl(1+\epsilon^{(k)}\bigr)\mathbf{h}_v^{(k-1)}\\
+&+\sum_{u\in\mathcal{N}(v)}\mathbf{h}_u^{(k-1)}\Bigr).
+\end{aligned}
+$$
+
+This is a choice about *power*, not a verdict that sum wins: GCN’s normalised weights keep numbers stable (above), and extra power helps only if the task needs it. Models that look at pairs or triples of nodes are more expressive; they are only named here.
+
+## Links to the rest of the course
+
+- **A transformer is message passing on a complete graph.** Self-attention (P7.2, P7.3) lets every token read every other: $T$ nodes, an edge between each pair, softmax weights $\alpha_{ij}$ from the vectors, as in GAT. Attention with an all-ones mask equals the usual formula (checked in this lesson’s reference script). A causal mask (P7.8) removes the edges to later tokens, and positional encodings (P7.6) put back the order that a graph does not have. The difference is the edges: a transformer has none given and pays for all $T^2$ of them (P7.12); a GNN uses the edges in the data.
+
+## Measured: Cora
+
+Both papers test on Cora, Citeseer and Pubmed in one transductive setting: 20 labelled nodes per class, 1,000 test nodes, 500 more for choosing settings (Kipf and Welling, Section 5; Veličković et al., Section 3.3).
+
+Test accuracy in percent, on Cora, Citeseer and Pubmed in that order:
+
+- **MLP** (features only, no links): 55.1, 46.5, 71.4.
+- **GCN**: 81.5, 70.3, 79.0.
+- **GAT**: $83.0\pm0.7$, $72.5\pm0.7$, $79.0\pm0.3$.
+- **GCN-64** (a GCN with 64 hidden features, run by the GAT authors): $81.4\pm0.5$, $70.9\pm0.5$, $79.0\pm0.3$.
+
+From Table 2 of the GAT paper, which reuses Kipf and Welling’s GCN numbers. GAT and GCN-64 are the mean and standard deviation of 100 runs. The GCN line has 16 hidden units against 64 features in GAT’s first layer, so GCN-64 is the fairer comparison. (That GCN has $1433\times16=22{,}928$ weights in the first layer and $16\times7=112$ in the second.) With the same features, GCN is about 26 points above the MLP on Cora: that is what the links add.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Each node is a person who, every round, asks their friends what they think and revises their own opinion. After a few rounds a person’s opinion reflects the neighbourhood: a friend of a friend counts. The analogy breaks after many rounds: real people keep their views, while repeated plain averaging makes everyone agree.
+
+</Tab>
+<Tab name="Math">
+
+One round of the widget is $\mathbf{H}'=\mathbf{M}\mathbf{H}$: $\mathbf{M}$ is $\tilde{\mathbf{A}}$ for sum, $\tilde{\mathbf{D}}^{-1}\tilde{\mathbf{A}}$ for mean (rows sum to 1), $\hat{\mathbf{A}}$ for GCN, and a matrix of $\alpha_{ij}$ for attention (rows sum to 1, non-zero only where $\tilde{A}_{ij}=1$). For a fixed $\mathbf{M}$, $\mathbf{H}^{(k)}=\mathbf{M}^k\mathbf{X}$, and $(\mathbf{M}^k)_{ij}=0$ when $i$ and $j$ are more than $k$ hops apart: the receptive field. A GCN layer adds $\mathbf{W}$ and $\sigma$. Equivariance follows from $\widehat{\mathbf{P}\mathbf{A}\mathbf{P}^\top}=\mathbf{P}\hat{\mathbf{A}}\mathbf{P}^\top$ and $\sigma$ acting entry by entry.
+
+</Tab>
+<Tab name="Code">
+
+The attention weights of node 5 at round 0, as in the widget (static code, not run here; the output was produced on the machine used for this lesson):
+
+```python
+def lrelu(x):
+    return np.maximum(x, .2 * x)
+
+a = np.array([3, -3, 3, -3.])
+nb = [4, 5, 6, 7]  # with itself
+i = 5
+e = np.array([
+    lrelu(a[:2] @ X[i]
+          + a[2:] @ X[j])
+    for j in nb])
+p = np.exp(e)
+print((p / p.sum()).round(3))
+```
+
+```text
+[0.464 0.178 0.158 0.2  ]
+```
+
+`X` is the $10\times2$ feature matrix of the widget. Real GAT code adds the matrix $\mathbf{W}$, several heads and dropout.
+
+</Tab>
+</Depth>
+
+## Common mistakes
+
+<Misconception>
+It is tempting to think that more layers mean a better GNN, as in a CNN. Every GNN layer is another round of averaging, which blurs the nodes together and squeezes more information through each fixed-size vector. Two or three layers are common; the best depth depends on how far the signal has to travel.
+</Misconception>
+
+## Try it
+
+1. In the widget, with Mean, find the round at which node 0 has reached all 10 nodes. Repeat for node 5 and node 9.
+2. Switch to Sum and press Next round three times. What is the largest entry, and why does Mean not grow like that?
+3. With Attention, select node 4 at round 1: which row of its table is smallest, and what does that say about the edge 4–5? Compare with GCN.
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A GCN layer is run on a graph, and again on the same graph with the nodes numbered in another order. What should the second output be?',
+    options: [
+      'The same rows as the first output, now listed in the new node order',
+      'The same numbers in the same positions, because the graph is the same',
+      'A different set of rows, because the neighbour sums change with the order',
+      'The first output with its rows reversed, because renumbering flips the graph',
+    ],
+    answer: 0,
+    explain: 'The layer is permutation equivariant: renumbering the input renumbers the output in the same way, so each node keeps its own result and only its row moves. The same numbers in the same positions would mean the answer for a node depends on its number. A different set of rows is wrong because neighbour sums ignore the order of the neighbours. Reversing the rows has no reason to happen, because renumbering is a relabelling, not a flip.',
+  },
+  {
+    q: 'Why does GCN divide each message by the square root of both end nodes’ degrees, and not just add the messages?',
+    options: [
+      'A plain sum scales with the number of neighbours, so hubs would get huge vectors',
+      'A plain sum cannot be written as a matrix product, so the layer would not be linear',
+      'A plain sum would ignore the edges, so every node would receive the same message',
+      'A plain sum is slower to compute on a graph, so the division saves time',
+    ],
+    answer: 0,
+    explain: 'The sum grows with the number of neighbours, so a node with many neighbours gets a larger vector than a node with few, and the numbers grow with each layer. The sum is a matrix product (with the adjacency matrix), so linearity is not the issue. It does use the edges. The division adds work, so it is not about speed.',
+  },
+  {
+    q: 'A node has neighbours with the values $\\{2,2\\}$ in one graph and $\\{2\\}$ in another. Which aggregator tells the two neighbourhoods apart?',
+    options: [
+      'The sum, because it gives 4 in the first case and 2 in the second',
+      'The mean, because it gives 2 in one case and 1 in the other',
+      'The maximum, because it gives 2 in one case and 4 in the other',
+      'None of them, because both neighbourhoods contain the same set of values',
+    ],
+    answer: 0,
+    explain: 'The sum counts repeats, so it separates the two neighbourhoods: 4 against 2. The mean gives 2 in both, and the maximum gives 2 in both, so they cannot tell the multisets apart. It is true that both contain the same set of values, but the sum still separates them, so one aggregator does.',
+  },
+  {
+    q: 'In a GAT layer, the weights $\\alpha_{ij}$ of one node over its neighbours (including itself) have which property?',
+    options: [
+      'They add up to 1 and depend on the features, so they can differ from node to node',
+      'They add up to 1 and depend only on the degrees, so they are fixed in advance',
+      'They need not add up to 1 and are the same for every node, because they are learned',
+      'They are symmetric, with the weight of $i$ on $j$ equal to the weight of $j$ on $i$',
+    ],
+    answer: 0,
+    explain: 'The softmax makes the weights of one node add up to 1, and the scores are computed from the features, so they are learned functions of the data and can differ between nodes. Weights set only by the degrees describe GCN. In GAT the weights add up to 1 by construction and are not one fixed set for all nodes. They are not symmetric: node 5 gives node 4 a weight of 0.464 in the widget, and node 4 gives node 5 only 0.005.',
+  },
+]} />
+
+## Exercises
+
+1. A path of three nodes, $0$–$1$–$2$, with the self-loops of GCN. Find $\tilde{d}$ and the entries $\hat{A}_{01}$ and $\hat{A}_{11}$. <Answer>The degrees are $1$, $2$, $1$, so with self-loops $\tilde{d}=(2,3,2)$. $\hat{A}_{01}=1/\sqrt{2\cdot3}=0.4082$ and $\hat{A}_{11}=1/3=0.3333$.</Answer>
+2. In the widget’s graph, how many nodes have been reached from node 9 after 2 rounds, and after 5? <Answer>After 2 rounds, 5 nodes (9 and its neighbours 7 and 8, then nodes 5 and 6). After 5 rounds, 9 nodes: all but node 0, which is 6 hops away.</Answer>
+3. A node has neighbours with the values $\{1,3\}$ in one graph and $\{1,1,3,3\}$ in another. Give the sum, mean and max for each, and say which aggregators tell them apart. <Answer>Sum: $4$ and $8$. Mean: $2$ and $2$. Max: $3$ and $3$. Only the sum tells them apart.</Answer>
+4. In a tree where every node has 3 neighbours, how many nodes are within 4 hops of a node, and how many within 5? What does the ratio suggest for a GNN with a fixed vector size? <Answer>$1+3(2^4-1)=46$ and $1+3(2^5-1)=94$. The count roughly doubles with each extra hop, so a signal from far away competes with exponentially many others for the same fixed-size vector: over-squashing.</Answer>
+
+**Next:** P11.2 leaves graphs and turns sound into pictures, with spectrograms. P11.3 returns to graphs: users and items as the two kinds of node in a recommender.
