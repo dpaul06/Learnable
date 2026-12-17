@@ -1,0 +1,331 @@
+---
+id: P11.8
+title: Pruning and Model Compression
+description: A trained network holds many weights that do little. Learn how pruning removes them with a mask (magnitude pruning, global or layer-wise, one-shot or iterative), why scattered zeros rarely make a GPU faster (structured and 2:4 sparsity), the prune-and-retrain recipe of Han et al., the lottery ticket hypothesis and its controls, what later papers found, and how to measure a compressed model fairly.
+minutes: 50
+difficulty: 3
+prerequisites: [P4.10, P3.A6]
+whyItMatters:
+  summary: "A trained network usually holds far more weights than it needs. Pruning removes the ones that matter least, so the model is smaller and sometimes cheaper to run, and it raises a question about training itself: could a small, well-chosen part of a network have learned the task alone?"
+  uses:
+    - text: "A weight matrix can be replaced by two thin factors; pruning removes single weights instead."
+      lesson: P1.B13
+    - text: "Quantization stores each remaining weight in fewer bits, and the two methods combine."
+      lesson: P10.F1
+    - text: "Distillation trains a smaller student; the small Llama 3.2 models were made by pruning and then distilling."
+      lesson: P10.F2
+objectives:
+  - Prune a weight matrix with a mask and compare global with layer-wise magnitude pruning
+  - Explain why scattered zeros rarely speed up a GPU, and what 2:4 sparsity changes
+  - State the lottery ticket hypothesis and read its new-start and random-mask controls
+  - Say what later papers found, and measure a compressed model fairly
+summary:
+  - "A pruned network is the weights times a 0/1 mask. Magnitude pruning keeps the largest $|w|$, ranked over all layers (global) or within each layer."
+  - "Cutting a trained network once loses accuracy fast (41.0% at 89.3% pruned in the lesson's run); retraining recovers most of it (95.1%). Han et al. (2015) pruned AlexNet from 61 million to 6.7 million weights with no loss in top-1 error."
+  - "Fewer weights is not faster: a dense GPU multiplies zeros as quickly as other numbers. Structured pruning shrinks the matrices, and the 2:4 pattern is one that Ampere GPUs speed up."
+  - "Lottery ticket hypothesis (Frankle and Carbin, 2019): a dense network contains a subnetwork that, trained alone from the same starting values, matches it. In the lesson's run the ticket kept 97.3% at 89.3% pruned, against 92.5% with a new start and 90.5% for a random mask."
+  - "Later work: rewind to an early step for large networks, doubts about pruning before training, and from-scratch training that often matches fine-tuning. Measure accuracy, size, FLOPs and real speed."
+reviewed: 2026-12-17
+---
+import PruneLab from '../../../../widgets/electives/PruneLab.svelte';
+import PruneThreshold from '../../../../widgets/electives/PruneThreshold.svelte';
+import MlpDataRunner from '../../../../widgets/neural-networks/MlpDataRunner.svelte';
+
+A small network reads $8\times8$ pictures of handwritten digits. After training it holds 6,464 weights and scores 98.2% on 270 test digits. Now throw away about nine weights in ten (89.3% of them), the ones closest to zero. If you stop there, the network is right on only 41.0% of the digits. Train the survivors again and it recovers to 95.1%. Find the survivors in a cleverer way, and give each the value it had before any training, and the same small network reaches 97.3%. That last result is the **lottery ticket hypothesis** of Frankle and Carbin (2019).
+
+<Figure caption="Test accuracy of a 64-64-32-10 network on 8x8 digits (1,257 for training, 270 for testing) after pruning, for six methods. Each point is the mean of 20 runs with different starting weights. The horizontal axis is the share of weights kept (log scale): each step right removes 20% of those left. The squares show, for run 0, how many first-layer connections of each pixel survive. Runs recorded by scripts/p11-8-pruning.py; nothing is trained in the browser. Digits: UCI Optical Recognition of Handwritten Digits, CC BY 4.0.">
+<PruneLab client:visible />
+</Figure>
+
+Things to notice:
+
+- At the starting position (89.3% pruned, 694 of 6,464 weights kept): **no retraining** gives 41.0%, **retrain once** 95.1%, the **lottery ticket** 97.3%, a **random mask** with the same number of weights in each layer 90.5%. The dense network scores 98.2%.
+- At 95.6% pruned (284 weights): retraining 78.0%, ticket 92.7%, random mask 46.3%. Switch on **retrain in rounds** (84.8%) and **new random start** (72.4%).
+- At 48.8% pruned every method that trains is within a point of the dense network (97.6% to 98.6%): the methods differ when little is left.
+
+## Why shrink a network
+
+A trained network is stored, loaded into memory, and read once for every prediction. A 32-bit weight takes 4 bytes (P1.G1), so AlexNet's 61 million weights (Han et al., Table 1) are about 244 MB. For large models, reading the weights, not arithmetic, is often the slow part (P10.F1), and it costs energy: for a 45 nm chip process Han et al. (Figure 1) list 3.7 pJ for a 32-bit float multiplication and 640 pJ for a read from main memory, about 170 times as much. A phone has little fast memory and a small battery.
+
+Three numbers describe a model's size, and they differ. **Parameters** set memory and download size. **FLOPs**, the additions and multiplications for one prediction, set the arithmetic; in a convolutional network each weight is used at many positions, so Han et al. (Table 4) find AlexNet pruned to 11% of its weights still needs 30% of its FLOPs. **Real time** depends on hardware and software, and a model with fewer parameters or FLOPs is not automatically quicker.
+
+**The other ways to compress, briefly.** **Quantization** stores every weight in fewer bits (P10.F1) and combines with pruning. **Distillation** trains a smaller student to imitate a large teacher, so it can change the architecture (P10.F2, which also compares the three methods). **Low-rank factorization** replaces a big matrix by two thin ones (P1.B13); LoRA (P10.E3) uses it for an update, not to shrink the model. **Cheaper architectures** such as grouped-query attention (P10.C3) shrink one part by design. This lesson is about **pruning**: removing weights, or groups of weights, from a trained network.
+
+## A pruned network is a mask
+
+Pruning a weight means setting it to zero and keeping it there. A **mask** $\mathbf{M}$ of the same shape as $\mathbf{W}$ holds 1 where a weight stays and 0 where it is cut, and the pruned matrix is the entrywise product
+
+$$
+\tilde{\mathbf{W}}=\mathbf{M}\odot\mathbf{W}.
+$$
+
+The **sparsity** is the share of zeros in the mask. Biases are usually left alone, and the lesson's percentages count weights only. **Magnitude pruning** keeps the weights with the largest $|w|$. For this $2\times3$ matrix, cutting half of the six weights means removing the three smallest sizes ($0.02$, $0.05$, $0.1$), so the **threshold** is $0.1$:
+
+$$
+\begin{aligned}
+\mathbf{W}&=\begin{bmatrix}0.9&-0.05&0.4\\-0.7&0.1&0.02\end{bmatrix},\\
+\mathbf{M}&=\begin{bmatrix}1&0&1\\1&0&0\end{bmatrix}.
+\end{aligned}
+$$
+
+For $\mathbf{x}=(1,2,3)$ the layer gives $\mathbf{W}\mathbf{x}=(2.0,\,-0.44)$ and the pruned one $(2.1,\,-0.7)$.
+
+Why should small weights matter least? An output is a sum $\sum_j w_jx_j$, so cutting $w_j$ changes it by $w_jx_j$, which is small if $w_j$ is small and the inputs are of similar size. That first-order argument can fail: Wanda's authors (Sun et al., 2024) note that in large language models some input features are far larger than others, so a small weight on a huge input can matter more than a big weight on a tiny one (see the Go-deeper box below). Optimal Brain Damage (LeCun et al., 1990) scored weights with the Hessian of the loss instead, as SNIP's related-work section describes it.
+
+### Global or layer-wise?
+
+Magnitude pruning needs a threshold, and there are two ways to set it. **Global:** rank the weights of the whole network together; layers with small weights lose more. **Layer-wise:** cut a set share from each layer. Han et al. set each layer's threshold to a number times the standard deviation of that layer's weights, chosen from how sensitive the layer was (the first convolutional layer was the most sensitive).
+
+The widget below prunes one trained network (run 0) globally. At 89.3% the global cut keeps 374 of the 4,096 weights of layer 1 (9.1%) but 91 of the 320 of the last layer (28.4%), because the last layer's weights are larger. Cutting the same share from each layer would leave 440, 220 and 34.
+
+<Figure caption="One trained network (run 0). The histogram counts the sizes of all 6,464 weights on a log scale and the dashed line is the global threshold. The grid shows the 64 by 64 first-layer weights; cut weights are blank. The table compares one global cut with the same share cut from every layer.">
+<PruneThreshold client:visible />
+</Figure>
+
+In the recorded runs, pruning once with no retraining to 67.2% gives 87.0% test accuracy with the global cut and 78.3% with the same share cut from every layer. Frankle and Carbin cut each layer separately at a set rate for their small networks (the output layer of Lenet at half the rate) and a global cut for ResNet-18 and VGG-19, where a small layer cut as hard as a huge one becomes a bottleneck.
+
+## Unstructured or structured
+
+**Unstructured pruning** cuts single weights, wherever they are. It keeps the most accuracy for a given number of weights (Mishra et al. say such networks "tend to retain more accuracy than similarly sized networks pruned with structured sparsity"). **Structured pruning** cuts whole groups: a neuron, a convolution filter, an attention head, a layer. In the lesson's network each of the 64 hidden units of layer 1 has 64 weights in and 32 out. Remove 32 of them and the matrices shrink to $32\times64$, $32\times32$ and $10\times32$: 3,392 weights instead of 6,464 (47.5% fewer), still dense, so any hardware runs them faster.
+
+**Why scattered zeros rarely make a GPU faster.** A GPU multiplies dense blocks, and a zero inside a block costs the same as any other number. To skip zeros the code must store where the non-zeros are and read them in an irregular order; Mishra et al. write that fine-grained sparsity "does not outperform traditional dense models on processor architectures such as GPUs". Storage shows it too. A $1000\times1000$ matrix of 16-bit numbers takes 2,000,000 bytes. With 90% zeros in the common compressed-row (CSR) format, each of the 100,000 non-zeros needs 2 bytes for the value and 2 for its column, plus 4,004 bytes of row pointers: 404,004 bytes. Ten times fewer weights give a file about five times smaller.
+
+**Semi-structured sparsity** is a compromise that hardware supports. NVIDIA's **2:4** pattern requires at least two zeros in every group of four consecutive values (50% sparsity). From $(0.9,\,-0.05,\,0.4,\,0.02)$ keep the two largest: $(0.9,\,0,\,0.4,\,0)$. Only the two values and two 2-bit positions are stored, $2\cdot16+2\cdot2=36$ bits instead of 64 for 16-bit values, about 44% less, and the Sparse Tensor Cores of Ampere GPUs skip the zeros for "up to" twice the speed of a dense multiplication (Mishra et al., 2021, Sections 3.1 and 3.2). Their recipe: train dense, prune to 2:4 once, repeat the training with the pattern fixed; they report that accuracy holds across a range of tasks.
+
+<Misconception>
+It is tempting to read "90% of the weights removed" as "ten times faster". Size, arithmetic and time are three numbers. Zeros stored in a dense matrix cost a GPU the same work, and a sparse format makes the file less than ten times smaller. To get speed, remove structure (neurons, channels, heads), use a hardware-supported pattern such as 2:4, or run software that skips zeros, and measure on the target machine.
+</Misconception>
+
+## Prune, then retrain
+
+**Han et al. (2015)**, "Learning both Weights and Connections for Efficient Neural Networks", have three steps: train normally, cut the connections whose weights are below a threshold, and retrain the survivors so they make up for the cut ones. The retraining "is critical": without it, "accuracy is significantly impacted". In the recorded runs, with 79.0% of the weights removed, the network that is not retrained scores 72.2% and the retrained one 98.0%. Han et al.'s LeNet experiments retrained at one tenth of the original learning rate; the recorded runs use the first training's settings (30 epochs, same rate), so every method that trains gets the same budget.
+
+Repeating the loop beats one big cut. Pruning plus retraining is one **iteration**, and iterating lifted the pruning rate on AlexNet from 5 times to 9 times without loss of accuracy (Section 3.4). Their Table 1 (ImageNet top-1 error): AlexNet 42.78% before and 42.77% after, 61 million weights cut to 6.7 million; VGG-16 31.50% and 31.34%, 138 million to 10.3 million. In the recorded runs, rounds beat one cut at 95.6% pruned (84.8% against 78.0%, in all 20 runs) but not at 79.0% (97.0% against 98.0%; rounds won 2 of 20), and at 48.8% they are within a fifth of a point. Each round costs a retraining: 14 rounds of 20% reach 95.6%.
+
+**Gradual pruning** (Zhu and Gupta, 2017) raises the sparsity during training from $s_i$ to $s_f$ in $n$ steps of $\Delta t$:
+
+$$
+s_t=s_f+(s_i-s_f)\Bigl(1-\frac{t-t_0}{n\Delta t}\Bigr)^{3}.
+$$
+
+For $s_i=0$ and $s_f=0.9$ the sparsity is $0.52$ a quarter of the way, $0.7875$ halfway and $0.886$ three quarters of the way: fast while many weights are spare, slow at the end. Their abstract reports that large pruned models beat small dense ones of the same memory across CNNs and LSTMs. **Deep Compression** (Han, Mao and Dally, ICLR 2016) adds trained quantization and Huffman coding and reports 35 to 49 times smaller storage, AlexNet from 240 MB to 6.9 MB, without loss of accuracy.
+
+## The lottery ticket hypothesis
+
+If a pruned network is so good, why not train it from the start? Contemporary experience was that sparse networks trained from scratch end up worse. **Frankle and Carbin** (ICLR 2019) found a way to choose the survivors so that this stops being true. Their hypothesis:
+
+> *A randomly-initialized, dense neural network contains a subnetwork that is initialized such that—when trained in isolation—it can match the test accuracy of the original network after training for at most the same number of iterations.*
+
+Formally, a mask $m$ exists such that training $f(x;\,m\odot\theta_0)$ takes at most as many iterations, reaches at least the same accuracy, and has far fewer weights, $\lVert m\rVert_0\ll|\theta|$. Such a subnetwork is a **winning ticket**: it "won the initialization lottery". Their recipe, **iterative magnitude pruning (IMP)**:
+
+1. Initialize with $\theta_0$ and train to get $\theta_j$.
+2. Prune the $p\%$ smallest-magnitude weights (20% of those left per round in their runs), making a mask $m$.
+3. **Reset** the survivors to their values in $\theta_0$. This is new compared with Han's recipe.
+4. Train the masked network, and go back to step 2.
+
+After $n$ rounds of 20%, $0.8^n$ of the weights remain: $0.107$ after 10, $0.0092$ after 21. Two controls test whether the starting values matter. **New start:** same mask, fresh random values. **Random mask:** same number of weights, chosen at random. If the ticket beats both, mask and starting values together are special. Note that the mask is found by training the dense network again and again, so a ticket does not let you skip training the big network.
+
+**Frankle and Carbin's results.** For Lenet-300-100 on MNIST (266,000 weights; layer-wise 20% per round, 10% for the output layer; Adam), winning tickets with 51.3%, 21.1%, 7.0%, 3.6% and 1.9% of the weights kept (Figure 3) learned faster and reached higher test accuracy than the full network until about 3.6% kept, where they fell back to its level; at 21.1% kept they reached their best validation loss 38% sooner. With new random values the same masks did worse. The abstract reports tickets "less than 10-20% of the size" of several fully-connected and convolutional networks on MNIST and CIFAR10.
+
+**The recorded runs** use the same recipe in spirit: global magnitude pruning, 20% per round, reset to the same starting values, 30 epochs per round. At 89.3% pruned (694 weights) the ticket scores 97.3%, the same mask with a new start 92.5%, a random mask with the ticket's number of weights per layer 90.5%, and a random mask over the whole network 84.1%. The ticket beat the new start and the random mask in all 20 runs. Counting a mean within a point of the dense 98.2% as matching, the ticket matches up to 89.3% pruned, retraining once up to 83.2%, retraining in rounds up to 73.8%, a random mask up to 59.0%. At 99.1% pruned (60 weights) the ticket still scores 63.6% (lowest run 140 of 270, highest 191) and the others 9.7% to 23.4%. The network is tiny and the task easy: this echoes the paper but does not show the same at other scales.
+
+## What came after
+
+**Rewinding.** Resetting to $\theta_0$ stops working in bigger networks. Frankle, Dziugaite, Roy and Carbin (ICML 2020) train a network twice from the same weights with different SGD noise (data order) and ask whether the two results are joined by a straight path with no rise in error: it is then **stable to SGD noise**. IMP subnetworks "only reach full accuracy when they are stable to SGD noise", which happens at initialization for MNIST-scale networks but "early in training" for ResNet-50 and Inception-v3. For standard ResNet-20, VGG-16, ResNet-50 and Inception-v3, subnetworks reset to step 0 were no more accurate than randomly pruned or reinitialized versions of them, and became matching when **rewound** to their weights from early in training.
+
+**Pruning before training.** **SNIP** (Lee, Ajanthan and Torr, ICLR 2019) scores each connection once, at initialization, by the size of the derivative of the loss with respect to a multiplier on it (one pass on a mini-batch), keeps the top $\kappa$ and trains. A comparison of SNIP, GraSP, SynFlow and magnitude pruning at initialization (Frankle, Dziugaite, Roy and Carbin, ICLR 2021) found they beat random pruning but "remain below the accuracy of magnitude pruning after training", and that shuffling the pruned weights within each layer "preserves or improves accuracy": what helps is the share to prune per layer, not which weights. For magnitude pruning after training, shuffling reduces performance; the widget's random mask is equivalent to that shuffle, and it loses accuracy here too.
+
+**A counterpoint.** Liu, Sun, Zhou, Huang and Darrell (ICLR 2019), "Rethinking the Value of Network Pruning", found that for the structured methods they examined, fine-tuning the pruned model "only gives comparable or worse performance than training that model with randomly initialized weights"; for unstructured pruning, training from scratch was mostly comparable on smaller data sets but not on ImageNet. For the lottery ticket they find that, with the optimal learning rate, the winning-ticket initialization "does not bring improvement over random initialization", and they name differences from Frankle and Carbin: structured pruning, larger networks, a large learning rate with momentum SGD, ImageNet. Frankle and Carbin report that for VGG-19 and ResNet-18 at higher learning rates tickets appeared only with a warm-up. So the lottery effect is real where it was found, sensitive to learning rate and scale, and pruning may be most useful for finding an architecture.
+
+## Pruning large language models
+
+Retraining a model with billions of weights is costly, so LLM methods avoid it. **SparseGPT** (Frantar and Alistarh, 2023) prunes in one shot; its abstract reports at least 50% sparsity at minimal loss of accuracy for GPT-family models, and 60% unstructured sparsity on OPT-175B and BLOOM-176B "with negligible increase in perplexity", in under 4.5 hours, also for 2:4 and 4:8 patterns and together with quantization. It reduces pruning to many large sparse-regression problems solved approximately. **Wanda** (Sun, Liu, Bair and Kolter, ICLR 2024) scores each weight by $S_{ij}=|W_{ij}|\cdot\lVert X_j\rVert_2$ (its size times the norm of its input feature over a sample of text), compares scores within each output, and needs no retraining or weight update. The paper reports that it clearly beats magnitude pruning on LLaMA and LLaMA-2 and is competitive with methods that update the weights. Pruning whole heads, layers or width is the structured version; P10.F2 describes how Llama 3.2 combined it with distillation.
+
+<GoDeeper title="Wanda's score on two inputs">
+
+A neuron has two inputs with weights $w_1=0.5$ and $w_2=0.2$. Over a sample of text, input 1 has norm $1$ and input 2 has norm $10$. Magnitude pruning compares $0.5$ with $0.2$ and keeps $w_1$. Wanda compares $0.5\cdot1=0.5$ with $0.2\cdot10=2.0$ and keeps $w_2$, because input 2 is so large that $w_2$ moves the output more. This is the motivating example of the paper, with numbers made up for the lesson; the paper ties it to the "emergent large magnitude features" of LLMs.
+
+</GoDeeper>
+
+## How to measure a compressed model
+
+A claim such as "9 times smaller, no loss in accuracy" has parts, and each should be named.
+
+1. **Which weights are counted:** weights only, or biases and embeddings too? Pruning 90% of the 2,368 weights of the Try-it network leaves 237.
+2. **Size on disk:** a sparse format stores positions, so 10 times fewer weights may be 5 times smaller. **FLOPs:** count only operations an implementation really skips.
+3. **Latency and energy on the target machine,** with the runtime, batch size and warm-up you will use.
+4. **Accuracy on held-out data, over several runs.** At 89.3% pruned the 20 runs span 9 to 12 digits of 270 (ticket 259 to 268 correct, retraining once 250 to 262).
+5. **The right baseline:** a smaller dense network trained from scratch for the same budget (Liu et al.; Zhu and Gupta), or the dense model.
+
+## Depth: three ways to see it
+
+<Depth>
+<Tab name="Intuition">
+
+Pruning is trimming a tree: cut the thin branches and let it keep growing on the rest (retraining). The lottery ticket claims that a small part of the seed's plan was enough all along, if you know which part. The analogy breaks because a network has no branches to see: which weights are thin is known only after training.
+
+</Tab>
+<Tab name="Math">
+
+A mask $\mathbf{m}\in\{0,1\}^{|\theta|}$ gives $\mathbf{m}\odot\boldsymbol{\theta}$. Global magnitude pruning of a fraction $q$ keeps $|\theta_i|>\tau$, where $\tau$ is the $q$-quantile of $|\theta|$ over all weights. $n$ rounds of rate $p$ leave $(1-p)^n$ of the weights, so a target kept share $\rho$ needs
+
+$$
+n=\Bigl\lceil\frac{\ln\rho}{\ln(1-p)}\Bigr\rceil
+$$
+
+rounds. IMP with rewinding to step $k$: train $\boldsymbol{\theta}_0\to\boldsymbol{\theta}_T$, update $\mathbf{m}$ to the top $(1-p)$ of the survivors by $|\theta_T|$, start again from $\mathbf{m}\odot\boldsymbol{\theta}_k$. Rewinding to $k=0$ is Frankle and Carbin's version. The masked gradient is $\mathbf{m}\odot\nabla\mathcal{L}$, so a cut weight stays zero.
+
+</Tab>
+<Tab name="Code">
+
+Static sketch of IMP with rewinding (the page's data come from `scripts/p11-8-pruning.py`):
+
+```python
+def imp(W0, rounds, p=0.2):
+    mask = ones_like(W0)
+    W = train(W0, mask)
+    for _ in range(rounds):
+        mask = prune_global(
+            W, mask, p)
+        W = train(W0, mask)
+    return mask, W
+```
+
+`prune_global` zeroes the fraction `p` of the weights still alive that have the smallest `abs(W)`, and `train` always starts from `W0`, the saved starting values.
+
+</Tab>
+</Depth>
+
+## Try it
+
+The first cell trains a $64\to32\to10$ network on the digits, with no biases to keep the code short (2,368 weights), using the whole training set for each step. The second cuts 50%, 80%, 90% and 95% of the weights by global magnitude and compares no retraining with 100 more steps with the mask fixed.
+
+<MlpDataRunner client:visible title="Step 1: train a small network on the digits" code={`import numpy as np
+
+f = open("digits-8x8.txt")
+L = f.read().split()
+y = np.array([int(l[0]) for l in L])
+def px(l):
+    s = l[1:]
+    return [int(c, 17) for c in s]
+X = np.array([px(l) for l in L])/16
+g = np.random.default_rng(0)
+p = g.permutation(len(y))
+tr, te = p[:1257], p[1527:]
+
+def fwd(W, x):
+    h = np.maximum(x @ W[0].T, 0)
+    return h, h @ W[1].T
+
+def softmax(z):
+    z = z - z.max(1, keepdims=True)
+    e = np.exp(z)
+    s = e.sum(1, keepdims=True)
+    return e / s
+
+def acc(W):
+    z = fwd(W, X[te])[1]
+    hit = z.argmax(1) == y[te]
+    return hit.mean()
+
+def train(W, M, ep, lr=1):
+    W = [w*m for w, m in zip(W, M)]
+    x, t = X[tr], y[tr]
+    for _ in range(ep):
+        h, z = fwd(W, x)
+        d = softmax(z)
+        d[np.arange(len(t)), t] -= 1
+        d /= len(t)
+        dh = (d @ W[1]) * (h > 0)
+        W[1] -= lr * d.T @ h * M[1]
+        W[0] -= lr * dh.T @ x * M[0]
+    return W
+
+r = np.random.default_rng(1)
+W = [r.normal(0, 0.18, (32, 64)),
+     r.normal(0, 0.25, (10, 32))]
+M = [np.ones_like(w) for w in W]
+W = train(W, M, 400)
+n = sum(w.size for w in W)
+print("weights:", n)
+a = acc(W)
+print("accuracy:", round(a, 3))`} expected={`weights: 2368
+accuracy: 0.985`} />
+
+<MlpDataRunner client:visible title="Step 2: prune by size, with and without retraining" code={`def masks(W, frac):
+    a = [abs(w).ravel() for w in W]
+    t = np.sort(np.concatenate(a))
+    t = t[int(frac * len(t)) - 1]
+    return [abs(w) > t for w in W]
+
+print("pruned kept one-shot tuned")
+for f in [0.5, 0.8, 0.9, 0.95]:
+    M = masks(W, f)
+    Wp = [w*m for w, m in zip(W, M)]
+    one = acc(Wp)
+    Wt = train(Wp, M, 100)
+    n = sum(m.sum() for m in M)
+    row = [f, n, one, acc(Wt)]
+    print(*np.round(row, 3))
+
+M = masks(W, 0.9)
+print([int(m.sum()) for m in M])`} expected={`pruned kept one-shot tuned
+0.5 1184.0 0.974 0.981
+0.8 474.0 0.907 0.967
+0.9 237.0 0.752 0.933
+0.95 119.0 0.47 0.889
+[136, 101]`} />
+
+Running the cells prints the lines above (the last digits can differ between machines). At 90% pruned the network is right on 75.2% of the test digits with no retraining and 93.3% after 100 more steps. The last line shows where a global cut leaves the weights: 136 of the 2,048 in layer 1 and 101 of the 320 in layer 2, about a third of the small layer. Then try `0.99` instead of `0.95`, `0` instead of `100` steps, or another seed in `default_rng(1)`, and see how far the numbers move.
+
+## Common mistakes
+
+<Misconception>
+It is tempting to read the lottery ticket result as "a network is the sum of its important weights, so pruning finds them". The runs show something more particular. The ticket's mask scored 97.3% at 89.3% pruned, but the same mask with a new random start scored 92.5% and a random mask with the same number of weights per layer 90.5%. What was found is a mask together with the starting values it was trained from, and at larger scale such tickets need rewinding to a point a little into training.
+</Misconception>
+
+## Quiz
+
+<Quiz questions={[
+  {
+    q: 'A team prunes 90% of a model’s weights by magnitude, keeps the zeros inside the usual dense matrices, and runs it on a GPU. What do they most likely see?',
+    options: [
+      'About the same speed, because a dense multiplication still handles every zero',
+      'About ten times faster, because 90% of the multiplications are with zero',
+      'About two times faster, because a GPU skips half of any sparse matrix',
+      'Slower, because multiplying by many zeros takes a GPU longer than other numbers',
+    ],
+    answer: 0,
+    explain: 'A dense matrix multiplication does the same work whatever the values are, so zeros stored inside a dense matrix save nothing. To skip them the matrix must be stored and multiplied in a sparse form, or the pattern must be one the hardware supports, such as 2:4, which gives up to twice the speed on supported GPUs for a pruned half, not ten times. Zeros are not slower to multiply than other numbers.',
+  },
+  {
+    q: 'In a lottery ticket test, the ticket (mask kept, weights reset to their original values) trains well, but the same mask with new random values trains worse. What does this suggest?',
+    options: [
+      'The starting values also matter, because the mask alone could not reproduce it',
+      'Only the mask matters, because a new random start differs from the old by little',
+      'The mask was found by luck, because any random mask of that size does as well',
+      'The dense network was trained too long, because a shorter run removes the gap',
+    ],
+    answer: 0,
+    explain: 'The same mask gave different results with different starting values, so the values are part of what made the ticket work. If the mask alone mattered, a new start would match it. The random-mask control also scored lower than the ticket (90.5% against 97.3% at 89.3% pruned), so the mask is not just luck, and nothing in the comparison involves the length of the first training.',
+  },
+  {
+    q: 'Paper X finds a winning-ticket start no better than random at a large learning rate, paper Y finds it better at a small one. What is the best reading?',
+    options: [
+      'Both are right in their own settings, because learning rate and scale differ',
+      'Paper X is wrong, because an effect that fails at one learning rate is not real',
+      'Paper Y is wrong, because a small learning rate cannot change what a start is worth',
+      'Neither says much, because pruning results are random and never comparable',
+    ],
+    answer: 0,
+    explain: 'Liu et al. and Frankle and Carbin used different learning rates, network sizes and pruning types, and Frankle and Carbin report that at higher learning rates a warm-up was needed to find tickets. So the two results describe different settings. A result that holds only under some settings is still real there. Results with several runs and a stated setting can be compared.',
+  },
+]} />
+
+## Exercises
+
+1. Layer A has the weights $0.5$, $-0.1$, $0.3$ and layer B has $0.05$, $-0.4$, $0.2$. Prune half of all six weights by global magnitude. Which survive, and how many are kept in each layer? <Answer>Sorted sizes: $0.05$, $0.1$, $0.2$, $0.3$, $0.4$, $0.5$. The three smallest go, so the survivors are $0.5$ and $0.3$ in layer A (2 of 3) and $-0.4$ in layer B (1 of 3).</Answer>
+2. With 20% pruned per round, how many rounds does iterative magnitude pruning need to keep at most 5% of the weights, and how many training runs is that including the first? <Answer>$0.8^n\le0.05$ gives $n\ge\ln0.05/\ln0.8=13.43$, so 14 rounds ($0.8^{14}=0.044$; $0.8^{13}=0.055$ is still above 5%). With the first training of the dense network that is 15 training runs.</Answer>
+3. Apply the 2:4 pattern to the group $(0.3,\,-0.8,\,0.1,\,0.5)$. How many bits does the compressed group take with 16-bit values, and what share is saved? <Answer>Keep $-0.8$ and $0.5$: the group becomes $(0,\,-0.8,\,0,\,0.5)$. It stores $2\cdot16=32$ bits of values and $2\cdot2=4$ bits of positions, 36 bits instead of 64, a saving of $28/64=43.75\%$.</Answer>
+
+**Next:** P11.9 turns from making networks smaller to seeing depth as time, with neural ODEs and continuous models.
