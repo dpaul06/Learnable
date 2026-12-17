@@ -166,13 +166,13 @@
   .t { overflow-wrap: anywhere; line-height: 1.2; }
   .r.end .t { font-weight: 700; }
   .track { position: relative; height: 1.1rem; background: var(--border); border-radius: 3px; }
-  .bar { position: absolute; top: 0.1rem; bottom: 0.1rem; background: var(--c-good); border-radius: 2px; }
-  .bar.neg { background: var(--c-bad); }
-  .mark { position: absolute; top: 0; bottom: 0; width: 4px; margin-left: -2px; background: var(--c-value); border-radius: 2px; }
+  .bar { position: absolute; top: 0.1rem; bottom: 0.1rem; background: var(--c-value); border-radius: 2px; }
+  .bar.neg { background: var(--c-second); }
+  .mark { position: absolute; top: 0; bottom: 0; width: 4px; margin-left: -2px; background: var(--text); border-radius: 2px; }
   .axis { position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: var(--text-muted); }
-  .v { text-align: right; font-variant-numeric: tabular-nums; font-weight: 700; color: var(--c-good); white-space: nowrap; }
-  .v.neg { color: var(--c-bad); }
-  .r.end .v { color: var(--c-value); }
+  .v { text-align: right; font-variant-numeric: tabular-nums; font-weight: 700; color: var(--c-value); white-space: nowrap; }
+  .v.neg { color: var(--c-second); }
+  .r.end .v { color: var(--text); }
   .status { margin: 0.6rem 0.1rem 0.2rem; font-size: 0.88rem; font-weight: 600; overflow-wrap: anywhere; }
   .cap { margin: 0.2rem 0.1rem; font-size: 0.78rem; color: var(--text-muted); overflow-wrap: anywhere; }
   :global(html[data-lite='true']) .sl * { transition: none; animation: none; }

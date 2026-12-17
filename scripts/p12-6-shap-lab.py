@@ -245,6 +245,15 @@ for j, nm in [(1, "debt"), (4, "late"), (0, "income")]:
 ref["counterfactual_tom"] = cf
 ref["tom_fx"] = float(f(tom)[0])
 
+
+# ---------------------------------------------------------------- numbers for the exercises
+lena_ess = [lime[f"0|2|0|{d}"]["ess"] for d in range(DRAWS)]
+lena_r2 = {wi: [lime[f"0|2|{wi}|{d}"]["r2"] for d in range(DRAWS)] for wi in (0, 3)}
+ref["lena_ess_w05"] = [min(lena_ess), max(lena_ess)]
+ref["lena_r2"] = {str(k): [min(v), max(v)] for k, v in lena_r2.items()}
+ref["ex_linear"] = {"f": "30a+10b", "x": [1, 1], "ref": [0, 0], "phi": [30.0, 10.0]}
+ref["ex_kernel"] = {str(w): [round(math.exp(-d * d / (w * w)), 4) for d in (1.0, 2.0)] for w in (1.0, 2.0)}
+
 # ---------------------------------------------------------------- widget data file
 data = {
     "features": FEATURES,
