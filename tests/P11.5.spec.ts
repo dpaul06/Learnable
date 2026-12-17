@@ -359,9 +359,9 @@ test.describe('P11.5 lesson text', () => {
   test('numbers, names and quotations in the text match the plan', async ({ page }) => {
     await page.goto(URL);
     const text = ((await page.locator('main').textContent()) ?? '').replace(/\u2212/g, '-').replace(/\s+/g, ' ');
-    for (const s of ['362,880', '313 quantised colours', '50.5%', '36.5%', '30.3%', '29.6%', '27.1%', '14.1%', '60.6% (MoCo)', '74.3% (BYOL)', '76.5%',
-      '3.178', '5.545', '11.09', '1.26', '0.005', '1.94', '0.709', '1.99', '57.5%', '68.6%', '73.2%', '71.4%', '57.3%', '0.1%', '67.7',
-      '79.3%', '77.2%', '66.9%', '40.7%', '25.4%', '48.3%', '55.0%', '65.5%', '73.5%', '84.8%', '84.9%', '69.1', '60.7', '66.0', '74.4', '64.8',
+    for (const s of ['362,880', '313 quantised colours', '50.5%', '36.5%', '30.3%', '29.6%', '27.1%', '14.1%', '60.6% (MoCo', '74.3% (BYOL', '76.5%',
+      '3.178', '5.545', '11.09', '1.26', '0.005', '1.94', '75.3%', '(25,25,1)', '(1,1,0)', '0.709', '1.99', '57.5%', '68.6%', '73.2%', '71.4%', '57.3%', '0.1%', '67.7',
+      '79.3%', '77.2%', '66.9%', '40.7%', '65.5%', '73.5%', '84.8%', '84.9%', '69.1', '60.7', '66.0', '74.4', '64.8',
       'typically of a lower semantic level', 'has proven essential', 'Doersch', 'Noroozi', 'Zhang, Isola', 'Gidaris', 'Wang and Isola', 'Bardes', 'Zbontar', 'Grill', 'Chen and He', 'Tian, Chen and Ganguli', 'Tschannen', 'Assran', 'Jing, Vincent, LeCun and Tian',
       'P5.16', 'P7.10', 'P1.E5', 'P11.2', 'P8.13', 'P10.E4', 'P5.10', 'P3.B1', 'P0.3', 'P11.6']) {
       expect(text, s).toContain(s);

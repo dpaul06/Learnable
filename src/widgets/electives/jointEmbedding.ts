@@ -12,6 +12,7 @@ export type Family = {
   encL: string;
   encR: string;
   link: Link;
+  linkLabel?: string; // text on the tie between the branches
   predL: string | null; // an extra box on the left branch (predictor or decoder)
   outL: string;
   outR: string;
@@ -40,18 +41,18 @@ export const FAMILIES: Family[] = [
   },
   {
     id: 'asymmetric', name: 'Asymmetric and distillation', short: 'Asymmetric',
-    inL: 'view 1', inR: 'view 2', encL: 'online encoder', encR: 'target encoder', link: 'ema', predL: 'predictor', outL: 'prediction', outR: 'target',
+    inL: 'view 1', inR: 'view 2', encL: 'online encoder', encR: 'target encoder', link: 'ema', linkLabel: 'EMA or stop-gradient copy', predL: 'predictor (not DINO)', outL: 'prediction', outR: 'target',
     loss: ['match prediction to target', 'no gradient into the target'],
     lossText: 'One branch (online) predicts the embedding made by the other (target). The target gets no gradient: it is a stop-gradient copy in SimSiam and a slowly moving average (EMA) of the online encoder in BYOL and DINO.',
-    stops: 'No single proven mechanism. Ablations show that the predictor, the stop-gradient and the moving average each matter; theory so far covers simplified, mostly linear, models. DINO adds centring and sharpening of the teacher output.',
+    stops: 'No single proven mechanism. Ablations show that the predictor, the stop-gradient and the moving average each matter; theory so far covers simplified, mostly linear, models. DINO has no predictor and adds centring and sharpening of the teacher output.',
     examples: 'BYOL, SimSiam, DINO (P5.16).',
   },
   {
     id: 'jepa', name: 'Predictive (JEPA)', short: 'JEPA',
-    inL: 'context block', inR: 'target blocks', encL: 'context encoder', encR: 'target encoder', link: 'ema', predL: 'predictor', outL: 'predicted z', outR: 'target z',
+    inL: 'context block', inR: 'whole image', encL: 'context encoder', encR: 'target encoder', link: 'ema', linkLabel: 'EMA copy', predL: 'predictor', outL: 'predicted z', outR: 'target z',
     loss: ['L2 distance in embedding space', 'for the hidden blocks only'],
-    lossText: 'From one visible block of an image, a predictor (told where the hidden blocks are) predicts the target encoder\u2019s embeddings of those blocks, and the loss is the L2 distance between predicted and actual embeddings.',
-    stops: 'Design choices that the I-JEPA paper tests: an EMA target encoder, large target blocks, an informative context block, and a target in embedding space instead of pixels. The paper gives no proof.',
+    lossText: 'From one visible block of an image, a predictor (told where the hidden blocks are) predicts the embeddings of those blocks, cut from the output of a target encoder that sees the whole image, and the loss is the L2 distance between predicted and actual embeddings.',
+    stops: 'A hybrid: it predicts in embedding space, and collapse is avoided by the EMA asymmetry that BYOL uses plus design choices that the I-JEPA paper tests: an EMA target encoder (called essential), large target blocks, an informative context block, and a target in embedding space instead of pixels. The paper gives no proof.',
     examples: 'I-JEPA (images).',
   },
   {

@@ -76,7 +76,7 @@
 
   function verdictText(v: typeof vd): string {
     if (v === 'complete') return `Complete collapse: every item is within ${f2(st.maxAbs)} of the same point, so the embedding no longer tells the items apart.`;
-    if (v === 'dimensional') return `Dimensional collapse: the points lie on a line (correlation ${f2(st.corr)}, effective rank ${f2(st.rank)}). One direction carries all the variation.`;
+    if (v === 'dimensional') return `Dimensional collapse: the points lie on a line (correlation ${f2(st.corr).replace('-', '\u2212')}, effective rank ${f2(st.rank)}). One direction carries all the variation.`;
     if (v === 'spread') return `Spread: both dimensions are used (effective rank ${f2(st.rank)} of a possible 2) and each has a healthy spread.`;
     if (v === 'start') return 'Step 0: the random start of the encoder. Train it to see what this loss does.';
     return 'In between: the embedding is still changing.';
@@ -149,15 +149,15 @@
   {#if mode === 'var' || mode === 'vicreg'}
     <p class="terms" data-testid="scl-terms">Loss terms: invariance <b>{terms.inv.toFixed(3)}</b>, variance <b>{terms.v.toFixed(3)}</b>{#if mode === 'vicreg'}, covariance <b>{terms.c.toFixed(3)}</b>{:else}, covariance not used{/if}.</p>
   {:else if mode === 'nce'}
-    <p class="terms" data-testid="scl-bound">With {N} items per batch, ln {N} = {Math.log(N).toFixed(3)}, so ln {N} &minus; loss = <b>{bound.toFixed(3)}</b> nats is the most this loss can report as information shared by the two views.</p>
+    <p class="terms" data-testid="scl-bound">With {N} items per batch, ln {N} = {Math.log(N).toFixed(3)}, so ln {N} &minus; loss = <b>{bound.toFixed(3)}</b> nats: the loss certifies at least that much information shared by the two views (a lower bound that can never exceed ln {N}).</p>
   {/if}
   <p class="verdict" class:warn={vd === 'complete' || vd === 'dimensional'} class:good={vd === 'spread'} data-testid="scl-verdict">{verdictText(vd)}</p>
   <p class="widget-hint">Toy set-up: 24 points in 2-D; the two views of a point add noise of std 0.2 (dimension 1) and 0.6 (dimension 2). The encoder is one 2&times;2 matrix, trained by gradient descent with fresh noise at every step. InfoNCE compares directions, so its points sit on the dashed unit circle.</p>
 </div>
 
 <style>
-  .scl { --g0: #1f6fd1; --g1: #c2307a; --g2: #18864b; }
-  :global([data-theme='dark']) .scl { --g0: #5aa2ff; --g1: #f06fae; --g2: #4cc584; }
+  .scl { --g0: #1f6fd1; --g1: #c2307a; --g2: #7a4fd1; }
+  :global([data-theme='dark']) .scl { --g0: #5aa2ff; --g1: #f06fae; --g2: #b393ff; }
   .modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.4rem; }
   .mode { min-height: 44px; white-space: normal; line-height: 1.2; }
   .modes .active { border-color: var(--accent); background: var(--accent-soft); }

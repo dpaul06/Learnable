@@ -40,7 +40,7 @@
       <rect x={RX} y={rows.enc} width={BW} height={H} rx="8" class={`box enc ${f.link === 'ema' || f.link === 'stopgrad' ? 'tgt' : ''}`} /><text x={mid(RX)} y={rows.enc + 25} class="t">{f.encR}</text>
       {#if f.link !== 'none'}
         <line x1={LX + BW} y1={rows.enc + H / 2} x2={RX} y2={rows.enc + H / 2} class="tie" />
-        <text x="160" y={rows.enc - 6} text-anchor="middle" class="tl">{f.link === 'shared' ? 'same weights' : f.link === 'ema' ? 'EMA copy' : 'copy'}</text>
+        <text x="160" y={rows.enc - 6} text-anchor="middle" class="tl">{f.link === 'shared' ? 'same weights' : (f.linkLabel ?? (f.link === 'ema' ? 'EMA copy' : 'copy'))}</text>
       {/if}
     {:else}
       <rect x={RX} y={rows.enc} width={BW} height={H} rx="8" class="box ghost" /><text x={mid(RX)} y={rows.enc + 25} class="t mute">{f.encR}</text>
@@ -66,7 +66,7 @@
       <text x={mid(RX)} y={rows.emb - 6} text-anchor="middle" class="tl grad">no gradient this way</text>
     {/if}
   </svg>
-  <p class="cap">Solid boxes train by gradient descent{#if f.link === 'ema'}; dashed boxes are a moving average of the left branch and get no gradient{/if}.</p>
+  <p class="cap">Solid boxes train by gradient descent{#if f.link === 'ema'}; dashed boxes are a copy of the left branch (moving average or stop-gradient) and get no gradient{/if}.</p>
 
   <p class="sr" aria-live="polite" data-testid="jem-live">{announce}</p>
   <dl class="info" data-testid="jem-info">
@@ -84,7 +84,7 @@
   .box { fill: var(--bg-elev); stroke: var(--c-value); stroke-width: 1.8; }
   .box.in { stroke: var(--c-neutral); }
   .box.pred { stroke: var(--c-second); }
-  .box.loss { stroke: var(--c-grad); stroke-width: 2; fill: color-mix(in srgb, var(--c-grad) 8%, var(--bg-elev)); }
+  .box.loss { stroke: var(--c-neutral); stroke-width: 2; fill: color-mix(in srgb, var(--c-neutral) 12%, var(--bg-elev)); }
   .box.tgt { stroke-dasharray: 5 3; }
   .box.ghost { stroke: var(--c-neutral); stroke-dasharray: 2 4; fill: none; }
   .t { font-size: 12.5px; fill: var(--text); text-anchor: middle; }
