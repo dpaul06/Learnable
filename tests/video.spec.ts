@@ -10,6 +10,7 @@ const LESSONS = [
   { id: 'P0.1', url: '/start/what-is-ai-ml-dl/', youtubeId: 'IrVN-wwbpmM' },
   { id: 'P0.2', url: '/start/how-machines-learn/', youtubeId: 'hPfFsPn06Qc' },
   { id: 'P0.2', url: '/start/how-machines-learn/', youtubeId: 'niSXLca0Oks' },
+  { id: 'P0.3', url: '/start/kinds-of-learning/', youtubeId: 'mQM7mwJSvSQ' },
 ];
 
 async function blockYouTube(page: Page) {
