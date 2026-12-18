@@ -12,6 +12,7 @@ const LESSONS = [
   { id: 'P0.2', url: '/start/how-machines-learn/', youtubeId: 'niSXLca0Oks' },
   { id: 'P0.3', url: '/start/kinds-of-learning/', youtubeId: 'mQM7mwJSvSQ' },
   { id: 'P0.4', url: '/start/your-toolkit/', youtubeId: 'qPi4gYbgL2Q' },
+  { id: 'P0.4', url: '/start/your-toolkit/', youtubeId: 'SWInGBXNW1I' },
 ];
 
 async function blockYouTube(page: Page) {
