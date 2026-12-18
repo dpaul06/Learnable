@@ -1,0 +1,65 @@
+// Explainer videos (VideoExplainer): nothing loads from YouTube until Play is pressed,
+// Play swaps in the privacy-enhanced (youtube-nocookie.com) player, Lite Mode keeps only the link,
+// and the transcript is in the page. Requests to YouTube are blocked so the tests stay offline.
+import { test, expect, type Page } from '@playwright/test';
+
+const LESSONS = [{ id: 'P1.F3', url: '/math/optimization/gradient-descent/', youtubeId: 'udnWChfsT2g' }];
+
+async function blockYouTube(page: Page) {
+  const hits: string[] = [];
+  await page.route(/youtube|ytimg|googlevideo/, (route) => { hits.push(route.request().url()); return route.abort(); });
+  return hits;
+}
+
+for (const v of LESSONS) {
+  test(`${v.id} video: no YouTube request before Play, then the privacy-enhanced player`, async ({ page }) => {
+    const hits = await blockYouTube(page);
+    await page.goto(v.url);
+    const fig = page.locator('[data-vx]');
+    await expect(fig).toHaveCount(1);
+    await fig.scrollIntoViewIfNeeded();
+    await expect(fig.locator('img')).toBeVisible();
+    await expect(fig.locator('iframe')).toHaveCount(0);
+    await page.waitForTimeout(300);
+    expect(hits, 'YouTube contacted before Play').toEqual([]);
+
+    const link = fig.getByRole('link', { name: 'Watch on YouTube' });
+    await expect(link).toHaveAttribute('href', `https://www.youtube.com/watch?v=${v.youtubeId}`);
+
+    await fig.getByRole('button', { name: /Play video/ }).click();
+    const iframe = fig.locator('iframe');
+    await expect(iframe).toHaveCount(1);
+    const src = await iframe.getAttribute('src');
+    expect(src).toMatch(new RegExp(`^https://www\\.youtube-nocookie\\.com/embed/${v.youtubeId}\\?`));
+    await expect(iframe).toHaveAttribute('title', /^Video: /);
+  });
+
+  test(`${v.id} video: Lite Mode shows only the link and the transcript`, async ({ page }) => {
+    const hits = await blockYouTube(page);
+    await page.addInitScript(() => localStorage.setItem('lml-lite', 'on'));
+    await page.goto(v.url);
+    const fig = page.locator('[data-vx]');
+    await fig.scrollIntoViewIfNeeded();
+    await expect(fig.locator('.vx-frame')).toBeHidden();
+    await expect(fig.locator('.vx-lite-note')).toBeVisible();
+    await expect(fig.getByRole('link', { name: 'Watch on YouTube' })).toBeVisible();
+    await expect(fig.locator('details summary')).toHaveText('Transcript of the video');
+    expect(hits).toEqual([]);
+  });
+
+  test(`${v.id} video: transcript opens, has timed sections, and nothing is wider than the page`, async ({ page }) => {
+    await blockYouTube(page);
+    await page.goto(v.url);
+    const fig = page.locator('[data-vx]');
+    await fig.locator('details summary').click();
+    const paras = fig.locator('details p');
+    expect(await paras.count()).toBeGreaterThan(3);
+    await expect(paras.first()).toContainText(/^0:00 /);
+    const r = await page.evaluate(() => ({
+      page: document.documentElement.scrollWidth, view: document.documentElement.clientWidth,
+      fig: document.querySelector('[data-vx]')!.getBoundingClientRect().right,
+    }));
+    expect(r.page).toBeLessThanOrEqual(r.view);
+    expect(r.fig).toBeLessThanOrEqual(r.view);
+  });
+}
