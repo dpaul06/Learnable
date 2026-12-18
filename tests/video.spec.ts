@@ -9,6 +9,7 @@ const LESSONS = [
   { id: 'P10.C2', url: '/llm/modern-architecture/the-kv-cache/', youtubeId: 'yi3x_i_cnQs' },
   { id: 'P0.1', url: '/start/what-is-ai-ml-dl/', youtubeId: 'IrVN-wwbpmM' },
   { id: 'P0.2', url: '/start/how-machines-learn/', youtubeId: 'hPfFsPn06Qc' },
+  { id: 'P0.2', url: '/start/how-machines-learn/', youtubeId: 'niSXLca0Oks' },
 ];
 
 async function blockYouTube(page: Page) {
