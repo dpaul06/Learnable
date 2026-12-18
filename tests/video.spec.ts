@@ -7,6 +7,7 @@ const LESSONS = [
   { id: 'P1.F3', url: '/math/optimization/gradient-descent/', youtubeId: 'udnWChfsT2g' },
   { id: 'P7.3', url: '/transformers/queries-keys-and-values-step-by-step/', youtubeId: 'X0iOAtnBBqg' },
   { id: 'P10.C2', url: '/llm/modern-architecture/the-kv-cache/', youtubeId: 'yi3x_i_cnQs' },
+  { id: 'P0.1', url: '/start/what-is-ai-ml-dl/', youtubeId: 'IrVN-wwbpmM' },
 ];
 
 async function blockYouTube(page: Page) {
@@ -16,10 +17,10 @@ async function blockYouTube(page: Page) {
 }
 
 for (const v of LESSONS) {
-  test(`${v.id} video: no YouTube request before Play, then the privacy-enhanced player`, async ({ page }) => {
+  test(`${v.id} video ${v.youtubeId}: no YouTube request before Play, then the privacy-enhanced player`, async ({ page }) => {
     const hits = await blockYouTube(page);
     await page.goto(v.url);
-    const fig = page.locator('[data-vx]');
+    const fig = page.locator(`[data-vx][data-yt="${v.youtubeId}"]`);
     await expect(fig).toHaveCount(1);
     await fig.scrollIntoViewIfNeeded();
     await expect(fig.locator('img')).toBeVisible();
@@ -38,11 +39,11 @@ for (const v of LESSONS) {
     await expect(iframe).toHaveAttribute('title', /^Video: /);
   });
 
-  test(`${v.id} video: Lite Mode shows only the link and the transcript`, async ({ page }) => {
+  test(`${v.id} video ${v.youtubeId}: Lite Mode shows only the link and the transcript`, async ({ page }) => {
     const hits = await blockYouTube(page);
     await page.addInitScript(() => localStorage.setItem('lml-lite', 'on'));
     await page.goto(v.url);
-    const fig = page.locator('[data-vx]');
+    const fig = page.locator(`[data-vx][data-yt="${v.youtubeId}"]`);
     await fig.scrollIntoViewIfNeeded();
     await expect(fig.locator('.vx-frame')).toBeHidden();
     await expect(fig.locator('.vx-lite-note')).toBeVisible();
@@ -51,17 +52,17 @@ for (const v of LESSONS) {
     expect(hits).toEqual([]);
   });
 
-  test(`${v.id} video: transcript opens, has timed sections, and nothing is wider than the page`, async ({ page }) => {
+  test(`${v.id} video ${v.youtubeId}: transcript opens, has timed sections, and nothing is wider than the page`, async ({ page }) => {
     await blockYouTube(page);
     await page.goto(v.url);
-    const fig = page.locator('[data-vx]');
+    const fig = page.locator(`[data-vx][data-yt="${v.youtubeId}"]`);
     await fig.locator('details summary').click();
     const paras = fig.locator('details p');
     expect(await paras.count()).toBeGreaterThan(3);
     await expect(paras.first()).toContainText(/^0:00 /);
     const r = await page.evaluate(() => ({
       page: document.documentElement.scrollWidth, view: document.documentElement.clientWidth,
-      fig: document.querySelector('[data-vx]')!.getBoundingClientRect().right,
+      fig: Math.max(...[...document.querySelectorAll('[data-vx]')].map((f) => f.getBoundingClientRect().right)),
     }));
     expect(r.page).toBeLessThanOrEqual(r.view);
     expect(r.fig).toBeLessThanOrEqual(r.view);
