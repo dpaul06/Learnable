@@ -3,7 +3,10 @@
 // and the transcript is in the page. Requests to YouTube are blocked so the tests stay offline.
 import { test, expect, type Page } from '@playwright/test';
 
-const LESSONS = [{ id: 'P1.F3', url: '/math/optimization/gradient-descent/', youtubeId: 'udnWChfsT2g' }];
+const LESSONS = [
+  { id: 'P1.F3', url: '/math/optimization/gradient-descent/', youtubeId: 'udnWChfsT2g' },
+  { id: 'P7.3', url: '/transformers/queries-keys-and-values-step-by-step/', youtubeId: 'X0iOAtnBBqg' },
+];
 
 async function blockYouTube(page: Page) {
   const hits: string[] = [];
