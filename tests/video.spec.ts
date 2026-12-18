@@ -13,6 +13,7 @@ const LESSONS = [
   { id: 'P0.3', url: '/start/kinds-of-learning/', youtubeId: 'mQM7mwJSvSQ' },
   { id: 'P0.4', url: '/start/your-toolkit/', youtubeId: 'qPi4gYbgL2Q' },
   { id: 'P0.4', url: '/start/your-toolkit/', youtubeId: 'SWInGBXNW1I' },
+  { id: 'P0.5', url: '/start/how-to-use-this-site/', youtubeId: 'eicuhTF4Jh4' },
 ];
 
 async function blockYouTube(page: Page) {
