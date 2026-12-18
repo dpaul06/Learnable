@@ -37,7 +37,7 @@
     <p data-testid="path-route"><strong>Route:</strong> {cur.route}</p>
     <p data-testid="path-start"><strong>Start:</strong> {cur.start}</p>
   </div>
-  <p class="widget-hint">A path is a suggestion. Every lesson is open to you, you can leave a path at any time, and lesson counts are approximate. Many lessons are not written yet.</p>
+  <p class="widget-hint">A path is a suggestion. Every lesson is open to you, you can leave a path at any time, and lesson counts are approximate.</p>
 </div>
 
 <style>
