@@ -6,6 +6,7 @@ import { test, expect, type Page } from '@playwright/test';
 const LESSONS = [
   { id: 'P1.F3', url: '/math/optimization/gradient-descent/', youtubeId: 'udnWChfsT2g' },
   { id: 'P7.3', url: '/transformers/queries-keys-and-values-step-by-step/', youtubeId: 'X0iOAtnBBqg' },
+  { id: 'P10.C2', url: '/llm/modern-architecture/the-kv-cache/', youtubeId: 'yi3x_i_cnQs' },
 ];
 
 async function blockYouTube(page: Page) {
