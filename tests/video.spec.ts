@@ -26,6 +26,8 @@ const LESSONS = [
   { id: 'P1.A4', url: '/math/precalculus/sets-and-notation/', youtubeId: '28Jvpz-Xbi4' },
   { id: 'P1.A5', url: '/math/precalculus/sigmoid-and-tanh/', youtubeId: 'G_qXlqpAISo' },
   { id: 'P1.A5', url: '/math/precalculus/sigmoid-and-tanh/', youtubeId: 'yCdQXAu4QbM' },
+  { id: 'P1.B1', url: '/math/linear-algebra/scalars-vectors-and-spaces/', youtubeId: 'TwOP_EqQ-ek' },
+  { id: 'P1.B1', url: '/math/linear-algebra/scalars-vectors-and-spaces/', youtubeId: 'iQ1iDeXDyBg' },
 ];
 
 async function blockYouTube(page: Page) {
