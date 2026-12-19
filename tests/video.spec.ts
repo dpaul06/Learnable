@@ -32,6 +32,8 @@ const LESSONS = [
   { id: 'P1.B2', url: '/math/linear-algebra/vector-operations/', youtubeId: 'Crn8DygwFSg' },
   { id: 'P1.B3', url: '/math/linear-algebra/dot-product/', youtubeId: 'SsE9qPkKveg' },
   { id: 'P1.B3', url: '/math/linear-algebra/dot-product/', youtubeId: 'EHXIQyACIUc' },
+  { id: 'P1.B4', url: '/math/linear-algebra/norms-and-distances/', youtubeId: 'KSRqjhtnJJ4' },
+  { id: 'P1.B4', url: '/math/linear-algebra/norms-and-distances/', youtubeId: 'gOjEoCwNaZM' },
 ];
 
 async function blockYouTube(page: Page) {
