@@ -30,6 +30,8 @@ const LESSONS = [
   { id: 'P1.B1', url: '/math/linear-algebra/scalars-vectors-and-spaces/', youtubeId: 'iQ1iDeXDyBg' },
   { id: 'P1.B2', url: '/math/linear-algebra/vector-operations/', youtubeId: 'pgkjlTYgfz0' },
   { id: 'P1.B2', url: '/math/linear-algebra/vector-operations/', youtubeId: 'Crn8DygwFSg' },
+  { id: 'P1.B3', url: '/math/linear-algebra/dot-product/', youtubeId: 'SsE9qPkKveg' },
+  { id: 'P1.B3', url: '/math/linear-algebra/dot-product/', youtubeId: 'EHXIQyACIUc' },
 ];
 
 async function blockYouTube(page: Page) {
