@@ -37,6 +37,9 @@ const LESSONS = [
   { id: 'P1.B6', url: '/math/linear-algebra/matrix-multiplication/', youtubeId: 'ywtLwjkMe_0' },
   { id: 'P1.B6', url: '/math/linear-algebra/matrix-multiplication/', youtubeId: 'K4SYveQtRn8' },
   { id: 'P1.B6', url: '/math/linear-algebra/matrix-multiplication/', youtubeId: 'L1s8nRACKEM' },
+  { id: 'P1.B7', url: '/math/linear-algebra/span-independence-basis-and-rank/', youtubeId: 'Mnv4yWF7dMI' },
+  { id: 'P1.B7', url: '/math/linear-algebra/span-independence-basis-and-rank/', youtubeId: 'L8G9o4UdMOo' },
+  { id: 'P1.B7', url: '/math/linear-algebra/span-independence-basis-and-rank/', youtubeId: 'iHWwENhf0GI' },
 ];
 
 async function blockYouTube(page: Page) {
