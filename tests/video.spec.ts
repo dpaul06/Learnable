@@ -7,13 +7,13 @@ const LESSONS = [
   { id: 'P1.F3', url: '/math/optimization/gradient-descent/', youtubeId: 'udnWChfsT2g' },
   { id: 'P7.3', url: '/transformers/queries-keys-and-values-step-by-step/', youtubeId: 'X0iOAtnBBqg' },
   { id: 'P10.C2', url: '/llm/modern-architecture/the-kv-cache/', youtubeId: 'yi3x_i_cnQs' },
-  { id: 'P0.1', url: '/start/what-is-ai-ml-dl/', youtubeId: 'IrVN-wwbpmM' },
+  { id: 'P0.1', url: '/start/what-is-ai-ml-dl/', youtubeId: 'SPZw1lUSIQg' },
   { id: 'P0.2', url: '/start/how-machines-learn/', youtubeId: 'hPfFsPn06Qc' },
-  { id: 'P0.2', url: '/start/how-machines-learn/', youtubeId: 'niSXLca0Oks' },
-  { id: 'P0.3', url: '/start/kinds-of-learning/', youtubeId: 'mQM7mwJSvSQ' },
+  { id: 'P0.2', url: '/start/how-machines-learn/', youtubeId: 'jad3QejDH9s' },
+  { id: 'P0.3', url: '/start/kinds-of-learning/', youtubeId: '6w0asTiVqkU' },
   { id: 'P0.4', url: '/start/your-toolkit/', youtubeId: 'qPi4gYbgL2Q' },
-  { id: 'P0.4', url: '/start/your-toolkit/', youtubeId: 'SWInGBXNW1I' },
-  { id: 'P0.5', url: '/start/how-to-use-this-site/', youtubeId: 'eicuhTF4Jh4' },
+  { id: 'P0.4', url: '/start/your-toolkit/', youtubeId: 'eV8W4oKJ9Oc' },
+  { id: 'P0.5', url: '/start/how-to-use-this-site/', youtubeId: 'GfoVb7HbmCE' },
 ];
 
 async function blockYouTube(page: Page) {
