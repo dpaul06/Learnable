@@ -8,4 +8,7 @@ export const SITE = {
   url: process.env.SITE_URL || 'https://example.com',
   repo: 'https://github.com/dpaul06/Learnable',
   donateUrl: '/support',
+  // Where the explainer videos are also published (linked in the footer and under each video).
+  youtube: 'https://www.youtube.com/channel/UCcl_JED0X5-q9kp63vgrysA',
+  facebook: 'https://www.facebook.com/profile.php?id=61579310079950',
 };

@@ -74,3 +74,29 @@ for (const v of LESSONS) {
     expect(r.fig).toBeLessThanOrEqual(r.view);
   });
 }
+
+for (const v of LESSONS) {
+  test(`${v.id} video ${v.youtubeId}: VideoObject structured data matches the video`, async ({ page }) => {
+    await blockYouTube(page);
+    await page.goto(v.url);
+    const items = await page.locator('script[type="application/ld+json"]').allTextContents();
+    const videos = items.map((t) => JSON.parse(t)).filter((o) => o['@type'] === 'VideoObject');
+    const mine = videos.filter((o) => o.embedUrl === `https://www.youtube.com/embed/${v.youtubeId}`);
+    expect(mine).toHaveLength(1);
+    const o = mine[0];
+    expect(o.name).toBeTruthy();
+    expect(o.description).toBeTruthy();
+    expect(o.uploadDate).toMatch(/^\d{4}-\d\d-\d\dT/);
+    expect(o.duration).toMatch(/^PT\d+M\d+S$/);
+    expect(o.thumbnailUrl).toMatch(/^https?:\/\/.+\.webp$/);
+    const fig = page.locator(`[data-vx][data-yt="${v.youtubeId}"]`);
+    await expect(fig.getByRole('link', { name: 'More videos' })).toHaveAttribute('href', /youtube\.com\/channel\//);
+  });
+}
+
+test('the footer links the YouTube channel and the Facebook Page', async ({ page }) => {
+  await page.goto('/');
+  const footer = page.locator('footer.site-footer');
+  await expect(footer.getByRole('link', { name: 'YouTube' })).toHaveAttribute('href', 'https://www.youtube.com/channel/UCcl_JED0X5-q9kp63vgrysA');
+  await expect(footer.getByRole('link', { name: 'Facebook' })).toHaveAttribute('href', 'https://www.facebook.com/profile.php?id=61579310079950');
+});
