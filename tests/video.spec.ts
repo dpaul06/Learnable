@@ -4,11 +4,11 @@
 import { test, expect, type Page } from '@playwright/test';
 
 const LESSONS = [
-  { id: 'P1.F3', url: '/math/optimization/gradient-descent/', youtubeId: 'udnWChfsT2g' },
+  { id: 'P1.F3', url: '/math/optimization/gradient-descent/', youtubeId: 'uQAu-WO3Pok' },
   { id: 'P7.3', url: '/transformers/queries-keys-and-values-step-by-step/', youtubeId: 'X0iOAtnBBqg' },
   { id: 'P10.C2', url: '/llm/modern-architecture/the-kv-cache/', youtubeId: 'yi3x_i_cnQs' },
   { id: 'P0.1', url: '/start/what-is-ai-ml-dl/', youtubeId: 'SPZw1lUSIQg' },
-  { id: 'P0.2', url: '/start/how-machines-learn/', youtubeId: 'hPfFsPn06Qc' },
+  { id: 'P0.2', url: '/start/how-machines-learn/', youtubeId: 'nt4PYdxGUEI' },
   { id: 'P0.2', url: '/start/how-machines-learn/', youtubeId: 'jad3QejDH9s' },
   { id: 'P0.3', url: '/start/kinds-of-learning/', youtubeId: '6w0asTiVqkU' },
   { id: 'P0.4', url: '/start/your-toolkit/', youtubeId: 'qPi4gYbgL2Q' },
