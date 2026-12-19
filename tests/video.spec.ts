@@ -28,6 +28,8 @@ const LESSONS = [
   { id: 'P1.A5', url: '/math/precalculus/sigmoid-and-tanh/', youtubeId: 'yCdQXAu4QbM' },
   { id: 'P1.B1', url: '/math/linear-algebra/scalars-vectors-and-spaces/', youtubeId: 'TwOP_EqQ-ek' },
   { id: 'P1.B1', url: '/math/linear-algebra/scalars-vectors-and-spaces/', youtubeId: 'iQ1iDeXDyBg' },
+  { id: 'P1.B2', url: '/math/linear-algebra/vector-operations/', youtubeId: 'pgkjlTYgfz0' },
+  { id: 'P1.B2', url: '/math/linear-algebra/vector-operations/', youtubeId: 'Crn8DygwFSg' },
 ];
 
 async function blockYouTube(page: Page) {
