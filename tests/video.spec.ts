@@ -14,6 +14,18 @@ const LESSONS = [
   { id: 'P0.4', url: '/start/your-toolkit/', youtubeId: 'qPi4gYbgL2Q' },
   { id: 'P0.4', url: '/start/your-toolkit/', youtubeId: 'eV8W4oKJ9Oc' },
   { id: 'P0.5', url: '/start/how-to-use-this-site/', youtubeId: 'GfoVb7HbmCE' },
+  { id: 'P1.A1', url: '/math/precalculus/functions-and-graphs/', youtubeId: 'XC0RbxBP4OE' },
+  { id: 'P1.A1', url: '/math/precalculus/functions-and-graphs/', youtubeId: 'fQtLg8jImTE' },
+  { id: 'P1.A1', url: '/math/precalculus/functions-and-graphs/', youtubeId: 'KhUJY2RvHTQ' },
+  { id: 'P1.A2', url: '/math/precalculus/exponents-and-logarithms/', youtubeId: 'pIavrXH76yQ' },
+  { id: 'P1.A2', url: '/math/precalculus/exponents-and-logarithms/', youtubeId: 'eHk1ASoj7n8' },
+  { id: 'P1.A2', url: '/math/precalculus/exponents-and-logarithms/', youtubeId: 'E4kpxn_JlN4' },
+  { id: 'P1.A3', url: '/math/precalculus/summation-and-products/', youtubeId: 'KVTUImlG1tE' },
+  { id: 'P1.A3', url: '/math/precalculus/summation-and-products/', youtubeId: 'ExVEaKn-1zQ' },
+  { id: 'P1.A4', url: '/math/precalculus/sets-and-notation/', youtubeId: 'N1y3CB8XUdE' },
+  { id: 'P1.A4', url: '/math/precalculus/sets-and-notation/', youtubeId: '28Jvpz-Xbi4' },
+  { id: 'P1.A5', url: '/math/precalculus/sigmoid-and-tanh/', youtubeId: 'G_qXlqpAISo' },
+  { id: 'P1.A5', url: '/math/precalculus/sigmoid-and-tanh/', youtubeId: 'yCdQXAu4QbM' },
 ];
 
 async function blockYouTube(page: Page) {
