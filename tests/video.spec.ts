@@ -62,6 +62,8 @@ const LESSONS = [
   { id: 'P1.B14', url: '/math/linear-algebra/tensors-shapes-and-broadcasting/', youtubeId: 'gH3VBtibFbg' },
   { id: 'P1.B14', url: '/math/linear-algebra/tensors-shapes-and-broadcasting/', youtubeId: 'sHK1wsCw39M' },
   { id: 'P1.B14', url: '/math/linear-algebra/tensors-shapes-and-broadcasting/', youtubeId: 'LWJEa5XPGvA' },
+  { id: 'P1.B15', url: '/math/linear-algebra/linear-algebra-in-neural-nets-a-map/', youtubeId: 'P0wiunQhLJ4' },
+  { id: 'P1.B15', url: '/math/linear-algebra/linear-algebra-in-neural-nets-a-map/', youtubeId: 'jrm2bFLFzNE' },
   { id: 'P1.B7', url: '/math/linear-algebra/span-independence-basis-and-rank/', youtubeId: 'Mnv4yWF7dMI' },
   { id: 'P1.B7', url: '/math/linear-algebra/span-independence-basis-and-rank/', youtubeId: 'L8G9o4UdMOo' },
   { id: 'P1.B7', url: '/math/linear-algebra/span-independence-basis-and-rank/', youtubeId: 'iHWwENhf0GI' },
