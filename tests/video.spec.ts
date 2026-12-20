@@ -48,6 +48,7 @@ const LESSONS = [
   { id: 'P1.B9', url: '/math/linear-algebra/inverse-and-linear-systems/', youtubeId: 'AYmfi40aNV4' },
   { id: 'P1.B10', url: '/math/linear-algebra/transpose-symmetric-and-orthogonal-matrices/', youtubeId: 'uLiQ2qHL4vc' },
   { id: 'P1.B10', url: '/math/linear-algebra/transpose-symmetric-and-orthogonal-matrices/', youtubeId: 'C8wSpy_aXvk' },
+  { id: 'P1.B10', url: '/math/linear-algebra/transpose-symmetric-and-orthogonal-matrices/', youtubeId: 'vdSqPnN4djI' },
   { id: 'P1.B7', url: '/math/linear-algebra/span-independence-basis-and-rank/', youtubeId: 'Mnv4yWF7dMI' },
   { id: 'P1.B7', url: '/math/linear-algebra/span-independence-basis-and-rank/', youtubeId: 'L8G9o4UdMOo' },
   { id: 'P1.B7', url: '/math/linear-algebra/span-independence-basis-and-rank/', youtubeId: 'iHWwENhf0GI' },
