@@ -75,6 +75,7 @@ const LESSONS = [
   { id: 'P1.C2', url: '/math/calculus/derivative-rules/', youtubeId: '6VMuUPOtt6Q' },
   { id: 'P1.C3', url: '/math/calculus/the-chain-rule/', youtubeId: 'g3-TWQUccpc' },
   { id: 'P1.C3', url: '/math/calculus/the-chain-rule/', youtubeId: 'RsTZWa76vhE' },
+  { id: 'P1.C3', url: '/math/calculus/the-chain-rule/', youtubeId: 'cViYfq5xKVc' },
 ];
 
 async function blockYouTube(page: Page) {
