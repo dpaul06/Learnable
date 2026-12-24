@@ -71,6 +71,7 @@ const LESSONS = [
   { id: 'P1.B7', url: '/math/linear-algebra/span-independence-basis-and-rank/', youtubeId: 'L8G9o4UdMOo' },
   { id: 'P1.B7', url: '/math/linear-algebra/span-independence-basis-and-rank/', youtubeId: 'iHWwENhf0GI' },
   { id: 'P1.C2', url: '/math/calculus/derivative-rules/', youtubeId: 'tsYxRaH12TE' },
+  { id: 'P1.C2', url: '/math/calculus/derivative-rules/', youtubeId: 'hCcTDJLH4Kg' },
 ];
 
 async function blockYouTube(page: Page) {
