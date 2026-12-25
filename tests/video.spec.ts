@@ -84,6 +84,7 @@ const LESSONS = [
   { id: 'P1.C5', url: '/math/calculus/the-gradient/', youtubeId: 'hwQHu__tzyc' },
   { id: 'P1.C6', url: '/math/calculus/directional-derivatives/', youtubeId: '7QOzSpUjCTw' },
   { id: 'P1.C6', url: '/math/calculus/directional-derivatives/', youtubeId: 'kWkiSwq0N-M' },
+  { id: 'P1.C6', url: '/math/calculus/directional-derivatives/', youtubeId: 'XCUbGgvv_pM' },
 ];
 
 async function blockYouTube(page: Page) {
