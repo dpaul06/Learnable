@@ -79,6 +79,7 @@ const LESSONS = [
   { id: 'P1.C4', url: '/math/calculus/partial-derivatives/', youtubeId: 'fwHdL_JxxTo' },
   { id: 'P1.C4', url: '/math/calculus/partial-derivatives/', youtubeId: 'KZkL2YEQUHQ' },
   { id: 'P1.C4', url: '/math/calculus/partial-derivatives/', youtubeId: 'S360mTJab78' },
+  { id: 'P1.C5', url: '/math/calculus/the-gradient/', youtubeId: 'Ezer8gdrJ_0' },
 ];
 
 async function blockYouTube(page: Page) {
