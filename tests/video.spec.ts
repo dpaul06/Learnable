@@ -86,6 +86,7 @@ const LESSONS = [
   { id: 'P1.C6', url: '/math/calculus/directional-derivatives/', youtubeId: 'kWkiSwq0N-M' },
   { id: 'P1.C6', url: '/math/calculus/directional-derivatives/', youtubeId: 'XCUbGgvv_pM' },
   { id: 'P1.C7', url: '/math/calculus/vector-functions-and-the-jacobian/', youtubeId: 'laO5QuwBpU0' },
+  { id: 'P1.C7', url: '/math/calculus/vector-functions-and-the-jacobian/', youtubeId: 'QD4ScS9s1ek' },
 ];
 
 async function blockYouTube(page: Page) {
