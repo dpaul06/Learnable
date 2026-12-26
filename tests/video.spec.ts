@@ -94,6 +94,10 @@ const LESSONS = [
   { id: 'P1.C8', url: '/math/calculus/the-hessian-curvature-and-taylor-approximation/', youtubeId: 'Pxq0SII5DCo' },
   { id: 'P1.C8', url: '/math/calculus/the-hessian-curvature-and-taylor-approximation/', youtubeId: 'ZV_OIkEUpLI' },
   { id: 'P1.C8', url: '/math/calculus/the-hessian-curvature-and-taylor-approximation/', youtubeId: 'tazoEuNcthM' },
+  { id: 'P1.C9', url: '/math/calculus/integrals-as-accumulation/', youtubeId: 'YKAkkm53BSE' },
+  { id: 'P1.C9', url: '/math/calculus/integrals-as-accumulation/', youtubeId: 'b6kIVfJmr8Y' },
+  { id: 'P1.C9', url: '/math/calculus/integrals-as-accumulation/', youtubeId: 'tM3GXJt8q7k' },
+  { id: 'P1.C9', url: '/math/calculus/integrals-as-accumulation/', youtubeId: 'waiIBXzwQ4g' },
 ];
 
 async function blockYouTube(page: Page) {
