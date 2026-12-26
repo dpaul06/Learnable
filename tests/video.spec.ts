@@ -98,6 +98,13 @@ const LESSONS = [
   { id: 'P1.C9', url: '/math/calculus/integrals-as-accumulation/', youtubeId: 'b6kIVfJmr8Y' },
   { id: 'P1.C9', url: '/math/calculus/integrals-as-accumulation/', youtubeId: 'tM3GXJt8q7k' },
   { id: 'P1.C9', url: '/math/calculus/integrals-as-accumulation/', youtubeId: 'waiIBXzwQ4g' },
+  { id: 'P1.C10', url: '/math/calculus/computational-graphs-and-automatic-differentiation/', youtubeId: 'hvm3o70O32s' },
+  { id: 'P1.C10', url: '/math/calculus/computational-graphs-and-automatic-differentiation/', youtubeId: 'lCtKwlG_2Go' },
+  { id: 'P1.C10', url: '/math/calculus/computational-graphs-and-automatic-differentiation/', youtubeId: '9Mpr0cNfD20' },
+  { id: 'P1.C11', url: '/math/calculus/matrix-calculus-for-ml/', youtubeId: 'OD8Wlyzndhk' },
+  { id: 'P1.C11', url: '/math/calculus/matrix-calculus-for-ml/', youtubeId: '0cWBJBqZDf4' },
+  { id: 'P1.C11', url: '/math/calculus/matrix-calculus-for-ml/', youtubeId: 'BdGeIZP6J4E' },
+  { id: 'P1.C11', url: '/math/calculus/matrix-calculus-for-ml/', youtubeId: 'WvsbAClAsfI' },
 ];
 
 async function blockYouTube(page: Page) {
