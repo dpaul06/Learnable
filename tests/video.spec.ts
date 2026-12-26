@@ -89,6 +89,11 @@ const LESSONS = [
   { id: 'P1.C7', url: '/math/calculus/vector-functions-and-the-jacobian/', youtubeId: 'QD4ScS9s1ek' },
   { id: 'P1.C7', url: '/math/calculus/vector-functions-and-the-jacobian/', youtubeId: 'n3s3nu9e0f8' },
   { id: 'P1.C7', url: '/math/calculus/vector-functions-and-the-jacobian/', youtubeId: 'sWRmCGion0A' },
+  { id: 'P1.C8', url: '/math/calculus/the-hessian-curvature-and-taylor-approximation/', youtubeId: '2m9__7QvBkY' },
+  { id: 'P1.C8', url: '/math/calculus/the-hessian-curvature-and-taylor-approximation/', youtubeId: 'mnHXy5j7_GA' },
+  { id: 'P1.C8', url: '/math/calculus/the-hessian-curvature-and-taylor-approximation/', youtubeId: 'Pxq0SII5DCo' },
+  { id: 'P1.C8', url: '/math/calculus/the-hessian-curvature-and-taylor-approximation/', youtubeId: 'ZV_OIkEUpLI' },
+  { id: 'P1.C8', url: '/math/calculus/the-hessian-curvature-and-taylor-approximation/', youtubeId: 'tazoEuNcthM' },
 ];
 
 async function blockYouTube(page: Page) {
